@@ -85,7 +85,8 @@ stages the public Darwin FastRPC runtime and headers out of the box:
 - `/usr/local/lib/libcdsprpc.so -> libcdsprpc.dylib` (relative symlink in `/usr/local/lib` so unmodified Linux/Android
   callers such as `llama.cpp` calling `dlopen("libcdsprpc.so", ...)` resolve via `dyld`'s default fallback search path)
 - `/usr/local/include/piano-fastrpc/{remote.h,remote64.h,rpcmem.h,dspqueue.h,AEEStdDef.h,AEEStdErr.h}` (the six
-  BSD-3-Clause Qualcomm FastRPC public headers)
+  BSD-3-Clause Qualcomm FastRPC public headers), and `fastrpc_import.h` there (our own, BSD-2-Clause-Patent: read-only
+  imports, below)
 - `/usr/local/libexec/piano-fastrpc/{piano-fastrpc-hello,piano-fastrpc-dspqueue}` (on-device round-trip and packet-queue probes)
 - `/usr/local/lib/piano-dsp` (`root:admin`, mode `0775`, application DSP skeleton directory)
 
@@ -102,7 +103,8 @@ tests: `shell_sources` in `package/PianoFastrpc/tests/fastrpc_host.cpp`.
 Tablet gate: open.
 
 The user client offers selectors 0 through 6 for invoke, allocate, free, mmap,
-munmap, set option and DSP info. DMA buffer handles belong to the opening
+munmap, set option and DSP info, 8 to 11 for MEM_MAP, MEM_UNMAP, the end of the DSP process
+and the import of writable memory, and 12 to 14 for read-only imports (next section). DMA buffer handles belong to the opening
 connection. The reverse file service reads the DSP shell and libraries at run
 time. Vendor firmware and DSP binaries are outside the repository.
 
@@ -117,6 +119,108 @@ A good boot's baseline report has numeric GICD/GICR fields and no `unmapped`; `u
 
 Host tests exercise the protocol and build paths. The B1 audio and sensor
 regression boot, B2 PAS and GLINK, and B3 calculator round trip require a tablet.
+
+## Read-only imports: a file larger than the DSP's address space
+
+For an inference program that runs a model file through the NPU in blocks. The program maps the file read-only and imports all of
+it once. Then it maps two or three blocks at a time into its 3.5 GiB of DSP addresses, without a copy. Importing wires the pages
+and builds their tables. Mapping a block only writes level-2 entries: 260 of them for 520 MiB. Nothing here is measured on a
+tablet yet; the program for that is at the end of this section.
+
+The library calls are in `fastrpc_import.h` (installed in `/usr/local/include/piano-fastrpc/`):
+
+```c
+int import, fd;
+fastrpc_import_readonly(file, file_bytes, &import, NULL);               // once; file: mmap(PROT_READ, MAP_SHARED)
+fastrpc_window_map(import, offset, bytes, &fd, NULL);                   // per block
+fastrpc_mmap(CDSP_DOMAIN_ID, fd, file + offset, 0, bytes, FASTRPC_MAP_FD);      // the DSP's own MEM_MAP
+/* ... calls or queue packets that name the fd; wait for their answers ... */
+fastrpc_munmap(CDSP_DOMAIN_ID, fd, file + offset, bytes);
+fastrpc_window_unmap(fd);
+fastrpc_import_release(import);
+```
+
+### The selectors
+
+| Selector | Input | Output |
+| --- | --- | --- |
+| 12 `IMPORT_READ` | `{u64 address; u64 bytes; u64 flags}` (24 bytes, flags 0) | `{i32 import; u32 large; u32 tables; u32 pad}` (16 bytes) |
+| 13 `IMPORT_RELEASE` | `{i32 import; u32 pad}` (8 bytes) | `{i32 status; u32 pad}` (8 bytes) |
+| 14 `WINDOW_MAP` | `{i32 import; u32 flags; u64 offset; u64 length}` (24 bytes, flags 0) | `{i32 fd; u32 pad; u64 dsp}` (16 bytes) |
+| 2 `FREE` (as before) | `{i32 fd; u32 pad}` | unmaps a window |
+
+Address, bytes, offset and length are whole 4 KiB pages. `large` counts the 2 MiB blocks that are one entry, `tables` the level-3
+tables of the others. `dsp` is the window's address as the SMMU sees it; DSP code uses the address that MEM_MAP gives it. An
+import's id starts at 0x10000, so it is never a buffer's fd. A connection can have 64 imports; its windows share the 64 fds of its
+buffers. Selectors 0 to 11, their structures and their error codes are unchanged. `IMPORT` (11) still wants writable memory. An
+older driver answers the new selectors `kIOReturnUnsupported`, and the library `ENOTTY`.
+
+| Error (library / IOReturn) | Meaning |
+| --- | --- |
+| `EINVAL` / `kIOReturnBadArgument` | not whole pages, outside the import, no such id, a structure of another size, flags not 0 |
+| `EFAULT` / `kIOReturnVMError` | the range is not readable memory (the file ends before it, for example) |
+| `ENOMEM` / `kIOReturnNoMemory` | over the memory budget, or all 64 places are taken |
+| `ENOSPC` / `kIOReturnNoSpace` | no free run of DSP addresses for the window |
+| `EBUSY` / `kIOReturnBusy` | import: all 10 compute banks are in use. Release: the import has a window. Free: the window is registered |
+| `EPERM` / `kIOReturnNotPermitted` | `IMPORT_READ` from another process than the one that opened the connection |
+
+### What holds for the memory
+
+- **Read-only.** The entries allow no store and no instruction fetch, so a store of the DSP is an SMMU fault and does not change the
+  file. A window as an output argument of a call is refused. No selector gives the CPU a mapping of a window.
+- **The DSP can also read the rest of the window's first and last 2 MiB**, when the window does not start or end at a 2 MiB
+  boundary of the import: it shares the import's tables. That is always memory of the same import.
+- **Contiguous memory.** 2 MiB that are contiguous and aligned in memory become one level-2 block entry, without a table. The
+  offsets count from the import's start, so this needs luck with ordinary file pages.
+- **The CPU's caches** are cleaned once, at the import. No call cleans or invalidates a window again. So nobody may change the
+  file while it is imported.
+- **The DSP's cache.** Addresses are used again for the next block. Register every window with MEM_MAP, and MEM_UNMAP it before you
+  unmap it: the shell's unmap is what drops the old block's lines. (From the shell's code, not measured.)
+- **A write to the file** during the import changes the same wired pages. The DSP may then read old bytes, new bytes or both,
+  because the CPU's caches are not cleaned again. **A truncate** does not free the wired pages: the DSP goes on reading them, with
+  zeros after the new end in the last page that remains. Neither can make the DSP read another program's memory. (From XNU's
+  source: `ubc_setsize` and `memory_object_lock_page` leave wired pages.) Use `MAP_SHARED`; `MAP_PRIVATE` has not been examined.
+- **`munmap` by the program** does not end an import. The import holds the pages itself.
+
+### Lifetimes
+
+A window holds its import, and a call holds the windows it names. `FREE` is refused while the DSP process has the window
+registered. When a call that uses the window has timed out, `FREE` and `IMPORT_RELEASE` succeed, but the addresses and the pages
+stay until the DSP has answered that call or its process has ended. Then the entries are cleared, the bank's TLB is
+invalidated and the driver waits for the SMMU's confirmation, and only after that the pages are unwired. When the program dies, the
+driver ends its DSP process first and does the same. Without a confirmation the pages stay wired until the next restart, as for
+every other buffer.
+
+### Memory
+
+| For a file of 18.6 GB (18,600 MB) | |
+| --- | --- |
+| the file's pages, wired (the same pages as with `mlock`, not a second copy) | 18.6 GB |
+| level-3 tables, 4 KiB per 2 MiB (none for block entries) | up to 36 MB |
+| level-2 entries, ready to copy | 72 KB |
+| IOKit's own page lists, 8 bytes per page (not in the driver's budget) | about 36 MB |
+
+The budget for ordinary buffers and writable imports is unchanged: 3/4 of the RAM, and at least 4 GiB less than all of it.
+Read-only imports may also use what is between that and the RAM minus 4 GiB, because 18.6 GB do not fit 3/4 of 24 GB. Both share
+the RAM minus 4 GiB. So a 24 GB tablet takes an 18.6 GB file, and **a 16 GB tablet takes at most 12 GiB**; there the
+program has to import parts of the file and release them. `machdep.piano_fastrpc_state` shows `read_only=`, the bytes of read-only
+imports with their tables, after `blocks=`.
+
+The new selectors are on the connection that every other NPU call uses. A process that cannot open it gets nothing new.
+
+### Measuring
+
+`tooling/native/piano-fastrpc-import/build-kit.sh` builds `out/piano-fastrpc-import/piano-fastrpc-import`. It needs no other file
+on the tablet:
+
+```sh
+piano-fastrpc-import                                       # 520 MiB of a temporary file, 100 rounds
+piano-fastrpc-import --import 17600 --held 2 model.gguf    # steps through a model with two more windows in use
+```
+
+It prints microseconds for the wiring, and the minimum, median, mean and maximum of map, MEM_MAP, MEM_UNMAP and unmap. The start
+of the DSP process is in the first MEM_MAP, which has a line of its own. It runs no code on the DSP, so it does not show that the
+DSP reads the right bytes.
 
 ## D1: the NPU lane probe (REA 2026-12-16)
 

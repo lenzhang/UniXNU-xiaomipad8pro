@@ -424,7 +424,7 @@ is not a manifest unit: the files are not redistributable and never enter this r
   installed rows byte for byte, `--drop piano-npu-dsp` removes them on purpose.
 
 The `piano-ane-helper` unit builds and installs the DSP skeleton `libpiano_npu_skel.so` in `/private/var/piano/npu-dsp`,
-while `piano-fastrpc-tools` builds `/usr/local/lib/libcdsprpc.dylib` (`libcdsprpc.so` symlink), the six Qualcomm BSD-3 headers in
+while `piano-fastrpc-tools` builds `/usr/local/lib/libcdsprpc.dylib` (`libcdsprpc.so` symlink), the six Qualcomm BSD-3 headers and `fastrpc_import.h` in
 `/usr/local/include/piano-fastrpc/`, and diagnostics in `/usr/local/libexec/piano-fastrpc/`, alongside `/usr/local/lib/piano-dsp` (`root:admin 0775`) for third-party / [DirectInfer](directmetal-directinfer.md) DSP libraries.
 See [ANE](drivers/ane.md) and [CDSP](drivers/cdsp.md) for the service layout.
 

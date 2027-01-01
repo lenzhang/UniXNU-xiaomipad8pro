@@ -15,7 +15,8 @@ with no handle open reports that error once.
 
 - `include/` — the 6 ported Qualcomm BSD-3 public headers (`remote.h`, `remote64.h`, `rpcmem.h`, `dspqueue.h`,
   `AEEStdDef.h`, `AEEStdErr.h`), `dspqueue_shared.h`, and ours: `cdsprpc_darwin.h` (the user client's ABI
-  structures + the transport seam, sharing `package/PianoFastrpc/PianoFastrpcWire.h`).
+  structures + the transport seam, sharing `package/PianoFastrpc/PianoFastrpcWire.h`) and `fastrpc_import.h` (public:
+  read-only imports of files, `docs/drivers/cdsp.md`).
 - `src/remote_darwin.c` — open/invoke/close; the open and the close ride the shell's remotectl service
   (well-known handle 0, methods 0/1) with the IDL stubs' wire; an rpcmem pointer in an invoke arg travels
   as a mapped DMA buffer (its handle in the `fd` field), a plain pointer travels inline. An open or close the
@@ -28,6 +29,7 @@ with no handle open reports that error once.
 - `src/transport_ioconnect.c` — the only replaced file (the Linux ioctl wrapper's job): IOKit user client
   calls. Errors: IOReturn → errno; the DSP's retval travels on success (the kernel ABI's contract,
   `package/PianoFastrpc/PianoFastrpcUser.h`).
+- `src/import_darwin.c` — `fastrpc_import.h` over the user client's selectors 12 to 14.
 - `tests/fastrpc_port_host.cpp` — the fake user client (the transport ops backed by host mappings) + a fake shell
   answering the wire: the remotectl shapes byte-exact, the calculator round trip, mapped args, the error
   paths.
@@ -52,6 +54,8 @@ with no handle open reports that error once.
 
 - `../piano-fastrpc-dspqueue/` — the queue probe. `--rpcmem BYTES` runs only its buffer leg and `--queue-only [--hold S]`
   only its queue leg; neither opens a DSP library file.
+
+- `../piano-fastrpc-import/` — measures a read-only import and its windows on the tablet (`build-kit.sh`).
 
 ## Build
 
@@ -80,7 +84,7 @@ the fake and the CLI answers "driver is absent" (exit 2).
 `configs/userland.toml` (`unit = "piano-fastrpc-tools"`) stages:
 - `/usr/local/lib/libcdsprpc.dylib` and the symlink `/usr/local/lib/libcdsprpc.so -> libcdsprpc.dylib`
   (so unmodified `llama.cpp` `dlopen("libcdsprpc.so", ...)` resolves it via dyld's default fallback search path);
-- `/usr/local/include/piano-fastrpc/{remote.h,remote64.h,rpcmem.h,dspqueue.h,AEEStdDef.h,AEEStdErr.h}`;
+- `/usr/local/include/piano-fastrpc/{remote.h,remote64.h,rpcmem.h,dspqueue.h,AEEStdDef.h,AEEStdErr.h,fastrpc_import.h}`;
 - `/usr/local/lib/piano-dsp` (`root:admin`, `0775`), searched by `PianoFastrpc` after `dsp_a`/`dsp_b`
   (`DspVolume`), `piano-fastrpc-libdir`, and `/private/var/piano/npu-dsp` so application DSP skeletons
   (such as `DirectInfer`'s `libggml-htp-v79.so`) can be installed without root or SIP changes.

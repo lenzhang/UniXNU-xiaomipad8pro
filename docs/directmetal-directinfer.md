@@ -14,7 +14,7 @@ Kernel extensions and ABI headers remain under `package/`. A KC build needs neit
     `/private/var/piano/npu-dsp/libpiano_npu_skel.so` (PianoAne control ABI 2).
   * Public FastRPC C/C++ contract: `/usr/local/lib/libcdsprpc.dylib`, `/usr/local/lib/libcdsprpc.so -> libcdsprpc.dylib`,
     the six BSD-3 Qualcomm headers in `/usr/local/include/piano-fastrpc/` (`remote.h`, `remote64.h`, `rpcmem.h`,
-    `dspqueue.h`, `AEEStdDef.h`, `AEEStdErr.h`), `/usr/local/libexec/piano-fastrpc/{piano-fastrpc-hello,piano-fastrpc-dspqueue}`,
+    `dspqueue.h`, `AEEStdDef.h`, `AEEStdErr.h`) and our `fastrpc_import.h` ([read-only imports](drivers/cdsp.md)), `/usr/local/libexec/piano-fastrpc/{piano-fastrpc-hello,piano-fastrpc-dspqueue}`,
     and `/usr/local/lib/piano-dsp` (`root:admin`, `0775`) for application DSP skeletons ([cdsp.md](drivers/cdsp.md)).
 * **DirectInfer** ([github.com/lenzhang/DirectInfer](https://github.com/lenzhang/DirectInfer)) is a standalone inference
   engine and `llama.cpp` Hexagon HTP integration repository that links/dlopens `/usr/local/lib/libcdsprpc.so`, compiles
