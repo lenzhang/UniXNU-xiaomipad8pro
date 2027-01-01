@@ -122,7 +122,7 @@ const ChnlIo gChnlIo = {nullptr, chRd, chWr, ioDelay};
 SpmiPort gPort;
 pianopower::Arbiter gArbiter;
 pianopower::Apid gApid;
-Survey gSurvey, gAfterSleep;
+Survey gSurvey, gWhileOn;
 
 // ------------------------------------------------------------------------------------------------------ the control state
 struct Request {
@@ -144,7 +144,6 @@ void releaseTask(task_t &task)
 Torch gTorch;          // under gLock
 bool gReady;           // level 2 control is up (under gLock)
 bool gPowerJoined;
-bool gSlept;           // a system sleep since the last request (under gLock)
 bool gWorker, gStopping;
 unsigned gPublishedMa;  // under gLock
 char gState[128] = "starting";
@@ -353,7 +352,6 @@ bool PianoTorch::start(IOService *provider)
   gStopping = false;
   gTorch = {};
   gReq = {};
-  gSlept = false;
   gPublishedMa = 0;
   gPort = {};
   gNextLookupMs = 0;
@@ -500,6 +498,7 @@ void PianoTorch::serve()
 {
   uint64_t lastLogMs = 0;
   uint8_t lastStatus[4] = {0, 0, 0, 0};
+  bool look = false;   // an on whose registers have not been read back whole yet
   for (;;) {
     IOLockLock(gLock);
     if (!gStopping && !gReq.pending) {
@@ -531,13 +530,8 @@ void PianoTorch::serve()
     if (r.console && callerPrivilege(r.console) != CallerPrivilege::Console) r.pending = false;
     Torch::Outcome o;
     bool acted = false, polled = false;
-    char changes[160] = "";
+    char changes[200] = "";
     if (r.pending && gTorch.operational()) {
-      if (gSlept && r.ma) {   // before the first write after a sleep: the module as the sleep left it
-        gSlept = false;
-        gAfterSleep = survey(portBus(gPort));
-        formatChanges(gSurvey, gAfterSleep, changes, sizeof changes);
-      }
       o = gTorch.request(now, r.ma, r.seconds);
       releaseTask(gOwner);
       if (o.lit) {
@@ -545,12 +539,18 @@ void PianoTorch::serve()
         r.console = nullptr;
       }
       acted = true;
+      look = o.lit;
     } else if (gTorch.operational() && (gTorch.lit() || gTorch.needsOff())) {
       if (gOwner && callerPrivilege(gOwner) != CallerPrivilege::Console)
         o = gTorch.turnOff(now, Reason::consoleChanged);
       else
         o = gTorch.poll(now);
       polled = true;
+      if (look && o.lit) {   // a dark lamp reads like a lit one in every register named here: the whole module may tell them apart
+        gWhileOn = survey(portBus(gPort));
+        formatChanges(gSurvey, gWhileOn, changes, sizeof changes);
+      }
+      look = false;
     }
     releaseTask(r.console);
     if (!gTorch.lit()) releaseTask(gOwner);
@@ -559,7 +559,7 @@ void PianoTorch::serve()
     strlcpy(state, gState, sizeof state);
     IOLockUnlock(gLock);
 
-    if (changes[0]) note("registers after the sleep against the start (reg old>new): %s", changes);
+    if (changes[0]) note("registers while on, against the start (reg old>new): %s", changes);
     if (acted) {
       char what[96];
       snprintf(what, sizeof what, "%s, %u mA %u s", r.source, r.ma, r.seconds);
@@ -617,7 +617,6 @@ IOReturn PianoTorch::setPowerState(unsigned long state, IOService *)
   if (state == pianopower::kOff) offNow(Reason::sleep, "system sleep");
   else if (state == pianopower::kOn && gLock) {
     IOLockLock(gLock);
-    gSlept = gSlept || !gTorch.operational();
     gTorch.resume();
     IOLockWakeup(gLock, &gReq, false);
     IOLockUnlock(gLock);

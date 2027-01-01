@@ -124,7 +124,7 @@ inline Survey survey(const Bus &bus)
   return s;
 }
 
-// The registers that read differently in two surveys, "reg old>new" each ("none" when there is none): what a system sleep changed.
+// The registers that read differently in two surveys, "reg old>new" each ("none" when there is none).
 inline void formatChanges(const Survey &before, const Survey &now, char *out, unsigned size)
 {
   if (!out || !size) return;

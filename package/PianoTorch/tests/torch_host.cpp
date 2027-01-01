@@ -522,7 +522,7 @@ static void testLevelChange()
   CHECK(onlyFlash(a));
 }
 
-static void testSleepChanges()
+static void testRegisterChanges()
 {
   Arbiter a;
   piano(a);
@@ -709,7 +709,7 @@ int main()
   testFailures();
   testGuard();
   testLevelChange();
-  testSleepChanges();
+  testRegisterChanges();
   testGuardRegressions();
   testPartialGuardSample();
   testActivationSpmiFaults();

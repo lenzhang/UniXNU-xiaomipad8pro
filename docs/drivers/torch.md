@@ -210,10 +210,11 @@ NO-RAMP-UP`. It is told, not acted on: nobody has read a dark lamp's value yet, 
 channels went off and on again. Without bit 4 the whole sequence still runs: on 2027-01-01 the owner found the tile working again after a
 level change (tablet 1, after a deep sleep, charger at 9 V). Whether the lamp was dark before it is not recorded.
 
-**After a system sleep** nothing this driver needs can be stale: every on writes every register it uses again (strobe, clamp, targets,
-steps, timers, enables), and neither stock driver has a suspend or resume step for this module. Whether a sleep changes one of the
-registers nobody writes is not known: the first on after a sleep logs `registers after the sleep against the start (reg old>new)`. Three
-of them are this driver's own once the lamp was lit: 3e and 3f (`93>00`) and 49 (`00>03`); 06-10 are live status.
+**What the named registers do not say.** Every on writes every register this driver uses again, so nothing it needs can be stale, and
+neither stock driver has a suspend or resume step for this module. Yet on 2027-01-01 (tablet 1, 18:55) three ons of 400 mA, 4.2 s in all,
+read right and left the flash thermistor at 26.4 °C; 8.7 s at 400 mA on the same tablet had warmed it by 6.6 °C (2026-12-31, 18:26). The
+guard's first look therefore reads all 256 bytes once and logs `registers while on, against the start (reg old>new)`. Expected on a lit
+lamp: 10, 3e, 3f, 42, 43, 46, 49, 4e. A line from a dark lamp beside one from a lit lamp is what is missing.
 
 **From macOS (chosen: the least invasive, nothing else changes).** `setProperties` accepts `piano-torch-set` (mA, 0 = off, or a
 boolean) and `piano-torch-seconds` from an administrator only (`IOUserClient::clientHasPrivilege`, as PianoBacklight). The tool
