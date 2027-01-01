@@ -775,6 +775,20 @@ values with increasing `plane_moves` during pointer movement. It also needs a vi
 playback. For a black full-screen picture, `tooling/native/piano-fullscreen-picture/fullscreen-picture.sh` (root, read only, 20 s, run
 while it is black) names the step that loses it, and says whether the pointer still moves on its own plane.
 
+### A swap that is not shown, and the wiring of its surfaces (W-570)
+
+`swap_layer_map` wires nothing here. The family still undoes a mapping when it retires a swap that was not shown: `dropSwap_gated`
+and `clear_up_swap_queue_gated` reach `swap_complete_gated(false)`, `surface_complete` and `surface_unmap`, and the last calls
+`IOSurface::complete()`, the memory's `complete()` and `deviceUnlockSurface(1)` once for each surface in the request, mapped or not.
+XNU ignores a `complete()` too many while nobody has the memory wired. While somebody has, it takes that holder's wiring away.
+In v1.3.7 the holder was the GPU's display lease, which reads up to 6,832 pages of a new surface on the copy thread: its next
+`getPhysicalSegment` stopped the kernel with `IOGMD: not wired for the IODMACommand` (GitHub #43).
+
+`surface_unmap` and `surface_complete` are not virtual. `notify_swap_done_gated` is, and `swap_complete_gated(bool)` calls it for
+every swap it retires before it touches the surfaces. There `releaseUnshownLayers` completes the fences and releases the surfaces
+of a swap that is not shown, so the family finds none. `abort_swap_gated` does the same for a layer without a mapping, and a shown
+swap hands its surfaces over as before. `tooling/native/piano-lease-wiring/lease-wiring.sh` is the tablet row.
+
 ## 9. Native still capture for the Showcase
 
 `native-gop-display-shot=1` registers `machdep.native_gop_display_shot` once the internal display starts. Only effective UID 0
