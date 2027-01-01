@@ -168,7 +168,7 @@ int main(void)
 	REFUSED(E.csm_associated = 1); REFUSED(E.superpage_size = 1); REFUSED(E.zero_wired_pages = 1);
 	REFUSED(E.vme_resilient_codesign = 1); REFUSED(E.vme_resilient_media = 1); REFUSED(E.vme_xnu_user_debug = 1);
 	REFUSED(E.translated_allow_execute = 1); REFUSED(E.vme_kernel_object = 1);
-	REFUSED(O.internal = 0); REFUSED(O.alive = 0); REFUSED(O.terminating = 1); REFUSED(O.private = 1); REFUSED(O.pageout = 1);
+	REFUSED((&O)->internal = 0); REFUSED(O.alive = 0); REFUSED(O.terminating = 1); REFUSED((&O)->private = 1); REFUSED(O.pageout = 1);
 	REFUSED(O.shadow = 1); REFUSED(O.shadow_severed = 1); REFUSED(O.vo_copy = 1); REFUSED(O.phys_contiguous = 1);
 	REFUSED(O.blocked_access = 1); REFUSED(O.code_signed = 1); REFUSED(O.all_reusable = 1); REFUSED(O.for_realtime = 1);
 	REFUSED(O.purgable = 0); REFUSED(O.wimg_bits = 7);
