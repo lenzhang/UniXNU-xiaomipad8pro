@@ -79,7 +79,8 @@ class StoppedRun(Protocol):
         t = self.tablet()
         self.dies(t, 'memory')
         t.dmesg = '[  509.2] Out of memory: Killed process 983 (python3)\n[  510.0] Kernel command line: androidboot.serialno=fixture'
-        server, sent = self.server(t, ended=137)
+        with mock.patch.object(tablet.TabletInstaller, 'last_log', lambda self: ''):   # it may not have got to the ESP
+            server, sent = self.server(t, ended=137)
         page = self.check(sent[-1])
         self.assertEqual((page['screen'], page['stopped'], page['step']), ('error', True, 'download'))
         self.assertIn('安装器意外停止（代码 137），已经重新启动。最后在做：内存', page['detail'])
