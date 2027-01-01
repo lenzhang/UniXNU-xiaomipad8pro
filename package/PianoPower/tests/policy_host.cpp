@@ -69,6 +69,7 @@ struct Sim {
   unsigned enableZeros = 0;
   // the battery
   int soc = 50, tbatC = 30, tWarmDc = 300, tCoolDc = 290, ibat = 1000, vbat = 3900;
+  bool tbatRead = true;
   // the Type-C current and PianoThermal's board thermistors (0.1 degC; boardValid: PIANO_CHG_IN_NTC..CONN2 bits)
   uint32_t rpMa = 3000, boardValid = 0;
   int ntcDc = 300, chgrDc = 330, conn1Dc = 310, conn2Dc = 300;
@@ -118,6 +119,7 @@ struct Sim {
     in.fv_raw = 2 * int32_t(fv) - 3600;
     in.verify = verify;
     in.tbat_c = tbatC;
+    if (!tbatRead) in.valid &= ~PIANO_CHG_IN_TBAT;
     in.typec_source = source && typecSource;
     in.physical_detach = ccDetach;
     in.rp_ma = source && typecSource ? rpMa : 0;
@@ -1266,7 +1268,7 @@ static void testRpAndBoard()
     Sim s;
     s.cfg.icl_cap_ma = 2500; s.cfg.fcc_cap_ma = 3500;
     s.boardValid = PIANO_CHG_IN_NTC;
-    s.ntcDc = 405;   // 40.5 degC against packs at 30: below the 48 C warm boundary
+    s.ntcDc = 405;   // 40.5 degC against packs at 30
     s.step();
     CHECK(s.wrote(PIANO_CHG_FCC, 2000) && !(s.plan.events & PIANO_CHG_EV_NTC_APART));
     s.ntcDc = 455;
@@ -1282,35 +1284,29 @@ static void testRpAndBoard()
     CHECK(t.wrote(PIANO_CHG_FCC, 1500));
     Sim warm;
     warm.boardValid = PIANO_CHG_IN_NTC;
-    warm.ntcDc = 520;
+    warm.ntcDc = 520;   // beside the charger, above packs at 30: the packs' row, as stock (W-578; the warmer of them all until then)
     warm.step();
-    CHECK(warm.fcc == 500);
-    warm.boardValid = 0;
-    warm.step(30000);
-    CHECK(warm.fcc == 500);
-    warm.boardValid = PIANO_CHG_IN_NTC;
-    warm.ntcDc = 300;
+    CHECK(warm.fcc == 1500 && warm.enable != 0);
+    warm.ntcDc = -300;
     for (unsigned i = 0; i < 4; ++i) warm.step(30000);
-    CHECK(warm.fcc == 1500);
-    for (const int temperature : {-400, 900, 1250}) {
+    CHECK(warm.fcc == 1500 && !warm.st.cold);
+    for (const int temperature : {550, 900, 1250}) {   // without a pack's own it decides: 55 degC ends charging, below 53 it goes on
       Sim u;
       u.cfg.limit = 1;
       u.boardValid = PIANO_CHG_IN_NTC;
       u.ntcDc = temperature;
       u.step();
-      CHECK(temperature < 0 ? u.st.cold : u.st.hot);
-      CHECK(u.wrote(PIANO_CHG_ENABLE, 0));
-      u.boardValid = 0;
+      CHECK(!u.st.hot && u.enable == 1);              // the packs say 30
+      u.tWarmDc = u.tCoolDc = PIANO_CHG_NO_TEMP; u.tbatRead = false;
       u.step();
-      CHECK((temperature < 0 ? u.st.cold : u.st.hot) && !u.wrote(PIANO_CHG_ENABLE, 1));
+      CHECK(u.st.hot && u.wrote(PIANO_CHG_ENABLE, 0));
       u.fill();
       piano_charge_shutdown(&u.cfg, &u.in, &u.st, &u.plan);
       CHECK(u.plan.sleep_ready && !u.wrote(PIANO_CHG_ENABLE, 1));
-      u.boardValid = PIANO_CHG_IN_NTC;
-      u.ntcDc = temperature < 0 ? -71 : 530;
+      u.ntcDc = 530;
       u.step();
-      CHECK((temperature < 0 ? u.st.cold : u.st.hot) && !u.wrote(PIANO_CHG_ENABLE, 1));
-      u.ntcDc = temperature < 0 ? -70 : 529;
+      CHECK(u.st.hot && !u.wrote(PIANO_CHG_ENABLE, 1));
+      u.ntcDc = 529;
       u.step();
       CHECK(!u.st.cold && !u.st.hot);
     }
@@ -1894,6 +1890,42 @@ static void stockTemperatureRows()
     q.temp(-10); q.step(); CHECK(q.enable == 0 && q.st.cold);         // below -9, until -7
     q.temp(-8); q.step(); CHECK(q.enable == 0);
     q.temp(-6); q.run(4); CHECK(q.enable == 1);
+  }
+}
+
+// W-578: no sensor of the battery's temperature is left (BatteryHeat.h). 9 V ends; 5 V goes on with the source's own current, so the
+// tablet runs from the charger, and the battery has stock's smallest row. The sensors back: as before.
+static void no_sensor_left()
+{
+  for (const bool pd : {true, false}) {
+    StrictSim s;
+    s.cfg.stock_table = s.cfg.source_max = s.cfg.rp = s.cfg.ramp = 1; s.cfg.rp_cap_ma = 3000; s.cfg.hv_caps = 1;
+    s.loadMa = 3200; s.soc = 40;
+    if (!pd) {s.type = PIANO_CHG_T_TYPEC; s.contractValid = s.sourceValid = false; s.busMv = 5000; s.cfg.hv = 0;}
+    s.run(40);
+    const uint32_t icl = s.icl, fcc = s.fcc;
+    CHECK(s.enable == 1 && s.busMv == (pd ? 9000 : 5000) && fcc >= 3000);
+    s.tWarmDc = s.tCoolDc = PIANO_CHG_NO_TEMP; s.tbatRead = false;
+    s.step();
+    CHECK(s.fcc <= 880 && s.enable == 1);
+    s.run(6);
+    CHECK(s.busMv == 5000 && s.fcc == 880 && s.enable == 1 && !s.st.hot && !s.st.cold);
+    CHECK(s.icl == (pd ? 3000u : icl));
+    PianoCpSys y{};
+    s.fill(); s.in.valid |= PIANO_CHG_IN_SKIN;
+    piano_charge_cp_sys(&s.cfg, &s.in, &s.st, &y);
+    CHECK(y.gauges_valid && y.no_temp);
+    // one of the other two is enough, and it decides the rows
+    s.boardValid = PIANO_CHG_IN_NTC; s.ntcDc = 350;
+    s.run(40);
+    CHECK(s.fcc == fcc && s.icl == icl && s.busMv == (pd ? 9000 : 5000));
+    s.fill(); piano_charge_cp_sys(&s.cfg, &s.in, &s.st, &y);
+    CHECK(!y.no_temp && y.t_warm_dc == 350 && y.t_cool_dc == 350);
+    s.ntcDc = 551; s.step();
+    CHECK(s.enable == 0 && s.st.hot);
+    s.ntcDc = 350; s.boardValid = 0; s.tWarmDc = 300; s.tCoolDc = 290; s.tbatRead = true;
+    s.run(40);
+    CHECK(s.fcc == fcc && s.icl == icl && s.enable == 1);
   }
 }
 
@@ -3458,6 +3490,7 @@ int main()
   usb_fallback_rp();
   usb_fallback_float();
   stockTemperatureRows();
+  no_sensor_left();
   stale_session_rows();
   testOwnBus();
   testT14FiveVoltMax();

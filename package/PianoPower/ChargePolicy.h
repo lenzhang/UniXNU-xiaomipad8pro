@@ -210,6 +210,8 @@ enum {PIANO_CHG_SAFE_BOARD = 1u, PIANO_CHG_SAFE_CP_OFF = 2u, PIANO_CHG_SAFE_LPD_
       PIANO_CHG_SAFE_DTPT = 8u, PIANO_CHG_SAFE_ALL = 15u};
 enum {PIANO_CHG_AWAKE = 0, PIANO_CHG_WILL_SLEEP = 1};
 
+#define PIANO_CHG_NO_TEMP (-32768)
+
 typedef struct {
     uint64_t now_ms;        /* monotonic, ms (it stands still while the system is suspended) */
     uint32_t valid;         /* PIANO_CHG_IN_* */
@@ -244,7 +246,7 @@ typedef struct {
     /* the two gauges (PIANO_CHG_IN_GAUGES: both packs read) */
     int32_t soc_max_pct, soc_min_pct;   /* the higher and the lower pack's charge */
     int32_t vbat_max_mv;                /* the higher pack's voltage */
-    int32_t t_warm_dc, t_cool_dc;       /* the warmest and coolest pack, 0.1 degC */
+    int32_t t_warm_dc, t_cool_dc;       /* the warmest and coolest pack, 0.1 degC (BatteryHeat.h; PIANO_CHG_NO_TEMP: no sensor is left) */
     int32_t ibat_ma;                    /* both packs, + = charging */
     uint64_t gauge_ms;                  /* when that reading was taken (now_ms's clock; 0: not known, taken as now) */
     /* the charger PMIC's Type-C block (PianoPower's level 1 view): a source's Rp is seen, and the current it advertises (0 none,
@@ -376,8 +378,7 @@ typedef struct {
     int32_t contact_mc[2];
     uint8_t contact_trip;
     PianoSkinStage skin_stage;
-    uint8_t ntc_apart, ntc_hot, ntc_cold, ntc_term_hot;
-    int32_t ntc_last_c;
+    uint8_t ntc_apart;
     /* the charging restart (cfg.kick): the stage (PIANO_CHG_KICK_*), restarts since the attach, when the last began, since when
      * (the gauge reading's time) the packs read 0 mA with everything else in place, when the resume was taken, what judged it */
     uint8_t kick_stage, kick_count, kick_result, recover_5v;
@@ -411,7 +412,7 @@ enum {
     PIANO_CHG_EV_SLEEP = 1u << 21,         /* the sleep handover began */
     PIANO_CHG_EV_RP_DISTRUST = 1u << 22,   /* the bus sagged below 4.5 V under an input limit from the Rp: the class rows for this
                                             * attachment */
-    PIANO_CHG_EV_NTC_APART = 1u << 24,     /* the battery thermistor and the packs more than 10 degC apart (the warmer counts) */
+    PIANO_CHG_EV_NTC_APART = 1u << 24,     /* the board's battery thermistor and the packs more than 10 degC apart (the packs count) */
     PIANO_CHG_EV_CONN_HOT = 1u << 25,      /* stock's connector over-heat rule tripped: charging off, input limit 100 mA */
     PIANO_CHG_EV_CONN_COOL = 1u << 26,     /* released: below 55 degC and not rising */
     PIANO_CHG_EV_RAMP_STEP = 1u << 29,     /* the stepped Rp limit goes up one step (plan.ramp_from_ma -> plan.ramp_ma) */

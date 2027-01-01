@@ -276,7 +276,7 @@ static void testStart()
   CHECK(g[PIANO_CP_REG_BATOVP] == 0x60 && g[PIANO_CP_REG_BATOVP_ALM] == 0x4c, "BATOVP 4800 / 4600");
   CHECK(g[PIANO_CP_REG_BUSOVP] == 80 && g[PIANO_CP_REG_BUSOVP_ALM] == 70, "BUSOVP 11000 / 10500");
   CHECK((g[PIANO_CP_REG_BUSOCP] & 0x9f) == 10, "BUSOCP 3500 = 10");
-  CHECK(g[PIANO_CP_REG_BATOCP] == 0x50, "BATOCP 8000");
+  CHECK(g[PIANO_CP_REG_BATOCP] == 0x78, "BATOCP 12000, the trip on");
   CHECK(!(g[PIANO_CP_REG_TEMP_CTRL] & 0x80), "TSHUT on");
   CHECK((g[PIANO_CP_REG_ADC_CTRL1] & 0xc3) == 0x80 && g[PIANO_CP_REG_ADC_CTRL2] == 0, "ADC on, all channels");
   CHECK((g[PIANO_CP_REG_CTRL3] & 0x1c) == 0x10, "watchdog active");

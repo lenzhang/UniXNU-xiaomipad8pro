@@ -68,7 +68,8 @@ extern "C" {
 /* ---- thresholds: the picked (safer) values of CP-SPEC.md section 3; never raised at run time ---- */
 #define PIANO_CP_BATOVP_MV       4800u
 #define PIANO_CP_BATOVP_ALM_MV   4600u
-#define PIANO_CP_BATOCP_MA       8000u   /* the SC8541's own pack-side trip; the session's cell OCP (7000) acts first */
+#define PIANO_CP_BATOCP_MA      12000u   /* the SC8541's own battery trip. Stock writes 8000 and switches the trip off (bit 7); ours is
+                                          * on, where nothing stock allows reaches it (its range ends at 12700) */
 #define PIANO_CP_BUSOVP_MV      11000u   /* Ubuntu 11000 vs stock DT 13000: 11000 */
 #define PIANO_CP_BUSOVP_ALM_MV  10500u
 #define PIANO_CP_BUSOCP_MIN_MA   1000u
@@ -193,7 +194,8 @@ constexpr CpAllowedWrite kCpAllowed[] = {
 };
 static_assert(PIANO_CP_ENC_BATOVP(4800) == 0x60 && PIANO_CP_ENC_BATOVP(4600) == 0x4c, "BATOVP encoding (stock table 0x60/0x4c)");
 static_assert(PIANO_CP_ENC_BUSOVP(11000) == 80 && PIANO_CP_ENC_BUSOVP(13000) == 0x78, "BUSOVP encoding (stock table 0x78 = 13000)");
-static_assert(PIANO_CP_ENC_BUSOCP(7000) == 0x18 && PIANO_CP_ENC_BATOCP(8000) == 0x50, "BUSOCP/BATOCP encoding (stock table)");
+static_assert(PIANO_CP_ENC_BUSOCP(7000) == 0x18 && PIANO_CP_ENC_BATOCP(8000) == 0x50 &&
+              PIANO_CP_ENC_BATOCP(PIANO_CP_BATOCP_MA) < 0x80, "BUSOCP/BATOCP encoding (stock table), the trip on (bit 7 clear)");
 
 // Whether a write of value under mask to reg is in kCpAllowed (savedWd: the CTRL3 field read before the driver took the watchdog,
 // the only other CTRL3 value it may write back, after CHG_EN reads clear).

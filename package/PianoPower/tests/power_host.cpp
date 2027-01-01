@@ -1456,6 +1456,28 @@ static void testGauge()
   CHECK(!noAck.ok && noAck.error == I2cResult::nackAddress && noAck.failedCommand == kGaugeSoc);
 }
 
+// At the pack's 7 A and near the end of the charge one reading ends the pump: there the middle one of three counts (confirmAtLimit).
+static void limitsAreReadThrice()
+{
+  const auto read = [](uint8_t command, std::vector<uint16_t> replies, int ma, unsigned *reads = nullptr) {
+    Gauge g;
+    fillGauge(g, 4300, ma, 60, 2700, 4500, 310, 0);
+    g.replies[command] = std::move(replies);
+    I2cBus bus(g.io());
+    const GaugeReading r = readGauge(bus);
+    if (reads) *reads = g.replyAt[command];
+    CHECK(r.ok);
+    return r;
+  };
+  CHECK(read(kGaugeCurrent, {7600, 4200, 4210, 9000}, 4200).currentMa == 4210);       // one wrong value
+  CHECK(read(kGaugeCurrent, {7600, 7580, 7610, 100}, 4200).currentMa == 7600);        // a real one acts in the same pass
+  CHECK(read(kGaugeCurrent, {uint16_t(-7600), 4200, 4210}, 4200).currentMa == 4200);
+  CHECK(read(kGaugeVoltage, {4490, 4401, 4402}, 3000).voltageMv == 4402 && read(kGaugeVoltage, {4490, 4488, 4491}, 3000).voltageMv == 4490);
+  unsigned n = 0;
+  CHECK(read(kGaugeVoltage, {4490, 4401, 4402}, 300, &n).voltageMv == 4490 && n == 1);   // a full battery at rest costs no more transfers
+  CHECK(read(kGaugeCurrent, {6400, 4200, 4210}, 4200, &n).currentMa == 6400 && n == 1);
+}
+
 // ------------------------------------------------------------------------------------------------------------ MCA model
 static uint32_t le32(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 static void put32(uint8_t *p, uint32_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); p[3] = uint8_t(v >> 24); }
@@ -3808,6 +3830,7 @@ static void testBuckQueueCancellation()
 
 int main()
 {
+  limitsAreReadThrice();
   testRtc();
   testRtcStore();
   testCharger();

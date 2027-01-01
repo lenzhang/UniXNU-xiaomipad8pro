@@ -126,7 +126,8 @@ static void contacts(const PianoChargeInput *in, PianoChargeState *s, int v1, in
 }
 
 #define CONN_ICL_MA 100u         /* the input while contacts() holds: stock opens the VBUS switch then, which we cannot */
-#define NTC_APART_C 10           /* the battery thermistor this far from the packs: logged (the warmer counts anyway) */
+#define NTC_APART_C 10           /* the board's battery thermistor this far from the packs: logged */
+#define FCC_BLIND_MA 880u        /* no temperature of the battery is known: stock's smallest row that charges (below 3 degC) */
 
 static void zero(void *p, unsigned n) {uint8_t *b = (uint8_t *)p; while (n--) *b++ = 0;}
 static uint32_t umin(uint32_t a, uint32_t b) {return a < b ? a : b;}
@@ -656,7 +657,9 @@ static void plan_volt(const PianoChargeConfig *c, PianoChargeState *s, PianoChar
     if (retry_5v && p->writes != before) s->rewrites[PIANO_CHG_S_VOLT]++;
 }
 
-/* The temperatures: the warmest and the coolest of the firmware's pack reading, the two gauges and the battery thermistor. */
+/* The temperatures the rows go by: the packs' own, as stock takes them (the warmest, and the coolest for the cold rows). What the board's
+ * battery thermistor says beside them is in there already (BatteryHeat.h): it sits beside the charger and reads up to 9.6 degC more at
+ * 10 A (W-578). It and the firmware's 0x202a stand in here when no pack has one. */
 typedef struct {int valid; int32_t warm, cool;} Temps;
 static int packs_valid(const PianoChargeInput *in)
 {
@@ -670,24 +673,17 @@ static int board_valid(const PianoChargeInput *in, uint32_t bit, int32_t dc)
     return (in->valid & bit) && dc >= -400 && dc <= 1250;
 }
 static int ntc_valid(const PianoChargeInput *in) {return board_valid(in, PIANO_CHG_IN_NTC, in->t_ntc_dc);}
-static Temps temps(const PianoChargeInput *in, PianoChargeState *s)
+static Temps temps(const PianoChargeInput *in)
 {
     Temps t = {0, 0, 0};
-    if ((in->valid & PIANO_CHG_IN_TBAT) && in->tbat_c > -20 && in->tbat_c < 80) {t.valid = 1; t.warm = t.cool = in->tbat_c;}
-    if (packs_valid(in)) {
-        const int32_t w = floor_c(in->t_warm_dc), k = floor_c(in->t_cool_dc);
-        if (!t.valid || w > t.warm) t.warm = w;
-        if (!t.valid || k < t.cool) t.cool = k;
+    if (packs_valid(in)) {t.valid = 1; t.warm = floor_c(in->t_warm_dc); t.cool = floor_c(in->t_cool_dc); return t;}
+    const int fw = (in->valid & PIANO_CHG_IN_TBAT) && in->tbat_c > -20 && in->tbat_c < 80, ntc = ntc_valid(in);
+    const int32_t other[2] = {fw ? in->tbat_c : 0, ntc ? floor_c(in->t_ntc_dc) : 0};
+    for (int i = 0; i < 2; ++i) {
+        if (!(i ? ntc : fw)) continue;
+        if (!t.valid || other[i] > t.warm) t.warm = other[i];
+        if (!t.valid || other[i] < t.cool) t.cool = other[i];
         t.valid = 1;
-    }
-    if (ntc_valid(in)) {
-        const int32_t n = s->ntc_last_c = floor_c(in->t_ntc_dc);
-        if (!t.valid || n > t.warm) t.warm = n;
-        if (!t.valid || n < t.cool) t.cool = n;
-        t.valid = 1;
-    } else if (t.valid && s->ntc_last_c >= TERM_COOL_C && s->ntc_last_c > t.warm) {
-        /* An absent NTC with usable pack gauges cannot release its warm limits. */
-        t.warm = s->ntc_last_c;
     }
     return t;
 }
@@ -973,11 +969,11 @@ static int source_aicl_5v(const PianoChargeConfig *c, const PianoChargeInput *in
 /* Enable AICL and apply the source's own current with it. Rerun detection once the vote is in force, then leave the ceiling in place
  * so the PMIC can track the source as system load changes. Only a measured sag, a lost bus or a refused vote starts the steps. */
 static uint32_t source_icl(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s,
-                           PianoChargePlan *p, const Temps *t, uint64_t now, uint32_t target)
+                           PianoChargePlan *p, uint64_t now, uint32_t target)
 {
     const uint32_t row = is_pd(p->cls) ? umin(target, 500) : icl_row_5v(c, in, p->cls);
     if (s->contract_transition || (in->contract_notify_pending && !typec_source(in)) || s->contact_trip ||
-        !gauge_fresh(in, now) || !t->valid) {
+        !gauge_fresh(in, now)) {
         ramp_restart(s);
         return row;
     }
@@ -1040,7 +1036,7 @@ static int soc_valid(const PianoChargeInput *in)
 
 static int gauge_fresh(const PianoChargeInput *in, uint64_t now)
 {
-    return soc_valid(in) && packs_valid(in) && (!in->gauge_ms ||
+    return soc_valid(in) && (!in->gauge_ms ||
            (in->gauge_ms <= now && now - in->gauge_ms <= 65000));
 }
 
@@ -2115,14 +2111,9 @@ static int protection(const PianoChargeConfig *c, const PianoChargeInput *in, Pi
     }
 
     if (t->valid && (limit_on(c) || c->strict_contract || c->stock_table || s->hot || s->cold)) {
-        if (ntc_valid(in)) {
-            const int32_t ntc = floor_c(in->t_ntc_dc);
-            s->ntc_hot = ntc >= (s->ntc_hot ? LIMIT_HOT_RELEASE_C : LIMIT_HOT_C);
-            s->ntc_cold = ntc < (s->ntc_cold ? LIMIT_COLD_RELEASE_C : LIMIT_COLD_C);
-        }
-        if (s->ntc_hot || t->warm >= LIMIT_HOT_C) {if (!s->hot) p->events |= PIANO_CHG_EV_HOT; s->hot = 1;}
+        if (t->warm >= LIMIT_HOT_C) {if (!s->hot) p->events |= PIANO_CHG_EV_HOT; s->hot = 1;}
         else if (t->warm < LIMIT_HOT_RELEASE_C) s->hot = 0;
-        if (s->ntc_cold || t->cool < LIMIT_COLD_C) {if (!s->cold) p->events |= PIANO_CHG_EV_COLD; s->cold = 1;}
+        if (t->cool < LIMIT_COLD_C) {if (!s->cold) p->events |= PIANO_CHG_EV_COLD; s->cold = 1;}
         else if (t->cool >= LIMIT_COLD_RELEASE_C) s->cold = 0;
     }
     /* cfg.stock_table's cold float: 4500 mV while every sensor reads <= 16 degC (the warmest decides), left from 18 degC
@@ -2134,9 +2125,7 @@ static int protection(const PianoChargeConfig *c, const PianoChargeInput *in, Pi
      * temperature keeps the last state (the strict session holds the currents at their floors without one). The higher pack at
      * that float (within 5 mV) holds charging until 150 mV below it or the warm row ends (the Ubuntu port's voltage hold). */
     if (warm_float(c)) {
-        if (ntc_valid(in))
-            s->ntc_term_hot = floor_c(in->t_ntc_dc) >= (s->ntc_term_hot ? TERM_COOL_C : TERM_HOT_C);
-        if (s->ntc_term_hot || (t->valid && t->warm >= TERM_HOT_C)) s->term_hot = 1;
+        if (t->valid && t->warm >= TERM_HOT_C) s->term_hot = 1;
         else if (t->valid && t->warm < TERM_COOL_C) s->term_hot = 0;
         if (!s->term_hot) s->fv_hold = 0;
         else if (gauge_fresh(in, now) && !cp_buck_owns(in)) {
@@ -2254,7 +2243,8 @@ static void typec_5v_limits(const PianoChargeConfig *c, const PianoChargeInput *
     const uint32_t full = umin(piano_charge_fcc_full(cls, 0), stock_pd(c) ? PIANO_CHG_RP_ABS_MAX : fcc_cap(c));
     p->fcc_ma = fcc_target(c, s, full, t);
     piano_wired_buck(piano_skin_level(&s->skin_stage, 0, 0, in->display_dark), 0, &p->icl_ma, &p->fcc_ma);
-    if ((c->strict_contract && (!gauge_fresh(in, in->now_ms) || !t->valid)) || !p->fcc_ma) p->fcc_ma = PIANO_CHG_FCC_DEFAULT;
+    if (c->strict_contract && !t->valid) p->fcc_ma = umin(p->fcc_ma, FCC_BLIND_MA);
+    if ((c->strict_contract && !gauge_fresh(in, in->now_ms)) || !p->fcc_ma) p->fcc_ma = PIANO_CHG_FCC_DEFAULT;
 }
 
 /* A PMIC-confirmed CC detach explains VBUS decay. UCSI alone can also go offline during a source fault: not this. */
@@ -2523,7 +2513,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         p->events |= PIANO_CHG_EV_WAKE;
     }
     expire_pending(s, now);
-    const Temps t = temps(in, s);
+    const Temps t = temps(in);
     board_check(in, s, p);
     if (c->strict_contract && (in->valid & PIANO_CHG_IN_ENABLE)) {
         if (in->enable == 0 && !s->disabled && s->enable_set != 0) s->fw_block = 1;
@@ -2815,7 +2805,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         p->rp_ma = 0;
     } else {
         icl = icl_at_5v(c, in, s, p, cls, 1);
-        if (source_5v) icl = source_icl(c, in, s, p, &t, now, icl);
+        if (source_5v) icl = source_icl(c, in, s, p, now, icl);
         if (!source_5v && pd_buck && p->icl_why == PIANO_CHG_ICL_CONTRACT_5V) {
             /* A validated PD contract already qualifies the source current. Keep the low-bus fallback,
              * and use the row for the rest of the attach if a live 5 V source sags. */
@@ -2855,7 +2845,8 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
                   umin(icl, pd_unmapped_row(c, in, p, cls));   /* a transition's own limit follows */
         }
         if (s->contract_transition) icl = umin(icl, s->transition_ma);
-        if (!gauge_fresh(in, now) || !t.valid) icl = umin(icl, 500);
+        /* No sensor left: 5 V goes on at its own row, so the tablet runs from the charger; the battery gets FCC_BLIND_MA. */
+        if (!gauge_fresh(in, now)) icl = umin(icl, 500);
         p->transition = s->contract_transition;
     }
     icl = board_cap(s, p, icl);
@@ -2924,7 +2915,8 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     full = umin(full, ceiling);
     if (c->strict_contract) {
         full = umin(full ? full : PIANO_CHG_FCC_DEFAULT, fast || battery_5v ? ceiling : PIANO_CHG_FCC_CAP);
-        if (!gauge_fresh(in, now) || !t.valid)
+        if (!t.valid) full = umin(full, FCC_BLIND_MA);
+        if (!gauge_fresh(in, now))
             full = umin(full, s->fcc_set ? umin(s->fcc_set, PIANO_CHG_FCC_DEFAULT) : PIANO_CHG_FCC_DEFAULT);
     }
     if (in->cp_buck_owned) {
@@ -3060,7 +3052,7 @@ void piano_charge_shutdown(const PianoChargeConfig *c, const PianoChargeInput *i
     expire_pending(s, now);
     if (c->strict_contract) s->sleeping = 1;
     s->hold_awake = 0;
-    const Temps t = temps(in, s);
+    const Temps t = temps(in);
     board_check(in, s, p);
     const int charge_ok = protection(c, in, s, p, &t, now);
     /* SOC cannot be supervised after shutdown. Keep the protected profile's inhibit across handover. */
@@ -3203,7 +3195,8 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
     y->buck_fcc_set_ma = s->fcc_set;
     y->buck_pending = (s->pending & ((1u << PIANO_CHG_S_ICL) | (1u << PIANO_CHG_S_FCC))) != 0;
     y->volt_pending = (s->pending & (1u << PIANO_CHG_S_VOLT)) != 0;   /* the buck's own voltage write in flight */
-    y->gauges_valid = (uint8_t)(packs_valid(in) && soc_valid(in) && gauge_fresh(in, now));
+    y->gauges_valid = (uint8_t)gauge_fresh(in, now);
+    y->no_temp = (uint8_t)!packs_valid(in);
     y->soc_high_pct = y->soc_pct = in->soc_max_pct;
     y->ffc_eligible = c->full_charge && in->usb_online && (in->valid & PIANO_CHG_IN_TYPE) &&
                       in->type != PIANO_CHG_T_SDP && in->type != PIANO_CHG_T_CDP;
@@ -3211,9 +3204,9 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
     y->vbat_max_mv = in->vbat_max_mv;
     y->t_cool_dc = in->t_cool_dc;
     y->t_warm_dc = in->t_warm_dc;
-    if (ntc_valid(in)) {
-        if (in->t_ntc_dc > y->t_warm_dc) y->t_warm_dc = in->t_ntc_dc;
-        if (in->t_ntc_dc < y->t_cool_dc) y->t_cool_dc = in->t_ntc_dc;
+    if (y->no_temp && ntc_valid(in)) {
+        y->t_warm_dc = y->t_cool_dc = in->t_ntc_dc;
+        y->no_temp = 0;
     }
     const int c1 = board_valid(in, PIANO_CHG_IN_CONN1, in->t_conn1_dc), c2 = board_valid(in, PIANO_CHG_IN_CONN2, in->t_conn2_dc);
     y->conn_valid = (uint8_t)(c1 || c2);

@@ -14,7 +14,7 @@ inline bool readBatteryHid(const OSData *data, unsigned field, int32_t &raw)
   if (!bytes) return false;
   __builtin_memcpy(&sample, bytes, sizeof sample);
   switch (field) {
-    case Temperature: raw = sample.tempDeciC; return true;
+    case Temperature: raw = sample.tempDeciC; return raw != INT32_MIN;
     case Current: raw = sample.currentMa; return sample.packs == 2;
     case Voltage: raw = sample.voltageMv; return true;
   }

@@ -63,6 +63,7 @@ enum {
     PIANO_CPS_EXIT_SOURCE_LOST,  /* the bus fell with the cable still in: the source reset or gave way */
     PIANO_CPS_EXIT_ENTRY_EXHAUSTED, /* the bus rose, and no request brought it into the pump's window */
     PIANO_CPS_EXIT_CELL_LOW,     /* the lower cell under PIANO_CPS_VBAT_MIN_MV */
+    PIANO_CPS_EXIT_NO_TEMP,      /* no sensor of the battery's temperature is left (BatteryHeat.h) */
     PIANO_CPS_EXIT_REASONS
 };
 
@@ -77,6 +78,7 @@ enum {
     PIANO_CPS_GATE_TAIL,         /* ended full: until a recharge (ChargePumpRoute.h) */
     PIANO_CPS_GATE_EXHAUSTED,    /* this source had its tries: until another APDO or attach */
     PIANO_CPS_GATE_RANGE,        /* the source's list was read, and none of its PPS ranges can start the pump */
+    PIANO_CPS_GATE_NO_TEMP,      /* no sensor of the battery's temperature is left */
     PIANO_CPS_GATES
 };
 
@@ -133,6 +135,7 @@ typedef struct {
     uint8_t cells_valid;            /* vbat_min_mv and the two packs' currents read from the gauges (the worker's; the glue
                                      * cannot know them: without them no session starts and a running one ends) */
     int32_t t_cool_dc, t_warm_dc;   /* 0.1 degC */
+    uint8_t no_temp;                /* no sensor is left that could say: these two are nothing */
     /* the connectors' thermistors: at least one reads. Stock's own over-heat rule on them, from this pass's reading (piano_contact_hot)
      * and as the policy holds it (piano_charge_cp_sys: contact_trip, in safety_stop); no other temperature of theirs limits the pump. */
     uint8_t conn_valid;
@@ -179,7 +182,9 @@ typedef struct {
     uint8_t stall_polls;     /* consecutive CC polls with next to nothing on the bus */
     uint8_t cell_zone, cell_zone_valid, cold_fv;
     PianoSkinStage skin_stage;
-    uint8_t parallel_done;
+    uint8_t parallel_done, share_end;   /* the buck's share is over for the session; steps in a row at the voltage that ends it */
+    uint8_t share_next;      /* the share the pump is making room for (0: none), */
+    uint64_t share_ms;       /* and when the last one was given */
     uint8_t limit;           /* PIANO_CPS_LIMIT_*: what sets ibat_target_ma now */
     uint32_t gave_ma[PIANO_CPS_GAVE_STEPS], short_ma[PIANO_CPS_LOAD_STEPS];   /* the last regulation steps, newest first: battery-side mA given, and of that not seen in the cells */
     uint32_t heat_ma;        /* the lowest limit a temperature sets now (skin, a pack's own row), in force or not */
@@ -216,7 +221,9 @@ typedef struct {
 #define PIANO_CPS_TDIE_DERATE 120         /* from 120 degC: -200 mA a poll, down to 1000 mA */
 #define PIANO_CPS_TDIE_RELEASE 115        /* below: back a quarter as fast */
 #define PIANO_CPS_TDIE_EXIT 125           /* stock die_temp_max */
-#define PIANO_CPS_STAGE_IBUS_MA 3800u     /* (8000 / 2 - 200) */
+/* One SC8541 charges with 8 A at most (Southchip's datasheet V1.0.2 and product page), 4 A on the bus. Stock's table says 12000 at the
+ * cells for one pump (div_single_curr), but the PMIC carries the rest of it: the pump itself has 3915 mA at most there. */
+#define PIANO_CPS_STAGE_IBUS_MA 4000u
 #define PIANO_CPS_POWER_MW 67000u         /* stock max_power 67000 */
 #define PIANO_CPS_IBAT_MAX_MA 12400u      /* stock ibat_max */
 #define PIANO_CPS_CELL_OCP_MA 7000        /* CP-SPEC cell OCP 7000, one pack, absolute */

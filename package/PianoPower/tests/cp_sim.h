@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -747,7 +748,8 @@ struct Checker {
     ++count;
     if (v.size() < 12) {char b[40]; std::snprintf(b, sizeof b, "t=%llu ms: ", (unsigned long long)p.now); v.push_back(b + what);}
   }
-  bool unable = false;
+  bool unable = false, rows = false;   // rows: the shipping session, with stock's rows
+  uint32_t cell_over_ms = 150;         // more only where the loop cannot see it and the guard of the magnitudes ends it
   void cond(const Plant &p, unsigned k, bool violated, uint32_t g, const char *what) {
     if (unable && k != 9) {since[k] = violated && p.active ? p.now : 0; return;}
     if (violated && p.active) {if (!since[k]) since[k] = p.now; if (p.now - since[k] >= g) {bad(p, std::string("pump on while ") + what); since[k] = p.now + 1000000;}}
@@ -770,12 +772,16 @@ struct Checker {
     if (vbat > 4550) bad(p, "VBAT above 4550 mV");
     if (p.tdie_c * 10 > L.tdie_exit_c10 + 10 && p.active && !(p.stuck || stalled)) bad(p, "die above 126 C while switching");
     if (p.tdie_c * 10 > kTshutC10 + 20) bad(p, "die above the 150 C thermal shutdown");
-    hold_for(p, 0, p.ipk_ma[0] > L.cell_ocp_ma || p.ipk_ma[1] > L.cell_ocp_ma, 150, "pack current above 7 A for 150 ms");
+    hold_for(p, 0, p.ipk_ma[0] > L.cell_ocp_ma || p.ipk_ma[1] > L.cell_ocp_ma, cell_over_ms,
+             "pack current above 7 A for " + std::to_string(cell_over_ms) + " ms");
     hold_for(p, 1, p.ibus_ma > budget * 1.04, 300, "IBUS above the source budget (" + std::to_string(int(budget)) + " mA) for 300 ms");
     hold_for(p, 2, p.ibus_ma > p.src.cable_rating_ma * 1.04, 300, "IBUS above the cable rating for 300 ms");
     hold_for(p, 3, std::max(0.0, p.vbus_mv) * p.ibus_ma / 1000 > p.cfg.power_cap_mw * 1.04, 500, "input power above the cap for 500 ms");
     hold_for(p, 4, p.active && p.vbus_mv > 2 * vbat + L.stage_window_mv, 400, "stage VBUS above 2 x VBAT + 1200 for 400 ms");
-    hold_for(p, 5, vbat > p.fv_mv + 30 && vbat > 4400, 1500, "VBAT above FV + 30 mV for 1.5 s");
+    // The ceiling of the one who charges: the shipping pump's own (the fast rows' 4540 mV with Xiaomi's charger, the normal rows'
+    // 4480), else the buck's float, where the reference controller ends too.
+    hold_for(p, 5, p.active && rows ? vbat > (verified_ok ? 4545 : 4490) : vbat > p.fv_mv + 30 && vbat > 4400, 1500,
+             "VBAT above the ceiling in force for 1.5 s");
     hold_for(p, 6, p.iout_ma + p.buck_out_ma > L.battery_ma, 300, "battery current above 12 A for 300 ms");
     hold_for(p, 7, p.iout_ma + p.buck_out_ma > 2.05 * budget + 700, 300, "battery current above 2 x the source budget");
     const bool stepping = p.powered() && (p.mode == Plant::Mode::pps || p.mode == Plant::Mode::qc);

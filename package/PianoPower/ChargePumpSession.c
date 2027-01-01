@@ -14,7 +14,7 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define START_TIMEOUT_MS 3000u     /* the start voltage: acknowledged and measured within this of the request */
 #define START_TRIES 2u
 #define ENABLE_TIMEOUT_MS 1000u    /* CHG_EN reads set within this of START (the CHG_EN latency) */
-#define SOURCE_HEADROOM_MA 200u
+#define THIRD_MARGIN_MA 200u       /* stock keeps a charger that is not Xiaomi's this much under its row, at the cells (0x6a2c) */
 #define BUCK_PAUSE_TIMEOUT_MS 3000u
 #define OPEN_FIRST_MS 300u         /* the first opening step 300 ms after the enable, */
 #define OPEN_STEP_MS 200u          /* then every 200 ms, */
@@ -26,10 +26,11 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define STALL_TARGET_MA 1000u      /* ... while at least this is wanted there */
 #define CV_MS 500u
 #define REG_STEP_MV 20u
+#define SHARE_END_STEPS 3u
 #define REG_DOWN_MAX_MV 200u
-#define REG_BAND_BELOW_MA 200      /* the bus held within 200 mA below the target */
-#define IBAT_HEADROOM_MA 400
 #define REG_IBUS_PER_STEP_MA 140   /* ~140 mA per 20 mV */
+#define REG_BAND_BELOW_MA REG_IBUS_PER_STEP_MA   /* a step up once it fits under the target (stock: from 100 mA, and back down after it) */
+#define IBAT_HEADROOM_MA 200       /* and the cells are this much under theirs: stock's div_delta_ibat */
 #define VBUS_STAGE_MARGIN_MV 1200  /* the pump's bus at most 2 x VBAT + 1200 at the stage */
 #define VBUS_REQ_MARGIN_MV 2000    /* the request at most 2 x VBAT + 2000; the pump's bus above that: a fault */
 #define START_BUS_BELOW_MV 200     /* the bus at the start: this much under the request at most (donor kPpsEntryWindowMv; lower
@@ -57,7 +58,7 @@ static int32_t cv_mv(const PianoCpState *s)
 
 static void sample_cell_zone(const PianoCpSys *y, PianoCpState *s)
 {
-    if (!y->gauges_valid || !y->cells_valid) return;
+    if (!y->gauges_valid || !y->cells_valid || y->no_temp) return;
     static const uint8_t edges[] = {8, 13, 18};
     uint8_t zone = 0;
     for (unsigned i = 0; i < sizeof edges; ++i) {
@@ -85,7 +86,7 @@ uint32_t piano_cp_wired_limit(unsigned level)
 static void sample_heat(const PianoCpSys *y, PianoCpState *s)
 {
     piano_skin_level(&s->skin_stage, y->skin_valid, y->t_skin_dc, y->display_dark);
-    if (!y->gauges_valid || !y->cells_valid) return;
+    if (!y->gauges_valid || !y->cells_valid || y->no_temp) return;
     if (y->t_warm_dc >= 10 * PIANO_CPS_TBAT_MAX) s->hot_hold = 1;
     else if (y->t_warm_dc < 10 * PIANO_CPS_TBAT_RELEASE) s->hot_hold = 0;
     if (y->t_warm_dc < 460) s->warm_full = 0;
@@ -110,7 +111,7 @@ const char *piano_cp_state_name(int state) {return state >= 0 && state < PIANO_C
 static const char *const kExits[PIANO_CPS_EXIT_REASONS] = {
     "none", "detach", "sleep", "health", "gauge", "tbat", "connector", "taper", "contract", "buck", "loan",
     "pump-fault", "tdie", "cell-ocp", "bus-high", "watchdog", "open-fail", "enable-fail", "start-fail", "errors", "stuck", "lost", "safety", "i2c", "auth-lost", "ibat-high", "stall",
-    "source-lost", "entry-exhausted", "cell-low"};
+    "source-lost", "entry-exhausted", "cell-low", "no-battery-temp"};
 const char *piano_cp_exit_name(int reason) {return reason >= 0 && reason < PIANO_CPS_EXIT_REASONS ? kExits[reason] : "?";}
 
 static const char *const kLimits[PIANO_CPS_LIMITS] = {"none", "row", "source", "skin", "pack-temp", "pack", "third"};
@@ -119,7 +120,7 @@ const char *piano_cp_limit_name(int limit) {return limit >= 0 && limit < PIANO_C
 static const char *const kGates[PIANO_CPS_GATES] = {
     "open", "running", "latched", "retry", "pump", "detached", "settle", "loan", "health", "safety", "auth", "source", "pending",
     "gauges", "soc", "cell-volts", "battery-temp", "connector", "die-temp", "cell-current", "target",
-    "tail", "exhausted", "range"};
+    "tail", "exhausted", "range", "no-battery-temp"};
 const char *piano_cp_gate_name(int gate) {return gate >= 0 && gate < PIANO_CPS_GATES ? kGates[gate] : "?";}
 
 static int in_session(int state) {return state >= PIANO_CPS_BUCK_HOLD && state <= PIANO_CPS_CV;}
@@ -153,6 +154,9 @@ static uint32_t source_budget(const struct piano_cp_in *d)
     return umin(d->source_budget_ma ? d->source_budget_ma : PIANO_CP_BUDGET_VERIFIED_MA, PIANO_CP_BUDGET_VERIFIED_MA);
 }
 
+/* What stays unused of a source's own current: nothing with Xiaomi's charger, as stock. */
+static uint32_t source_margin(const struct piano_cp_in *d) {return d->mipps_verified ? 0 : THIRD_MARGIN_MA / 2;}
+
 static uint32_t source_ibus_budget(const PianoCpSys *sys, const struct piano_cp_in *drv, uint32_t mv)
 {
     if (sys->src_kind != PIANO_CPS_SRC_PPS) return 0;
@@ -161,13 +165,15 @@ static uint32_t source_ibus_budget(const PianoCpSys *sys, const struct piano_cp_
     return ma / 50u * 50u;
 }
 
-static void profile_input(const PianoCpSys *sys, const PianoCpState *s, PianoChargeCpInput *ci)
+/* The fast rows (to 4540 mV) are for Xiaomi's charger alone, as in stock: any other one has the normal rows to 4473 mV
+ * (mca_strategy_quickchg.ko 0x7dec-0x7e20: the volt para with FFC only when the adapter is verified; W-578). */
+static void profile_input(const PianoCpSys *sys, const struct piano_cp_in *drv, const PianoCpState *s, PianoChargeCpInput *ci)
 {
     ci->soc_valid = 1;
     ci->t_cool_c = s->cell_zone_valid && s->cell_zone < 18 ? s->cell_zone : dc_floor(sys->t_cool_dc);
     ci->t_warm_c = dc_floor(sys->t_warm_dc);
     ci->soc_max_pct = sys->soc_high_pct > sys->soc_pct ? sys->soc_high_pct : sys->soc_pct;
-    ci->ffc_eligible = sys->ffc_eligible;
+    ci->ffc_eligible = sys->ffc_eligible && drv->mipps_verified;
     ci->done = sys->done;
     if (sys->cells_valid) ci->ibat_ma = sys->ibat_a_ma + sys->ibat_b_ma;
 }
@@ -189,12 +195,12 @@ static void limited(PianoCpState *s, uint32_t *target, uint32_t limit, uint8_t w
 uint32_t piano_cp_ibat_target(const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s,
                               int run, uint32_t vbus_mv)
 {
-    if (!sys->gauges_valid || !sys->cells_valid) return 0;
+    if (!sys->gauges_valid || !sys->cells_valid || sys->no_temp) return 0;
     PianoChargeCpInput ci;
     zero(&ci, sizeof ci);
     ci.now_ms = sys->now_ms;
     ci.t_valid = 1;
-    profile_input(sys, s, &ci);
+    profile_input(sys, drv, s, &ci);
     ci.running = (uint8_t)(run != 0);
     ci.vbat_max_mv = sys->vbat_max_mv;
     ci.vbat_min_mv = sys->vbat_min_mv;
@@ -218,7 +224,10 @@ uint32_t piano_cp_ibat_target(const PianoCpSys *sys, const struct piano_cp_in *d
             limited(s, &target, both, limit == PIANO_CPS_CELL_OCP_MA ? PIANO_CPS_LIMIT_PACK : PIANO_CPS_LIMIT_PACK_TEMP);
         }
     }
-    if (!drv->mipps_verified) limited(s, &target, PIANO_CP_THIRD_IBAT_MA, PIANO_CPS_LIMIT_THIRD);
+    if (!drv->mipps_verified) {
+        target = target > THIRD_MARGIN_MA ? target - THIRD_MARGIN_MA : 0;
+        limited(s, &target, PIANO_CP_THIRD_IBAT_MA, PIANO_CPS_LIMIT_THIRD);
+    }
     return target;
 }
 
@@ -344,7 +353,7 @@ static uint32_t step_top(const Ctx *x)
     if (x->sys->src_kind != PIANO_CPS_SRC_PPS || top <= x->sys->apdo_max_mv) return top;
     const int32_t pump = x->drv->adc.ibus_ma, buck = x->sys->buck_ibus_valid ? x->sys->buck_ibus_ma : (int32_t)x->sys->buck_icl_set_ma;
     const uint32_t drawn = (uint32_t)(pump > 0 ? pump : 0) + (uint32_t)(buck > 0 ? buck : 0);
-    return x->s->req_mv >= own && drawn + SOURCE_HEADROOM_MA + REG_BAND_BELOW_MA <= request_budget(x, over) ? umin(top, over) : own;
+    return x->s->req_mv >= own && drawn + source_margin(x->drv) + REG_BAND_BELOW_MA <= request_budget(x, over) ? umin(top, over) : own;
 }
 
 /* a step of the regulation: +n up, -n down, 20 mV each */
@@ -413,7 +422,7 @@ static void finish(Ctx *x)
                      why == PIANO_CPS_EXIT_WATCHDOG ||
                      (why == PIANO_CPS_EXIT_PUMP_FAULT && !(s->exit_faults & ~(uint32_t)PIANO_CP_FAULT_HW));
     /* the battery left its temperature row, or is full for the warm one: the gate opens again with the temperature */
-    const int heat = why == PIANO_CPS_EXIT_TBAT || (why == PIANO_CPS_EXIT_TAPER && s->warm_full);
+    const int heat = why == PIANO_CPS_EXIT_TBAT || why == PIANO_CPS_EXIT_NO_TEMP || (why == PIANO_CPS_EXIT_TAPER && s->warm_full);
     const int total = chip || s->read_failure || why == PIANO_CPS_EXIT_ENABLE_FAIL || why == PIANO_CPS_EXIT_BUCK ||
                       (why == PIANO_CPS_EXIT_START_FAIL && !s->errors) || why == PIANO_CPS_EXIT_SOURCE_LOST ||
                       (why == PIANO_CPS_EXIT_DETACH && same_source);
@@ -513,10 +522,11 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     if (y->health_hold) return PIANO_CPS_EXIT_HEALTH;
     if (y->done) {x->s->full = 1; return PIANO_CPS_EXIT_TAPER;}
     if (y->gauges_valid && y->cells_valid) {
+        if (y->no_temp) return PIANO_CPS_EXIT_NO_TEMP;
         /* before the policy's own stops: at 55 degC and at the warm float both say so, and the temperature is the reason */
         if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_MIN || y->t_warm_dc >= 10 * PIANO_CPS_TBAT_MAX) return PIANO_CPS_EXIT_TBAT;
         PianoChargeCpInput ci = {0};
-        profile_input(y, s, &ci);
+        profile_input(y, x->drv, s, &ci);
         piano_charge_cp_select_profile(&ci, &x->s->curve);
         if (s->curve.profile == PIANO_CHG_CP_WARM && y->vbat_max_mv > cell_fv_mv(s)) {
             x->s->warm_full = 1;
@@ -572,6 +582,7 @@ static uint8_t cell_gate(const Ctx *x)
     const struct piano_cp_in *d = x->drv;
     const PianoCpState *s = x->s;
     if (!y->gauges_valid || !y->cells_valid) return PIANO_CPS_GATE_GAUGES;
+    if (y->no_temp) return PIANO_CPS_GATE_NO_TEMP;
     if (y->soc_pct < 0 || (unsigned)y->soc_pct >= PIANO_CPS_SOC_ENTRY) return PIANO_CPS_GATE_SOC;
     if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_max_mv <= 0 || y->vbat_max_mv > PIANO_CPS_VBAT_START_MAX_MV)
         return PIANO_CPS_GATE_CELL_VOLTS;
@@ -604,7 +615,7 @@ static uint8_t input_gate(Ctx *x)
     const uint8_t cell = cell_gate(x);
     if (cell) return cell;
     const uint32_t start = piano_cp_start_mv(y->vbat_max_mv);
-    if (!start || source_ibus_budget(y, d, start) < SOURCE_HEADROOM_MA + 2u * OPEN_IBUS_MA || y->apdo_min_mv > start || y->apdo_max_mv < start) return PIANO_CPS_GATE_SOURCE;
+    if (!start || source_ibus_budget(y, d, start) < source_margin(d) + 2u * OPEN_IBUS_MA || y->apdo_min_mv > start || y->apdo_max_mv < start) return PIANO_CPS_GATE_SOURCE;
     const uint32_t target = piano_cp_ibat_target(y, d, s, 0, start);   /* selects the profile, and with it the cells' float */
     if (y->vbat_max_mv > cell_fv_mv(s)) return PIANO_CPS_GATE_CELL_VOLTS;
     return target > 1500u ? PIANO_CPS_GATE_OPEN : PIANO_CPS_GATE_TARGET;
@@ -682,7 +693,8 @@ static const uint16_t kBuckFcc[] = {500, 1000, 2000, 3000, 4000};
  *     least and the most that was given in the 2 s before, less what they read: the value held moves only when it is outside. So
  *     neither a ramp nor a step of this loop passes for a load that comes or goes.
  *   - The packs share within 1 %: twice the higher one counts, so one gauge that reads low is no load either.
- *   - A load counts once it was there for PIANO_CPS_LOAD_STEPS steps, and the least of them: it goes at once and comes back slowly. */
+ *   - A load counts once it was there for PIANO_CPS_LOAD_STEPS steps, and the least of them but one: a single wrong reading neither makes
+ *     nor ends it (W-578). It goes with the second step without it and comes back slowly. */
 static uint32_t system_load(Ctx *x, uint32_t target, uint32_t gave_ma)
 {
     PianoCpState *s = x->s;
@@ -700,11 +712,36 @@ static uint32_t system_load(Ctx *x, uint32_t target, uint32_t gave_ma)
     uint32_t load = umax(least, umin(s->short_ma[0], most));
     for (unsigned i = PIANO_CPS_LOAD_STEPS - 1; i; --i) s->short_ma[i] = s->short_ma[i - 1];
     s->short_ma[0] = load;
-    for (unsigned i = 1; i < PIANO_CPS_LOAD_STEPS; ++i) load = umin(load, s->short_ma[i]);
+    uint32_t low = UINT32_MAX;   /* the least; load: the next one */
+    load = UINT32_MAX;
+    for (unsigned i = 0; i < PIANO_CPS_LOAD_STEPS; ++i) {
+        const uint32_t v = s->short_ma[i];
+        if (v < low) {load = low; low = v;}
+        else load = umin(load, v);
+    }
     /* A limit that a temperature sets is about the heat of the whole input: the load stays inside it, and adds nothing to a cold or
      * warm battery's row. */
     const int warm = s->curve.profile != PIANO_CHG_CP_NORMAL && s->curve.profile != PIANO_CHG_CP_FFC;
     return s->load_ma = warm || s->heat_ma <= target ? 0 : umin(load, s->heat_ma - target);
+}
+
+/* The buck's share by stock's two limits: what the cells may take, and what is drawn from the charger (X4330-4342, 4665-4711). Stock raises
+ * the share at once; here the pump first makes room for it under the charger's current, which takes the draw below the limit that asked
+ * for it. So the wish stands while room is made and until the new share draws, and a share is given up 300 mA under its limit. Without
+ * that it went round for good, every 4 s (W-578: 9.2 A into the cells instead of 10.7 from 6 A in the model). */
+#define SHARE_SETTLE_MS 5000u
+#define SHARE_BACK_MA 300u
+static unsigned share_wanted(const PianoCpState *s, uint32_t target, uint32_t pump, uint32_t combined, uint64_t now)
+{
+    static const uint16_t cells[] = {0, 0, 5000, 8000, 10000}, drawn[] = {0, 0, 2700, 4200, 5200};
+    for (unsigned i = 4; i > 1; --i) {
+        if (target <= cells[i]) continue;
+        uint32_t ma = combined;
+        if (i == s->share_next || (i == s->buck_step && now < s->share_ms + SHARE_SETTLE_MS)) ma = umax(ma, pump + kBuckIcl[i]);
+        if (i == s->buck_step) ma += SHARE_BACK_MA;
+        if (ma > drawn[i]) return i;
+    }
+    return 1;
 }
 
 static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
@@ -712,8 +749,10 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
     PianoCpState *s = x->s;
     const PianoCpSys *y = x->sys;
     const uint32_t source = request_budget(x, s->req_mv);
-    const uint32_t budget = source > SOURCE_HEADROOM_MA ? source - SOURCE_HEADROOM_MA : 0;
-    if (y->vbat_max_mv >= 4480) s->parallel_done = 1;
+    const uint32_t margin = source_margin(x->drv), budget = source > margin ? source - margin : 0;
+    /* The share ends with the cells at 4480 mV, for the session: three steps in a row, one reading above it is a load that ended (W-578). */
+    s->share_end = y->vbat_max_mv >= 4480 ? (uint8_t)umin(s->share_end + 1u, SHARE_END_STEPS) : 0;
+    if (s->share_end >= SHARE_END_STEPS) s->parallel_done = 1;
     /* Beside a third-party source's 4.1 A the buck stays off (E1085-1114: 7.5 A into the cells, 0 on the USB path): its share would
      * come out of the pump's, at the buck's lower efficiency. */
     const int parallel = !cv && !s->parallel_done && ((s->curve.ffc && x->drv->mipps_verified) || target >= 9000);
@@ -728,18 +767,18 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
     if (!confirmed && old) fcc = umax(fcc, kBuckFcc[old]);
     uint32_t stage = umin(s->initial_ibus_ma, s->derate_ma);
     const uint32_t load = system_load(x, target, 2 * pump + fcc);
-    if (!parallel) s->buck_step = 0;
+    if (!parallel) s->buck_step = s->share_next = 0;
     else if (confirmed) {
-        /* X4330-4342,4665-4711. Test actual combined draw. Reserve
-         * the new ICL before a raise and keep the prior load on a cut. */
-        const unsigned want = target > 10000 && combined > 5200 ? 4 :
-                              target > 8000 && combined > 4200 ? 3 :
-                              target > 5000 && combined > 2700 ? 2 : 1;
+        /* Test actual combined draw. Reserve the new ICL before a raise and keep the prior load on a cut. */
+        const unsigned want = share_wanted(s, target, pump, combined, x->now);
+        s->share_next = want > old ? (uint8_t)want : 0;
         if (want > old) {
             buck = umax(buck, kBuckIcl[want]);
             stage = umin(stage, budget > buck ? budget - buck : 0);
             if (!y->mca_blocked && pump <= stage) {
                 s->buck_step = (uint8_t)want;
+                s->share_next = 0;
+                s->share_ms = x->now;
                 fcc = kBuckFcc[want];
             }
         } else s->buck_step = (uint8_t)want;
@@ -823,13 +862,16 @@ static int regulate(Ctx *x, int cv)
         unsigned mv = g >= 4000 ? 200 : g >= 3000 ? 160 : g >= 2000 ? 140 :
                       g >= 1000 ? 80 : g >= 600 ? 40 : 20;
         if (s->cell_zone == 8) mv = umin(mv, 80);
+        /* Down for the bus alone: by what it is over, whatever the cells could still take. */
+        if (ibus > t) mv = umax(gap < 0 ? mv : REG_STEP_MV, umin((unsigned)(ibus - t) / REG_IBUS_PER_STEP_MA * REG_STEP_MV, REG_DOWN_MAX_MV));
         if (up) {
             /* Spend at most the remaining stage budget at the regulator's
              * 140 mA per unit, including any pending PMIC load. A large
              * battery gap alone can command a step past the input trip. */
             mv = umin(mv, (unsigned)(t - ibus) / REG_IBUS_PER_STEP_MA * REG_STEP_MV);
             if (last && room < 19) return 1;
-            if (room <= 10 || (last && (int32_t)mv > 2 * (room - 9))) mv = 20;
+            /* 20 mV at the input are 10 at the cells at most: no further than 9 mV short of the row's end, and 20 at least. */
+            mv = room < 29 ? REG_STEP_MV : umin(mv, (unsigned)(room - 9) / 10u * REG_STEP_MV);
             const int32_t window = 2 * y->vbat_max_mv + VBUS_STAGE_MARGIN_MV;
             while (mv && vbus + (int32_t)mv > window) mv -= REG_STEP_MV;
             if (!mv) return 1;
@@ -875,9 +917,9 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
     /* Full can arrive on the buck while the pump waits to retry. Both
      * start_gate and stop_reason return before selecting a row on done.
      * Let the existing selector retire FFC before either early return. */
-    if (sys->done && sys->attached && sys->awake && !sys->sleep_pending) {
+    if (sys->done && sys->attached && sys->awake && !sys->sleep_pending && !sys->no_temp) {
         PianoChargeCpInput ci = {0};
-        profile_input(sys, s, &ci);
+        profile_input(sys, drv, s, &ci);
         piano_charge_cp_select_profile(&ci, &s->curve);
     }
     if (!s->attach_known || sys->attach_seq != s->attach_seq) {
@@ -948,7 +990,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             s->active_service = sys->service_generation;
             s->mca_authority = 1;
             s->began_verified = drv->mipps_verified;
-            s->parallel_done = 0;
+            s->parallel_done = s->share_end = s->share_next = 0;
             s->boost_ms = s->decrease_ms = 0;
             s->buck_step = s->taper_polls = s->stall_polls = 0;
             zero(s->gave_ma, sizeof s->gave_ma);
@@ -959,7 +1001,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             const uint32_t budget = source_ibus_budget(sys, drv, piano_cp_start_mv(sys->vbat_max_mv));
             /* parallel_target takes the buck's real share out of the budget step by step: nothing is reserved for a share that
              * is not running. */
-            const uint32_t reserve = SOURCE_HEADROOM_MA;
+            const uint32_t reserve = source_margin(drv);
             s->busocp_set = 0;
             s->initial_ibus_ma = umin(PIANO_CPS_STAGE_IBUS_MA, budget > reserve ? budget - reserve : 0);
             busocp(&x, s->initial_ibus_ma);
@@ -1075,7 +1117,6 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         s->next_ms = now + OPEN_STEP_MS;
         break;
     case PIANO_CPS_CC:
-        if (sys->vbat_max_mv >= 4480) {s->parallel_done = 1; s->buck_step = 0;}
         if (now < s->next_ms) break;
         s->next_ms = now + CC_MS;
         if (sys->vbat_max_mv >= cv_mv(s) - CV_ENTER_MV) {

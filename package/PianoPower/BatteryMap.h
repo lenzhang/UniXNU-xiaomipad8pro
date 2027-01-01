@@ -179,7 +179,7 @@ inline BatteryValues mapBattery(const GaugeReading *packs, unsigned n, const Pac
   v.designMah = design > 0 ? unsigned(design) : v.fullMah;
   v.cycles = cycles;
   v.temperatureCenti = pack.tempDeciC * 10;
-  v.temperatureValid = pack.tempDeciC > -400 && pack.tempDeciC < 900;
+  v.temperatureValid = !pack.tempBad && pack.tempDeciC > -400 && pack.tempDeciC < 900;
   if (pack.discharging) v.timeToEmpty = minutes(v.rawMah, -average > 0 ? -average : -long(pack.currentMa));
   if (pack.charging && v.fullMah > v.rawMah) v.timeToFull = minutes(long(v.fullMah) - long(v.rawMah), average > 0 ? average : pack.currentMa);
   v.timeRemaining = v.charging ? v.timeToFull : !v.external ? v.timeToEmpty : kTimeUnknown;

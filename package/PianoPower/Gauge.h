@@ -245,7 +245,9 @@ struct GaugeReading {
   uint8_t failedCommand = 0, firstRetryCommand = 0;
   int voltageMv = 0, currentMa = 0, averageMa = 0, socPct = 0, remainingMah = 0, fullMah = 0, cycles = 0;
   int designMah = 0;      // 0 when the gauge did not answer it (read on its own: it never invalidates the reading)
-  int tempDeciC = 0;      // tenths of a degree Celsius
+  int tempDeciC = 0;      // tenths of a degree Celsius; after BatteryHeat.h what this pack counts with
+  bool tempBad = false;   // ... and no battery has it. That is no part of `ok`: a pack whose thermistor broke still has a voltage
+  uint16_t tempWord = 0;  // as the gauge gave it
   unsigned wordRereads = 0;
   uint16_t status = 0;
   uint16_t wordRetryMask = 0, wordRetryValid = 0;
@@ -310,6 +312,8 @@ inline GaugeReading readGaugeOnce(I2cBus &bus)
   g.socPct = v[3];
   g.remainingMah = v[4];
   g.fullMah = v[5];
+  g.tempWord = v[6];
+  g.tempBad = !gaugeWordCredible(kGaugeTemperature, v[6]);
   g.tempDeciC = int(v[6]) - 2732;
   g.status = v[7];
   g.cycles = v[8];
@@ -317,8 +321,7 @@ inline GaugeReading readGaugeOnce(I2cBus &bus)
   if (bus.readWord(kGaugeAddress, kGaugeDesign, &design) == I2cResult::ok && design && design != 0xffff) g.designMah = design;
   // A reading no battery can have means the transaction went wrong somewhere (a stuck line reads as 0xffff).
   g.ok = gaugeWordCredible(kGaugeVoltage, v[0]) && gaugeWordCredible(kGaugeCurrent, v[1]) &&
-         gaugeWordCredible(kGaugeAverageCurrent, v[2]) && gaugeWordCredible(kGaugeSoc, v[3]) &&
-         gaugeWordCredible(kGaugeTemperature, v[6]);
+         gaugeWordCredible(kGaugeAverageCurrent, v[2]) && gaugeWordCredible(kGaugeSoc, v[3]);
   if (!g.ok) g.failedCommand = 0xff;
   return g;
 }
@@ -350,9 +353,28 @@ inline GaugeReading readGaugeCore(I2cBus &bus)
   return result;
 }
 
+// A pack's current near its 7 A and its voltage near the end end the pump on one reading, for the attach or until a recharge. There the
+// word is read twice more, at once, and the middle one counts: a disturbed transaction does not decide, and nothing waits (W-578).
+inline void confirmAtLimit(I2cBus &bus, GaugeReading &g)
+{
+  const auto middle = [&bus](uint8_t command, int first) {
+    int v[3] = {first, first, first};
+    for (unsigned i = 1; i < 3; ++i) {
+      uint16_t word = 0;
+      if (bus.readWord(kGaugeAddress, command, &word) != I2cResult::ok || !gaugeWordCredible(command, word)) return first;
+      v[i] = command == kGaugeCurrent ? asSigned(word) : word;
+    }
+    const int lo = v[0] < v[1] ? v[0] : v[1], hi = v[0] < v[1] ? v[1] : v[0];
+    return v[2] < lo ? lo : v[2] > hi ? hi : v[2];
+  };
+  if (g.currentMa >= 6500 || g.currentMa <= -6500) g.currentMa = middle(kGaugeCurrent, g.currentMa);
+  if (g.currentMa >= 500 && g.voltageMv >= 4440) g.voltageMv = middle(kGaugeVoltage, g.voltageMv);
+}
+
 inline GaugeReading readGauge(I2cBus &bus, bool readTimes = false)
 {
   GaugeReading g = readGaugeCore(bus);
+  if (g.ok) confirmAtLimit(bus, g);
   // Ubuntu's bq27z561 time registers already report minutes. A failed read or
   // 0xffff leaves that time unknown without invalidating the core sample.
   if (readTimes && g.ok) {
@@ -366,6 +388,7 @@ struct PackReading {
   bool ok = false;     // at least one pack read
   unsigned packs = 0;  // how many
   int voltageMv = 0, currentMa = 0, socPct = 0, remainingMah = 0, fullMah = 0, tempDeciC = 0;
+  bool tempBad = false;   // no pack's temperature is known
   bool charging = false, discharging = false, full = false;
 };
 
@@ -373,11 +396,12 @@ inline PackReading combinePacks(const GaugeReading *g, unsigned n)
 {
   PackReading p;
   long voltage = 0, temperature = 0;
+  bool warm = false;
   for (unsigned i = 0; i < n; ++i) {
     if (!g[i].ok) continue;
     p.packs++;
     voltage += g[i].voltageMv;
-    if (p.packs == 1 || g[i].tempDeciC > temperature) temperature = g[i].tempDeciC;  // the warmer pack
+    if (!g[i].tempBad && (!warm || g[i].tempDeciC > temperature)) {temperature = g[i].tempDeciC; warm = true;}  // the warmer pack
     p.currentMa += g[i].currentMa;
     p.remainingMah += g[i].remainingMah;
     p.fullMah += g[i].fullMah;
@@ -387,6 +411,7 @@ inline PackReading combinePacks(const GaugeReading *g, unsigned n)
   p.ok = true;
   p.voltageMv = int(voltage / long(p.packs));
   p.tempDeciC = int(temperature);
+  p.tempBad = !warm;
   if (p.fullMah > 0) {
     p.socPct = int((long(p.remainingMah) * 100 + p.fullMah / 2) / p.fullMah);
   } else {

@@ -14,6 +14,33 @@
 
 namespace pianopower {
 
+// A power over the last ten seconds beside its present value (W-578): single readings jump with the system's load.
+struct PowerMean {
+  static constexpr unsigned kKept = 18;
+  static constexpr uint64_t kSpanMs = 10000, kGapMs = 600;
+  int32_t mw[kKept] = {};
+  uint64_t ms[kKept] = {};
+  unsigned next = 0, held = 0;
+
+  void add(uint64_t now, int32_t value)
+  {
+    if (held && now < ms[(next + kKept - 1) % kKept] + kGapMs) return;
+    mw[next] = value;
+    ms[next] = now;
+    next = (next + 1) % kKept;
+    if (held < kKept) ++held;
+  }
+  // The mean of what is at most ten seconds old; n: how many readings that is (0: none, and the mean 0).
+  int32_t mean(uint64_t now, unsigned &n) const
+  {
+    int64_t sum = 0;
+    n = 0;
+    for (unsigned i = 0; i < held; ++i)
+      if (now >= ms[i] && now - ms[i] <= kSpanMs) {sum += mw[i]; ++n;}
+    return n ? int32_t(sum / int(n)) : 0;
+  }
+};
+
 struct PumpStatus {
   const char *adapter;             // the firmware's class of the source (piano_mca_type_name)
   bool authenticated;              // MiPPS succeeded on this attach and the firmware still reads verified

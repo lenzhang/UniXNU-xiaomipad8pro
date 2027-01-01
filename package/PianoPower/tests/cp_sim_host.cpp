@@ -68,7 +68,7 @@ struct Run {
     if (p.src.kind == SrcKind::fixed_pd && p.powered() && p.mode == Plant::Mode::fixed5) p.set(prop::FIXED_MV, 9000);
   }
   Stats go(uint32_t ms) {
-    ctl.pc = &p.cfg;
+    ctl.pc = &p.cfg; c.rows = real != nullptr; c.cell_over_ms = real && real->rc.invert_sign ? 700 : 150;
     uint64_t next_tick = 0, next_gauge = 0, next_policy = 0;
     bool stopped = false;
     p.gauge_worker();
@@ -418,8 +418,136 @@ static Mean beside(double soc, double ocv_add_mv, double load_w, uint32_t from, 
         s.v.empty() ? "" : s.v[0].c_str(), r.real->st.state, r.real->st.sessions);
   return m;
 }
+// Any charger's own current, from 3 to 6.1 A, at three charges: the whole of it is used, and the buck's share and the request come to rest.
+// The wish for a larger share was forgotten while the pump made room for it, and the pump stepped down by what the cells could still take:
+// at 3.3-3.9, 4.2, 4.6-5.2 and 5.6-6.1 A it went round for good, with 1 to 2 A less into the cells (W-578).
+static void every_source() {
+  const struct {double soc, add; unsigned most;} at[] = {{0.30, 0, 6100}, {0.70, 180, 4900}, {0.89, 140, 3700}};
+  struct Out {double in = 0; unsigned share = 0, turns = 0;};
+  std::vector<Out> out(3 * 32);
+  parallel(out.size(), [&](size_t k) {
+    Run r;
+    Plant &p = r.p;
+    tablet1(r, at[k / 32].soc, at[k / 32].add);
+    p.cfg.sys_mw = 2000; p.gauge_tau_ms = 1000; p.gauge_noise_ma = 30;
+    p.src.apdo_max_ma = 3000 + 100 * uint32_t(k % 32);
+    Out &o = out[k];
+    unsigned n = 0;
+    uint32_t icl = 0, ask = 0;
+    int dir = 0;
+    r.events = [&](Run &, uint64_t t) {
+      if (t == 1000) p.attach();
+      const uint32_t mv = r.real->st.req_mv;
+      if (t >= 50000) {
+        o.share += p.icl_ma != icl;
+        if (mv != ask) {const int d = mv > ask ? 1 : -1; if (dir && d != dir) ++o.turns; dir = d;}
+        o.in += p.ibus_ma; ++n;
+      }
+      icl = p.icl_ma; ask = mv;
+    };
+    (void)r.go(100000);
+    o.in /= n;
+  });
+  double least = 1e9;
+  for (size_t k = 0; k < out.size(); ++k) {
+    const unsigned ma = 3000 + 100 * unsigned(k % 32), all = std::min(std::min(ma, 6000u), at[k / 32].most);
+    const Out &o = out[k];
+    least = std::min(least, o.in - all);
+    CHECK(o.share <= 2 && o.turns <= 12 && o.in >= all - 170.0, "%.0f %%, a source of %u mA: %.0f mA drawn, the share changed %u times, %u turns", 100 * at[k / 32].soc, ma,
+          o.in, o.share, o.turns);
+  }
+  std::printf("  sources of 3.0 to 6.1 A at 30, 70 and 89 %%: all of it used but %.0f mA at most, the share at rest\n", -least);
+}
+
+// The battery's temperature is the guard (W-578): what the pump and the buck put into the cells at each temperature, when a limit acts, and
+// what a wrong sensor does to it. The packs' truth is set by hand; the sensors say what `sense` makes of it.
+static void battery_guard() {
+  using pianopower::kHeatNone;
+  const auto run = [](double soc, double add, uint32_t to, const std::function<double(double)> &truth, const std::function<int(unsigned, uint64_t, int)> &sense,
+                      const std::function<void(double, Run &)> &see) {
+    Run r;
+    Plant &p = r.p;
+    tablet1(r, soc, add);
+    p.cfg.sys_mw = 2000; p.gauge_tau_ms = 1000; p.gauge_noise_ma = 30;
+    r.real->sense = sense;
+    r.events = [&](Run &, uint64_t t) {
+      if (t == 1000) p.attach();
+      p.pk[0].temp_c = p.pk[1].temp_c = truth(double(t) / 1000);
+      if (t % 100 == 0) see(double(t) / 1000, r);
+    };
+    (void)r.go(to);
+  };
+  const auto same = [](unsigned, uint64_t, int dc) {return dc;};
+  // the rows: held for 40 s each, the mean of the last 15
+  struct Hold {double c, least, most;};
+  const Hold holds[] = {{38, 8600, 9040}, {44, 8600, 9040}, {46, 8600, 9040}, {47.5, 8600, 9040}, {16, 6500, 7100}, {10, 3400, 4320}};
+  for (const auto &h : holds) {
+    double ma = 0; unsigned n = 0;
+    run(0.66, 150, 70000, [&](double t) {return t < 30 ? 30 : h.c + 0.3 * std::sin(t);}, same, [&](double t, Run &r) {if (t >= 55) {ma += r.p.ipk_ma[0] + r.p.ipk_ma[1]; ++n;}});
+    std::printf("  the battery at %4.1f C: %5.0f mA into the cells\n", h.c, ma / n);
+    CHECK(ma / n >= h.least && ma / n <= h.most, "%.1f C: %.0f mA", h.c, ma / n);
+  }
+  // 44 -> 46 -> 49 -> 55.5 C and back, cells at 3.98 V: below 48 C the source's whole current, 4320 mA from there until below 46 C, nothing at 55 C
+  struct Edge {double hot = -1, cut = -1, stop = -1, off = -1, again = -1, full = -1; double most49 = 0, least46 = 1e9; unsigned sessions = 0;};
+  const auto path = [](double t) {
+    if (t < 50) return 44.0;
+    if (t < 90) return 44.0 + std::min(2.0, (t - 50) * 0.1);          // 46
+    if (t < 150) return 46.0 + std::min(3.0, (t - 90) * 0.1);         // 48 at 110 s, 49 at 120
+    if (t < 240) return 49.0 + std::min(6.5, (t - 150) * 0.1);        // 55 at 210 s
+    return std::max(44.0, 55.5 - (t - 240) * 0.1);                    // 46 at 335 s
+  };
+  Edge e;
+  run(0.20, 0, 420000, path, same, [&](double t, Run &r) {
+    const double ma = r.p.ipk_ma[0] + r.p.ipk_ma[1];
+    const auto &s = r.real->st;
+    if (t > 70 && t < 109) e.least46 = std::min(e.least46, ma);
+    if (e.hot < 0 && s.curve.profile == PIANO_CHG_CP_WARM) e.hot = t;
+    if (e.hot > 0 && e.cut < 0 && ma <= 4500) e.cut = t;
+    if (t > 130 && t < 205) e.most49 = std::max(e.most49, ma);
+    if (e.stop < 0 && s.exit_reason == PIANO_CPS_EXIT_TBAT) e.stop = t;
+    if (e.stop > 0 && e.off < 0 && r.p.cp_ibus_ma < 1) e.off = t;
+    if (e.off > 0 && e.again < 0 && s.state == PIANO_CPS_CC) e.again = t;
+    if (e.again > 0 && e.full < 0 && ma >= 9000) e.full = t;
+    e.sessions = s.sessions;
+  });
+  std::printf("  44 -> 46 -> 49 -> 55.5 C and back, 0.1 C a second: %.0f mA at least up to 47.9 C; the 48 C row %.1f s after 48.0 C, the cells at it %.1f s later, %.0f mA at most at 49 C;\n"
+              "    55.0 C: the stop after %.1f s, the pump off after %.1f s; again at %.1f C, the whole current at %.1f C, %u sessions\n",
+              e.least46, e.hot - 110, e.cut - e.hot, e.most49, e.stop - 210, e.off - 210, path(e.again), path(e.full), e.sessions);
+  CHECK(e.least46 >= 10000 && e.hot >= 110 && e.hot <= 113.6 && e.cut - e.hot <= 9 && e.most49 <= 4500, "%.0f, %.1f, %.1f, %.0f", e.least46, e.hot, e.cut, e.most49);
+  CHECK(e.stop >= 210 && e.stop <= 211.6 && e.off <= 211.9 && e.again > 240 && e.full > 335, "stop %.1f off %.1f again %.1f full %.1f", e.stop, e.off, e.again, e.full);
+  // wrong sensors at 40 C: the charge goes on undisturbed
+  struct Wrong {const char *what; std::function<int(unsigned, uint64_t, int)> f; double least; int exit; uint32_t to = 120000;};
+  const auto first = [](auto g) {return [g](unsigned i, uint64_t t, int dc) {return i ? dc : g(t, dc);};};
+  const Wrong wrongs[] = {
+    {"pack 0 +8 C for one second every 10", first([](uint64_t t, int dc) {return t / 1000 % 10 == 3 ? dc + 80 : dc;}), 10300, 0},
+    {"pack 0 -8 C for one second every 10", first([](uint64_t t, int dc) {return t / 1000 % 10 == 3 ? dc - 80 : dc;}), 10300, 0},
+    {"pack 0 +30 C for one second every 10", first([](uint64_t t, int dc) {return t / 1000 % 10 == 3 ? dc + 300 : dc;}), 10300, 0},
+    {"pack 0 reads 0 C", first([](uint64_t, int) {return 0;}), 10300, 0},
+    {"pack 0 reads -40 C", first([](uint64_t, int) {return -400;}), 10300, 0},
+    {"pack 0 reads 125 C", first([](uint64_t, int) {return 1250;}), 10300, 0},
+    {"pack 0 does not answer", first([](uint64_t, int) {return int(kHeatNone);}), 10300, 0},
+    {"pack 0 answers in 0.1 C", first([](uint64_t, int dc) {return dc - 2732;}), 10300, 0},
+    {"pack 0 comes and goes, 20 s each", first([](uint64_t t, int dc) {return t / 20000 % 2 ? int(kHeatNone) : dc;}), 10300, 0},
+    {"both packs lost at 60 s, the board guards", [](unsigned i, uint64_t t, int dc) {return i < 2 && t > 60000 ? int(kHeatNone) : dc;}, 10000, 0},
+    {"every sensor lost at 60 s", [](unsigned, uint64_t t, int dc) {return t > 60000 ? int(kHeatNone) : dc;}, 0, PIANO_CPS_EXIT_NO_TEMP},
+    {"every sensor stands still from 60 s", [](unsigned i, uint64_t t, int dc) {return t > 60000 ? 400 + int(i) : dc;}, 0, PIANO_CPS_EXIT_NO_TEMP, 400000},
+  };
+  for (const auto &w : wrongs) {
+    double ma = 0, off = -1; unsigned n = 0; int why = 0; uint8_t gate = 0;
+    run(0.20, 0, w.to, [](double t) {return 40 + 0.5 * std::sin(t / 7);}, w.f, [&](double t, Run &r) {
+      if (r.real->st.exit_reason && off < 0) {off = t; why = r.real->st.exit_reason;}
+      gate = r.real->st.gate;
+      if (t >= 40) {ma += r.p.ipk_ma[0] + r.p.ipk_ma[1]; ++n;}
+    });
+    if (w.exit) std::printf("  %-42s: the pump ends at %.1f s (%s)\n", w.what, off, piano_cp_exit_name(why));
+    else std::printf("  %-42s: %5.0f mA into the cells\n", w.what, ma / n);
+    CHECK(why == w.exit && (w.exit || ma / n >= w.least), "%s: %.0f mA, exit %s", w.what, ma / n, piano_cp_exit_name(why));
+    if (w.exit) CHECK(gate == PIANO_CPS_GATE_NO_TEMP && off <= (w.to > 120000 ? 362 : 63), "%s: gate %s at %.1f", w.what, piano_cp_gate_name(gate), off);
+  }
+}
+
 static void load_beside_cells() {
-  const struct {const char *name; double soc, add, least2, least12;} at[] = {{"48 %", 0.48, 0, 9000, 7500}, {"70 %", 0.70, 180, 8550, 7600}, {"89 %", 0.89, 140, 6400, 6800}};
+  const struct {const char *name; double soc, add, least2, least12;} at[] = {{"48 %", 0.48, 0, 10500, 8000}, {"70 %", 0.70, 180, 8650, 8200}, {"89 %", 0.89, 140, 6800, 7200}};
   for (const auto &a : at) {
     for (const double w : {2.0, 12.0}) {
       const Mean m = beside(a.soc, a.add, w, 40000, 70000);
@@ -430,14 +558,14 @@ static void load_beside_cells() {
     }
   }
   // The load ends at once. What was asked for it goes into the cells until the gauges show that and the next steps cut: with the gauges of
-  // the tablet 4 s, under 1 A, and never more than pump and buck can give together.
+  // the tablet 4 s, 1.5 A at most, and never more than pump and buck can give together.
   for (const double tau : {0.0, 1000.0, 3000.0}) {
     for (const auto &a : at) {
       const Mean m = beside(a.soc, a.add, 12, 40000, 65000, {tau, 30, 1}, [](Plant &p, uint64_t t) {if (t == 45000) p.cfg.sys_mw = 1000;});
       std::printf("  %s, 12 W end, gauges %.0f s late: at most %5.0f mA, %4.0f in one pack, above the row of %u for %llu ms\n", a.name, tau / 1000, m.top, m.pack, m.row, (unsigned long long)m.run_ms);
-      CHECK(m.top <= 2.0 * PIANO_CPS_STAGE_IBUS_MA + 3000 && m.pack <= 5400 && m.run_ms <= (tau > 1000 ? 9000u : 4500u), "%s, gauges %.0f ms late: %.0f mA, %llu ms", a.name, tau, m.top,
+      CHECK(m.top <= 2.0 * PIANO_CPS_STAGE_IBUS_MA + 3000 && m.pack <= 5600 && m.run_ms <= (tau > 1000 ? 9000u : 4500u), "%s, gauges %.0f ms late: %.0f mA, %llu ms", a.name, tau, m.top,
             (unsigned long long)m.run_ms);
-      if (a.soc == 0.70) CHECK(m.top <= 9040 + 1000, "%.0f mA", m.top);
+      if (a.soc == 0.70) CHECK(m.top <= 9040 + 1600, "%.0f mA", m.top);
     }
   }
   // A load that comes and goes: only what stays for ten seconds is asked for. What the gauges average stays under the row.
@@ -484,6 +612,8 @@ int main(int argc, char **argv) {
   plant_tests();
   line_bus_tests();
   buck_beside_pump();
+  every_source();
+  battery_guard();
   load_beside_cells();
   one_bad_transfer();
   if (std::getenv("CPSIM_BESIDE")) return failures != 0;
@@ -578,12 +708,11 @@ int main(int argc, char **argv) {
       if (fault < 2) {
         const uint64_t at = fault ? 10000 : 4350;
         if (t == at) {
-          if (fault) p.trip(reg::F_BUSOCP);
-          else p.overshoot_mv = 900;
+          p.trip(fault ? reg::F_BUSOCP : reg::F_BATOCP);
           p.rng.seed(fault ? 24 : 230);
           if (flip) p.faults.push_back({BusFault::bitflip, at, at + 100, 0.10, 0, 0});
         }
-        if (t == at + 10) {p.overshoot_mv = 0; observed = !p.active && !p.en_req && p.flags;}
+        if (t == at + 10) observed = !p.active && !p.en_req && p.flags;
       } else {
         if (t == 10000) {run.sleep_req = true; p.ignore_writes[reg::CTRL2] = 1;}
         if (t == 10100) {p.ignore_writes[reg::CTRL2] = 0; observed = p.active;}

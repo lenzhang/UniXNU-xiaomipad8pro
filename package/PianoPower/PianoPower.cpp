@@ -653,7 +653,7 @@ void critRegister()
 // the state, not the boot line).
 struct sysctl_oid gChargeOid;
 IOLock *gChargeLogLock;
-char gBuckText[2][4096], gPsText[512];
+char gBuckText[2][4608], gPsText[512];
 char gMcaIdsText[128] = "not asked yet";   // mcaIdsText at the last link-up (logMcaEvents)
 uint32_t gMcaIdsLink;
 unsigned gBuckPublished;
@@ -739,6 +739,7 @@ struct CpSession {
   uint32_t stopProofMs = 0;       // how long the last proof took
   uint64_t reqMs = 0, nextMs = 0, packsMs = 0, boardMs = 0, powerLogMs = 0;
   GaugeReading packs[2];
+  uint64_t packOkMs[2] = {};    // each pack's last good reading
   piano_board_temps board{};    // PianoThermal's last round, read by the session's own clock (not the policy's snapshot)
   bool boardOk = false;
   PortState port{};             // the charger PMIC's Type-C block, read with it
@@ -847,6 +848,10 @@ class PianoPower : public IOService {
   ChargeLog fLog;
   GaugeReading fPack[2];
   PackReading fBattery;
+  pianopower::BatteryHeat fHeat;   // the battery's temperature from all its sensors (BatteryHeat.h); this kext's worker alone
+  uint32_t fHeatCycle = 0;
+  bool fDesignNoted = false;
+  pianopower::PowerMean fInputMean, fBatteryMean;
   // the DSP and its charger properties (level 2)
   PianoMca fMca;
   PianoChargeContract fContract{};
@@ -884,6 +889,7 @@ class PianoPower : public IOService {
   bool chargingSettled() const;
   void runCpSession(uint64_t now, I2cBus &bus);
   void pumpText(char *buf, size_t cap) const;
+  int32_t pumpInputMw() const;
   void serviceMipps(uint64_t now);
   const char *mippsWait(uint64_t now) const;
   bool mippsEligibleNow(uint64_t now) const;
@@ -974,6 +980,10 @@ class PianoPower : public IOService {
   void surveyAdsp();
   void probeGauges();
   void sampleGauges(bool readTimes = false);
+  void heatPacks(GaugeReading *packs, uint64_t now);
+  void powerText(char *text, size_t size, uint64_t now, int32_t inMw, int32_t batMw);
+  void heatLine(char *text, size_t size) const;
+  void heatOthers(const piano_board_temps &board, bool ok, uint32_t boardAge, uint64_t now);
   void givePacks();
   void report();
   void reportComplex(uint64_t t);   // the charger complex's snapshot and line, off report()'s frame
@@ -1503,6 +1513,28 @@ void PianoPower::publishVotes(OSDictionary *d)
   n("OfferZeroReadMs", since(t.readAt));
 }
 
+// The input and the battery now, and over the last ten seconds. Two functions of their own: publishCharge's frame is at its limit.
+__attribute__((noinline)) void PianoPower::powerText(char *text, size_t size, uint64_t now, int32_t inMw, int32_t batMw)
+{
+  const bool pump = gCpSess && gCpSess->plan.owns_volt && gCpSess->drv.adc.valid;
+  const int32_t in = pump ? pumpInputMw() : inMw;
+  if (!pump) fInputMean.add(now, in);
+  fBatteryMean.add(now, batMw);
+  unsigned inN = 0, batN = 0;
+  const int32_t inMean = fInputMean.mean(now, inN), batMean = fBatteryMean.mean(now, batN);
+  snprintf(text, size, "input-power: now=%d mW avg10s=%d mW (%u readings) battery=%d mW avg10s=%d mW (%u readings)", in, inMean, inN,
+           batMw, batMean, batN);
+}
+
+__attribute__((noinline)) void PianoPower::heatLine(char *text, size_t size) const
+{
+  size_t used = 0;
+  text[0] = 0;
+  heatText(fHeat, [&](const char *fmt, auto... args) {
+    if (used + 1 < size) used += size_t(snprintf(text + used, size - used, fmt, args...));
+  });
+}
+
 void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
 {
   const PianoChargeState &s = fLink.st;
@@ -1739,8 +1771,12 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
   fLog.buck(s, p, x, c, fLink.cfg, fMca, fAlerts, fPack, board, now, fPackMs, fStatusSeq, fConfigRevision,
             fSafetyValid, fCpCtrl, fInhibitUntil > now, path, inMw, batMw, applied, fvMv, fvValid,
             pianolog::piano_log_verbose() || !gChargeLogLock, line);
+  char text[kPumpText];
+  powerText(text, sizeof text, now, inMw, batMw);
+  line(false, "%s", text);
+  heatLine(text, sizeof text);
+  line(false, "%s", text);
   if (gCpSess) {
-    char text[kPumpText];
     pumpText(text, sizeof text);
     line(false, "%s", text);
     // What the pump's bus cost, and how soon another list of the source reached the pump: the firmware's word, the list read, the stop.
@@ -1757,7 +1793,6 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
          gCpSess->st.fail_vbus_mv, gSourceWarm);
   }
   {
-    char text[400];
     mippsText(text, sizeof text, now);
     line(false, "%s", text);
     if (gMippsRuns) {
@@ -2244,7 +2279,7 @@ void PianoPower::chgenWriteLine(uint64_t t, const ChgEnWrite &r)
 ChgEnInputs PianoPower::chgenInputs(const PortState *p)
 {
   ChgEnInputs in;
-  in.packsOk = fPack[0].ok && fPack[1].ok;
+  in.packsOk = fPack[0].ok && fPack[1].ok && fHeat.valid;
   for (unsigned i = 0; i < 2; ++i) {
     const GaugeReading &g = fPack[i];
     if (!g.ok) continue;
@@ -2642,6 +2677,14 @@ void PianoPower::mippsText(char *buf, size_t cap, uint64_t now) const
            ran ? uint32_t((gMippsActive ? now : gMippsDoneMs) - gMippsStartMs) : 0, gMipps.version, gMipps.cleared, pdv);
 }
 
+// What the charger gives while the pump runs: its bus voltage times the pump's and the buck's current.
+int32_t PianoPower::pumpInputMw() const
+{
+  const CpSession &S = *gCpSess;
+  const int32_t buck = S.sys.buck_ibus_valid && S.sys.buck_ibus_ma > 0 ? S.sys.buck_ibus_ma : 0;
+  return int32_t(int64_t(S.drv.adc.vbus_mv) * (S.drv.adc.ibus_ma + buck) / 1000);
+}
+
 // The pump line (ChargePumpStatus.h) from the last step's own readings.
 void PianoPower::pumpText(char *buf, size_t cap) const
 {
@@ -2681,8 +2724,13 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   // The offer is gone: this pass stops the pump, and the slow readings wait for the next one.
   const bool offerGone = S.plan.owns_volt && S.st.state < PIANO_CPS_STOPPING && offerFolded();
   if (fGauges && !offerGone && now >= S.packsMs + (pumping ? 700u : 5000u)) {
-    S.packs[0] = readGauge(bus);
-    S.packs[1] = gBuses[1].sda.page.va && gBuses[1].scl.page.va ? readBus(gBuses[1]) : GaugeReading();
+    GaugeReading read[2] = {readGauge(bus), gBuses[1].sda.page.va && gBuses[1].scl.page.va ? readBus(gBuses[1]) : GaugeReading()};
+    heatPacks(read, now);
+    for (unsigned i = 0; i < 2; ++i) {
+      if (read[i].ok) S.packOkMs[i] = now;
+      // One reading that failed is no end: the last one stands for the 1.5 s a reading is good for anyway.
+      if (read[i].ok || !pumping || now > S.packOkMs[i] + 1500) S.packs[i] = read[i];
+    }
     S.packsMs = now;
   }
   // the board thermistors and the port, on the same clock: the connector rule, the attachment and the health hold from readings of
@@ -2694,11 +2742,13 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
     S.portOk = false;
     if (fSpmi && fCharger.found) {S.port = readPort(gIo, fCharger); S.portOk = S.port.ok;}
     S.boardMs = now;
+    heatOthers(S.board, S.boardOk, 0, now);
   }
   const bool packsOk = S.packs[0].ok && S.packs[1].ok && now - S.packsMs <= (pumping ? 1500u : 10000u);
   y.cells_valid = packsOk ? 1 : 0;
   if (packsOk) {
     pianopower::CpMcaObservation::packs(y, S.packs);
+    pianopower::CpMcaObservation::heat(y, fHeat);
     // the health hold from the packs' charge of now (the policy's own hold stays in force from piano_charge_cp_sys)
     const int soc = S.packs[0].socPct > S.packs[1].socPct ? S.packs[0].socPct : S.packs[1].socPct;
     y.soc_high_pct = soc;
@@ -2719,11 +2769,6 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
     const int32_t t1 = S.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] / 100, t2 = S.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR2] / 100;
     y.conn_valid = c1 || c2;
     y.t_conn_dc = c1 && c2 ? (t1 > t2 ? t1 : t2) : c1 ? t1 : t2;
-    if (fresh(PIANO_BOARD_TEMP_BATTERY)) {
-      const int32_t tb = S.board.milli_c[PIANO_BOARD_TEMP_BATTERY] / 100;
-      if (tb > y.t_warm_dc) y.t_warm_dc = tb;
-      if (tb < y.t_cool_dc) y.t_cool_dc = tb;
-    }
     // detached now (the PMIC's Type-C block reads no source)
     if (S.portOk && !(S.port.attached && S.port.sourceSeen)) y.attached = 0;
   }
@@ -2901,6 +2946,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
     }
   }
   int64_t packUw = 0;
+  if (p.owns_volt && S.drv.adc.valid) fInputMean.add(now, pumpInputMw());
   if (packsOk) packUw = int64_t(S.packs[0].voltageMv) * y.ibat_a_ma + int64_t(S.packs[1].voltageMv) * y.ibat_b_ma;
   if (p.handback) {
     if (S.drv.stop_proven && !cp.idleAdc(bus) && !S.drv.lost)
@@ -2910,6 +2956,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
       for (unsigned i = 0; i < 2; ++i) {
         if (!fPack[i].ok) fPack[i] = S.packs[i];
         fPack[i].tempDeciC = S.packs[i].tempDeciC;
+        fPack[i].tempBad = S.packs[i].tempBad;
         fPack[i].voltageMv = S.packs[i].voltageMv;
         fPack[i].currentMa = S.packs[i].currentMa;
       }
@@ -3120,6 +3167,7 @@ void PianoPower::sampleGauges(bool readTimes)
   for (unsigned i = 0; i < 2; ++i)
     fPack[i] = gBuses[i].sda.page.va && gBuses[i].scl.page.va ? readBus(gBuses[i], readTimes) : GaugeReading();
   fPackMs = nowMs();
+  heatPacks(fPack, fPackMs);
   fPackContinuousMs = sessionTimeMs();
   clock_sec_t sec = 0;
   clock_usec_t usec = 0;
@@ -3130,10 +3178,53 @@ void PianoPower::sampleGauges(bool readTimes)
   givePacks();
 }
 
+// Every reading of the packs goes through BatteryHeat.h: afterwards a pack's temperature is the one it counts with, for all who read it.
+void PianoPower::heatPacks(GaugeReading *packs, uint64_t now)
+{
+  for (unsigned i = 0; i < 2; ++i) fHeat.gauge(i, packs[i].ok, packs[i].tempWord, packs[i].currentMa, now);
+  fHeat.decide(now);
+  for (unsigned i = 0; i < 2; ++i) {
+    packs[i].tempBad = !fHeat.valid;
+    packs[i].tempDeciC = fHeat.valid ? fHeat.pack[i] : 0;
+  }
+  unsigned source = 0;
+  pianopower::HeatWhy why;
+  while (fHeat.news(source, why)) {
+    const int last = fHeat.at[source].last, shown = last == pianopower::kHeatNone ? 0 : last;
+    if (why == pianopower::HeatWhy::counts) note("battery temperature: the %s sensor counts again", pianopower::heatSourceName(source));
+    else note("battery temperature: the %s sensor is left out (%s, last %s%d.%d C); %s", pianopower::heatSourceName(source),
+              pianopower::heatWhyName(why), shown < 0 ? "-" : "", (shown < 0 ? -shown : shown) / 10, (shown < 0 ? -shown : shown) % 10,
+              fHeat.packs ? "the packs still have one" : fHeat.valid ? "the board's guards alone" : "none is left: 5 V only");
+  }
+  if (!fDesignNoted && packs[0].designMah > 0 && packs[1].designMah > 0) {
+    fDesignNoted = true;
+    for (unsigned i = 0; i < 2; ++i)
+      if (!pianopower::heatPackKnown(packs[i].designMah))
+        note("gauge %u: a pack this driver does not know (design capacity %d mAh): used by its standard registers", i, packs[i].designMah);
+  }
+}
+
+// The two that are not the packs': the board's thermistor at the time of its own conversion, the firmware's with each whole cycle.
+void PianoPower::heatOthers(const piano_board_temps &board, bool ok, uint32_t boardAge, uint64_t now)
+{
+  const unsigned i = PIANO_BOARD_TEMP_BATTERY;
+  const bool fresh = pianopower::CpMcaObservation::boardFresh(board, ok, boardAge, i);
+  const int current = fPack[0].currentMa + fPack[1].currentMa;
+  const unsigned load = pianopower::heatLoad(current / 2);
+  const uint64_t age = fresh ? uint64_t(boardAge) + board.age_ms[i] : 0;
+  fHeat.feed(pianopower::kHeatBoard, fresh, fresh ? board.milli_c[i] / 100 : 0, load, now > age ? now - age : now);
+  if (fHeatCycle != fMca.cycles) {
+    fHeatCycle = fMca.cycles;
+    const bool has = piano_mca_has(&fMca, McaTbat) != 0;
+    fHeat.feed(pianopower::kHeatFirmware, has, has ? fMca.value[McaTbat] * 10 : 0, load, now);
+  }
+  fHeat.decide(now);
+}
+
 // The charger codec's battery values the gauges own (GaugeOwner.h), from the last sample.
 void PianoPower::givePacks()
 {
-  piano_mca_battery_temperature(&fMca, fBattery.ok, fBattery.tempDeciC / 10);
+  piano_mca_battery_temperature(&fMca, fBattery.ok && !fBattery.tempBad, fBattery.tempDeciC / 10);
   piano_mca_owned_value(&fMca, McaPackVoltage, fBattery.ok, fBattery.voltageMv);
   piano_mca_owned_value(&fMca, McaPackCurrent, fBattery.ok && fBattery.packs == 2, fBattery.currentMa);
 }
@@ -4939,7 +5030,7 @@ void PianoPower::logPolicy(const LinkOutcome &o, uint64_t now)
   if (e & PIANO_CHG_EV_RP_DISTRUST)
     note("policy: the Rp limit is not trusted on this attachment (the bus sagged below 4.5 V under it): the class rows");
   if (e & PIANO_CHG_EV_NTC_APART)
-    note("policy: the battery thermistor (%d C) and the packs (%d C) are more than 10 C apart: the warmer counts", whole(in.t_ntc_dc),
+    note("policy: the battery thermistor (%d C) and the packs (%d C) are more than 10 C apart: the packs count", whole(in.t_ntc_dc),
          whole(in.t_warm_dc));
   if (e & PIANO_CHG_EV_CONN_HOT)
     note("policy: the connector is over-heated (%d / %d C): charging off and the input limit 100 mA until it reads below 55 C",
@@ -5122,6 +5213,7 @@ void PianoPower::stepPolicy(uint64_t now)
   v.packs = fPack;
   v.packsFresh = fGauges && fPackMs && now >= fPackMs && now - fPackMs <= 45000;
   v.packsMs = fPackMs;
+  v.heat = &fHeat;
   v.wakes = sleepRequest >> 1;
   v.willSleep = fHandover.active();
   v.shutdown = fShutdownSeen;
@@ -5188,6 +5280,7 @@ void PianoPower::stepPolicy(uint64_t now)
               !(gCpHook && gCpHook->stopPending());
     v.dtpt = fAlerts.active();
     if (boardTemps(board, now)) v.board = &board;
+    heatOthers(board, v.board != nullptr, 0, now);
     if (fThermal && fLink.cfg.hv) {
       skin.version = PIANO_SKIN_TEMPS_VERSION;
       if (fThermal->callPlatformFunction("piano-thermal-skin-temps", false, &skin, nullptr, nullptr, nullptr) == kIOReturnSuccess)

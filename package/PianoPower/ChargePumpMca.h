@@ -2,6 +2,7 @@
 #ifndef PIANO_CHARGE_PUMP_MCA_H
 #define PIANO_CHARGE_PUMP_MCA_H
 
+#include "BatteryHeat.h"
 #include "ChargeContract.h"
 #include "ChargePumpSession.h"
 #include "Gauge.h"
@@ -39,6 +40,15 @@ struct CpMcaObservation {
     y.ibat_b_ma = p[1].currentMa;
     y.t_cool_dc = p[!warm].tempDeciC;
     y.t_warm_dc = p[warm].tempDeciC;
+  }
+  // What the battery's sensors say together, in place of each gauge's own word.
+  static void heat(PianoCpSys &y, const BatteryHeat &h)
+  {
+    y.no_temp = !h.valid;
+    y.pack_temps_valid = h.valid;
+    y.t_warm_dc = h.warm;
+    y.t_cool_dc = h.cool;
+    for (unsigned i = 0; i < 2; ++i) y.pack_dc[i] = h.pack[i];
   }
   uint32_t cycle = 0, link = 0;
   uint32_t pdo[7][3] = {};

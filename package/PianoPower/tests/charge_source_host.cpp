@@ -362,6 +362,10 @@ class PianoPower : public IOService {
   uint32_t fSendRefusals = 0, fPanAnswerMs = 0, fPanAnswerMaxMs = 0;
   // stepPolicy's and publishBattery's
   GaugeReading fPack[2];
+  BatteryHeat fHeat;
+  PowerMean fInputMean;
+  uint32_t fHeatCycle = 0;
+  bool fDesignNoted = false;
   uint64_t fPackContinuousMs = 0;
   PackReading fBattery;
   bool fGauges = true, fPolicyEnded = false, fWopAttachedBeforeSleep = false, fWopPlanConsumer = false, fPdWasUp = false;
@@ -390,6 +394,8 @@ class PianoPower : public IOService {
   void setHold(bool on);
   void publishBattery(uint64_t t, const PortState *port);
   void debounceExternal(BatteryValues &v, const PackReading &published, int gone, uint64_t t);
+  void heatPacks(GaugeReading *packs, uint64_t now);
+  void heatOthers(const piano_board_temps &board, bool ok, uint32_t boardAge, uint64_t now);
   void plugAtSleepEntry(const char *) {}   // tests/sleep/plug_at_entry_host.py
 
   void serviceSource(uint64_t) {}
@@ -425,6 +431,7 @@ class PianoPower : public IOService {
   bool buckStandardCurrent(uint64_t now) const;
   void runCpSession(uint64_t now, I2cBus &bus);
   void pumpText(char *buf, size_t cap) const;
+  int32_t pumpInputMw() const;
   struct Pins {struct {struct {bool va = true;} page;} sda, scl;};
   Pins gBuses[2];
   GaugeReading readGauge(I2cBus &) const {return fPack[0];}
@@ -507,7 +514,7 @@ struct Bench {
   pianousb::UsbcFollow follow;             // PianoDwc3's own: ends the device session
   bool deviceLive = false;
   unsigned sessionsEnded = 0;
-  uint64_t next = 0;
+  uint64_t next = 0, felt = 0;
 
   Bench()
   {
@@ -592,6 +599,11 @@ struct Bench {
   void pass()
   {
     p.fPackMs = p.fPackContinuousMs = gNow;
+    if (gNow >= felt + 700) {
+      felt = gNow;
+      for (auto &g : p.fPack) g.tempWord = uint16_t(3032 + gNow / 40000 % 2);   // 30 degC, and no battery stands still
+      p.heatPacks(p.fPack, gNow);
+    }
     gPackCalendarSec = 1800000000 + uint32_t(gNow / 1000);
     p.serviceMca(gNow);
 #ifdef MIPPS_ATTACH

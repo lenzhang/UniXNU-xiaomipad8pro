@@ -315,7 +315,7 @@ void parallelBuck()
     pump.in.buck_ibus_ma = 0;
     if (pump.plan.pps_word) pump.ackPps();
     pump.tick(700);  // The vote has not yet reached the codec.
-    CHECK(pump.plan.out.buck_icl_ma == icl[i] && pump.plan.ibus_target_ma <= 5800 - icl[i]);
+    CHECK(pump.plan.out.buck_icl_ma == icl[i] && pump.plan.ibus_target_ma <= 6000 - icl[i]);
     if (pump.plan.pps_word) pump.ackPps();
     pump.in.buck_ibus_valid = 0;
     buck.in.cp_buck_icl_ma = static_cast<uint16_t>(pump.plan.out.buck_icl_ma);
@@ -328,10 +328,10 @@ void parallelBuck()
   pump.in.buck_ibus_valid = 1;
   pump.in.buck_ibus_ma = 2300;
   pump.tick(700);
-  CHECK(pump.plan.ibus_target_ma == 3500);
+  CHECK(pump.plan.ibus_target_ma == 3700);
   pump.in.buck_ibus_ma = 1600;
   pump.tick(700);
-  CHECK(pump.plan.ibus_target_ma == 3800);
+  CHECK(pump.plan.ibus_target_ma == 4000);
   pump.in.vbat_max_mv = 4500;   // 40 mV below the fast profile's 4540
   pump.tick(700);
   CHECK(pump.st.state == PIANO_CPS_CV && pump.plan.out.buck_icl_ma == 0 && pump.plan.out.buck_fcc_ma == 500);
@@ -441,10 +441,10 @@ void retryAndGuards()
   stuck.tick(2100);
   CHECK(stuck.plan.exit_reason == PIANO_CPS_EXIT_STUCK && stuck.plan.owns_volt && !stuck.plan.handback);
   stuck.guardedStop(true);
-  static_assert(PIANO_CP_KICK_MS == 1000 && PIANO_CP_BATOCP_MA == 8000 &&
+  static_assert(PIANO_CP_KICK_MS == 1000 && PIANO_CP_BATOCP_MA == 12000 &&
                 PIANO_CPS_STAGE_IBUS_MA * 2 < PIANO_CP_BATOCP_MA && PIANO_CP_BUSOVP_MV == 11000);
   CHECK(!pianopower::cpWriteAllowed(PIANO_CP_REG_CTRL2, PIANO_CP_EN_BYPASS, PIANO_CP_EN_BYPASS, -1));
-  CHECK(!pianopower::cpWriteAllowed(PIANO_CP_REG_BATOCP, 0xff, PIANO_CP_ENC_BATOCP(8500), -1));
+  CHECK(!pianopower::cpWriteAllowed(PIANO_CP_REG_BATOCP, 0xff, PIANO_CP_ENC_BATOCP(12500), -1));
 }
 
 void buckModes()

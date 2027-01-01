@@ -21,7 +21,7 @@ def function(name, optional=False):
 owner = re.search(r"^// The battery publication's gauge half.*?(?=^// ----)", source, re.M | re.S)
 (out / "gauge_owner_globals.inc").write_text("#define GAUGE_OWNER 1\n" + owner.group() if owner else "")
 (out / "gauge_owner_code.inc").write_text("".join(
-    [function("sampleGauges"), function("givePacks", True), function("publishBattery"), function("debounceExternal")]))
+    [function("sampleGauges"), function("heatPacks", True), function("givePacks", True), function("publishBattery"), function("debounceExternal")]))
 # How startCharger opens the codec: the init, and who owns which field.
 start = re.search(r"^  piano_mca_init\(&fMca,.*\n(?:  if \(fGauges\) piano_mca_own\(.*\n)?", source, re.M)
 hand = re.search(r"^  if \(\w+(?:\.ok)?\) (?:givePacks\(\)|piano_mca_battery_temperature\(&fMca, 1.*);\n", source, re.M)

@@ -22,6 +22,7 @@
 #define PIANO_POWER_CHARGE_LINK_H
 #include <stdint.h>
 #include "Gauge.h"
+#include "BatteryHeat.h"
 #include "ChargerPmic.h"
 #include "PianoBoardTemps.h"
 #include "ChargePolicy.h"
@@ -69,6 +70,7 @@ struct LinkView {
   const GaugeReading *packs = nullptr;        // the two packs' last reading, or none
   bool packsFresh = false;                    // that reading is recent enough to decide with
   uint64_t packsMs = 0;                       // when it was taken (nowMs's clock; 0: not known)
+  const BatteryHeat *heat = nullptr;          // the battery's temperature from all its sensors (none: the packs' reading as it is)
   const PortState *port = nullptr;            // the charger PMIC's Type-C block, or not readable
   const piano_board_temps *board = nullptr;   // PianoThermal's last round, or PianoThermal not there
   const piano_skin_temps *skin = nullptr;     // virtual skin reading for the PPS buck
@@ -332,7 +334,10 @@ class ChargeLink {
     if (has(McaStatus)) {x.valid |= PIANO_CHG_IN_STATUS; x.chgr_status = m.value[McaStatus];}
     if (has(McaAiclEnable)) {x.valid |= PIANO_CHG_IN_HW_AICL; x.hw_aicl = m.value[McaAiclEnable];}
     x.cp_buck_fcc_ma = v.cpBuckFccMa;
-    if (has(McaTbat)) {x.valid |= PIANO_CHG_IN_TBAT; x.tbat_c = m.value[McaTbat];}
+    if (v.heat) {
+      const HeatTrack &fw = v.heat->at[kHeatFirmware];
+      if (fw.why == HeatWhy::counts) {x.valid |= PIANO_CHG_IN_TBAT; x.tbat_c = fw.hot / 10;}
+    } else if (has(McaTbat)) {x.valid |= PIANO_CHG_IN_TBAT; x.tbat_c = m.value[McaTbat];}
     if (has(McaAiclStatus)) {x.valid |= PIANO_CHG_IN_AICL; x.aicl_ma = m.value[McaAiclStatus];}
     if (has(McaPdos)) {
       x.valid |= PIANO_CHG_IN_PDOS;
@@ -459,8 +464,11 @@ class ChargeLink {
       x.soc_max_pct = a.socPct > b.socPct ? a.socPct : b.socPct;
       x.soc_min_pct = a.socPct > b.socPct ? b.socPct : a.socPct;
       x.vbat_max_mv = a.voltageMv > b.voltageMv ? a.voltageMv : b.voltageMv;
-      x.t_warm_dc = a.tempDeciC > b.tempDeciC ? a.tempDeciC : b.tempDeciC;
-      x.t_cool_dc = a.tempDeciC > b.tempDeciC ? b.tempDeciC : a.tempDeciC;
+      const GaugeReading &ta = a.tempBad ? b : a, &tb = b.tempBad ? a : b;   // a pack without one has the other's
+      x.t_warm_dc = ta.tempDeciC > tb.tempDeciC ? ta.tempDeciC : tb.tempDeciC;
+      x.t_cool_dc = ta.tempDeciC > tb.tempDeciC ? tb.tempDeciC : ta.tempDeciC;
+      if (v.heat) {x.t_warm_dc = v.heat->warm; x.t_cool_dc = v.heat->cool;}
+      if (v.heat ? !v.heat->valid : a.tempBad && b.tempBad) x.t_warm_dc = x.t_cool_dc = PIANO_CHG_NO_TEMP;
       x.ibat_ma = a.currentMa + b.currentMa;
       x.gauge_ms = v.packsMs;
       if (a.fullMah > 0 && a.fullMah < 0xffff && b.fullMah > 0 && b.fullMah < 0xffff &&
@@ -499,8 +507,9 @@ class ChargeLink {
       for (unsigned i = 0; i < 4; ++i) {
         if (!(v.board->valid & (1u << kMap[i].index))) continue;
         if (kMap[i].index == PIANO_BOARD_TEMP_CHARGER && !chargerReadingCounts(v)) continue;
+        if (i == 0 && v.heat && v.heat->at[kHeatBoard].why != HeatWhy::counts) continue;
         x.valid |= kMap[i].bit;
-        *dst[i] = milliToDeci(v.board->milli_c[kMap[i].index]);
+        *dst[i] = i == 0 && v.heat ? v.heat->at[kHeatBoard].hot : milliToDeci(v.board->milli_c[kMap[i].index]);
         if (i >= 2) {
           const unsigned channel = kMap[i].index;
           x.contact_round = v.board->rounds;
@@ -511,7 +520,7 @@ class ChargeLink {
       // xiaomi_mca_connector_board uses the gauge pair and four raw NTCs.
       const unsigned mask = (1u << PIANO_SKIN_QUIET) | (1u << PIANO_SKIN_CHARGER) |
                             (1u << PIANO_SKIN_WIFI) | (1u << PIANO_SKIN_MSM);
-      if ((x.valid & PIANO_CHG_IN_GAUGES) && v.skin && v.skin->version == PIANO_SKIN_TEMPS_VERSION &&
+      if ((x.valid & PIANO_CHG_IN_GAUGES) && x.t_warm_dc != PIANO_CHG_NO_TEMP && v.skin && v.skin->version == PIANO_SKIN_TEMPS_VERSION &&
           (v.skin->valid & mask) == mask && chargerReadingCounts(v)) {
         const auto *mc = v.skin->milli_c;
         const int cell = x.t_cool_dc <= 150 || x.t_cool_dc > 1000 ? x.t_cool_dc : x.t_warm_dc;

@@ -7,6 +7,7 @@
 // sign optionally inverted (risk 3). The worker glue here is a stand-in for PianoPower.cpp's (not built by the host tests).
 #pragma once
 #include "cp_sim.h"
+#include "BatteryHeat.h"
 #include "ChargePumpImpl.h"
 #include "ChargePumpSession.h"
 #include "ChargeMipps.h"
@@ -48,6 +49,26 @@ struct RealController final : Controller {
   bool started = false;
   bool trace = std::getenv("CPSIM_TRACE") != nullptr;
   uint8_t last_state = 0, last_gate = 0;
+  // The battery's temperature through BatteryHeat.h, as the worker takes it: every 700 ms from both packs and the board. `sense` says what
+  // a sensor makes of the truth (0.1 degC; kHeatNone: no answer). Without it the plant's own temperatures count as they are.
+  std::function<int(unsigned source, uint64_t now, int dc)> sense;
+  pianopower::BatteryHeat heat;
+  uint64_t heat_ms = 0;
+  void feel(const Sensors &s, PianoCpSys &y) {
+    using namespace pianopower;
+    const uint64_t now = s.now_ms;
+    if (!heat_ms || now >= heat_ms + 700) {
+      heat_ms = now;
+      for (unsigned i = 0; i < 2; ++i) {
+        const int dc = sense(i, now, s.g[i].temp_c10);
+        heat.gauge(i, s.g[i].valid && dc != kHeatNone, uint16_t(dc + 2732), s.g[i].ma, now);
+      }
+      const int dc = sense(kHeatBoard, now, std::max(s.g[0].temp_c10, s.g[1].temp_c10) + 50);
+      heat.feed(kHeatBoard, dc != kHeatNone, dc, heatLoad(s.g[0].ma), now);
+      heat.decide(now);
+    }
+    y.no_temp = !heat.valid; y.t_warm_dc = heat.warm; y.t_cool_dc = heat.cool;
+  }
 
   static uint64_t clock_now(void *c) {return static_cast<RealController *>(c)->p.now;}
   static void hook(void *c, pianopower::I2cBus &b) {static_cast<RealController *>(c)->drv.beforeBusTransaction(b);}
@@ -177,6 +198,7 @@ struct RealController final : Controller {
     // SOC) and the attachment (the PMIC port) read every pass, not from the codec's snapshot
     sys.conn_valid = fresh.conn_valid; sys.t_conn_dc = fresh.t_conn_dc; sys.safety_stop = fresh.safety_stop;
     sys.t_cool_dc = fresh.t_cool_dc; sys.t_warm_dc = fresh.t_warm_dc;
+    if (sense) feel(s, sys);
     sys.health_hold = fresh.health_hold;
     sys.attached = fresh.attached; sys.attach_seq = fresh.attach_seq;
     sys.now_ms = now;

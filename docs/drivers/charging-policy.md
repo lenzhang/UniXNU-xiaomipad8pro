@@ -95,7 +95,8 @@ Ceilings (`icl_cap_ma`, `fcc_cap_ma`): **stage A** (default) 1600 / 1500, so DCP
 configured.
 
 **Thermal derating** (charge current only; the input limit never follows the temperature, so a warm battery is not left to carry
-the system). t = the warmest of the firmware's 0x202a (if −20..80 °C) and the two packs (whole °C, rounded down); none: 500.
+the system). t = the warmer pack (whole °C, rounded down), since 2027-01-01 out of `BatteryHeat.h` ([§36.4](#364-the-batterys-temperature)); the firmware's
+0x202a and the board's thermistor only when no pack has one; none at all: 880.
 
 | t (°C) | < 15 | 15–48 | 49 | 50 | 51 | 52 | … | floor |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
@@ -116,7 +117,7 @@ bit; a missing one is unknown, never cool. They only ever make charging more con
 
 | Thermistor | Rule | Released |
 |---|---|---|
-| battery (`batt`) | joins t above as a third reading (the warmest and the coolest of all); more than 10 °C from the packs: `NTC_APART`, logged once per episode | — |
+| battery (`batt`) | a witness, and the guard when no pack is left ([§36.4](#364-the-batterys-temperature)); more than 10 °C from the packs: `NTC_APART`, logged once per episode | — |
 | connector (`conn`, `conn2`) | either at 60 °C or more: input limit **100 mA** (the input current heats the contact) | both read below 50 °C (one that stops reading keeps the hold) |
 | charger (`charger1`) | 85 °C or more: input limit **500 mA** at most; only a reading taken after charger_pd came up (its pin is the DSP firmware's: before it runs the channel reads ~60 °C at an idle board, [thermal.md](thermal.md) §12.10) | it reads below 75 °C |
 
@@ -1707,14 +1708,14 @@ K = kernel log, Q = device tree); X = line of the Linux port's `xiaomi_mca.c` (r
 | 9 V fixed PD | 1600 | 1600 (B33; log `ap_icl 1600`, `adsp_icl 1600`, G30242-48) | contract, at most 2500, else 1600 | 1600, then what the source's object says, up to **3000**, once the RDO shows it (33.2, above stock) |
 | 9 V PPS, buck | 2500 | 2500 (B34) | 2500 | what the source's object says, asked up to 3000; above 2500 drawn 200 below the request (**2800**, above stock) |
 | 9 V QC2 / QC3 | 1200 / 1600 | the same (B4, B12) | the same | the same |
-| Pump, no MiPPS (third party) | 4100, of which 700 held back for a buck share (3400 for the pump) | 4100 (Q64-68, D3496-3503); buck share 0 on such a source (E1085-1114, measured) | 4100 | 4100 less 200 of regulation reserve; 3800 through the SC8541; no buck share |
+| Pump, no MiPPS (third party) | 4100, of which 700 held back for a buck share (3400 for the pump) | 4100 (Q64-68, D3496-3503); buck share 0 on such a source (E1085-1114, measured) | 4100 | 4100 asked; drawn as stock: half the row less 100 (36.1); no buck share |
 | Smallest PPS object for the pump | 1900 | not known | 1500 | 1500 |
 | Pump, verified | 5000, 6000 after a second read | up to 6000 | the same | the same |
 | Input during a voltage change | 500 | not known | min(source, 1600) | min(source, 1600) |
 | **Battery current** | | | | |
 | 9 V fixed PD / PPS buck | 3000 / 3500 | 3000 / 3500 (B33-34); 4000 on this buck beside the pump (X4330-42) | 4000 | stock's up to stock's input (1600 / 2500); **4000** with more input |
 | 5 V, a 3 A source | 3000 | follows the input | = input | 3000 |
-| Pump | 12400 → 7230 fast, 8000 → 7230 normal; third party 8000 | the same (K7218-39, Q68) | the same | the same |
+| Pump | 12400 → 7230 fast, 8000 → 7230 normal; third party 8000 | the same (K7218-39, Q68) | the same | the same; the fast rows with Xiaomi's charger alone (36.1) |
 | One pack | from 7000 final for the attach, a soft stop at half the target + 2000 before it | 9000 either pack, 7000 pack B (K, `ocp_threshold`) | the same (X4530, 2551-2575) | stock's latches; pack A at 7000-9000: the session ends and may come back |
 | **Voltage** | | | | |
 | Float, buck | 4400 or 4480 by source and skin | 4480; 4060 from 48 °C; 4500 cold | the same, on every source | 4480 on every source; 4060; 4500 |
@@ -1819,7 +1820,7 @@ the bus reads 9 V, the input limit 2800 mA.
 #### 33.3 What power follows
 
 **Calculated, not measured**, except where marked. Cell voltage under charge assumed 3.95 / 4.20 / 4.42 V at 20 / 50 / 80 %; battery 18-48 °C, skin
-below 38 °C. Pump: 2 x min(3800, source - 200), less up to 400 mA of regulation band. Buck: 90 % of 14.4 W, less 1-2.5 W for the system; at 3 A 27 W, at 87 %.
+below 38 °C. Pump (third party, as in 36.1): half of min(8000 or 7230, 2 x source) less 100, less up to 140 mA of regulation band. Buck: 90 % of 14.4 W, less 1-2.5 W for the system; at 3 A 27 W, at 87 %.
 
 | Charger | Path | From the plug | Into the cells at 20 % | 50 % | 80 % |
 |---|---|---:|---:|---:|---:|
@@ -1827,8 +1828,8 @@ below 38 °C. Pump: 2 x min(3800, source - 200), less up to 400 mA of regulation
 | the same, 1.6 A (before W-492, or refused) | buck, 9 V 1.6 A | 14.4 W | 10.5-12 W | 10.5-12 W | 10.5-12 W |
 | Xiaomi charger, no key, PPS not listed | one of the two rows above | 14.4 W or more | the same | the same | the same |
 | Xiaomi charger, no key, PPS listed | pump, 4.1 A | ~32 W | 28-30 W | 30-32 W | 32-33.5 W |
-| PPS 3 A, an object up to 11 V | pump, 2.8 A | ~24 W | 20-22 W | 22-23.5 W | 23-25 W |
-| PPS 5 A (45 W and more) | pump, 3.8 A | ~33 W | 28-30 W | 30-32 W | 32-33.5 W |
+| PPS 3 A, an object up to 11 V | pump, 2.9 A | ~24 W | 20-22 W | 22-23.5 W | 23-25 W |
+| PPS 5 A (45 W and more) | pump, 3.9 A, 3.5 A from 4150 mV on | ~33 W | 28-30 W | 30-32 W | 32-33.5 W |
 
 The one measured point: Android on a third-party 5 A PPS charger took 7.504 A and 30.8 W into the cells at 42 % (E1085-1114). Before W-485 the pump
 held 700 mA of the source back: 4.6 A (3 A PPS) and 6.8 A (5 A PPS) into the cells, now 5.6 and 7.6 A (calculated). The power of a plain
@@ -2022,11 +2023,11 @@ battery's current. Now the row is for the cells: `system_load` in `ChargePumpSes
 |---|---|
 | The gauges follow about 1 s late and are read every 0.7 s | the load lies between the least and the most given in the last four steps, less the gauges; the value held moves only when it is outside. A ramp or a step of the loop itself is no load |
 | One gauge reads low | twice the higher pack counts (the packs share within 1 %, measured): one wrong gauge cannot add load |
-| Noise, a short peak | a load counts after 14 steps (10 s), and the least of them: it goes at once and comes slowly |
+| Noise, a short peak | a load counts after 13 of 14 steps (9.1 s), and the least of those: it goes with the second step without it and comes slowly (§36.5) |
 | Both gauges read nothing | no load is known, none is asked |
 
-**What does not move:** the row, the pack's 7 A, the voltage steps (the loop cuts on the gauges' sum and on the cells' voltage as before), 3800 mA through the
-pump, the source's current less 200 mA, the pump's trips. The limits a temperature sets are about heat, and the load is part of it: row and load together stay under
+**What does not move:** the row, the pack's 7 A, the voltage steps (the loop cuts on the gauges' sum and on the cells' voltage as before), the most through the
+pump and from the source (3800 mA and the source's less 200 mA then; §36 now), the pump's trips. The limits a temperature sets are about heat, and the load is part of it: row and load together stay under
 the skin level's current and a pack's own temperature row, and the 8-18 °C and 48-55 °C rows add no load at all. The buck's steps are still chosen by the row alone.
 
 **A load that ends** goes into the cells until the gauges show it and the loop cuts. In the model (12 W end at once, gauges 1 s late, row 9040): at most 10023 mA, 5.0 A
@@ -2049,11 +2050,8 @@ Model (`cp_sim_host`, 6 A Xiaomi charger, gauges 1 s late, 30 mA noise; means ov
 Above about 85 % the cells soon reach 4540 mV and the voltage sets the current (tablet 1, 89-91 %: 4.1-5.5 A, measured). There the pump already followed the load,
 and the change shows only in the first seconds or under a heavy load.
 
-**The most this code can take from a charger:** 5.8 A (6000 mA verified, less `SOURCE_HEADROOM_MA` 200) at 2 x cell voltage plus drops, at most about 9.5 V: 50-55 W
-while the buck runs beside the pump; 3.8 A, about 36 W, above 4480 mV, where stock ends the buck's share. 67 W is never reached with a 2:1 pump: at 9.5 V it
-would take 7 A, and the source gives 6.1. `PIANO_CPS_STAGE_IBUS_MA` (3800) is half of the SC8541's 8 A battery-side trip in stock's register table, less 200.
-Stock's device tree allows 12 A through a single pump (by the Linux port's comment), so above 4480 mV this constant holds the input back, not the source. Raising it
-means raising the chip's trip; that is not done here.
+**The most this code could take from a charger, and what was wrong here:** 5.8 A at 2 x cell voltage plus drops, and 3.8 A above 4480 mV. The 3800 was derived from "the
+SC8541's 8 A battery-side trip in stock's register table". Stock writes that value and switches the trip **off**; the trip was ours. §36.2 has the whole answer.
 
 **To read on a tablet** (`sysctl machdep.piano_power_charge`, twice a second from before the plug):
 
@@ -2120,7 +2118,8 @@ Measured over 430 s at `want=9040mA/3020mA`: the pump 2832 mA, the buck 1994 mA 
 load of the tablet in it**, so `W-558` does not change this case. The 334 mA are the regulation's own band: it raises only when the pump is 200 mA and the cells 400 mA under their
 targets. One step of 20 mV moved the pump by 34 mA and the cells by 67 mA here (26 steps; 139 mA at most), where the regulation assumes 140 and 280.
 
-A band of 140 / 280 mA was tried in the model: 8745 instead of 8637 mA (1.2 %), and after a load that ends the cells stay above their row for 5.7 s instead of 4.1, up to 10150 mA. Not taken.
+A band of 140 / 280 mA was tried in the model: 8745 instead of 8637 mA (1.2 %), and after a load that ends the cells stay above their row for 5.7 s instead of 4.1, up to 10150 mA. Not
+taken here; §36 took 140 / 200 (stock: 100 / 200).
 
 **To read on a tablet** (original Xiaomi charger, 48 % to 76 %, one block a second):
 
@@ -2128,3 +2127,136 @@ A band of 140 / 280 mA was tried in the model: 8745 instead of 8637 mA (1.2 %), 
 - At a change of `source-lists`: `exits=` counts `source-lost` or `contract`, never `pump-fault`; `errors=0`; `state=cc` again within 5 s; `pump-offer` with `folds=1`.
   `notice_to_fold_ms` of 5-20 and `stop_bus` above 8500 mV: the word comes in time. `stop_bus` near 5000: it does not.
 - Then, with 10 V / 4.95 A and 11 V / 4.85 A and the cells above 4.39 V: `ask=` 10020-10300 mV at 4850 mA, `batt=` 7.8-8.3 A (was 7.0-7.7), input 41-43 W (was 36-40).
+
+### 36. Stock's currents without our margins, guarded by a temperature that is not one reading (W-578, 2027-01-01)
+
+Host-tested and compiled; **not run on a tablet**. Owner's rules: no limits of our own; the official currents are the target for every kind of charger; the battery's
+temperature is the guard, and a single reading decides nothing.
+
+Sources: **Q** = `mca_strategy_quickchg.ko`, offsets in its code; **BC** = `mca_strategy_buckchg.ko`; **FG** = `mca_strategy_fg_comp.ko`; **DT** = the live device tree, by line; **DS** = Southchip's
+[SC8541 datasheet V1.0.2](https://www.southchip.com/rest/assets/8fa17c3a-a4a3-4044-a7dc-3fd3c2f56767) and [product page](https://www.southchip.com/en/product/SC8541). "Ours" is the model of
+`cp_sim_host` (2 W for the tablet), steady at that cell voltage.
+
+#### 36.1 What stock takes, and what we take
+
+Stock's regulation (every 700 ms, Q 0x6698): `cur_max` = the least of the voltage row, the temperature row, the skin's level, 12000 (`div_single_curr`) and twice the source's current. The bus gets half of it,
+the cells all of it. Xiaomi's charger: nothing is taken off, and 300 mA more are allowed on the bus. Any other PPS charger: 200 mA less at the cells, then at most 8000 (Q 0x6a2c).
+
+| Charger, cells | Stock asks | Stock: bus / cells at most | Ours before | Ours now | What limits now |
+|---|---|---|---|---|---|
+| **Xiaomi, MiPPS, 6 A** | | | | | |
+| to 4144 mV (below ~48 %) | 2 x cell + drops, to 11 V, 6000 mA | 6000 (the source) / 12000 | 5133 / 9265 mA, 39.9 W | 5947 / 10767 mA, 45.5 W | the source |
+| 4144-4300 mV | the same | 5625 / 10650 | 5234 / 9494 mA, 43.1 W | 5753 / 10401 mA, 46.6 W | the row |
+| 4300-4475 mV (~60-80 %) | the same | 4820 / 9040 | 4860 / 8762 mA, 41.6 W | the same | the row |
+| 4480-4540 mV | the same, no buck share | 3915 / 7230 | 3746 / 6804 mA, 34.6 W | 3851 / 7008 mA, 35.6 W | the row |
+| **Xiaomi, its later list, 4.95 A** | | | | | |
+| to 4144 mV | 4950 mA | 4950 / 9900 | 4072 / 7257 mA, 32.0 W | 4883 / 8762 mA, 37.8 W | the source |
+| 4144-4300 mV | 4950 mA | 4950 / 9900 | 4116 / 7375 mA, 34.3 W | 4869 / 8762 mA, 40.0 W | the source |
+| 4300-4475 mV | 4950 mA | 4820 / 9040 | 4256 / 7670 mA, 36.9 W | 4860 / 8762 mA, 41.6 W | the row |
+| 4480-4540 mV | 4950 mA | 3915 / 7230 | 3663 / 6644 mA, 33.8 W | 3851 / 7008 mA, 35.6 W | the row |
+| **Third-party PPS, 5 A** (pump alone) | | | | | |
+| to 4150 mV | to 11 V, 4100 mA | 3900 / 7800 | 3649 / 6558 mA, 30.1 W | 3932 / 7105 mA, 32.5 W | the row; the tablet's load on top (§34.2) |
+| 4150-4473 mV | the same | 3515 / 7030 | 3656-3661 / 6600-6630 mA, 32-33 W | 3750 / 6783-6812 mA, 32.7-34.0 W | the same |
+| above 4473 mV | nothing: the normal rows end | the buck finishes | 3663 / 6644 mA up to 4540 mV | the pump holds 4473 mV, then the buck | the cells' voltage |
+| **Third-party PPS, 3 A** | 3000 mA | 2900 / 5800 | 2614-2627 / 4556-4639 mA, 21.4-24.1 W | 2802-2813 / 4920-4990 mA, 23.0-25.3 W | the source |
+| **PD without PPS** | 9 V, only if the list has exactly 9 V; else 5 V. No 12, 15 or 20 V | buck 1600 mA in, 3000 mA charge (BC) | up to 3000 in, 4000 charge | unchanged | the source's object; **above stock** by the owner's W-492 (33.2) |
+| **PPS on the buck** (the pump not possible) | 9 V | 2500 in, 3500 charge (BC) | 2800 in, 4000 charge | unchanged | above stock, the same decision |
+
+Measured, not modelled: stock on a third-party 5 A PPS charger 7504 mA and 30.8 W into the cells at 42 % (E1085-1114); ours before this change with the Xiaomi charger 50-53.5 W at the input, 10.2 A
+(tablet 2, 48-57 %). That is more than the model's 39.9 W, because the tablet took its own load on top and the charger's voltage was higher.
+
+**Where ours was stricter than stock, all of it:** 200 mA under any source (stock 0 with Xiaomi's, 100 at the bus with others); 3800 mA through the pump (stock 3915 at most); the regulation band of
+200 / 400 mA (stock 100 / 200; now 140 / 200, because a step moves up to 140); the buck's share, which ended at the first reading of 4480 mV and, worse, **went round for good** on many sources: the
+pump made room for a larger share, that took the draw under the limit that had asked for it, and the share was withdrawn, every 4 s. In the model that cost 1.5 A at 6.0 A and 30 %, 2.2 A at 4.2 A, and
+happened at 3.1-3.9, 4.2, 4.6-5.2 and 5.6-6.1 A. Now a wish stands while room is made for it (`share_wanted`); 96 sources of 3.0-6.1 A at 30, 70 and 89 %: none goes round.
+
+**Where ours was looser than stock:** every PPS charger got the fast rows, up to 4540 mV. Stock gives them to a verified Xiaomi charger alone (Q 0x7dec-0x7e20). Corrected in `profile_input`: a third-party
+charger gets 7030 mA from 4150 mV on, and the pump ends at 4473 mV. It is a cell voltage, not a speed margin; one condition brings it back. In the model (5 A charger from 90 %) the old rows held the cells at
+4536 mV with 5.4 A and never ended; now the pump holds 4473 mV, its current falls to 3 A, and the buck finishes, in one session.
+
+**Left as it is:** the request of 4100 mA and 8000 mA at the cells for third-party chargers (stock's values for this model; 5000 / 10000 stand in the same tree for the global one); 5000 mA until the
+charger reads verified after the start; VBUS trip 11 V (stock 13 V; the chip is rated for 11, DS).
+
+#### 36.2 The three questions
+
+1. **The 8 A.** Register 0x02 of the SC8541, battery over-current: 7 bits of 100 mA, 0 to 12.7 A, bit 7 switches it off (DS). It is a value the driver writes. Stock writes 8000 (`0x50`, DT) **with bit 7 set**
+   (`sc8541` driver 0x1c8c): off. We wrote 8000 with the trip on. But 8 A is also what the chip is rated for (DS: "Max Charge Current 8A"), so the pump's own share is now held to 4000 mA at the bus,
+   8 A at the cells, by the loop, and the trip stands at 12000, still on. Stock has one pump (`cp-num = 1`), and so have we. Its 12 A are for pump and PMIC together; the pump alone has 3915 mA at most.
+2. **5.8 A from 6 A.** The 200 mA were ours (from the Linux port), not stock's.
+3. **67 W.** In stock's files it is a class and a name: `max_power 67000`, `adapt_power 0x43`, `P81_9200mah_67w`. No row reaches it: 6.0 A at the 9.0-9.8 V this pump needs are 54-59 W at the plug. That is the
+   most any code can take from this charger through one 2:1 pump.
+
+#### 36.3 Strongest objections
+
+- *The cells get more when a load ends.* 12 W ending at 70 %: at most 10535 mA above the row of 9040 (before 10024), for 4.1 s, 6.5 s when the gauges are 3 s late (before 8.0); 5.27 A in a pack. Stock's own first row is
+  12400, and the gauges end it.
+- *The source has no reserve left.* Xiaomi's gives its 6.0 A by contract, and stock takes them. When a source lowers its voltage at its limit, the loop sees the pump's current fall, not rise. If one resets, that is
+  `source-lost`: no count, the pump again at once (§35.2).
+- *More current through one pump.* At most 4000 mA at the bus instead of 3800, so 8 A at the cells, the chip's rating. The die was 58.5 °C at most at 3140 mA on tablet 2, and our derating starts at 120 °C. The
+  heat at 4000 mA is not measured.
+- *The board's thermistor no longer counts as a battery.* See below: stock does not use it for the rows, and it was 9.6 °C above both packs at 10 A. Taken as before it would have stopped charging with cells of 46 °C.
+
+#### 36.4 The battery's temperature
+
+**What was filtered before: nothing.** The gauge measures once a second and gives that value as it is; neither stock nor we averaged. One wrong word was the 48 °C row or the 55 °C stop, and one failed read ended the pump.
+
+| Sensor | What it is | What it does now |
+|---|---|---|
+| Pack 0, pack 1 | the gauges' register 0x06 | the hotter one counts; below 18 °C the colder one (as stock: FG, `cool_threshold` 180) |
+| Board (`batt`, PMIC channel) | next to the charger; recorded up to 9.6 °C above both packs, 13.3 above the cooler one | beside packs: the cells are at least 12 °C under it; more than 20 °C above both packs it counts as it is. Alone: the guard |
+| `0x202a` | the charger firmware's, whole degrees | helps only when no pack is left |
+| SC8541 `TSBAT` | stock reads the raw value and uses it for nothing | not used |
+
+Stock's driver knows gauges by a letter of their name (bq27z561 and relatives, NFG1000, MPC7xxx, MPC8011) and twelve cell makers; all answer the same register in 0.1 K, and there is one battery for this tablet
+(`P81_9200mah_67w`, 4620 mAh a pack). Neither changes a temperature curve. Reading the maker needs a manufacturer command our driver does not send, so a pack whose design capacity is not
+4550-4650 mAh is logged once as unknown and used by its standard registers. A gauge that answers in 0.1 °C is understood once five readings agree with another sensor.
+
+**The filter** (`BatteryHeat.h`): the median of the last 3.5 s, three readings at least. 3.5 s are five readings at the pump's 0.7 s; a wrong register value stands for one second, is read twice, and leaves three good
+ones. Three in a row over a limit move the median: a real rise acts 1.4 s after its first reading. **55 °C does not wait**, unless the reading came by a jump no battery can make (5 °C plus 0.5 °C/s).
+The pack's 7 A and the cells' voltage near the end are read twice more in the same pass, and the middle value counts.
+
+**Left out** (once in the log, and in `battery-temp:`): no answer; outside -30..90 °C; the same tenth for 5 min with 2 A or more in a pack, for 30 min from 0.75 A on; far from the other pack **and** from the board without
+having warmed up to it; up and down by more than a battery can. It counts again after five good readings. With no sensor left the pump and 9 V end (`no-battery-temp`); 5 V goes on at the source's current, with 880 mA
+at most for the battery (stock's row below 3 °C).
+
+| Case | Before | Now |
+|---|---|---|
+| one reading +8 or +20 °C, at 43 °C | 48 °C row, or the 55 °C stop | nothing |
+| one reading -8 °C | nothing | nothing; at 48.5 °C the row stays |
+| +8 / +30 °C every 10th reading | 59 rows / stops in 10 min | nothing |
+| 1 °C in 10 s | 48 °C at 80.1 s, 55 °C at 150.1 s | 81.5 s, 150.1 s |
+| 10 °C in 10 s | 35.3 s, 42.3 s | 36.7 s, 42.3 s |
+| the same at the buck's 5 s | 36.0 s, 46.0 s | 41.0 s, 46.0 s |
+| pack 0 silent, 0, -40, 125 °C, in 0.1 °C | the pump ends, or 48 °C | the other pack counts |
+| pack 0 stuck at 33 °C, the battery goes to 50 | 48 °C row by the board | by the other pack, at its own 48 °C |
+| both packs stuck | by the board | by the board |
+| all stuck / all silent | goes on / ends | ends after 300 s / 1.7 s |
+
+In the loop, 70 % and below: 38 to 47.5 °C full current; 44 -> 46 -> 49 -> 55.5 °C at 0.1 °C/s: the 48 °C row 3.3 s after the cells pass it, at most 3462 mA at 49 °C, the stop 1.1 s after 55.0, the pump again at 52.6, all of it
+at 45.5 °C. 16 °C 6724 mA, 10 °C 3549 mA (the pump's rows of 7100 and 4320 mA, the latter less the buck's 1000).
+
+**What this does not see:** a pack that is left out may be hotter than the one that stays, by what the packs differ (recorded 4.9 °C). Both gauges low by the same 15 °C: the 55 °C stop still comes, from the board.
+The 5 min and 30 min come from two recorded charges; no steady hour at low current was recorded.
+
+#### 36.5 What it shows
+
+`sysctl -n machdep.piano_power_charge` (renewed about once a second while it charges, as recorded on tablet 2; the battery's own reading every 5 s):
+
+- `input-power: now=51230 mW avg10s=50980 mW (15 readings) battery=... avg10s=...`: the mean of the readings of the last 10 s, one each 0.7 s with the pump, one each renewal without.
+- `battery-temp: warm=43.1 cool=41.0 pack0=43.1 pack1=41.0 board=50.2 firmware=42.0 guard=packs`: a sensor that is left out says why (`pack0=33.0:stuck`).
+- `load=` counts after 9.1 s, and one reading without it no longer ends it.
+
+#### 36.6 To read on a tablet
+
+One block a second from before the plug; the average is `avg10s`. Screen on, nothing else running.
+
+| Charger, charge | Expected | Not as expected |
+|---|---|---|
+| Xiaomi, 30-45 % | `ask=` 6000 mA; pump + `buck=` 5800-6000 mA; `batt=` 10.5-11.0 A; `avg10s` 52-56 W (was 50-52) | `exits=` with `source-lost`, `bus-high` or `cell-ocp`: the source has no reserve, back to 5.9 A |
+| Xiaomi, 50-58 % | `batt=` 10.2-10.6 A, `want=10650mA` | |
+| Xiaomi, 60-78 % | `batt=` 8.6-9.0 A, `want=9040mA`, `buck=` steady | `buck=` between two values every few seconds: the share goes round |
+| Xiaomi, above 85 % | cells from 4480 mV: `buck=0`, `batt=` to 7.2 A, later `state=cv` | |
+| Anker PPS, 30-45 % | `ask=` 4100 mA, pump 3.8-4.0 A, `batt=` 7.0-7.6 A, `avg10s` 32-36 W; stock had 7.5 A | |
+| Anker PPS, 60-80 % | `want=7030mA`, `batt=` 6.7-7.0 A | |
+| PD without PPS | 9 V: `icl=` up to the object's current, at most 3000; unchanged | |
+| all | `guard=packs`, no `:` behind a pack; `die` below 75 °C; `errors=0` | a pack with `:stuck` or `:far-off`: note the whole line |

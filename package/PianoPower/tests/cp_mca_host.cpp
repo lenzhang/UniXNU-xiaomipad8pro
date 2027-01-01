@@ -1074,7 +1074,7 @@ void unauthenticatedPps() {
   b.run(30);
   CHECK(b.started && !b.asked9 && b.state.state == PIANO_CPS_CC && b.plan.owns_volt && !b.plan.exit_reason);
   CHECK(b.maxMa == 4100 && b.maxMv >= 7900 && b.maxMv <= 11000);
-  CHECK(b.plan.ibat_target_ma == 8000 && b.plan.ibus_target_ma <= 3800);
+  CHECK(b.plan.ibat_target_ma == 7800 && b.plan.ibus_target_ma <= 4000);
 
   const auto proof = [&](bool attached, bool busy, uint64_t after) {
     return b.observation.standardCurrent(b.m, b.contract, b.now, b.buck.st.attach_ms, after, attached, busy);

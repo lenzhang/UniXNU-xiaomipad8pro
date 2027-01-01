@@ -93,6 +93,11 @@ class PianoPower : public IOService {
 
   void sampleGauges(bool readTimes = false);
   void givePacks();
+#if __has_include("BatteryHeat.h")
+  BatteryHeat fHeat;
+  bool fDesignNoted = false;
+  void heatPacks(GaugeReading *packs, uint64_t now);
+#endif
   void publishBattery(uint64_t t, const PortState *port);
   void debounceExternal(BatteryValues &v, const PackReading &published, int gone, uint64_t t);
   void plugAtSleepEntry(const char *) {}   // tests/sleep/plug_at_entry_host.py
@@ -248,6 +253,23 @@ void missedAndRestored()
   CHECK(b.num("Voltage") == 3900 && b.num("Amperage") == -1000 && b.num("DesignCapacity") == 9200 && b.num("UpdateTime") == stamp + 120);
 }
 
+#if __has_include("BatteryHeat.h")
+// Both thermistors broken (W-578): the battery keeps its level and its voltage, and shows no temperature rather than a made-up one.
+void noTemperature()
+{
+  gCase = "no temperature";
+  Bench b;
+  b.step(0);
+  CHECK(b.num("Temperature") == 3150);
+  for (auto &g : gModel) g.regs[kGaugeTemperature] = 0;
+  for (unsigned i = 0; i < 4; ++i) b.step(5000);
+  CHECK(b.on("TelemetryValid") && b.num("CurrentCapacity") == 60 && b.num("Voltage") == 4010 && !b.has("Temperature"));
+  for (auto &g : gModel) g.regs[kGaugeTemperature] = 3012;
+  for (unsigned i = 0; i < 5; ++i) b.step(5000);
+  CHECK(b.num("Temperature") == 2800);
+}
+#endif
+
 void chargerGoesOn()
 {
   gCase = "the cable while the gauges miss";
@@ -400,6 +422,9 @@ int main()
 {
   allThere();
   missedAndRestored();
+#if __has_include("BatteryHeat.h")
+  noTemperature();
+#endif
   chargerGoesOn();
   firmwareFlag();
   onePack();

@@ -172,9 +172,9 @@ static void entryAndHealth() {
     CHECK(high.p.state == PIANO_CPS_CC);
 }
 
-// The 42% Android snapshot is aggregate only. Replay the two profile
-// hypotheses with identical synthetic cell and bus inputs. The per-gauge
-// dual_iterm values label the hypotheses, never drive the session.
+// The 42% Android snapshot is aggregate only. Whatever its per-gauge dual_iterm
+// says, the pump's rows with a charger that is not Xiaomi's are the normal ones:
+// the stock binary asks for the verified adapter before the fast rows (W-578).
 static void splitAndCrossing() {
     for (unsigned iterm : {226u, 1175u}) {
         const bool fast = iterm == 1175;
@@ -182,47 +182,62 @@ static void splitAndCrossing() {
         r.y.ffc_eligible = fast;
         r.cells(4100, 3000);
         r.open();
-        CHECK(r.s.initial_ibus_ma == 3800 && r.s.curve.ffc == fast);
+        CHECK(r.s.initial_ibus_ma == 4000 && !r.s.curve.ffc);
         r.d.adc.ibus_ma = 2200;
         r.tick(700);
         // The pump alone carries it, as measured on Android (7504 mA into the cells, nothing on the USB path): the buck's share
         // would come out of the same 4.1 A.
-        CHECK(r.p.ibat_target_ma == 8000 && r.p.ibus_target_ma == 3800);
+        CHECK(r.p.ibat_target_ma == 7800 && r.p.ibus_target_ma == 3900);   // stock: 200 mA under the row (0x6a2c)
         CHECK(!r.p.out.buck_icl_ma && 2 * r.p.ibus_target_ma >= 7529);
         r.y.soc_pct = r.y.soc_high_pct = 42;
         for (int mv : {4114, 4142, 4144, 4149, 4150}) {
             r.cells(mv, 7529);
             r.tick(700);
-            CHECK(r.s.state == PIANO_CPS_CC && r.p.ibat_target_ma == 8000);
-            CHECK(r.s.curve.stage == (fast && mv >= 4144));
+            CHECK(r.s.state == PIANO_CPS_CC && r.p.ibat_target_ma == 7800);
+            CHECK(r.s.curve.stage == 0);
         }
         r.cells(4150, 7231);
         r.tick(700);
-        CHECK(r.p.ibat_target_ma == 8000);
+        CHECK(r.p.ibat_target_ma == 7800);
         r.cells(4150, 7230);
         r.tick(700);
-        CHECK(r.s.curve.stage == 1 && r.p.ibat_target_ma == (fast ? 8000u : 7230u));
-        std::printf("CN 40%% model, dual_iterm hypothesis %u: ICL %u, 4150/7230 target %u\n",
+        CHECK(r.s.curve.stage == 1 && r.p.ibat_target_ma == 7030u);
+        std::printf("CN 40%% model, dual_iterm gauge iterm %u: ICL %u, 4150/7230 target %u\n",
                     iterm, r.p.out.buck_icl_ma, r.p.ibat_target_ma);
     }
-    for (bool verified : {false, true}) {
-        Pump r(verified);
+    {
+        Pump r(false);
         r.y.soc_pct = r.y.soc_high_pct = 70;
-        r.cells(4299, verified ? 9041 : 7500);
+        r.cells(4299, 7500);
         r.open();
-        if (verified) {
-            r.cells(4300, 9041);
-            r.tick(700);
-            CHECK(r.s.curve.stage == 1 && r.p.ibat_target_ma == 10650u);
-        }
-        r.cells(4300, verified ? 9040 : 7500);
         r.tick(700);
-        CHECK(r.s.curve.stage == 2 && r.p.ibat_target_ma == (verified ? 9040u : 8000u));
+        CHECK(!r.s.curve.ffc && r.s.curve.stage == 0 && r.p.ibat_target_ma == 7800u);
+        r.cells(4300, 7230);
+        r.tick(700);
+        CHECK(r.s.curve.stage == 1 && r.p.ibat_target_ma == 7030u);
+        r.cells(4472, 7000);
+        r.tick(700);
+        CHECK((r.p.state == PIANO_CPS_CC || r.p.state == PIANO_CPS_CV) && r.p.ibat_target_ma == 7030u);
+        r.cells(4481, 3000);                     // above the normal rows' float: stock's 4480
+        r.tick(700);
+        CHECK(r.p.exit_reason == PIANO_CPS_EXIT_TAPER);
+    }
+    {
+        Pump r(true);
+        r.y.soc_pct = r.y.soc_high_pct = 70;
+        r.cells(4299, 9041);
+        r.open();
+        r.cells(4300, 9041);
+        r.tick(700);
+        CHECK(r.s.curve.stage == 1 && r.p.ibat_target_ma == 10650u);
+        r.cells(4300, 9040);
+        r.tick(700);
+        CHECK(r.s.curve.stage == 2 && r.p.ibat_target_ma == 9040u);
         r.cells(4390, 7500);
         r.tick(700);
         CHECK(r.s.curve.stage == 2 && r.p.state == PIANO_CPS_CC);
         r.cells(4480, 7230);
-        r.tick(100);
+        for (int i = 0; i < 3; ++i) r.tick(700);
         CHECK(r.s.parallel_done && !r.p.out.buck_icl_ma);
         r.cells(4475, 7230);
         r.tick(700);

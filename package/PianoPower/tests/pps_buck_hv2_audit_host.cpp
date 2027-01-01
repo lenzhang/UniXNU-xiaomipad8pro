@@ -629,8 +629,9 @@ static void thermals() {
     switch (source) {
     case 0: hot.packs[0].tempDeciC = 550; break;
     case 1: hot.packs[1].tempDeciC = -100; break;
-    case 2: hot.boardTemp(PIANO_BOARD_TEMP_BATTERY, 55000); break;
-    case 3: hot.fwTemp = 55; break;
+    // the board's and the firmware's decide once no pack has one (W-578)
+    case 2: hot.packs[0].tempBad = hot.packs[1].tempBad = true; hot.boardTemp(PIANO_BOARD_TEMP_BATTERY, 55000); break;
+    case 3: hot.packs[0].tempBad = hot.packs[1].tempBad = true; hot.fwTemp = 55; break;
     case 4: hot.packsFresh = false; break;
     }
     hot.decide();

@@ -21,9 +21,9 @@ def function(name, optional=False):
 awake = re.search(r"^static IOPMDriverAssertionID gAwakeId;.*?^\}\n", source, re.M | re.S)
 (out / "charge_source_code.inc").write_text((awake.group() + "#define KEEP_AWAKE 1\n" if awake else "") + "".join(
     [function("recordCharge"), function("setHold"), function("stepPolicy"), function("publishBattery"),
-     function("debounceExternal")]))
+     function("debounceExternal"), function("heatPacks", True), function("heatOthers", True)]))
 # mipps_attach_host.cpp's: the authentication's whole way from the attach to ordinary PD
 (out / "mipps_attach_code.inc").write_text("".join(function(n, True) for n in (
     "mippsWait", "mippsEligibleNow", "mippsFirstTurn", "mippsResultCurrent", "mippsExchangeCurrent", "mippsFailedCurrent", "serviceMipps",
     "mippsText", "cpMcaAuthPending", "cpMcaAuthCurrent", "cpStandardCurrent", "buckStandardCurrent", "offerFirmwarePdos",
-    "pumpText", "runCpSession")))
+    "pumpText", "pumpInputMw", "runCpSession")))
