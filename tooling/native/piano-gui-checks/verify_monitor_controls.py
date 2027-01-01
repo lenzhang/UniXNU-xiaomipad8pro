@@ -80,6 +80,8 @@ def skip(id, why):
 
 RESTARTS = 'it restarts the tablet; the dialog it stands in is opened and cancelled'
 RATE = 'this rate is not offered at the present size'
+UNSET = 'shown only while no PIN and no pattern is set'
+HAS_LOCK = 'shown only with a PIN or a pattern set'
 LOCK = 'a PIN is stored only with --set-lock, on a tablet without one'
 MONITOR_FLAGS = {'cust.bar.cpu': 'ShowCPU', 'cust.bar.clock': 'showCPU', 'cust.bar.gpu': 'showGPU', 'cust.bar.skin': 'showTemp', 'cust.bar.memory': 'ShowMemory',
                  'cust.bar.network': 'ShowBarNetwork', 'cust.bar.power': 'showPower', 'cust.bar.powerBattery': 'ShowPowerOnBattery'}
@@ -114,10 +116,11 @@ PLACES = {
     'feedback.preview': ('feedback.chosen', 'feedback.preview', 'feedback.previewBack'),
     'feedback.saved': ('feedback.chosen', 'feedback.save', 'feedback.done'),
     'guide': ('settings.help', 'panel.guide', 'guide.begin'),
-    'guide.touch': ('guide', 'guide.begin', 'guide.touchMode.0'),
+    'guide.unlock': ('guide', 'guide.begin', 'guide.unlock'),
+    'guide.unlock.pin': ('guide.unlock', 'guide.usePin', 'guide.usePattern'),
+    'guide.touch': ('guide.unlock', 'guide.step.touch', 'guide.touchMode.0'),
     'guide.keyboard': ('guide.touch', 'guide.step.keyboard', 'guide.osk.0'),
     'guide.display': ('guide.touch', 'guide.step.displayPower', 'guide.chargeLimit'),
-    'guide.unlock': ('guide.touch', 'guide.step.unlock', 'guide.pin'),
     'guide.end': ('guide.touch', 'guide.step.bootOta', 'guide.start'),
     'touchlock.pin': ('touchlock', 'touchlock.setPin', 'touchlock.key1'),
     'touchlock.pattern': ('touchlock', 'touchlock.setPattern', 'touchlock.grid'),
@@ -235,7 +238,7 @@ CONTROLS = [
 
     # The welcome guide
     Control('guide.hello', 'guide', 'taps', 'window:guide.window'),
-    opens('guide.begin', 'guide', 'guide.touchMode.0', 'guide.back'),
+    opens('guide.begin', 'guide', 'guide.unlock', 'guide.back'),
     Control('guide.touchPad', 'guide.touch', 'taps', 'window:guide.window'),
     choose('guide.touchMode.0', 'guide.touch', 'touch_mode', '0'),
     choose('guide.touchMode.1', 'guide.touch', 'touch_mode', '1'),
@@ -245,7 +248,7 @@ CONTROLS = [
     opens('guide.step.touch', 'guide.keyboard', 'guide.touchMode.0', 'guide.step.keyboard'),
     opens('guide.step.keyboard', 'guide.touch', 'guide.osk.0', 'guide.step.touch'),
     opens('guide.step.displayPower', 'guide.touch', 'guide.chargeLimit', 'guide.step.touch'),
-    opens('guide.step.unlock', 'guide.touch', 'guide.pin', 'guide.step.touch'),
+    opens('guide.step.unlock', 'guide.touch', 'guide.unlock', 'guide.step.touch'),
     opens('guide.step.bootOta', 'guide.touch', 'guide.start', 'guide.step.touch'),
     *[choose(f'guide.osk.{n}', 'guide.keyboard', 'osk.LayoutMode', mode) for n, mode in OSK.items()],
     types('guide.sample', 'guide.keyboard'),
@@ -253,9 +256,13 @@ CONTROLS = [
     toggle('guide.chargeLimit', 'guide.display', 'system.ChargeLimit'),
     toggle('guide.deepSleep', 'guide.display', 'system.AutoDeepSleepOnDisplayOff'),
     toggle('guide.autoRotate', 'guide.display', 'rotated.Locked'),
-    opens('guide.pin', 'guide.unlock', 'touchlock.key1', 'touchlock.cancel close:settings.window'),
-    opens('guide.pattern', 'guide.unlock', 'touchlock.grid', 'touchlock.cancel close:settings.window'),
-    leaves('guide.later', 'guide.unlock', 'guide.pin'),
+    # Nothing is drawn or typed to its end here: on a tablet that logs in by itself that would set the lock.
+    opens('guide.usePin', 'guide.unlock', 'guide.usePattern', 'guide.usePattern', UNSET),
+    leaves('guide.usePattern', 'guide.unlock.pin', 'guide.usePattern', UNSET),
+    leaves('guide.later', 'guide.unlock', 'guide.unlock', UNSET),
+    opens('guide.lockSettings', 'guide.unlock', 'touchlock.setPin', 'close:settings.window', HAS_LOCK),
+    skip('guide.retry', 'shown only while piano-unlockd does not run'),
+    skip('guide.changePassword', 'shown only right after the guide set the lock of an account with the default password'),
     leaves('guide.start', 'guide.end', 'guide.window'),
 
     # The touch lock
@@ -814,6 +821,8 @@ class Run:
         try:
             if c.why == LOCK:
                 return 'PASS', self.lock_row(c)
+            if c.why == UNSET and (self.get('lock.pinEnabled') or self.get('lock.patternEnabled')):
+                return 'SKIP', c.why   # its page cannot be reached either
             self.goto(c.place)
             if c.why and not self.present(c.id):
                 return 'SKIP', c.why

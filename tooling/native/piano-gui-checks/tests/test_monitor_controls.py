@@ -203,6 +203,9 @@ def controls_in_the_sources():
     return found, nameless
 
 
+PAGES = ('guide.unlock',)   # a page that is known by its own name, whatever it shows
+
+
 class Table(unittest.TestCase):
     def test_every_control_of_the_app_has_an_entry(self):
         found, nameless = controls_in_the_sources()
@@ -238,7 +241,9 @@ class Table(unittest.TestCase):
         for place, (parent, opener, marker) in check.PLACES.items():
             self.assertTrue(parent is None or parent in check.PLACES, place)
             self.assertTrue(opener is None or opener in check.ENTRY, place)
-            self.assertTrue(marker.removeprefix('enabled:') in check.ENTRY or marker in check.WINDOWS, place)
+            self.assertTrue(marker.removeprefix('enabled:') in check.ENTRY or marker in check.WINDOWS or marker in PAGES, place)
+        for page in PAGES:
+            self.assertIn(f'.accessibilityIdentifier("{page}")', (APP / 'Onboarding/PianoOnboardingViews.swift').read_text())
 
     def test_the_values_are_those_of_the_app(self):
         prefs = (APP / 'Panel/Prefs.m').read_text()
@@ -338,8 +343,12 @@ class FakePad:
         page = self.open.get('guide')
         if page and page != 'guide':
             found |= {c.id for c in check.CONTROLS if c.id.startswith('guide.step.')} | {'guide.back', 'guide.next'}
-            if page != 'guide.unlock':
-                found.discard('guide.later')
+            if page.startswith('guide.unlock'):   # with a lock set there is nothing to draw and nothing to put off
+                found.add('guide.unlock')
+                if self.v['lock.pinEnabled'] or self.v['lock.patternEnabled']:
+                    found -= {'guide.usePin', 'guide.usePattern', 'guide.later'}
+                else:
+                    found -= {'guide.lockSettings', 'guide.next'}
         return {i for i in found if f'gone:{i}' not in self.faults}
 
     def tree(self):
@@ -350,7 +359,7 @@ class FakePad:
                 node['enabled'] = self.chosen and self.recorded != 'on'
             if id in self.boxes:
                 node['value'] = self.boxes[id]
-            if check.ENTRY[id].do == 'types':
+            if id not in PAGES and check.ENTRY[id].do == 'types':
                 node['value'] = len(self.typed.get(id, ''))
             if id == self.chosen:
                 node['selected'] = True
@@ -426,9 +435,9 @@ class FakePad:
             self.popover = {'tile.keyboard': 'panel.keyboard', 'tile.rate': 'panel.rate'}.get(id, 'panel')
         elif id in self.TABS:
             self.settings(self.TABS[id])
-        elif id in ('panel.settings', 'panel.status', 'tile.torchLevels', 'settings.toCover', 'guide.pin', 'guide.pattern'):
+        elif id in ('panel.settings', 'panel.status', 'tile.torchLevels', 'settings.toCover', 'guide.lockSettings'):
             self.settings({'panel.settings': self.page, 'panel.status': 'settings.energy', 'tile.torchLevels': 'settings.display', 'settings.toCover': 'settings.cover',
-                           'guide.pin': 'touchlock.pin', 'guide.pattern': 'touchlock.pattern'}[id])
+                           'guide.lockSettings': 'touchlock'}[id])
         elif id == 'settings.close':
             del self.open['settings']
         elif id == 'panel.guide':
@@ -482,8 +491,11 @@ class FakePad:
                 del self.open['feedback']
             else:
                 self.open['feedback'] = 'feedback'
+        elif id in ('guide.usePin', 'guide.usePattern'):
+            self.open['guide'] = {'guide.usePin': 'guide.unlock.pin', 'guide.usePattern': 'guide.unlock'}[id]
         elif id in ('guide.begin', 'guide.back', 'guide.next', 'guide.later') or id.startswith('guide.step.'):
-            page = {'guide.begin': 'guide.touch', 'guide.back': 'guide', 'guide.next': 'guide.keyboard', 'guide.later': 'guide.end'}.get(id)
+            page = {'guide.begin': 'guide.unlock', 'guide.back': 'guide.unlock' if self.open['guide'] == 'guide.touch' else 'guide',
+                    'guide.next': 'guide.keyboard', 'guide.later': 'guide.touch'}.get(id)
             self.open['guide'] = page or steps[id.split('.')[2]]
         elif id == 'guide.start':
             del self.open['guide']
@@ -589,7 +601,7 @@ class Runner(unittest.TestCase):
         now = {k: v for k, v in pad.v.items() if k not in moved and v not in (None, False, check.DEFAULTS.get(k))}
         self.assertEqual(now, {k: v for k, v in before.items() if k not in moved and v not in (None, False, check.DEFAULTS.get(k))})
         self.assertEqual(pad.clip[0], 'other')
-        self.assertEqual({k for k, v in rows.items() if v[0] == 'SKIP'}, {c.id for c in check.CONTROLS if c.do == 'skip' or c.why == check.LOCK})
+        self.assertEqual({k for k, v in rows.items() if v[0] == 'SKIP'}, {c.id for c in check.CONTROLS if c.do == 'skip' or c.why in (check.LOCK, check.HAS_LOCK)})
 
     maxDiff = None
 
@@ -609,12 +621,18 @@ class Runner(unittest.TestCase):
         rows, pad = operate(password='the password', only=['touchlock.confirm'], **{'lock.vaultPresent': True, 'lock.pinEnabled': True})
         self.assertEqual((rows['touchlock.confirm'][0], pad.lock_log), ('SKIP', []))
 
+    def test_the_guide_with_a_lock_set_has_nothing_to_draw(self):
+        ids = ['guide.begin', 'guide.usePin', 'guide.usePattern', 'guide.later', 'guide.lockSettings']
+        rows, _ = operate(only=ids, **{'lock.vaultPresent': True, 'lock.patternEnabled': True})
+        self.assertEqual([rows[i][0] for i in ids], ['PASS', 'SKIP', 'SKIP', 'SKIP', 'PASS'])
+
     def test_a_dead_control_fails(self):
         for c in check.CONTROLS:
             if c.do in ('skip', 'types', 'taps', 'draws') or c.why == check.LOCK:
                 continue
             with self.subTest(control=c.id):
-                self.assertEqual(operate(f'dead:{c.id}', only=[c.id])[0][c.id][0], 'FAIL')
+                lock = {'lock.vaultPresent': True, 'lock.patternEnabled': True} if c.why == check.HAS_LOCK else {}
+                self.assertEqual(operate(f'dead:{c.id}', only=[c.id], **lock)[0][c.id][0], 'FAIL')
 
     def test_a_control_that_is_not_there_fails(self):
         for id in ('tile.torch', 'panel.boot.macos', 'touchlock.grid', 'settings.tab.boot', 'guide.osk.1'):
