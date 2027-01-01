@@ -903,6 +903,8 @@ the installed line. The ordering still applies when the layer requires new CDHas
 tablet reboots: after the replace, `/private/var/ngpu/app-library` held the new file (`c727b8f4`) while the view still served the
 old one (`466a9dcb`), and a kickstarted WindowServer then failed with "mapped file is not a platform binary" on the stale view
 (its CDHash was not in the running trust cache). Never restart WindowServer to pick up a plugin; install it, then reboot.
+Since W-563 the installer exchanges the whole folder, so the view keeps the complete old plugin until then
+([startup-jobs.md](startup-jobs.md#the-graphics-driver-in-the-same-view-w-563)).
 
 **The release's rollback apply-update.sh (host-tested).** It installs the archived files first and publishes their stage last, so a
 cut on the way boots the current kit, which completes itself. The stage always ends equal to the files in place: after a failed

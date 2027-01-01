@@ -84,6 +84,7 @@ tooling/pool/test-pool-capture-check.sh  # BSD's stat -f
 tooling/pool/test-pool-device.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/pool/test-pool-live.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/pool/test-pool-recovery-invariants.py  # cp -c
+tooling/regress/tests/test_gpu_driver_whole.py  # BSD's stat -f
 tooling/release/test-abi-plugin-steps.py  # xattr
 tooling/release/test-compose-esp-firmware.py  # /sbin/fsck_msdos
 tooling/release/test-stage-step36p16-fresh.py  # an old commit's file: the build machine has only the job's tree
@@ -160,4 +161,5 @@ tooling/userland/test-ane-helper.py  # macOS tools, headers or an arm64 compiler
 tooling/userland/test-desktop-ux.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac
 tooling/userland/test-screen-sharing.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac
 tooling/userland/test-update-notices.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac
+tooling/userland/tests/test-driver-exchange.py  # BSD's stat -f, APFS clones and renamex_np
 tooling/w49-ultimate-installer/tests/test_gui_probe_shell.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac

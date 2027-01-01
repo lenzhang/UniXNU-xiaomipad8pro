@@ -36,6 +36,29 @@ boot. The place is `startup_job_root` in `configs/userland.toml`; the stager's
 `VIEW_JOB_DIRS` and the installer's `VIEW` name the same one, and a host test compares them. `stage.py` refuses any kit that has a
 `/Library/Launch*/com.unixnu.piano*.plist` beside the helpers.
 
+### The graphics driver in the same view (W-563)
+
+WindowServer and every app load the Metal plugin from this view and from the one over `/System/Library/Extensions`
+(`/private/var/ngpu/addons`). Files replaced there one by one under a running desktop showed half of a driver: an app started in
+between loaded a main file and a compiler of two versions, and a cut left that mixture for the next start. So `install.sh` never
+writes into the folder the view shows when a driver file changes:
+
+1. Before anything else of the kit, `/private/var/ngpu` is cloned (APFS, no data copied) to `/private/var/ngpu.next`; the driver's
+   files are written and compared with the manifest there; the volume is flushed.
+2. One `renamex_np(RENAME_SWAP)` exchanges the two folders. A power cut leaves the whole old or the whole new driver in the place the
+   next start uses, never a part of each.
+3. The mount holds the folder it was made from, not its path, so the running system keeps the whole old driver, now called
+   `/private/var/ngpu.shown`. The next start mounts the new one; its `install.sh --boot` removes the old one.
+
+A file that fails its check stops the exchange: everything stays as it was. Without a driver change nothing is cloned. An update
+restarts by itself after the exchange. Where the exchange was completed by `--boot` under a desktop already running (the update was cut
+before it), `piano-update boot` restarts once more, at most once per kit. A plain `install.sh --live` says that the driver starts with
+the next restart. `install-pack.sh` (a DirectMetal pack) works the same way. A bundle in `/Library/GPUBundles`, which has no view, is
+still replaced in place.
+
+Host test: `tooling/userland/tests/test-driver-exchange.py` (`INSTALLER=FILE` runs it on another `install.sh`). Tablet row:
+`tooling/regress/gpu-driver-whole.sh`.
+
 Measured on pad2 on 2026-12-25 with 34 plists in this view: no record in `sfltool dumpbtm`, no banner from them. The seven banners of
 that night came from seven other plists the installer of that layout put into `/Library/LaunchAgents` for a few seconds. This
 installer writes nothing of ours there, not even for a moment, except in a rollback to a kit whose own jobs live there.

@@ -37,7 +37,8 @@ download, so this is also the way around Wi-Fi trouble in the maintenance system
    (only when it changed), the firmware files, and last `unixnu.toml`, by one rename: the new version starts, and the version that ran
    becomes the entry `macos-rollback`.
 4. macOS starts on the new kernel. `piano-update boot` checks the signature again (Shared is writable by every user), installs the
-   userland and restarts once more. The next start is the finished update.
+   userland and restarts once more. The next start is the finished update. A new graphics driver is not seen before that start: until
+   then everything keeps the whole old one ([startup-jobs.md](startup-jobs.md#the-graphics-driver-in-the-same-view-w-563)).
 
 Written: the EFI volume, `boot_a`, the folder `piano-update` on Shared. Nothing else is opened for writing; the owner's data volume is
 not mounted by Linux.

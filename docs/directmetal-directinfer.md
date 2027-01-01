@@ -56,8 +56,8 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 ```
 
 `./packs` holds the archive and its manifest. Manifests are unsigned: take `METAL_SHA256` from the feed's `manifest_sha256` or a
-release's `SHA256SUMS`. `--dry-run` only checks. Restart afterwards: open programs keep the old driver, and stop if they
-need the new compiler. The pack stays until the next full update.
+release's `SHA256SUMS`. `--dry-run` only checks. Restart afterwards: until then every program, new ones too, keeps the
+whole old driver. The pack stays until the next full update.
 
 ## No desktop after a pack
 

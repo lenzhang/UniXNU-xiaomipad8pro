@@ -55,6 +55,13 @@ images (HFS+ as the control, ExFAT, MS-DOS), opens each twice, compares the file
 `RESULT FAIL`. It cannot replace one look with a real stick: put a stick with photos in, open one, copy a file to it, eject it, and
 read it on another computer.
 
+## One whole graphics driver
+
+`tooling/regress/gpu-driver-whole.sh pad1` (or `pad2`, or `here` as root on the tablet) reads which graphics driver is on disk, which
+one programs see, and which files WindowServer has mapped, and compares them with the installed kit's manifest. After an update all
+three rows are `PASS`. Between the two starts of an update, or after `install.sh --live` without a restart, `view` says `WAIT`: the
+whole driver before. `FAIL view: a mixture` must never appear. It also prints the start times ([startup-jobs.md](../../docs/startup-jobs.md)).
+
 ## Add a row
 
 One tab-separated line, nine columns, no tab or newline inside a field:
