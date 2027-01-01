@@ -10,7 +10,9 @@
 #define PAGE_SIZE 4096ULL
 typedef uint64_t vm_map_offset_t, vm_object_offset_t;
 typedef int vm_prot_t, kern_return_t, vm_external_state_t;
-typedef struct page { vm_object_offset_t off; bool used, busy, vmp_pmapped, wpmapped; int queued; } *vm_page_t;
+struct link { void *next, *prev; };      /* as in the kernel: a page's neighbours, or the queue itself */
+typedef struct link *vm_page_queue_entry_t;
+typedef struct page { struct link vmp_listq; vm_object_offset_t vmp_offset; bool used, busy, vmp_pmapped, wpmapped; int queued; } *vm_page_t;
 typedef struct { int id; } *pmap_t;
 typedef struct { pmap_t pmap; uint64_t size; } *vm_map_t;
 typedef struct entry {
@@ -20,8 +22,9 @@ typedef struct entry {
 	    vme_xnu_user_debug, translated_allow_execute, vme_kernel_object;
 } *vm_map_entry_t;
 typedef struct object {
+	struct link memq; struct page *memq_hint; void *pager; uint64_t paging_offset;
 	uint64_t vo_size;
-	bool internal, alive, terminating, private, pageout, shadow, shadow_severed, vo_copy, phys_contiguous,
+	bool pager_created, internal, alive, terminating, private, pageout, shadow, shadow_severed, vo_copy, phys_contiguous,
 	    blocked_access, code_signed, all_reusable, for_realtime;
 	int purgable, wimg_bits;
 } *vm_object_t;
@@ -34,7 +37,10 @@ enum { FALSE, TRUE, VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_DEFAULT = 3, VM
 #define VM_MAP_PAGE_MASK(m) ((m)->size - 1)
 #define VM_DYNAMIC_PAGING_ENABLED() paging
 #define PIANO_VM_COUNT(x) ((void)0)
-#define MUST_ASK_PAGER(o, f, s) ((s = ((f) == paged_out)))
+#define vm_page_queue_prev(link) ((link)->prev)
+#define vm_page_queue_end(queue, entry) ((queue) == (entry))
+#define __probable(x) (x)
+#define vm_object_lock_assert_held(o) assert(o)
 #define vm_object_lock_assert_exclusive(o) assert(o)
 
 static struct page pages[64];
@@ -47,10 +53,20 @@ static uint64_t mapped[64];
 static struct { int t_page_creation_count; } thread;
 #define current_thread() (&thread)
 
+/* What the compressor says of a page that it may have; the question before it is the kernel's (pager.h). */
+#include "states.h"
+static const bool not_in_kdp = true;
+static vm_external_state_t vm_compressor_pager_state_get(void *pager, uint64_t off)
+{
+	assert(pager);
+	return off == paged_out ? VM_EXTERNAL_STATE_EXISTS : VM_EXTERNAL_STATE_ABSENT;
+}
+#include "pager.h"
+
 static vm_page_t vm_page_lookup(vm_object_t o, uint64_t off)
 {
 	(void)o;
-	for (int i = 0; i < 64; i++) if (pages[i].used && pages[i].off == off) return &pages[i];
+	for (int i = 0; i < 64; i++) if (pages[i].used && pages[i].vmp_offset == off) return &pages[i];
 	return VM_PAGE_NULL;
 }
 static vm_page_t vm_page_grab_options(int options)
@@ -66,7 +82,11 @@ static vm_page_t vm_page_grab_options(int options)
 static void vm_page_insert(vm_page_t m, vm_object_t o, uint64_t off)
 {
 	assert(!vm_page_lookup(o, off) && off + PAGE_SIZE <= o->vo_size);
-	m->used = true; m->off = off;
+	m->used = true; m->vmp_offset = off;
+	vm_page_t last = o->memq.prev;
+	m->vmp_listq = (struct link){ &o->memq, last };
+	if ((void *)last == &o->memq) o->memq.next = m; else last->vmp_listq.next = m;
+	o->memq.prev = o->memq_hint = m;
 }
 static void vm_fault_cs_clear(vm_page_t m) { (void)m; }
 static kern_return_t vm_fault_enter_prepare(vm_page_t m, pmap_t p, uint64_t va, vm_prot_t *prot, vm_prot_t caller, uint64_t size,
@@ -86,7 +106,7 @@ static kern_return_t pmap_enter_options_check(pmap_t p, uint64_t va, uint64_t ph
 	/* No waiting: the object is locked. A write mapping needs the page marked as written. */
 	assert(options == PMAP_OPTIONS_NOWAIT && !wired && !phys && m->vmp_pmapped && m->wpmapped && prot == VM_PROT_DEFAULT && (type & VM_PROT_WRITE));
 	if (enter_fails) return 6;
-	mapped[entered++] = va - m->off;
+	mapped[entered++] = va - m->vmp_offset;
 	return KERN_SUCCESS;
 }
 static void vm_fault_enqueue_throttled(vm_object_t o, vm_page_t m) { (void)o; (void)m; }
@@ -114,10 +134,32 @@ static void reset(void)
 	prepare_fails = enter_fails = entered = 0; thread.t_page_creation_count = 0;
 	E = (struct entry){ .vme_start = VA, .vme_end = VA + 0x10000, .offset = OFF };
 	O = (struct object){ .vo_size = OFF + 0x10000, .internal = true, .alive = true, .purgable = VM_PURGABLE_DENY, .wimg_bits = VM_WIMG_USE_DEFAULT };
+	O.memq = (struct link){ &O.memq, &O.memq };
 	memset(&I, 0, sizeof I);
 	M->pmap = (pmap_t)&P; M->size = 16384;
 }
-static void resident(unsigned page) { static unsigned n; vm_page_t m = &pages[n++ % 32]; m->used = true; m->off = OFF + page * PAGE_SIZE; }
+static void resident(unsigned page)
+{
+	static unsigned n;
+	vm_page_t m = &pages[n++ % 32];
+	memset(m, 0, sizeof *m);
+	vm_page_insert(m, &O, OFF + page * PAGE_SIZE);
+}
+/* The object has been in the compressor, and the page at AT still is. */
+static void compressed(uint64_t at) { O.pager_created = true; O.pager = &O; O.paging_offset = 0; paged_out = at; }
+
+/* The faults of a program that writes every STEP-th kernel page of new memory, one after the other. */
+static void faults(unsigned step, unsigned want, int line)
+{
+	unsigned n = 0;
+	for (unsigned page = 0; page < 16; page += step) {
+		if (vm_page_lookup(&O, OFF + page * PAGE_SIZE)) continue;
+		n++;
+		piano_fill_user_page(M, &E, &O, VA + page * PAGE_SIZE, OFF + page * PAGE_SIZE, VM_PROT_DEFAULT, VM_PROT_DEFAULT, &I);
+		resident(page);
+	}
+	if (n != want) { printf("line %d: %u faults, wanted %u\n", line, n, want); exit(1); }
+}
 
 /* A write at kernel page PAGE of the entry: what was filled must be WANT pages in a row behind it, each complete. */
 static void expect(unsigned page, unsigned want, int line)
@@ -126,17 +168,22 @@ static void expect(unsigned page, unsigned want, int line)
 	bool good = grabs == want && thread.t_page_creation_count == (int)want;
 	for (unsigned i = 0; i < grabs; i++) {
 		vm_page_t m = &pages[32 + i];
-		good &= m->used && !m->busy && m->queued == 1 && m->off == OFF + (page + 1 + i) * PAGE_SIZE;
+		good &= m->used && !m->busy && m->queued == 1 && m->vmp_offset == OFF + (page + 1 + i) * PAGE_SIZE;
 	}
 	good &= entered == (prepare_fails || enter_fails ? 0 : (int)want);
 	for (int i = 0; i < entered; i++) good &= mapped[i] == VA - OFF;
-	if (!good) { printf("line %d: %u pages, wanted %u\n", line, grabs, want); _Exit(1); }
+	if (!good) { printf("line %d: %u pages, wanted %u\n", line, grabs, want); exit(1); }
 }
 #define EXPECT(page, want) expect(page, want, __LINE__)
 #define REFUSED(change) do { reset(); resident(4); change; EXPECT(5, 0); } while (0)
 
 int main(void)
 {
+	/* New memory, which has no pager: one fault for each 16 KiB, and one more at the start. Not in a run: nothing is filled. */
+	reset(); faults(1, 5, __LINE__);
+	reset(); compressed(~0ULL); faults(1, 5, __LINE__);
+	reset(); faults(4, 4, __LINE__);
+	if (grabs) { puts("filled for single touches"); return 1; }
 	/* A run: the first page of a mapping takes one fault, its second fills the rest, and then one fault a page. */
 	reset(); EXPECT(0, 0);
 	reset(); resident(0); EXPECT(1, 2);
@@ -145,16 +192,18 @@ int main(void)
 	reset(); resident(6); EXPECT(7, 0);
 	/* Not a run; a page before the entry is somebody else's. */
 	reset(); EXPECT(5, 0);
-	reset(); E.offset = OFF; pages[0].used = true; pages[0].off = OFF - PAGE_SIZE; EXPECT(0, 0);
+	reset(); E.offset = OFF; vm_page_insert(&pages[0], &O, OFF - PAGE_SIZE); EXPECT(0, 0);
 	/* A 32-bit process has the kernel's page size. */
 	reset(); resident(4); M->size = 4096; EXPECT(5, 0);
 	/* What is there already stays: in memory, or in the compressor. */
 	reset(); resident(3); resident(6); EXPECT(4, 1);
-	reset(); resident(3); paged_out = OFF + 5 * PAGE_SIZE; EXPECT(4, 0);
-	reset(); resident(3); paged_out = OFF + 7 * PAGE_SIZE; EXPECT(4, 2);
+	reset(); resident(3); compressed(OFF + 5 * PAGE_SIZE); EXPECT(4, 0);
+	reset(); resident(3); compressed(OFF + 7 * PAGE_SIZE); EXPECT(4, 2);
 	/* The end of the object and of the entry. */
 	reset(); resident(3); O.vo_size = OFF + 6 * PAGE_SIZE; EXPECT(4, 1);
 	reset(); resident(3); E.vme_end = VA + 6 * PAGE_SIZE; EXPECT(4, 1);
+	/* A pager that is being made cannot be asked yet. */
+	reset(); resident(3); O.pager_created = true; EXPECT(4, 0);
 	/* Memory runs out. */
 	reset(); resident(3); grab_limit = 1; EXPECT(4, 1);
 	REFUSED(vm_page_free_count = vm_page_free_target);

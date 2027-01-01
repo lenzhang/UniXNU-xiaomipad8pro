@@ -58,5 +58,5 @@ Their numbers are from their machine with their kernel at EL2. Before and after 
 | 0234 | 7 ns of a syscall | inferred: nothing at a syscall, a few ns at each thread switch |
 | 0235 | with 0025, 0026: new memory a fifth faster, one broadcast 0.5 us | inferred: `fault`, `fill`, `fork`, `exec` |
 | SSBS in the kernel (their 0018) | kernel work -6 to -28 % | measured on tablet 1, 2027-01-02, the same build but for this change, in processor cycles: `getppid` 616 to 670, `stat` 22,000 to 26,200: slower, so it is not here |
-| 0236 (their 0025) | new memory, with 0024 and 0026: a fifth faster | inferred: one fault instead of four for each 16 KiB written in a run |
-| 0237 (their 0035) | fork 1.87 to 0.38 ms with 0034 | computed: about 0.1 ms for each new address space |
+| 0236 (their 0025) | new memory, with 0024 and 0026: a fifth faster | inferred: one fault instead of four for each 16 KiB written in a run. Its first form filled nothing (tablet 1, 2027-01-02) |
+| 0237 (their 0035) | fork 1.87 to 0.38 ms with 0034 | measured on tablet 1, 2027-01-02: `fork` 869 to 755 us, `exec` 2151 to 2029 us |

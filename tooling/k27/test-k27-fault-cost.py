@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import k27_xnu_input  # noqa: E402
 
-NEEDED = ['osfmk/vm/vm_fault.c', 'osfmk/arm/pmap/pmap.c']
+NEEDED = ['osfmk/vm/vm_fault.c', 'osfmk/vm/vm_object.c', 'osfmk/vm/vm_external.h', 'osfmk/arm/pmap/pmap.c']
 
 
 def cut(text, start, end):
@@ -66,15 +66,21 @@ class FaultCost(unittest.TestCase):
     def test_fill(self):
         code = cut(self.source('osfmk/vm/vm_fault.c'), 'static bool\npiano_fillable(', '\n}\n\n/*\n * A block of contiguous')
         code = code[:code.rindex('/*')]
-        make = lambda text: {'fill.h': text}
+        # Whether the pager must be asked is the kernel's own code too: a model of it once hid that nothing was ever filled.
+        ask = cut(self.source('osfmk/vm/vm_fault.c'), '#define MUST_ASK_PAGER(', 'VM_EXTERNAL_STATE_ABSENT)\n')
+        state = cut(self.source('osfmk/vm/vm_object.c'), 'vm_object_compressor_pager_state_get(\n\tvm_object_t        object,', '\n}\n')
+        states = ''.join(re.findall(r'#define\s+VM_EXTERNAL_STATE_\w+\s+\d+\n', self.source('osfmk/vm/vm_external.h')))
+        make = lambda text: {'fill.h': text, 'states.h': states, 'pager.h': f'static vm_external_state_t\n{state}\n{ask}'}
         self.assertTrue(self.passes('fill.c', make(code)), getattr(self, 'said', ''))
         flags = re.findall(r'(?:e|o|info)->\w+(?= \|\|)|!o->\w+(?= \|\|)', code)
         self.assertGreater(len(flags), 30)
         self.controls('fill.c', make, code, [(flag + ' ||', 'false ||') for flag in flags] + [
             ('prot != VM_PROT_DEFAULT', 'false'), ('vm_page_free_count > vm_page_free_target', 'true'),
-            ('vm_page_lookup(o, offset - PAGE_SIZE) != VM_PAGE_NULL', 'true'), ('offset >= VME_OFFSET(e) + PAGE_SIZE', 'true'),
+            ('last->vmp_offset != offset - PAGE_SIZE) {\n\t\t\treturn false;', '0) {\n\t\t\treturn false;'),
+            ('offset < VME_OFFSET(e) + PAGE_SIZE', 'false'), ('last = (vm_page_t)vm_page_queue_prev(&last->vmp_listq);', ''),
             ('o + PAGE_SIZE > object->vo_size ||', ''), ('o + PAGE_SIZE > entry_end ||', ''),
-            ('vm_page_lookup(object, o) != VM_PAGE_NULL ||', ''), ('|| MUST_ASK_PAGER(object, o, paged)', '|| ((paged = 0))'),
+            ('vm_page_lookup(object, o) != VM_PAGE_NULL ||', ''), ('MUST_ASK_PAGER(object, o, paged)', '((paged = 0))'),
+            ('object->pager_created && ', ''),
             ('d = PAGE_SIZE;', 'd = 2 * PAGE_SIZE;'), ('PMAP_OPTIONS_NOWAIT', '0'), (' | VM_PAGE_GRAB_NOPAGEWAIT', ''),
             ('vm_page_wakeup_done(object, m);', ''), ('m->vmp_pmapped = TRUE;', ''),
             ('if (kr != KERN_SUCCESS) {', 'if (0) {')])

@@ -785,5 +785,6 @@ kernel's own code and controls: `tooling/k27/test-k27-fault-cost.py`. Row for th
 
 - [0236](0236-k27-a-sequential-write-fills-the-programs-page.patch): a write fault that goes on from the kernel page before it fills the
   program's whole 16 KiB page. New memory took four faults where a Mac takes one. Plain private memory only, and never when memory is short.
+  Its first form never filled anything on the tablet: it asked the pager of memory that has none yet.
 - [0237](0237-k27-nest-the-shared-region-a-table-at-a-time.patch): a new address space takes the shared region's 2 MiB entries table by
   table. Before, each entry was up to three walks from the root.

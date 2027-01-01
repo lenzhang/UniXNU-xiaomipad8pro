@@ -12,7 +12,14 @@ takes one: four exceptions, map lookups and rounds of locks.
 A write fault whose preceding kernel page is already in the object now fills
 the rest of the program's page too, each kernel page with the same steps as
 the fault it saves. Without the preceding page nothing changes: a program
-that touches one kernel page here and there would only pay for more.
+that touches one kernel page here and there would only pay for more. The
+preceding page is the object's newest or the one before it; to ask the page
+hash instead made every such touch dearer.
+
+An object gets its pager when its first page is compressed. Until then
+MUST_ASK_PAGER says yes ("unknown"), so it is asked only where there is a
+pager, as in the fault itself. The first form of this patch asked always and
+so never filled anything.
 
 Only plain private memory: no shadow or copy object, no pager copy of the
 page, no wiring, no executable, JIT, TPRO, purgeable or signed memory, and
@@ -26,14 +33,14 @@ The fill ends at the entry's end. It never waits for memory.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- osfmk/vm/vm_fault.c | 83 +++++++++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 83 insertions(+)
+ osfmk/vm/vm_fault.c | 98 +++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 98 insertions(+)
 
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
-index 831771c..ab1bf47 100644
+index 831771c..6b04b5b 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
-@@ -4940,6 +4940,82 @@ rollback:
+@@ -4940,6 +4940,97 @@ rollback:
  	return VM_PAGE_NULL;
  }
  
@@ -42,6 +49,21 @@ index 831771c..ab1bf47 100644
 +piano_fillable(vm_map_entry_t e, vm_object_t o, vm_object_offset_t offset, vm_prot_t prot,
 +    vm_object_fault_info_t info)
 +{
++	/*
++	 * Only a run pays: a program that touches one kernel page here and there gets no more than that, and must not
++	 * pay for the question. In a run the page before OFFSET is the object's newest, or the one that went in before it
++	 * (a fill goes in before the page of its fault), so there is no search.
++	 */
++	vm_page_t last = o->memq_hint;
++	if (last == VM_PAGE_NULL || offset < VME_OFFSET(e) + PAGE_SIZE) {
++		return false;
++	}
++	if (last->vmp_offset != offset - PAGE_SIZE) {
++		last = (vm_page_t)vm_page_queue_prev(&last->vmp_listq);
++		if (vm_page_queue_end(&o->memq, (vm_page_queue_entry_t)last) || last->vmp_offset != offset - PAGE_SIZE) {
++			return false;
++		}
++	}
 +	if (e->is_sub_map || e->needs_copy || e->wired_count || e->user_wired_count || e->iokit_acct ||
 +	    e->no_cache || e->used_for_jit || e->used_for_tpro || e->csm_associated || e->superpage_size ||
 +	    e->zero_wired_pages || e->vme_resilient_codesign || e->vme_resilient_media ||
@@ -56,9 +78,7 @@ index 831771c..ab1bf47 100644
 +	    (o->wimg_bits != VM_WIMG_USE_DEFAULT && o->wimg_bits != VM_WIMG_DEFAULT)) {
 +		return false;
 +	}
-+	/* Only a run pays: a program that touches one kernel page here and there gets no more than that. */
-+	return VM_DYNAMIC_PAGING_ENABLED() && vm_page_free_count > vm_page_free_target &&
-+	       offset >= VME_OFFSET(e) + PAGE_SIZE && vm_page_lookup(o, offset - PAGE_SIZE) != VM_PAGE_NULL;
++	return VM_DYNAMIC_PAGING_ENABLED() && vm_page_free_count > vm_page_free_target;
 +}
 +
 +/*
@@ -82,7 +102,9 @@ index 831771c..ab1bf47 100644
 +		vm_object_offset_t o = offset + d;
 +		vm_external_state_t paged;
 +		if (o + PAGE_SIZE > object->vo_size || o + PAGE_SIZE > entry_end ||
-+		    vm_page_lookup(object, o) != VM_PAGE_NULL || MUST_ASK_PAGER(object, o, paged)) {
++		    vm_page_lookup(object, o) != VM_PAGE_NULL ||
++		    /* New memory has no pager, and then MUST_ASK_PAGER says yes: the answer is "unknown". */
++		    (object->pager_created && MUST_ASK_PAGER(object, o, paged))) {
 +			return;
 +		}
 +		/* Nobody waits for this page: without NOPAGEWAIT a privileged thread would sleep here with the object locked. */
@@ -116,7 +138,7 @@ index 831771c..ab1bf47 100644
  /*
   * A block of contiguous memory is mapped in one go, to the end of the map
   * entry.  The entry ends on a page of the map, which can lie behind the end
-@@ -6442,6 +6518,13 @@ FastPmapEnter:
+@@ -6442,6 +6533,13 @@ FastPmapEnter:
  						goto zero_fill_cleanup;
  					}
  				}
