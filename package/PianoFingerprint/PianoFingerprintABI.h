@@ -2,7 +2,7 @@
 /*
  * PianoFingerprintABI.h
  * Shared IOUserClient ABI between PianoFingerprint.kext (arm64e XNU) and
- * macOS userland (piano-fingerprint-ctl / piano-goodixd).
+ * macOS userland (piano-biometrickitd, and the developer tools piano-fingerprint-ctl and piano-fp-probe).
  *
  * All structures are fixed-width, naturally aligned, and sized to fit within
  * IOKit's 4096-byte inline externalMethod structure buffer (large payloads such
@@ -15,7 +15,7 @@
 #include <stdint.h>
 
 #define PIANO_FP_SERVICE_NAME     "PianoFingerprint"
-#define PIANO_FP_ABI_VERSION      1u
+#define PIANO_FP_ABI_VERSION      2u
 
 /* IOKit externalMethod selectors */
 enum PianoFpSelector {
@@ -29,10 +29,11 @@ enum PianoFpSelector {
     /* QTEE (SMCInvoke) session, physically contiguous SHM, and invoke/callback loop */
     kPianoFpSelTeeOpen          = 10, /* out[0] = bridges (1/0), out[1] = waitq_count */
     kPianoFpSelTeeClose         = 11, /* close session & release client SHM handles */
-    kPianoFpSelTeeAllocShm      = 12, /* in[0] = bytes -> out[0] = shm_handle (mmap type), out[1] = qtee_obj_id, out[2] = actual_bytes */
+    kPianoFpSelTeeAllocShm      = 12, /* in[0] = bytes, [in[1] = enum PianoFpShmFlags] -> out[0] = shm_handle (mmap type), out[1] = qtee_obj_id, out[2] = actual_bytes */
     kPianoFpSelTeeFreeShm       = 13, /* in[0] = shm_handle */
     kPianoFpSelTeeInvoke        = 14, /* structIn = PianoFpTeeRequest, structOut = PianoFpTeeReply */
     kPianoFpSelTeeCallbackReply = 15, /* structIn = PianoFpTeeCbReply, structOut = PianoFpTeeReply */
+    kPianoFpSelTeeReserve       = 16, /* in[0] = 1: hold the 15 MiB of contiguous memory ready; 0: only while used */
 
     /* UFS RPMB (WLUN 0xC4, region 0) scoped transport */
     kPianoFpSelRpmbInfo         = 20, /* out[0] = sectors512, out[1] = max_frames */
@@ -40,7 +41,20 @@ enum PianoFpSelector {
 
     /* AppleCredentialManager (acm_fastsim=1) Route 2 Touch ID bridge */
     kPianoFpSelAcmSetBiometry   = 30, /* in[0] = builtinType (1=TouchID), in[1] = availMask (1=TouchID) */
-    kPianoFpSelAcmInjectMatch   = 31, /* structIn = PianoFpAcmMatchReq -> injects kACMCredentialTypeBiometryMatched */
+    /* structIn = PianoFpAcmMatchReq. Needs a match the sensor's trusted application told this process's calls less than 10 s ago; each
+     * match is good for one request. */
+    kPianoFpSelAcmInjectMatch   = 31,
+    kPianoFpSelFingerState      = 32, /* in[0] = uid -> out[0] = wrong fingers in a row | PIANO_FP_FINGER_* */
+};
+
+#define PIANO_FP_FINGER_MISSES          0xffu
+#define PIANO_FP_FINGER_NEEDS_PASSWORD  0x100u  /* this account's password has not been used since the start */
+#define PIANO_FP_FINGER_LOCKED_OUT      0x200u  /* five wrong fingers */
+
+/* A command buffer's mapping is a copy the driver moves in and out with each call. A listener's buffer, which QTEE also reads and
+ * writes in the middle of a call, and the application's image are shared directly, and never count as the application's answer. */
+enum PianoFpShmFlags {
+    kPianoFpShmDirect = 1,
 };
 
 /* Local QTEE object ID partitioning (all have QTEE_OBJ_LOCAL = 0x80000000 set) */
@@ -89,6 +103,9 @@ struct PianoFpStatus {
     uint32_t rpmb_max_frames;     /* UFS RPMB max frames per SECURITY PROTOCOL command */
     uint32_t rpmb_reads;          /* RPMB read calls served */
     uint32_t rpmb_writes_refused; /* RPMB writes a trusted application asked for and did not get */
+    uint32_t tee_objects;         /* QTEE objects clients hold */
+    uint32_t shm_buffers;         /* shared buffers in use, with shm_waiting */
+    uint32_t shm_waiting;         /* of those, without a client: QTEE still holds them */
 };
 
 struct PianoFpTeeArgDesc {
@@ -141,11 +158,8 @@ struct PianoFpAcmMatchReq {
     uint8_t  db_hash[32];         /* identities database SHA-256 */
     uint8_t  template_uuid[16];   /* matched template UUID */
     uint8_t  identity_uuid[16];   /* matched identity UUID */
-    uint32_t flags;               /* bit 2 (0x4) = Touch ID */
-    uint32_t scope;               /* 1 = context, 2 = global */
-    uint32_t unlock_token_len;    /* 0..32 */
-    uint32_t unlock_uid;          /* non-zero when BKOptionMatchForUnlock=1: unlock AppleKeyStore keybag */
-    uint8_t  unlock_token[32];
+    uint32_t uid;                 /* the account whose finger matched */
+    uint32_t unlock;              /* 1: its screen unlocks too */
 };
 
 #ifdef __cplusplus

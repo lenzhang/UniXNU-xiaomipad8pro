@@ -14,8 +14,12 @@
  *   2. QTEE (SMCInvoke) transport:
  *        - Reuses UniXNU's Sm8750Scm.c, QcomTeeMsg.c, PianoScmBridge.h, and
  *          PianoScmLock.h under its own tag PianoScmTagFingerprint ("FPID").
- *        - Allocates physically contiguous SHM buffers bridged to QTEE and
- *          maps them to userland via clientMemoryForType().
+ *        - Allocates physically contiguous SHM buffers bridged to QTEE. Userland
+ *          maps its own copy of a command buffer; the driver copies it in before a
+ *          call and out after it, so what the trusted application wrote is read from
+ *          memory no program can change (FingerEvidence.h).
+ *        - When a client dies, the objects it held in QTEE are released for it, and
+ *          memory QTEE may still use stays wired.
  *        - Handles QTEE Primordial callbacks (MapRegion, Yield, Sleep) and
  *          kernel SHM RETAIN/RELEASE in-kernel; pauses and yields to userland
  *          for user-hosted callback objects (credentials, IListenerCBO, etc.).
@@ -57,9 +61,11 @@ extern int native_ufs_rpmb_info(uint32_t *sectors512, uint32_t *framesPerCommand
 extern int native_ufs_rpmb_read(const uint8_t *request, void *answer, uint32_t frames);
 extern int32_t ProcessRawCommand(const void *cmd, size_t cmdLen, void *rsp,
                                  uint32_t *rspLen, uint64_t callerPermissions);
-extern IOReturn piano_aks_unlock_with_acm(uint32_t uid, const uint8_t acmHandle[16]);
+extern int proc_selfpid(void);
 }
 
+#include "FingerEvidence.h"
+#include "KeyStoreFinger.h"
 #include "PianoFingerprintABI.h"
 
 namespace {
@@ -221,12 +227,16 @@ struct ContigBuf {
     uint8_t *va;
     uint64_t pa;
     uint32_t bytes;
+    IOBufferMemoryDescriptor *shadow;   // what userland maps instead; null for a buffer shared directly
+    uint8_t *shadowVa;
     uint64_t bridgeHandle;
+    uint32_t refs;             // references QTEE holds: calls, retains, mappings
     uint16_t lowStartPage;
     uint16_t lowPageCount;
     int8_t   slabIndex;        // >= 0 when lent from gBootSlabs[]
     bool fromLowPool;
     bool inUse;
+    bool dead;                 // its client is gone; freed when QTEE lets go
     void *owner;
 };
 
@@ -237,8 +247,8 @@ struct BootSlab {
     uint32_t cap;
     bool busy;
 };
-// Pre-allocated at boot (unfragmented RAM) so 11.7 MiB gfpia.elf and 1 MiB GPFS/FILE
-// listener buffers never fail with -ENOMEM after extended uptime.
+// Contiguous RAM for the 11.7 MiB application image and the two 1 MiB listener buffers, which a long-running system may no longer
+// find. Taken on first use and given back after it, or kept from the start when a finger is enrolled (kPianoFpSelReserve).
 static constexpr uint32_t kNumBootSlabs = 3u;
 static constexpr uint32_t kBootSlabCaps[kNumBootSlabs] = {
     1536u * 1024u,          // GPFS listener (1028 KiB)
@@ -246,6 +256,7 @@ static constexpr uint32_t kBootSlabCaps[kNumBootSlabs] = {
     12u * 1024u * 1024u,    // gfpia.elf TA image (11.68 MiB)
 };
 static BootSlab gBootSlabs[kNumBootSlabs] = {};
+static bool gKeepSlabs = false;
 
 static void initBootSlabs()
 {
@@ -272,15 +283,27 @@ static void initBootSlabs()
                 continue;
             }
             gBootSlabs[i] = {m, va, pa, kBootSlabCaps[i], false};
-            IOLog("PianoFingerprint: reserved boot slab[%u] %u KiB pa=%#llx\n",
-                  i, kBootSlabCaps[i] / 1024u, static_cast<unsigned long long>(pa));
             break;
         }
     }
 }
 
+static void dropIdleSlabs()
+{
+    if (gKeepSlabs)
+        return;
+    for (BootSlab &s : gBootSlabs) {
+        if (!s.mem || s.busy)
+            continue;
+        s.mem->complete();
+        s.mem->release();
+        s = {};
+    }
+}
+
 static bool allocFromBootSlab(ContigBuf &b, uint32_t bytes)
 {
+    initBootSlabs();
     // Pick smallest free slab that fits `bytes`
     int best = -1;
     for (uint32_t i = 0; i < kNumBootSlabs; ++i) {
@@ -453,10 +476,13 @@ static bool allocContig(ContigBuf &b, uint32_t bytes, bool requireBelow4G = fals
 
 static void releaseContig(ContigBuf &b)
 {
+    if (b.shadow)
+        b.shadow->release();
     if (b.slabIndex >= 0 && b.slabIndex < static_cast<int8_t>(kNumBootSlabs)) {
         if (b.mem)
             b.mem->release();
         gBootSlabs[b.slabIndex].busy = false;
+        dropIdleSlabs();
     } else if (b.fromLowPool) {
         if (b.kmap)
             b.kmap->release();
@@ -478,13 +504,25 @@ static int scmTryLock(void *) { return piano_scm_kernel_try(&gScmLock); }
 static void scmUnlock(void *) { piano_scm_kernel_give(&gScmLock); }
 static void scmAlive(void *) { piano_scm_lock_beat(&gScmLock.lock); }
 
+constexpr uint32_t kMapIds = PIANO_FP_OBJ_MAP_END - PIANO_FP_OBJ_MAP_BASE;
+constexpr uint8_t kStaleMap = 0xff;   // QTEE still holds this id, its memory is gone
+constexpr uint32_t kRemotes = 128u;
+
 struct TeeWork {
     Sm8750Scm scm;
     ContigBuf inBuf;
     ContigBuf outBuf;
     ContigBuf shm[PIANO_FP_OBJ_SHM_MAX + 1];  // 1-indexed handles 1..63
-    uint32_t mapOwner[256];                   // maps (id - PIANO_FP_OBJ_MAP_BASE) % 256 -> shm handle
-    uint32_t nextMapId;
+    uint8_t mapOwner[kMapIds];                // mapping id - PIANO_FP_OBJ_MAP_BASE -> shm handle, 0 free, kStaleMap
+    uint32_t nextMap;
+    uint32_t nextSlot;
+    struct Remote { uint32_t id; bool orphan; void *owner; } remotes[kRemotes];   // objects of QTEE the clients hold
+    uint32_t remoteCount;
+    void *pendingOwner;
+    pianofp::Evidence evidence;
+    uint32_t callObject, callMethod, callInBytes;
+    uint8_t callIn[128];
+    PianoFpTeeReply reply;                    // for the calls made here for a client that died
     uint32_t nextKbdMapId;
     bool ready;
     bool failed;
@@ -522,14 +560,62 @@ static uint32_t findShmHandleForObj(const TeeWork *w, uint32_t objId)
         const uint32_t h = objId - PIANO_FP_OBJ_SHM_BASE;
         return w->shm[h].inUse ? h : 0u;
     }
-    if (objId >= PIANO_FP_OBJ_MAP_BASE && objId < w->nextMapId) {
-        const uint32_t h = w->mapOwner[(objId - PIANO_FP_OBJ_MAP_BASE) & 255u];
+    if (objId >= PIANO_FP_OBJ_MAP_BASE && objId < PIANO_FP_OBJ_MAP_END) {
+        const uint32_t h = w->mapOwner[objId - PIANO_FP_OBJ_MAP_BASE];
         return (h > 0 && h <= PIANO_FP_OBJ_SHM_MAX && w->shm[h].inUse) ? h : 0u;
     }
     return 0u;
 }
 
-static void drainAsyncReleases(uint8_t *out, uint32_t outSize, int answeringCb,
+// A new id for a mapping of shm handle H. An id is free again when QTEE releases it; 3584 of them would otherwise last some 500 uses.
+static uint32_t newMapId(TeeWork *w, uint32_t h)
+{
+    for (int stale = 0; stale < 2; ++stale) {
+        for (uint32_t i = 0; i < kMapIds; ++i) {
+            const uint32_t at = (w->nextMap + i) % kMapIds;
+            if (w->mapOwner[at] != (stale ? kStaleMap : 0u))
+                continue;
+            w->mapOwner[at] = static_cast<uint8_t>(h);
+            w->nextMap = at + 1u;
+            return PIANO_FP_OBJ_MAP_BASE + at;
+        }
+    }
+    return 0u;
+}
+
+// QTEE took (RETAIN, or an object argument) or dropped a reference on one of the driver's memory objects.
+static void shmHeld(TeeWork *w, uint32_t objId, bool taken)
+{
+    const uint32_t h = findShmHandleForObj(w, objId);
+    if (!taken && objId >= PIANO_FP_OBJ_MAP_BASE && objId < PIANO_FP_OBJ_MAP_END)
+        w->mapOwner[objId - PIANO_FP_OBJ_MAP_BASE] = 0u;
+    if (!h)
+        return;
+    if (taken)
+        ++w->shm[h].refs;
+    else if (w->shm[h].refs)
+        --w->shm[h].refs;
+}
+
+static void remoteAdd(TeeWork *w, void *owner, uint32_t id)
+{
+    if (!id || (id & QTEE_OBJ_LOCAL) || w->remoteCount >= kRemotes)
+        return;
+    w->remotes[w->remoteCount++] = {id, false, owner};
+}
+
+static void remoteRemove(TeeWork *w, void *owner, uint32_t id)
+{
+    for (uint32_t i = w->remoteCount; i-- > 0u;) {
+        if (w->remotes[i].id != id || w->remotes[i].orphan || w->remotes[i].owner != owner)
+            continue;
+        memmove(&w->remotes[i], &w->remotes[i + 1u], (w->remoteCount - i - 1u) * sizeof(w->remotes[0]));
+        --w->remoteCount;
+        return;
+    }
+}
+
+static void drainAsyncReleases(TeeWork *w, uint8_t *out, uint32_t outSize, int answeringCb,
                                uint32_t *outIds, uint32_t *outCount)
 {
     uint64_t start = 0;
@@ -563,6 +649,8 @@ static void drainAsyncReleases(uint8_t *out, uint32_t outSize, int answeringCb,
             const uint32_t id = le32(m + 12u + 4u * i);
             if (id >= PIANO_FP_OBJ_USER_BASE && *outCount < PIANO_FP_TEE_MAX_RELEASES)
                 outIds[(*outCount)++] = id;
+            else if (id < PIANO_FP_OBJ_USER_BASE)
+                shmHeld(w, id, false);
         }
         at += (12ull + 4ull * count + 7ull) & ~7ull;
     }
@@ -588,8 +676,7 @@ public:
 private:
     PianoFingerprint *fProvider = nullptr;
     task_t fTask = TASK_NULL;
-    bool fSensorOwned = false;
-    bool fTeeOwned = false;
+    void letGo();
 };
 
 class PianoFingerprint : public IOService {
@@ -600,20 +687,21 @@ public:
     void stop(IOService *provider) override;
 
     // Sensor hardware API (called by UserClient under fSensorLock)
-    IOReturn sensorOpen(uint32_t *outIrqCount);
-    IOReturn sensorClose();
-    IOReturn sensorWaitIrq(uint32_t timeoutMs, uint32_t *outFired, uint32_t *outIrqCount);
-    IOReturn sensorAckIrq();
+    IOReturn sensorOpen(void *owner, uint32_t *outIrqCount);
+    IOReturn sensorClose(void *owner);
+    IOReturn sensorWaitIrq(void *owner, uint32_t timeoutMs, uint32_t *outFired, uint32_t *outIrqCount);
+    IOReturn sensorAckIrq(void *owner);
     void fillStatus(PianoFpStatus *st);
 
     // QTEE API (called by UserClient under fTeeLock)
     IOReturn teeOpen(int32_t *outBridges, uint32_t *outQueues);
     IOReturn teeClose(void *owner);
-    IOReturn teeAllocShm(void *owner, uint32_t reqBytes, uint32_t *outHandle, uint32_t *outObjId, uint32_t *outActualBytes);
-    IOReturn teeFreeShm(uint32_t handle);
-    IOMemoryDescriptor *teeCopyShmDescriptor(uint32_t handle, IOOptionBits *outMapOptions);
-    IOReturn teeInvoke(const PianoFpTeeRequest *req, PianoFpTeeReply *reply);
-    IOReturn teeCallbackReply(const PianoFpTeeCbReply *cbReply, PianoFpTeeReply *reply);
+    IOReturn teeReserve(bool keep);
+    IOReturn teeAllocShm(void *owner, uint32_t reqBytes, bool direct, uint32_t *outHandle, uint32_t *outObjId, uint32_t *outActualBytes);
+    IOReturn teeFreeShm(void *owner, uint32_t handle);
+    IOMemoryDescriptor *teeCopyShmDescriptor(void *owner, uint32_t handle, IOOptionBits *outMapOptions);
+    IOReturn teeInvoke(void *owner, const PianoFpTeeRequest *req, PianoFpTeeReply *reply);
+    IOReturn teeCallbackReply(void *owner, const PianoFpTeeCbReply *cbReply, PianoFpTeeReply *reply);
 
     // RPMB API (called by UserClient under fRpmbLock)
     IOReturn rpmbInfo(uint32_t *outSectors, uint32_t *outMaxFrames);
@@ -624,6 +712,7 @@ public:
     IOReturn acmInjectBiometryMatch(const PianoFpAcmMatchReq *req);
 
 private:
+    bool sensorHardware();
     bool lookupL9b();
     bool voteL9b(bool enable);
     void configureResetPin();
@@ -632,7 +721,10 @@ private:
     int teeSmcExchange(bool callbackResponse, uint64_t *type, int64_t *result);
     int32_t handlePrimordial(struct qtee_callback *cb);
     int32_t handleKbdRpmbListener(struct qtee_callback *cb);
-    IOReturn runTeeLoop(bool startWithCallbackReply, PianoFpTeeReply *reply);
+    IOReturn runTeeLoop(bool startWithCallbackReply, PianoFpTeeReply *reply, bool orphan = false);
+    void noteResult();
+    void tidyTee();
+    bool freeShm(ContigBuf &b);
 
     IOLock *fSensorLock = nullptr;
     IOLock *fTeeLock = nullptr;
@@ -644,7 +736,9 @@ private:
     pianoirq::Waiter fCancelWaiter = {};
 
     uint32_t fL9bAddr = 0;
+    bool fHardwareReady = false;
     bool fPowered = false;
+    void *fSensorOwner = nullptr;
     bool fIrqMasked = true;
     uint32_t fIrqCount = 0;
     uint32_t fLastSeenGen = 0;
@@ -671,8 +765,8 @@ bool PianoFingerprint::lookupL9b()
             memcpy(copy + i, &w, 4u);
         }
         const int rc = pianokeyboard::cmdDbFind(copy, kCmdDbBytes, "ldob9", &fL9bAddr);
-        IOLog("PianoFingerprint: cmd-db ldob9 %s %#x\n", rc ? "FAILED rc" : "at",
-              rc ? static_cast<uint32_t>(-rc) : fL9bAddr);
+        if (rc)
+            IOLog("PianoFingerprint: cmd-db ldob9 not found (%d)\n", rc);
         ok = (rc == 0 && fL9bAddr != 0);
     } else {
         IOLog("PianoFingerprint: cmd-db map failed\n");
@@ -756,42 +850,43 @@ bool PianoFingerprint::start(IOService *provider)
     if (!fSensorLock || !fTeeLock || !fRpmbLock)
         return false;
 
-    lookupL9b();
-    initBootSlabs();
+    // The pins, the rail and the memory are first touched when a program opens the sensor.
+    setProperty("IOUserClientClass", "PianoFingerprintUserClient");
+    registerService();
+    return true;
+}
 
+// With fSensorLock held.
+bool PianoFingerprint::sensorHardware()
+{
+    if (fHardwareReady)
+        return true;
     // Map ONLY GPIO 73 and GPIO 85 pages; never touch TZ-reserved GPIOs.
     static_assert(!pianoirq::tlmm::reserved(kGpioReset), "GPIO 73 must not be reserved");
     static_assert(!pianoirq::tlmm::reserved(kGpioIrq), "GPIO 85 must not be reserved");
-
-    const bool m73 = mapMmio(fGpio73, pianoirq::tlmm::kBase + kGpioReset * pianoirq::tlmm::kStride, kPageBytes);
-    const bool m85 = mapMmio(fGpio85, pianoirq::tlmm::kBase + kGpioIrq * pianoirq::tlmm::kStride, kPageBytes);
-    if (!m73 || !m85) {
-        IOLog("PianoFingerprint: TLMM map failed (gpio73=%d gpio85=%d)\n", m73, m85);
-    } else {
-        configureResetPin();
-        driveReset(true);  // keep sensor in reset until opened
-        configureIrqPin();
-        char why[128] = {};
-        if (fIrqPin.open("PianoFingerprint", kGpioIrq, fGpio85.va,
-                         pianoirq::tlmm::Trigger::rising, why, sizeof(why), false)) {
-            IOLog("PianoFingerprint: gpio85 rising-edge IRQ attached (summary SPI live)\n");
-        } else {
-            IOLog("PianoFingerprint: gpio85 summary IRQ unavailable (%s), using latched poll fallback\n", why);
-        }
-        fIrqPin.mask();
-        fIrqPin.clear();
-        fIrqMasked = true;
+    if (!fL9bAddr && !lookupL9b())
+        return false;
+    if ((!fGpio73.va && !mapMmio(fGpio73, pianoirq::tlmm::kBase + kGpioReset * pianoirq::tlmm::kStride, kPageBytes)) ||
+        (!fGpio85.va && !mapMmio(fGpio85, pianoirq::tlmm::kBase + kGpioIrq * pianoirq::tlmm::kStride, kPageBytes))) {
+        IOLog("PianoFingerprint: the sensor's pins cannot be mapped\n");
+        return false;
     }
-
-    setProperty("IOUserClientClass", "PianoFingerprintUserClient");
-    registerService();
-    IOLog("PianoFingerprint: ready (l9b=%#x, gpio73=%d, gpio85=%d)\n", fL9bAddr, m73, m85);
+    configureResetPin();
+    driveReset(true);
+    configureIrqPin();
+    char why[128] = {};
+    if (!fIrqPin.open("PianoFingerprint", kGpioIrq, fGpio85.va, pianoirq::tlmm::Trigger::rising, why, sizeof(why), false))
+        IOLog("PianoFingerprint: gpio85 summary IRQ unavailable (%s), using latched poll fallback\n", why);
+    fIrqPin.mask();
+    fIrqPin.clear();
+    fIrqMasked = true;
+    fHardwareReady = true;
     return true;
 }
 
 void PianoFingerprint::stop(IOService *provider)
 {
-    sensorClose();
+    sensorClose(fSensorOwner);
     unmapMmio(fGpio73);
     unmapMmio(fGpio85);
     if (fSensorLock) { IOLockFree(fSensorLock); fSensorLock = nullptr; }
@@ -800,17 +895,32 @@ void PianoFingerprint::stop(IOService *provider)
     IOService::stop(provider);
 }
 
-IOReturn PianoFingerprint::sensorOpen(uint32_t *outIrqCount)
+IOReturn PianoFingerprint::sensorOpen(void *owner, uint32_t *outIrqCount)
 {
     IOLockLock(fSensorLock);
-    if (!fGpio73.va || !fGpio85.va || !fL9bAddr) {
+    if (!sensorHardware()) {
         IOLockUnlock(fSensorLock);
         return kIOReturnNotReady;
     }
+    if (fPowered && fSensorOwner != owner) {
+        // The last user's watcher closes up to 250 ms late. Start from reset for the new one; the old one's close is then ignored.
+        fIrqPin.mask();
+        driveReset(true);
+        fCancelWaiter.kick();
+        IOSleep(10);
+        driveReset(false);
+        IOSleep(10);
+        fIrqPin.clear();
+        fLastSeenGen = fIrqPin.live() ? fIrqPin.gen() : 0u;
+        fIrqPin.arm();
+        fIrqMasked = false;
+    }
+    fSensorOwner = owner;
     if (!fPowered) {
         configureResetPin();
         driveReset(true);
         if (!voteL9b(true)) {
+            fSensorOwner = nullptr;
             IOLockUnlock(fSensorLock);
             return kIOReturnIOError;
         }
@@ -823,7 +933,6 @@ IOReturn PianoFingerprint::sensorOpen(uint32_t *outIrqCount)
         fIrqPin.arm();
         fIrqMasked = false;
         fPowered = true;
-        IOLog("PianoFingerprint: sensor powered on (L9B 3.3V, gpio73 released, gpio85 armed)\n");
     }
     if (outIrqCount)
         *outIrqCount = fIrqCount;
@@ -831,10 +940,10 @@ IOReturn PianoFingerprint::sensorOpen(uint32_t *outIrqCount)
     return kIOReturnSuccess;
 }
 
-IOReturn PianoFingerprint::sensorClose()
+IOReturn PianoFingerprint::sensorClose(void *owner)
 {
     IOLockLock(fSensorLock);
-    if (fPowered) {
+    if (fPowered && fSensorOwner == owner) {
         fIrqPin.mask();
         fIrqPin.clear();
         fIrqMasked = true;
@@ -843,16 +952,16 @@ IOReturn PianoFingerprint::sensorClose()
         voteL9b(false);
         fPowered = false;
         fCancelWaiter.kick();
-        IOLog("PianoFingerprint: sensor powered off\n");
+        fSensorOwner = nullptr;
     }
     IOLockUnlock(fSensorLock);
     return kIOReturnSuccess;
 }
 
-IOReturn PianoFingerprint::sensorAckIrq()
+IOReturn PianoFingerprint::sensorAckIrq(void *owner)
 {
     IOLockLock(fSensorLock);
-    if (!fPowered) {
+    if (!fPowered || fSensorOwner != owner) {
         IOLockUnlock(fSensorLock);
         return kIOReturnNotOpen;
     }
@@ -864,7 +973,7 @@ IOReturn PianoFingerprint::sensorAckIrq()
     return kIOReturnSuccess;
 }
 
-IOReturn PianoFingerprint::sensorWaitIrq(uint32_t timeoutMs, uint32_t *outFired, uint32_t *outIrqCount)
+IOReturn PianoFingerprint::sensorWaitIrq(void *owner, uint32_t timeoutMs, uint32_t *outFired, uint32_t *outIrqCount)
 {
     *outFired = 0u;
     *outIrqCount = 0u;
@@ -872,7 +981,7 @@ IOReturn PianoFingerprint::sensorWaitIrq(uint32_t timeoutMs, uint32_t *outFired,
         timeoutMs = kMaxWaitIrqMs;
 
     IOLockLock(fSensorLock);
-    if (!fPowered) {
+    if (!fPowered || fSensorOwner != owner) {
         IOLockUnlock(fSensorLock);
         return kIOReturnNotOpen;
     }
@@ -914,7 +1023,7 @@ IOReturn PianoFingerprint::sensorWaitIrq(uint32_t timeoutMs, uint32_t *outFired,
     }
 
     IOLockLock(fSensorLock);
-    if (!fPowered) {
+    if (!fPowered || fSensorOwner != owner) {
         IOLockUnlock(fSensorLock);
         return kIOReturnAborted;
     }
@@ -952,6 +1061,11 @@ void PianoFingerprint::fillStatus(PianoFpStatus *st)
         st->tee_waitq_count = gTeeWork->waitqCount;
         st->tee_invokes = gTeeWork->invokes;
         st->tee_callbacks = gTeeWork->callbacks;
+        st->tee_objects = gTeeWork->remoteCount;
+        for (uint32_t h = 1u; h <= PIANO_FP_OBJ_SHM_MAX; ++h) {
+            st->shm_buffers += gTeeWork->shm[h].mem ? 1u : 0u;
+            st->shm_waiting += gTeeWork->shm[h].mem && (gTeeWork->shm[h].dead || !gTeeWork->shm[h].inUse) ? 1u : 0u;
+        }
     } else {
         st->tee_bridges = -2;
     }
@@ -978,7 +1092,6 @@ IOReturn PianoFingerprint::teeOpen(int32_t *outBridges, uint32_t *outQueues)
         }
         bzero(gTeeWork, sizeof(TeeWork));
         gTeeWork->bridges = -2;
-        gTeeWork->nextMapId = PIANO_FP_OBJ_MAP_BASE;
         Sm8750ScmInit(&gTeeWork->scm, &kScmOps);
     }
     if (gTeeWork->failed) {
@@ -1050,39 +1163,106 @@ IOReturn PianoFingerprint::teeOpen(int32_t *outBridges, uint32_t *outQueues)
     gTeeWork->nextKbdMapId = 0x80000080u;
     *outBridges = bridges;
     *outQueues = queues;
-    IOLog("PianoFingerprint: QTEE ready (bridges=%d, waitq=%u, in=%u KiB, out=%u KiB)\n",
-          bridges, queues, kTeeInBytes / 1024u, kTeeOutBytes / 1024u);
     IOLockUnlock(fTeeLock);
     return kIOReturnSuccess;
 }
 
+// Give a buffer back; false when QTEE keeps its bridge, and the pages stay wired. With fTeeLock held, like the next two.
+bool PianoFingerprint::freeShm(ContigBuf &b)
+{
+    int kept = 0;
+    if (b.bridgeHandle) {
+        piano_scm_kernel_take(&gScmLock);
+        kept = piano_scm_bridge_end(&gTeeWork->scm, b.bridgeHandle);
+        piano_scm_kernel_give(&gScmLock);
+    }
+    const uint32_t h = static_cast<uint32_t>(&b - gTeeWork->shm);
+    for (uint8_t &m : gTeeWork->mapOwner)
+        if (m == h)
+            m = kStaleMap;
+    if (kept) {
+        b.inUse = false;
+        return false;
+    }
+    releaseContig(b);
+    return true;
+}
+
+// Release what dead clients held in QTEE, newest first, then the memory QTEE let go of.
+void PianoFingerprint::tidyTee()
+{
+    TeeWork *w = gTeeWork;
+    if (!w->ready || w->failed || w->callbackPending)
+        return;
+    for (uint32_t i = w->remoteCount; i-- > 0u;) {
+        if (!w->remotes[i].orphan)
+            continue;
+        const uint32_t id = w->remotes[i].id;
+        memmove(&w->remotes[i], &w->remotes[i + 1u], (w->remoteCount - i - 1u) * sizeof(w->remotes[0]));
+        --w->remoteCount;
+        w->evidence.released(id);
+        w->pendingInvokeNumArgs = 0u;
+        w->answeredInCurrentInvoke = 0u;
+        w->callObject = 0u;
+        if (qtee_build_invoke(w->inBuf.va, w->inBuf.bytes, id, QTEE_OP_RELEASE, nullptr, 0u))
+            continue;
+        memset(w->outBuf.va, 0, w->outBuf.bytes);
+        ++w->invokes;
+        runTeeLoop(false, &w->reply, true);
+        if (w->failed)
+            return;
+    }
+    for (uint32_t h = 1u; h <= PIANO_FP_OBJ_SHM_MAX; ++h) {
+        ContigBuf &b = w->shm[h];
+        if (b.inUse && b.dead && !b.refs)
+            freeShm(b);
+    }
+}
+
+// A client ends, in order or by dying in the middle of a call.
 IOReturn PianoFingerprint::teeClose(void *owner)
 {
     IOLockLock(fTeeLock);
-    if (gTeeWork) {
-        gTeeWork->callbackPending = false;
-        // Free only this client's SHM buffers cleanly if bridge delete succeeds
-        for (uint32_t h = 1u; h <= PIANO_FP_OBJ_SHM_MAX; ++h) {
-            ContigBuf &b = gTeeWork->shm[h];
-            if (!b.inUse || (owner && b.owner != owner))
-                continue;
-            int delRc = 0;
-            if (b.bridgeHandle) {
-                piano_scm_kernel_take(&gScmLock);
-                delRc = piano_scm_bridge_end(&gTeeWork->scm, b.bridgeHandle);
-                piano_scm_kernel_give(&gScmLock);
+    TeeWork *w = gTeeWork;
+    if (w) {
+        for (uint32_t i = 0; i < w->remoteCount; ++i) {
+            if (w->remotes[i].owner == owner) {
+                w->remotes[i].orphan = true;
+                w->remotes[i].owner = nullptr;
             }
-            if (!delRc)
-                releaseContig(b);
-            else
-                b.inUse = false;  // bridge still live in TZ; keep pages wired safely
         }
+        for (uint32_t h = 1u; h <= PIANO_FP_OBJ_SHM_MAX; ++h) {
+            if (w->shm[h].inUse && w->shm[h].owner == owner) {
+                w->shm[h].dead = true;
+                w->shm[h].owner = nullptr;
+            }
+        }
+        if (w->callbackPending && w->pendingOwner == owner) {
+            // QTEE waits for an answer that will not come.
+            w->callbackPending = false;
+            qtee_finish_callback(w->outBuf.va, w->outBuf.bytes, &w->pendingCb, QTEE_ERR_DEFUNCT);
+            w->pendingOwner = nullptr;
+            runTeeLoop(true, &w->reply, true);
+        }
+        tidyTee();
     }
     IOLockUnlock(fTeeLock);
     return kIOReturnSuccess;
 }
 
-IOReturn PianoFingerprint::teeAllocShm(void *owner, uint32_t reqBytes, uint32_t *outHandle,
+IOReturn PianoFingerprint::teeReserve(bool keep)
+{
+    IOLockLock(fTeeLock);
+    gKeepSlabs = keep;
+    if (keep)
+        initBootSlabs();
+    else
+        dropIdleSlabs();
+    IOLockUnlock(fTeeLock);
+    return kIOReturnSuccess;
+}
+
+IOReturn PianoFingerprint::teeAllocShm(void *owner, uint32_t reqBytes, bool direct, uint32_t *outHandle,
                                        uint32_t *outObjId, uint32_t *outActualBytes)
 {
     if (!reqBytes || reqBytes > kMaxShmBytes)
@@ -1095,11 +1275,11 @@ IOReturn PianoFingerprint::teeAllocShm(void *owner, uint32_t reqBytes, uint32_t 
         return kIOReturnNotOpen;
     }
     uint32_t slot = 0u;
-    for (uint32_t h = 1u; h <= PIANO_FP_OBJ_SHM_MAX; ++h) {
-        if (!gTeeWork->shm[h].inUse && !gTeeWork->shm[h].mem) {
+    // The next number each time: a late release of an old buffer then does not count for a new one.
+    for (uint32_t i = 0u; i < PIANO_FP_OBJ_SHM_MAX && !slot; ++i) {
+        const uint32_t h = 1u + (gTeeWork->nextSlot + i) % PIANO_FP_OBJ_SHM_MAX;
+        if (!gTeeWork->shm[h].inUse && !gTeeWork->shm[h].mem)
             slot = h;
-            break;
-        }
     }
     if (!slot) {
         IOLockUnlock(fTeeLock);
@@ -1116,22 +1296,32 @@ IOReturn PianoFingerprint::teeAllocShm(void *owner, uint32_t reqBytes, uint32_t 
         }
     }
 
+    if (!direct) {
+        IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared), aligned, PAGE_SIZE);
+        if (!m) {
+            releaseContig(buf);
+            IOLockUnlock(fTeeLock);
+            return kIOReturnNoMemory;
+        }
+        buf.shadow = m;
+        buf.shadowVa = static_cast<uint8_t *>(m->getBytesNoCopy());
+        bzero(buf.shadowVa, m->getCapacity());
+    }
+
     piano_scm_kernel_take(&gScmLock);
     const int brErr = piano_scm_bridge_begin(&gTeeWork->scm, &sm8750_scm_bridged,
                                              buf.pa, buf.bytes, &buf.bridgeHandle);
     piano_scm_kernel_give(&gScmLock);
     if (brErr) {
-        IOLog("PianoFingerprint: allocShm bridge failed pa=%#llx bytes=%u\n",
-              static_cast<unsigned long long>(buf.pa), buf.bytes);
+        IOLog("PianoFingerprint: no bridge to QTEE for %u bytes (%d)\n", buf.bytes, brErr);
         releaseContig(buf);
         IOLockUnlock(fTeeLock);
         return kIOReturnNotPermitted;
     }
 
-    IOLog("PianoFingerprint: allocShm h=%u bytes=%u pa=%#llx (%s)\n",
-          slot, aligned, static_cast<unsigned long long>(buf.pa),
-          buf.fromLowPool ? "low4g-pool" : "xnu-contig");
     buf.owner = owner;
+    gTeeWork->nextSlot = slot;
     gTeeWork->shm[slot] = buf;
     *outHandle = slot;
     *outObjId = PIANO_FP_OBJ_SHM_BASE + slot;
@@ -1140,43 +1330,33 @@ IOReturn PianoFingerprint::teeAllocShm(void *owner, uint32_t reqBytes, uint32_t 
     return kIOReturnSuccess;
 }
 
-IOReturn PianoFingerprint::teeFreeShm(uint32_t handle)
+IOReturn PianoFingerprint::teeFreeShm(void *owner, uint32_t handle)
 {
     if (handle < 1u || handle > PIANO_FP_OBJ_SHM_MAX)
         return kIOReturnBadArgument;
     IOLockLock(fTeeLock);
-    if (!gTeeWork || !gTeeWork->shm[handle].inUse) {
+    if (!gTeeWork || !gTeeWork->shm[handle].inUse || gTeeWork->shm[handle].owner != owner) {
         IOLockUnlock(fTeeLock);
         return kIOReturnNotFound;
     }
-    ContigBuf &b = gTeeWork->shm[handle];
-    int delRc = 0;
-    if (b.bridgeHandle) {
-        piano_scm_kernel_take(&gScmLock);
-        delRc = piano_scm_bridge_end(&gTeeWork->scm, b.bridgeHandle);
-        piano_scm_kernel_give(&gScmLock);
-    }
-    if (!delRc) {
-        releaseContig(b);
-    } else {
-        b.inUse = false;  // keep wired if TZ refused bridge delete
-        IOLog("PianoFingerprint: SHM handle %u bridge delete failed; keeping pages wired\n", handle);
-    }
+    if (!freeShm(gTeeWork->shm[handle]))
+        IOLog("PianoFingerprint: QTEE keeps buffer %u; its pages stay wired\n", handle);
     IOLockUnlock(fTeeLock);
     return kIOReturnSuccess;
 }
 
-IOMemoryDescriptor *PianoFingerprint::teeCopyShmDescriptor(uint32_t handle, IOOptionBits *outMapOptions)
+IOMemoryDescriptor *PianoFingerprint::teeCopyShmDescriptor(void *owner, uint32_t handle, IOOptionBits *outMapOptions)
 {
     if (handle < 1u || handle > PIANO_FP_OBJ_SHM_MAX)
         return nullptr;
     IOLockLock(fTeeLock);
     IOMemoryDescriptor *desc = nullptr;
-    if (gTeeWork && gTeeWork->shm[handle].inUse && gTeeWork->shm[handle].mem) {
-        desc = gTeeWork->shm[handle].mem;
+    if (gTeeWork && gTeeWork->shm[handle].inUse && gTeeWork->shm[handle].owner == owner) {
+        const ContigBuf &b = gTeeWork->shm[handle];
+        desc = b.shadow ? b.shadow : b.mem;
         desc->retain();
         if (outMapOptions)
-            *outMapOptions = gTeeWork->shm[handle].fromLowPool ? kIOMapWriteCombineCache : 0u;
+            *outMapOptions = b.fromLowPool && !b.shadow ? kIOMapWriteCombineCache : 0u;
     }
     IOLockUnlock(fTeeLock);
     return desc;
@@ -1238,7 +1418,7 @@ int32_t PianoFingerprint::handlePrimordial(struct qtee_callback *cb)
             if (piano_devauth_rpmb_buffer(&kva, &kpa, &ksz) != 0)
                 return -EINVAL;
             if (w->nextKbdMapId >= PIANO_FP_OBJ_SHM_BASE)
-                return -ENOSPC;
+                w->nextKbdMapId = 0x80000080u;   // every one of these is the same buffer
             uint8_t *info = static_cast<uint8_t *>(a[0].buf);
             putLe(info + 0u, kpa, 8u);
             putLe(info + 8u, ksz, 8u);
@@ -1249,14 +1429,14 @@ int32_t PianoFingerprint::handlePrimordial(struct qtee_callback *cb)
         const uint32_t h = findShmHandleForObj(w, a[1].object);
         if (!h)
             return -EINVAL;
-        if (w->nextMapId >= PIANO_FP_OBJ_MAP_END)
+        const uint32_t mapId = newMapId(w, h);
+        if (!mapId)
             return -ENOSPC;
+        ++w->shm[h].refs;
         uint8_t *info = static_cast<uint8_t *>(a[0].buf);
         putLe(info + 0u, w->shm[h].pa, 8u);
         putLe(info + 8u, w->shm[h].bytes, 8u);
         putLe(info + 16u, kPermRw, 4u);
-        const uint32_t mapId = w->nextMapId++;
-        w->mapOwner[(mapId - PIANO_FP_OBJ_MAP_BASE) & 255u] = h;
         a[2].object = mapId;
         return 0;
     }
@@ -1369,7 +1549,41 @@ int32_t PianoFingerprint::handleKbdRpmbListener(struct qtee_callback *cb)
     return 0;
 }
 
-IOReturn PianoFingerprint::runTeeLoop(bool startWithCallbackReply, PianoFpTeeReply *reply)
+// What a finished call tells: to the program, its copy of the buffers; to the kernel, whether a finger matched.
+void PianoFingerprint::noteResult()
+{
+    TeeWork *w = gTeeWork;
+    if (!w->callObject)
+        return;
+    pianofp::Call call = {w->callObject, w->callMethod, w->callInBytes ? w->callIn : nullptr, w->callInBytes, nullptr, 0u, 0u, nullptr, 0u,
+                          proc_selfpid()};
+    bool firstObject = true;
+    unsigned outputs = 0u;
+    for (uint32_t i = 0; i < w->pendingInvokeNumArgs; ++i) {
+        const struct qtee_arg &a = w->pendingInvokeArgs[i];
+        if (a.type == QteeOB && ++outputs == 2u) {
+            call.status = static_cast<const uint8_t *>(a.buf);
+            call.statusBytes = a.size;
+        } else if (a.type == QteeIO) {
+            const uint32_t h = findShmHandleForObj(w, a.object);
+            if (h && w->shm[h].shadowVa) {
+                memcpy(w->shm[h].shadowVa, w->shm[h].va, w->shm[h].bytes);
+                if (firstObject) {
+                    call.buffer = w->shm[h].va;
+                    call.bufferBytes = w->shm[h].bytes;
+                }
+            }
+            firstObject = false;
+        } else if (a.type == QteeOO && !call.given) {
+            call.given = a.object;
+        }
+    }
+    const pianofp::Said said = w->evidence.after(call, 0, nowUs(nullptr));
+    if (said == pianofp::Said::missed)
+        piano_aks_finger_missed(w->evidence.account());
+}
+
+IOReturn PianoFingerprint::runTeeLoop(bool startWithCallbackReply, PianoFpTeeReply *reply, bool orphan)
 {
     TeeWork *w = gTeeWork;
     memset(reply, 0, sizeof(*reply));
@@ -1386,7 +1600,7 @@ IOReturn PianoFingerprint::runTeeLoop(bool startWithCallbackReply, PianoFpTeeRep
             return kIOReturnSuccess;
         }
         if (type != QTEE_RESULT_CALLBACK) {
-            drainAsyncReleases(w->outBuf.va, w->outBuf.bytes, 0,
+            drainAsyncReleases(w, w->outBuf.va, w->outBuf.bytes, 0,
                                reply->released_ids, &reply->num_releases);
             w->callbackPending = false;
             reply->state = kPianoFpTeeDone;
@@ -1396,6 +1610,7 @@ IOReturn PianoFingerprint::runTeeLoop(bool startWithCallbackReply, PianoFpTeeRep
                                      w->pendingInvokeArgs, w->pendingInvokeNumArgs) != 0) {
                     reply->qtee_result = QTEE_ERR_UNAVAIL;
                 } else {
+                    noteResult();
                     reply->num_args = w->pendingInvokeNumArgs;
                     uint32_t off = 0u;
                     for (uint32_t i = 0; i < w->pendingInvokeNumArgs; ++i) {
@@ -1413,6 +1628,7 @@ IOReturn PianoFingerprint::runTeeLoop(bool startWithCallbackReply, PianoFpTeeRep
                             off += (a.size + 7u) & ~7u;
                         } else if (a.type == QteeOO) {
                             reply->args[i].object = a.object;
+                            remoteAdd(w, w->pendingOwner, a.object);
                         }
                     }
                     reply->data_bytes = off;
@@ -1430,7 +1646,7 @@ IOReturn PianoFingerprint::runTeeLoop(bool startWithCallbackReply, PianoFpTeeRep
         }
         ++w->answeredInCurrentInvoke;
         ++w->callbacks;
-        drainAsyncReleases(w->outBuf.va, w->outBuf.bytes, 1,
+        drainAsyncReleases(w, w->outBuf.va, w->outBuf.bytes, 1,
                            reply->released_ids, &reply->num_releases);
 
         const uint32_t cxt = le32(w->outBuf.va + 4u);
@@ -1446,6 +1662,8 @@ IOReturn PianoFingerprint::runTeeLoop(bool startWithCallbackReply, PianoFpTeeRep
             if (op == QTEE_OP_RELEASE && cxt >= PIANO_FP_OBJ_USER_BASE &&
                 reply->num_releases < PIANO_FP_TEE_MAX_RELEASES) {
                 reply->released_ids[reply->num_releases++] = cxt;
+            } else if (cxt < PIANO_FP_OBJ_USER_BASE) {
+                shmHeld(w, cxt, op == QTEE_OP_RETAIN);
             }
             putLe(w->outBuf.va, 0u, 4u);
             isCbReply = true;
@@ -1474,6 +1692,12 @@ IOReturn PianoFingerprint::runTeeLoop(bool startWithCallbackReply, PianoFpTeeRep
         if (cxt < PIANO_FP_OBJ_USER_BASE) {
             // Kernel SHM/mapping objects only support RETAIN/RELEASE
             qtee_finish_callback(w->outBuf.va, w->outBuf.bytes, &w->pendingCb, QTEE_ERR_UNAVAIL);
+            isCbReply = true;
+            continue;
+        }
+
+        if (orphan) {
+            qtee_finish_callback(w->outBuf.va, w->outBuf.bytes, &w->pendingCb, QTEE_ERR_DEFUNCT);
             isCbReply = true;
             continue;
         }
@@ -1510,14 +1734,18 @@ IOReturn PianoFingerprint::runTeeLoop(bool startWithCallbackReply, PianoFpTeeRep
             continue;
         }
         reply->data_bytes = off;
+        for (uint32_t i = 0; i < w->pendingCb.n; ++i)
+            if (w->pendingCb.args[i].type == QteeIO)
+                remoteAdd(w, w->pendingOwner, w->pendingCb.args[i].object);
         w->callbackPending = true;
         return kIOReturnSuccess;
     }
 }
 
-IOReturn PianoFingerprint::teeInvoke(const PianoFpTeeRequest *req, PianoFpTeeReply *reply)
+IOReturn PianoFingerprint::teeInvoke(void *owner, const PianoFpTeeRequest *req, PianoFpTeeReply *reply)
 {
-    if (!req || !reply || req->num_args > PIANO_FP_TEE_MAX_ARGS || req->data_bytes > PIANO_FP_TEE_INLINE_BYTES)
+    if (!req || !reply || req->num_args > PIANO_FP_TEE_MAX_ARGS || req->data_bytes > PIANO_FP_TEE_INLINE_BYTES ||
+        !req->cxt || (req->cxt & QTEE_OBJ_LOCAL))
         return kIOReturnBadArgument;
 
     IOLockLock(fTeeLock);
@@ -1544,7 +1772,7 @@ IOReturn PianoFingerprint::teeInvoke(const PianoFpTeeRequest *req, PianoFpTeeRep
             a.buf = const_cast<uint8_t *>(req->data + d.offset);
             a.size = d.size;
         } else if (d.type == QteeOB) {
-            if (obOff + d.size > PIANO_FP_TEE_INLINE_BYTES) {
+            if (d.size > PIANO_FP_TEE_INLINE_BYTES - obOff) {
                 IOLockUnlock(fTeeLock);
                 return kIOReturnNoSpace;
             }
@@ -1567,19 +1795,54 @@ IOReturn PianoFingerprint::teeInvoke(const PianoFpTeeRequest *req, PianoFpTeeRep
     memset(w->outBuf.va, 0, w->outBuf.bytes);
     ++w->invokes;
 
+    w->pendingOwner = owner;
+    w->callObject = req->cxt;
+    w->callMethod = req->op;
+    w->callInBytes = 0u;
+    if (req->num_args && req->args[0].type == QteeIB && req->args[0].size <= sizeof(w->callIn)) {
+        w->callInBytes = req->args[0].size;
+        memcpy(w->callIn, req->data + req->args[0].offset, w->callInBytes);
+    }
+    pianofp::Call call = {w->callObject, w->callMethod, w->callInBytes ? w->callIn : nullptr, w->callInBytes, nullptr, 0u, 0u, nullptr, 0u, 0};
+    bool firstObject = true;
+    for (uint32_t i = 0; i < req->num_args; ++i) {
+        if (w->pendingInvokeArgs[i].type != QteeIO)
+            continue;
+        const uint32_t h = findShmHandleForObj(w, w->pendingInvokeArgs[i].object);
+        if (h) {
+            ++w->shm[h].refs;
+            if (w->shm[h].shadowVa) {
+                memcpy(w->shm[h].va, w->shm[h].shadowVa, w->shm[h].bytes);
+                if (firstObject) {
+                    call.buffer = w->shm[h].va;
+                    call.bufferBytes = w->shm[h].bytes;
+                }
+            }
+        }
+        firstObject = false;
+    }
+    w->evidence.before(call);
+    if (req->op == QTEE_OP_RELEASE) {
+        remoteRemove(w, owner, req->cxt);
+        w->evidence.released(req->cxt);
+    }
+
     const IOReturn ret = runTeeLoop(false, reply);
+    bzero(w->callIn, sizeof(w->callIn));
+    if (reply->state == kPianoFpTeeDone)
+        tidyTee();
     IOLockUnlock(fTeeLock);
     return ret;
 }
 
-IOReturn PianoFingerprint::teeCallbackReply(const PianoFpTeeCbReply *cbReply, PianoFpTeeReply *reply)
+IOReturn PianoFingerprint::teeCallbackReply(void *owner, const PianoFpTeeCbReply *cbReply, PianoFpTeeReply *reply)
 {
     if (!cbReply || !reply || cbReply->data_bytes > PIANO_FP_TEE_INLINE_BYTES)
         return kIOReturnBadArgument;
 
     IOLockLock(fTeeLock);
     TeeWork *w = gTeeWork;
-    if (!w || !w->ready || w->failed || !w->callbackPending) {
+    if (!w || !w->ready || w->failed || !w->callbackPending || w->pendingOwner != owner) {
         IOLockUnlock(fTeeLock);
         return kIOReturnNotReady;
     }
@@ -1611,6 +1874,8 @@ IOReturn PianoFingerprint::teeCallbackReply(const PianoFpTeeCbReply *cbReply, Pi
     w->callbackPending = false;
 
     const IOReturn ret = runTeeLoop(true, reply);
+    if (reply->state == kPianoFpTeeDone)
+        tidyTee();
     IOLockUnlock(fTeeLock);
     return ret;
 }
@@ -1730,15 +1995,21 @@ IOReturn PianoFingerprint::acmSetBiometry(uint8_t builtinType, uint8_t availMask
     };
     const IOReturn r1 = sendEnv(kAcmEnvBuiltinBiometry, builtinType);
     const IOReturn r2 = sendEnv(kAcmEnvBiometryAvail, availMask);
-    IOLog("PianoFingerprint: ACM set biometry builtin=%u avail=%#x -> r1=0x%x r2=0x%x\n",
-          builtinType, availMask, static_cast<unsigned>(r1), static_cast<unsigned>(r2));
     return (r1 == kIOReturnSuccess) ? r2 : r1;
 }
 
 IOReturn PianoFingerprint::acmInjectBiometryMatch(const PianoFpAcmMatchReq *req)
 {
-    if (!req)
+    // A match without a context to hold it opens nothing, and an account never vouches for another one.
+    if (!req || !req->uid || pianofp::empty(req->acm_handle, 0, sizeof(req->acm_handle)))
         return kIOReturnBadArgument;
+    if (piano_aks_finger_state(req->uid) & (PIANO_AKS_FINGER_NEEDS_PASSWORD | PIANO_AKS_FINGER_LOCKED_OUT))
+        return kIOReturnNotPermitted;
+    IOLockLock(fTeeLock);
+    const bool matched = gTeeWork && gTeeWork->evidence.take(req->uid, proc_selfpid(), nowUs(nullptr));
+    IOLockUnlock(fTeeLock);
+    if (!matched)
+        return kIOReturnNotPermitted;
     constexpr size_t kFrameBytes = 60u + kAcmBioPayloadBytes;  // 8 hdr + 16 handle + 32 credHdr + 0x134 payload + 4 scope
     uint8_t frame[kFrameBytes];
     memset(frame, 0, sizeof(frame));
@@ -1753,30 +2024,18 @@ IOReturn PianoFingerprint::acmInjectBiometryMatch(const PianoFpAcmMatchReq *req)
     putLe(frame + 52u, kAcmBioPayloadBytes, 4u); // dataSize (> 0x130)
     // ACMCredentialDataBiometryMatched payload at frame+56 (x25+0x20 in ACM)
     uint8_t *p = frame + 56u;
-    putLe(p + 0x00u, req->flags ? req->flags : 0x4u, 4u);  // bit 2 (0x4) = Touch ID
+    putLe(p + 0x00u, 0x4u, 4u);  // bit 2 (0x4) = Touch ID
     memcpy(p + 0x04u, req->template_uuid, 16u);
     memcpy(p + 0x14u, req->catacomb_uuid, 16u);
     memcpy(p + 0x24u, req->db_hash, 32u);
     memcpy(p + 0x48u, req->keybag_uuid, 16u);
     memcpy(p + 0x99u, req->identity_uuid, 16u);
-    const uint32_t tokLen = req->unlock_token_len <= 32u ? req->unlock_token_len : 0u;
-    putLe(p + 0xadu, tokLen, 4u);
-    if (tokLen)
-        memcpy(p + 0xb1u, req->unlock_token, tokLen);
     // Scope trailing u32 at frame + 56 + kAcmBioPayloadBytes
-    putLe(frame + 56u + kAcmBioPayloadBytes, req->scope ? req->scope : 1u, 4u);
+    putLe(frame + 56u + kAcmBioPayloadBytes, 1u, 4u);   // this context only
 
     const IOReturn rc = acmSendCommand(frame, sizeof(frame));
     bzero(frame, sizeof(frame));
-    IOLog("PianoFingerprint: ACM inject BiometryMatched scope=%u flags=%#x unlock_uid=%u -> rc=0x%x\n",
-          req->scope ? req->scope : 1u, req->flags ? req->flags : 0x4u,
-          req->unlock_uid, static_cast<unsigned>(rc));
-    if (rc == kIOReturnSuccess && req->unlock_uid != 0u) {
-        const IOReturn urc = piano_aks_unlock_with_acm(req->unlock_uid, req->acm_handle);
-        IOLog("PianoFingerprint: AKS keybag unlock uid=%u -> 0x%x\n",
-              req->unlock_uid, static_cast<unsigned>(urc));
-    }
-    return rc;
+    return rc == kIOReturnSuccess ? piano_aks_finger_matched(req->uid, req->unlock != 0u, req->acm_handle) : rc;
 }
 
 // ---- PianoFingerprintUserClient ----
@@ -1800,22 +2059,24 @@ bool PianoFingerprintUserClient::start(IOService *provider)
     return fProvider != nullptr;
 }
 
+void PianoFingerprintUserClient::letGo()
+{
+    if (!fProvider)
+        return;
+    fProvider->sensorClose(this);
+    fProvider->teeClose(this);
+}
+
 void PianoFingerprintUserClient::stop(IOService *provider)
 {
-    if (fProvider) {
-        if (fSensorOwned) { fProvider->sensorClose(); fSensorOwned = false; }
-        if (fTeeOwned)    { fProvider->teeClose(this); fTeeOwned = false; }
-    }
+    letGo();
     fProvider = nullptr;
     IOUserClient::stop(provider);
 }
 
 IOReturn PianoFingerprintUserClient::clientClose()
 {
-    if (fProvider) {
-        if (fSensorOwned) { fProvider->sensorClose(); fSensorOwned = false; }
-        if (fTeeOwned)    { fProvider->teeClose(this); fTeeOwned = false; }
-    }
+    letGo();
     terminate();
     return kIOReturnSuccess;
 }
@@ -1826,7 +2087,7 @@ IOReturn PianoFingerprintUserClient::clientMemoryForType(UInt32 type, IOOptionBi
     if (!fProvider || !memory)
         return kIOReturnBadArgument;
     IOOptionBits mapOpts = 0;
-    IOMemoryDescriptor *desc = fProvider->teeCopyShmDescriptor(type, &mapOpts);
+    IOMemoryDescriptor *desc = fProvider->teeCopyShmDescriptor(this, type, &mapOpts);
     if (!desc)
         return kIOReturnNotFound;
     *memory = desc;
@@ -1844,28 +2105,24 @@ IOReturn PianoFingerprintUserClient::externalMethod(uint32_t selector, IOExterna
     switch (selector) {
     case kPianoFpSelSensorOpen: {
         uint32_t cnt = 0;
-        const IOReturn r = fProvider->sensorOpen(&cnt);
-        if (r == kIOReturnSuccess) {
-            fSensorOwned = true;
-            if (args->scalarOutputCount >= 1)
-                args->scalarOutput[0] = cnt;
-        }
+        const IOReturn r = fProvider->sensorOpen(this, &cnt);
+        if (r == kIOReturnSuccess && args->scalarOutputCount >= 1)
+            args->scalarOutput[0] = cnt;
         return r;
     }
     case kPianoFpSelSensorClose:
-        fSensorOwned = false;
-        return fProvider->sensorClose();
+        return fProvider->sensorClose(this);
     case kPianoFpSelSensorWaitIrq: {
         if (args->scalarInputCount < 1 || args->scalarOutputCount < 2)
             return kIOReturnBadArgument;
         uint32_t fired = 0, cnt = 0;
-        const IOReturn r = fProvider->sensorWaitIrq(static_cast<uint32_t>(args->scalarInput[0]), &fired, &cnt);
+        const IOReturn r = fProvider->sensorWaitIrq(this, static_cast<uint32_t>(args->scalarInput[0]), &fired, &cnt);
         args->scalarOutput[0] = fired;
         args->scalarOutput[1] = cnt;
         return r;
     }
     case kPianoFpSelSensorAckIrq:
-        return fProvider->sensorAckIrq();
+        return fProvider->sensorAckIrq(this);
     case kPianoFpSelSensorStatus: {
         if (!args->structureOutput || args->structureOutputSize < sizeof(PianoFpStatus))
             return kIOReturnBadArgument;
@@ -1878,20 +2135,19 @@ IOReturn PianoFingerprintUserClient::externalMethod(uint32_t selector, IOExterna
         uint32_t queues = 0;
         const IOReturn r = fProvider->teeOpen(&bridges, &queues);
         if (r == kIOReturnSuccess) {
-            fTeeOwned = true;
             if (args->scalarOutputCount >= 1) args->scalarOutput[0] = static_cast<uint64_t>(int64_t(bridges));
             if (args->scalarOutputCount >= 2) args->scalarOutput[1] = queues;
         }
         return r;
     }
     case kPianoFpSelTeeClose:
-        fTeeOwned = false;
         return fProvider->teeClose(this);
     case kPianoFpSelTeeAllocShm: {
         if (args->scalarInputCount < 1 || args->scalarOutputCount < 3)
             return kIOReturnBadArgument;
         uint32_t h = 0, objId = 0, actual = 0;
-        const IOReturn r = fProvider->teeAllocShm(this, static_cast<uint32_t>(args->scalarInput[0]), &h, &objId, &actual);
+        const IOReturn r = fProvider->teeAllocShm(this, static_cast<uint32_t>(args->scalarInput[0]),
+                                                  args->scalarInputCount >= 2 && (args->scalarInput[1] & kPianoFpShmDirect), &h, &objId, &actual);
         if (r == kIOReturnSuccess) {
             args->scalarOutput[0] = h;
             args->scalarOutput[1] = objId;
@@ -1902,12 +2158,16 @@ IOReturn PianoFingerprintUserClient::externalMethod(uint32_t selector, IOExterna
     case kPianoFpSelTeeFreeShm:
         if (args->scalarInputCount < 1)
             return kIOReturnBadArgument;
-        return fProvider->teeFreeShm(static_cast<uint32_t>(args->scalarInput[0]));
+        return fProvider->teeFreeShm(this, static_cast<uint32_t>(args->scalarInput[0]));
+    case kPianoFpSelTeeReserve:
+        if (args->scalarInputCount < 1)
+            return kIOReturnBadArgument;
+        return fProvider->teeReserve(args->scalarInput[0] != 0);
     case kPianoFpSelTeeInvoke: {
         if (!args->structureInput || args->structureInputSize < sizeof(PianoFpTeeRequest) ||
             !args->structureOutput || args->structureOutputSize < sizeof(PianoFpTeeReply))
             return kIOReturnBadArgument;
-        const IOReturn r = fProvider->teeInvoke(static_cast<const PianoFpTeeRequest *>(args->structureInput),
+        const IOReturn r = fProvider->teeInvoke(this, static_cast<const PianoFpTeeRequest *>(args->structureInput),
                                                 static_cast<PianoFpTeeReply *>(args->structureOutput));
         if (r == kIOReturnSuccess)
             args->structureOutputSize = sizeof(PianoFpTeeReply);
@@ -1917,7 +2177,7 @@ IOReturn PianoFingerprintUserClient::externalMethod(uint32_t selector, IOExterna
         if (!args->structureInput || args->structureInputSize < sizeof(PianoFpTeeCbReply) ||
             !args->structureOutput || args->structureOutputSize < sizeof(PianoFpTeeReply))
             return kIOReturnBadArgument;
-        const IOReturn r = fProvider->teeCallbackReply(static_cast<const PianoFpTeeCbReply *>(args->structureInput),
+        const IOReturn r = fProvider->teeCallbackReply(this, static_cast<const PianoFpTeeCbReply *>(args->structureInput),
                                                        static_cast<PianoFpTeeReply *>(args->structureOutput));
         if (r == kIOReturnSuccess)
             args->structureOutputSize = sizeof(PianoFpTeeReply);
@@ -1928,16 +2188,8 @@ IOReturn PianoFingerprintUserClient::externalMethod(uint32_t selector, IOExterna
             return kIOReturnBadArgument;
         uint32_t sec = 0, maxF = 0;
         const IOReturn r = fProvider->rpmbInfo(&sec, &maxF);
-        if (r == kIOReturnSuccess) {
-            args->scalarOutput[0] = sec;
-            args->scalarOutput[1] = maxF;
-            if (args->scalarOutputCount >= 3) {
-                uint8_t *kva = nullptr;
-                uint64_t kpa = 0;
-                uint32_t ksz = 0;
-                args->scalarOutput[2] = (piano_devauth_rpmb_buffer(&kva, &kpa, &ksz) == 0) ? 1u : 0u;
-            }
-        }
+        args->scalarOutput[0] = sec;
+        args->scalarOutput[1] = maxF;
         return r;
     }
     case kPianoFpSelAcmSetBiometry: {
@@ -1951,6 +2203,11 @@ IOReturn PianoFingerprintUserClient::externalMethod(uint32_t selector, IOExterna
             return kIOReturnBadArgument;
         return fProvider->acmInjectBiometryMatch(static_cast<const PianoFpAcmMatchReq *>(args->structureInput));
     }
+    case kPianoFpSelFingerState:
+        if (args->scalarInputCount < 1 || args->scalarOutputCount < 1)
+            return kIOReturnBadArgument;
+        args->scalarOutput[0] = piano_aks_finger_state(static_cast<uint32_t>(args->scalarInput[0]));
+        return kIOReturnSuccess;
     default:
         return kIOReturnUnsupported;
     }
