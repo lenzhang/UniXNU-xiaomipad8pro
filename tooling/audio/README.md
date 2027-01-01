@@ -56,3 +56,8 @@ Pass `--firmware-dir out/firmware` for forward ESP composition even when the old
 `fluence-ef.bin`. That older single-library file may remain in place for rollback. Keep the inputs and
 derived artifacts private. `PIANO_AUDIO_MIC_NS=0` omits both pins. `PIANO_AUDIO_FLUENCE=0` omits the
 pack for a DSP with its own loader. Missing calibration leaves the direct mic usable.
+
+## Clicks in a played tone
+
+`tone-clicks.py make` writes the steady tone to play on the tablet and `tone-clicks.py find` lists the clicks and gaps in a recording
+of it. `test-tone-clicks.py` checks it on made-up recordings. The tablet check is in [audio.md, section 18](../../docs/drivers/audio.md#18-a-short-noise-now-and-then-while-sound-plays-w-546-2027-01-01-host-tested-not-yet-on-the-tablet).

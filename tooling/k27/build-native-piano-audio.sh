@@ -51,6 +51,7 @@ probe_copy "SmmuStream.h is PianoDwc3's" "$P/SmmuStream.h" "$D/package/PianoDwc3
 python3 "$D/package/common/tests/run-firmware-tests.py"   # the shared run-time firmware loader (docs/kc-space.md 6)
 python3 -I "$D/tooling/audio/spk-prot-extract.py" --self-test    # the private files' tools, on synthetic data
 python3 -I "$D/tooling/audio/spk-dolby-extract.py" --self-test
+python3 -B "$D/tooling/audio/test-tone-clicks.py"                  # the click finder of the playback check (audio.md 18)
 # The preset's pin. The pin's path is PianoAudio/<the file's name>: a copy under another name is staged through fs19xx.fsm.
 PRESET_SHA=ab060b8476065bd789f327f7f8e724a2e17d94e93a85e2e8aa4b4954ce88b90e
 grep -q "${PRESET_SHA:0:8}" "$P/AudioSha256.c" || { echo "Error: the preset's pin and AudioSha256.c disagree" >&2; exit 1; }
