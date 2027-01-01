@@ -68,7 +68,23 @@ struct FeedbackTests {
     try await recorder(work.appendingPathComponent("recorder", isDirectory: true))
     try size(work)
     try await upload(work.appendingPathComponent("upload", isDirectory: true), inbox: arguments[3], refusing: arguments[4])
+    await community(arguments[3], refusing: arguments[4])
     print("feedback: \(checks) checks passed")
+  }
+
+  /// The question about the users' group: an answer, or nothing at all, and never for long.
+  static func community(_ inbox: String, refusing: String) async {
+    for _ in 0..<2 {   // the second would show a cookie that was kept
+      let answer = await PianoFeedbackClient(endpoint: inbox, timeout: 5).community()
+      check(answer.flatMap(PianoCommunityGroup.read)?.number == "987654321", "the server's group")
+    }
+    for endpoint in ["", "http://feedback.example", "http://127.0.0.1:1", refusing, refusing + "/redirect"] {
+      let answer = await PianoFeedbackClient(endpoint: endpoint, timeout: 5).community()
+      check(answer == nil, "'\(endpoint)' gives no group")
+    }
+    let start = ContinuousClock.now
+    let late = await PianoFeedbackClient(endpoint: inbox + "/stall", timeout: 0.5).community()
+    check(late == nil && ContinuousClock.now - start < .seconds(2.5), "a server that does not answer")
   }
 
   static func sanitizer(_ file: URL) throws {

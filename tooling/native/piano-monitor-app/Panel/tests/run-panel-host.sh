@@ -48,7 +48,7 @@ compile() {   # OUT TEST DIRECTORY-OF-THE-KEYS [OPTION]
     "$monitor/"{MonitorCore,LoginItems}.swift \
     {PanelBoot,PianoServices,TabletUpdate,PianoReading,PianoControlCenterCore,PianoControlCenterStore,PianoPanelView,PianoSettingsParts,PianoPen,PianoSettingsPages,PianoSettingsWindow}.swift \
     "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift \
-    "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoPictureLog,PianoFeedbackClient,PianoFeedbackView}.swift "$app.objects/PianoFeedbackEndpoint.swift" \
+    "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoPictureLog,PianoCommunity,PianoFeedbackClient,PianoFeedbackView}.swift "$app.objects/PianoFeedbackEndpoint.swift" \
     "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift "$monitor/../piano-unlock/Plugin/PianoLockScreenPolicyCore.swift" "$3/"{PianoPatternGridView,PianoPinPadView}.swift \
     "$monitor/../piano-torch/TorchCommands.swift" "tests/$2" "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${objects[@]}" "${frameworks[@]}" -o "$1"
 }

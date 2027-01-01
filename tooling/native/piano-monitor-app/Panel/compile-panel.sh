@@ -27,7 +27,7 @@ xcrun swiftc -j 2 -O -target arm64e-apple-macos26.0 -enable-bare-slash-regex \
   -import-objc-header "$panel/PianoPanel.h" "$monitor/"{PianoMonitorApp,MonitorCore,LoginItems}.swift \
   "$panel/"{PanelBoot,PianoServices,TabletUpdate,PianoReading,PianoControlCenterCore,PianoControlCenterStore,PianoPanelView,PianoSettingsParts,PianoPen,PianoSettingsPages,PianoSettingsWindow}.swift \
   "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift \
-  "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoPictureLog,PianoFeedbackClient,PianoFeedbackView}.swift "$objects/PianoFeedbackEndpoint.swift" \
+  "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoPictureLog,PianoCommunity,PianoFeedbackClient,PianoFeedbackView}.swift "$objects/PianoFeedbackEndpoint.swift" \
   "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift "$monitor/../piano-unlock/Plugin/"{PianoLockScreenPolicyCore,PianoPatternGridView,PianoPinPadView}.swift \
   "$monitor/../piano-torch/"TorchCommands.swift "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${files[@]}" \
   -lc++ -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreServices -framework QuartzCore \

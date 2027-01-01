@@ -36,11 +36,17 @@ done
 url=$(cat "$work/inbox")
 nice -n 19 "$work/feedback_tests" "$root/tooling/feedback/pii-vectors.json" "$work" "$url" "$url/refuse"
 # One report arrived: the others were refused, and the redirect was not followed.
-python3 - "$work/inbox.got" <<'PY'
+python3 - "$work/inbox.got" "$work/inbox.asked" <<'PY'
 import json, sys
 got = [json.loads(line) for line in open(sys.argv[1])]
 assert len(got) == 1, got
 assert got[0]['agent'] == 'PianoMonitor' and got[0]['meta']['source'] == 'macos' and got[0]['meta']['category'] == 'wifi', got
 assert got[0]['names'][:2] == ['SUMMARY.md', 'meta.json'], got
 print('inbox: one report, readable')
+asked = [json.loads(line) for line in open(sys.argv[2])]
+assert [path for path, _ in asked] == ['/v1/community'] * 2 + ['/refuse/v1/community', '/refuse/redirect/v1/community', '/stall/v1/community'], asked
+for _, headers in asked:   # nothing about who asks: no cookie, no language, no version
+    assert set(headers) <= {'Host', 'Accept', 'Accept-Language', 'Accept-Encoding', 'Connection', 'User-Agent'}, headers
+    assert headers['User-Agent'] == 'PianoMonitor' and headers['Accept-Language'] == '*', headers
+print('inbox: the question about the group names nobody')
 PY

@@ -93,7 +93,7 @@ monitor_values() {
         printf "front %s\n" "$(lsappinfo info -only bundleid "$(lsappinfo front)" | sed -n "s/.*undleI[Dd][a-z]*\"*=\"\([^\"]*\)\".*/\1/p")"
         printf "apps %s\n" "$(lsappinfo list | sed -n "s/.*bundleID=\"\([^\"]*\)\".*/\1/p" | tr "\n" " ")"
         text=$(pbpaste)
-        case $text in *"--pack directmetal"*) kind=metal ;; *"--pack directinfer"*) kind=inference ;; "Device: Xiaomi Pad 8 Pro"*) kind=diagnostics ;; "") kind=empty ;; *) kind=other ;; esac
+        case $text in *"--pack directmetal"*) kind=metal ;; *"--pack directinfer"*) kind=inference ;; "Device: Xiaomi Pad 8 Pro"*) kind=diagnostics ;; "") kind=empty ;; *[!0-9]*) kind=other ;; *) kind=number ;; esac
         printf "clip %s\nclip_sum %s\n" "$kind" "$(printf %s "$text" | /usr/bin/shasum | cut -d" " -f1)"'
 }
 

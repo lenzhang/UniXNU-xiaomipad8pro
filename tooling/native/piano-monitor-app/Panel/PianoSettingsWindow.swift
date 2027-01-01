@@ -67,6 +67,7 @@ final class PianoSettingsModel {
   @ObservationIgnored let lock: PianoTouchLockModel
   @ObservationIgnored let face: PianoFaceModel
   @ObservationIgnored let pen: PianoPenModel
+  @ObservationIgnored let community: PianoCommunityModel
   @ObservationIgnored var readPack: (PianoPack) -> PianoPackInfo = PianoPackInfo.read
   @ObservationIgnored var onLook: () -> Void = {}
   @ObservationIgnored var openGuide: () -> Void = {}
@@ -76,8 +77,10 @@ final class PianoSettingsModel {
     NSPasteboard.general.setString(text, forType: .string)
   }
 
-  init(store: PianoControlCenterStore, monitor: MonitorModel, lock: PianoTouchLockModel? = nil, face: PianoFaceModel? = nil, pen: PianoPenModel? = nil) {
+  init(store: PianoControlCenterStore, monitor: MonitorModel, lock: PianoTouchLockModel? = nil, face: PianoFaceModel? = nil, pen: PianoPenModel? = nil,
+       community: PianoCommunityModel? = nil) {
     (self.store, self.monitor, self.lock, self.face, self.pen) = (store, monitor, lock ?? PianoTouchLockModel(), face ?? PianoFaceModel(), pen ?? PianoPenModel())
+    self.community = community ?? PianoCommunityModel()
   }
 
   func hostChanged() { hostRevision &+= 1 }

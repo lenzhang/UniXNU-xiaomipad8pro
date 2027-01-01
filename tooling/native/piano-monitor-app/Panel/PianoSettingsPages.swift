@@ -356,6 +356,8 @@ struct PianoHelpPage: View {
       PianoLinkRow(id: "panel.report", title: PianoL10n.s(en: "Report a problem…", zh: "反馈问题…"),
                    note: PianoL10n.s(en: "Say what happened; the logs that help are added, and you see them before anything is sent", zh: "说说发生了什么；会附上有用的日志，发送前你可以先看")) { model.openFeedback() }
       PianoLine()
+      PianoCommunityRow(model: model, community: model.community)
+      PianoLine()
       PianoLinkRow(id: "panel.guide", title: PianoL10n.s(en: "Show the welcome guide again…", zh: "重新看一遍新手引导…")) { model.openGuide() }
     }
     PianoGroup(header: PianoL10n.s(en: "Enhancement packs", zh: "增强包"),
@@ -402,6 +404,38 @@ struct PianoHelpPage: View {
     } else {
       Color.primary.opacity(0.08)
     }
+  }
+}
+
+/// The users' group. Its code is for a phone held in front of the tablet: dark on white in both looks, with the quiet zone a reader needs.
+struct PianoCommunityRow: View {
+  let model: PianoSettingsModel
+  let community: PianoCommunityModel
+
+  var body: some View {
+    let group = community.group
+    HStack(spacing: 14) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text(PianoL10n.s(en: "QQ group (in Chinese)", zh: "QQ 交流群")).font(.system(size: 15.5))
+        Text(PianoL10n.s(en: "Number: ", zh: "群号：") + group.number + (group.name.isEmpty ? "" : " · " + group.name))
+          .font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
+        Text(PianoL10n.s(en: "Scan the code with QQ on your phone to join", zh: "用手机 QQ 扫码加入")).font(.system(size: 13)).foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        PianoPill(id: "community.copyNumber", title: model.copied == "community.copyNumber" ? PianoL10n.s(en: "Copied", zh: "已复制") : PianoL10n.s(en: "Copy Number", zh: "复制群号")) {
+          model.copy(group.number, as: "community.copyNumber")
+        }
+        .padding(.top, 9)
+      }
+      Spacer(minLength: 0)
+      if let code = community.code {
+        Image(decorative: code, scale: 1).resizable().interpolation(.high).frame(width: 132, height: 132)
+          .padding(14).background(.white, in: RoundedRectangle(cornerRadius: 8))
+          .accessibilityElement().accessibilityAddTraits(.isImage)
+          .accessibilityLabel(PianoL10n.s(en: "QR code: join the QQ group", zh: "二维码：加入 QQ 交流群"))
+      }
+    }
+    .padding(16)
+    .onAppear { community.draw() }
   }
 }
 

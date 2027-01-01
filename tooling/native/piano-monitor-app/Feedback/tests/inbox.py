@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """A stand-in for the feedback inbox on 127.0.0.1, for run-feedback-host.sh. inbox.py FILE: writes its address to FILE and, for each
-report it takes, one JSON line to FILE.got. /refuse answers 503, /refuse/portal a page, /refuse/redirect a redirect to the real path."""
+report it takes, one JSON line to FILE.got. /v1/community names a group and puts the question's headers into FILE.asked. /refuse answers 503, /refuse/portal a page, /refuse/redirect a redirect to the real path."""
 import email
 import email.policy
 import http.server
@@ -38,8 +38,24 @@ class Inbox(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(answer)
 
-    def do_GET(self):   # where a followed redirect would arrive
-        self.do_POST()
+    def do_GET(self):
+        if self.path.endswith('/v1/community'):
+            with open(sys.argv[1] + '.asked', 'a') as out:
+                out.write(json.dumps([self.path, dict(self.headers.items())]) + '\n')
+            if self.path.startswith('/stall'):
+                time.sleep(3)
+                return
+            status = {'/v1/community': 200, '/refuse/v1/community': 404, '/refuse/redirect/v1/community': 302}[self.path]
+            answer = b'{"group":{"kind":"qq","name":"Two","number":"987654321","link":"https://qm.qq.com/q/next"}}'
+            self.send_response(status)
+            self.send_header('Set-Cookie', 'who=someone')
+            if status == 302:
+                self.send_header('Location', '/v1/community')
+            self.send_header('Content-Length', str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+            return
+        self.do_POST()   # where a followed redirect would arrive
 
     def log_message(self, *args):
         pass

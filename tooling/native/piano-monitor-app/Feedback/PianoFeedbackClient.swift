@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The app's one way to send anything: a bundle, once, because the user pressed the button (PianoFeedbackModel.submit).
+// It also asks the same server for the users' group (PianoCommunity.swift), a question that carries nothing.
 import Foundation
 
 enum PianoFeedbackError: Error, Equatable {
@@ -26,8 +27,15 @@ struct PianoFeedbackClient {
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
   }
 
-  static func request(_ bundle: PianoFeedbackBundle, endpoint: String) throws -> URLRequest {
+  private static func request(to path: String, endpoint: String) throws -> URLRequest {
     guard let base = URL(string: endpoint), let host = base.host, base.scheme == "https" || host == "127.0.0.1" else { throw PianoFeedbackError.notConfigured }
+    var request = URLRequest(url: base.appendingPathComponent(path), timeoutInterval: 60)
+    request.setValue("PianoMonitor", forHTTPHeaderField: "User-Agent")   // not the system's own, which tells versions and model
+    return request
+  }
+
+  static func request(_ bundle: PianoFeedbackBundle, endpoint: String) throws -> URLRequest {
+    var request = try Self.request(to: "v1/feedback", endpoint: endpoint)
     let boundary = "piano-" + UUID().uuidString
     var body = Data()
     func part(_ head: String, _ data: Data) {
@@ -38,16 +46,13 @@ struct PianoFeedbackClient {
     part("name=\"meta\"", try JSONEncoder().encode(bundle.meta))
     part("name=\"bundle\"; filename=\"bundle.tar.gz\"\r\nContent-Type: application/gzip", bundle.archive)
     body.append(Data("--\(boundary)--\r\n".utf8))
-    var request = URLRequest(url: base.appendingPathComponent("v1/feedback"), timeoutInterval: 60)
     request.httpMethod = "POST"
     request.httpBody = body
     request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-    request.setValue("PianoMonitor", forHTTPHeaderField: "User-Agent")   // not the system's own, which tells versions and model
     return request
   }
 
-  func send(_ bundle: PianoFeedbackBundle) async -> PianoFeedbackError? {
-    guard let request = try? Self.request(bundle, endpoint: endpoint) else { return .notConfigured }
+  private func answer(to request: URLRequest) async -> (data: Data, status: Int)? {
     let config = URLSessionConfiguration.ephemeral
     config.timeoutIntervalForResource = timeout   // bound the entire upload, even if the peer keeps trickling bytes
     config.waitsForConnectivity = false
@@ -55,8 +60,21 @@ struct PianoFeedbackClient {
     config.urlCredentialStorage = nil
     let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     defer { session.finishTasksAndInvalidate() }
-    guard let (data, response) = try? await session.data(for: request) else { return .offline }
-    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    guard let (data, response) = try? await session.data(for: request) else { return nil }
+    return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+  }
+
+  /// The server's answer about the group; nil when there is none.
+  func community() async -> Data? {
+    guard var request = try? Self.request(to: "v1/community", endpoint: endpoint) else { return nil }
+    request.setValue("*", forHTTPHeaderField: "Accept-Language")   // not the user's languages
+    guard let (data, status) = await answer(to: request), status == 200 else { return nil }
+    return data
+  }
+
+  func send(_ bundle: PianoFeedbackBundle) async -> PianoFeedbackError? {
+    guard let request = try? Self.request(bundle, endpoint: endpoint) else { return .notConfigured }
+    guard let (data, status) = await answer(to: request) else { return .offline }
     // A hotel's login page also answers 200.
     guard status == 200, (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["ok"] as? Bool == true else {
       return status == 200 ? .offline : .refused(status)

@@ -46,11 +46,11 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
 
   convenience override init() { self.init(monitor: MonitorModel(), store: PianoControlCenterStore()) }
 
-  init(monitor: MonitorModel, store: PianoControlCenterStore) {
+  init(monitor: MonitorModel, store: PianoControlCenterStore, community: PianoCommunityModel? = nil) {
     self.monitor = monitor
     self.store = store
     hosting = PianoPanelController(store: store)
-    settings = PianoSettingsWindow(model: PianoSettingsModel(store: store, monitor: monitor))
+    settings = PianoSettingsWindow(model: PianoSettingsModel(store: store, monitor: monitor, community: community))
     super.init()
     wire()
     var token: Int32 = -1
@@ -189,6 +189,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
       settings.model.hostChanged()
       if settings.model.section == .boot { host?.refreshBoot() }
       if settings.model.section == .touch { settings.model.pen.refresh() }
+      if settings.model.section == .help, settings.model.seen { settings.model.community.refresh() }
       Task { await tabletUpdate.refresh() }
       sync()
     }

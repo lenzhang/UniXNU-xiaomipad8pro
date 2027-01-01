@@ -141,7 +141,8 @@ struct PianoFeedbackView: View {
   var body: some View {
     Group {
       switch model.phase {
-      case .sent: result("checkmark.circle.fill", .green, PianoL10n.s(en: "✓ Feedback sent. Thank you for helping!", zh: "✓ 反馈已提交，感谢帮助改进！"), "", nil)
+      case .sent: result("checkmark.circle.fill", .green, PianoL10n.s(en: "✓ Feedback sent. Thank you for helping!", zh: "✓ 反馈已提交，感谢帮助改进！"),
+                         PianoL10n.s(en: "QQ group (in Chinese): ", zh: "QQ 交流群：") + PianoCommunityGroup.known().number, nil)
       case .saved(let url, let reason):
         result("folder.fill", .orange, PianoL10n.s(en: "Saved in \(url.deletingLastPathComponent().lastPathComponent): \(url.lastPathComponent)", zh: "诊断包已保存至 \(url.deletingLastPathComponent().lastPathComponent)：\(url.lastPathComponent)"), reason, url)
       case .failed(let reason): result("exclamationmark.triangle.fill", .red, reason, "", nil)

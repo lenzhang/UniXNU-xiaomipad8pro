@@ -202,6 +202,7 @@ CONTROLS = [
     front('changelog.releases', 'changelog'),
     opens('panel.report', 'settings.help', 'feedback.window', 'close:feedback.window'),
     opens('panel.guide', 'settings.help', 'guide.window', 'close:guide.window'),
+    copies('community.copyNumber', 'settings.help', 'number'),
     copies('packs.metal', 'settings.help', 'metal'),
     copies('packs.inference', 'settings.help', 'inference'),
     front('about.project', 'settings.help'),
