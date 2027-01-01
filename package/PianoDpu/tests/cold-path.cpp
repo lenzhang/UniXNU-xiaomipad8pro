@@ -114,6 +114,34 @@ static void slavePll()
   }
 }
 
+// A scaled desktop left on the pipes over a sleep: the scaler's words come back from the capture, the filter's memory, which goes with
+// the power, from the formula and before the flush. Without the separable filter nothing is written there.
+static void scalerFilter()
+{
+  for (const uint32_t filter : {2u, 3u}) {
+    Model m;
+    boot(m);
+    for (unsigned v = 0; v < kVigCount; ++v) m.reg[kMdp + kPipes[v].base + 0xa04] = v < 2 ? 0x80004001u | filter << 16 : 0;
+    Snapshot s;
+    const char *why = "";
+    CHECK(capture(m, kMdssDepth, s, &why) && powerOff(m, s).ok);
+    m.collapseMmcx();
+    m.stored.clear();
+    CHECK(powerOn(m, s, kMdssDepth).ok);
+    const auto flush = std::find(m.stored.begin(), m.stored.end(), kMdp + kCtlBase + kCtlFlush);
+    for (unsigned v = 0; v < kVigCount; ++v) {
+      const uint64_t b = kMdp + kPipes[v].base;
+      const bool on = v < 2 && filter == 2;
+      CHECK(m.storesIn(b + 0xb00, b + 0xb00 + 4 * scaler::kFilterWords) == (on ? scaler::kFilterWords : 0u));
+      CHECK(m.storesIn(b + 0xa4c, b + 0xa50) == (on ? 1u : 0u));
+      if (!on) continue;
+      for (unsigned i = 0; i < scaler::kFilterWords; ++i) CHECK(m.get(b + 0xb00 + 4 * i) == scaler::kFilter.word[i]);
+      CHECK(std::find(m.stored.begin(), flush, b + 0xa4c) != flush);
+    }
+    noViolations(m);
+  }
+}
+
 // A DSI PLL that does not lock: the rebuild stops there, with no access to the hosts behind their never-started clocks.
 static void pllFails()
 {
@@ -290,6 +318,7 @@ int main()
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
   cycle(kMdssDepth, kAhbOnPll1);
   slavePll();
+  scalerFilter();
   pllFails();
   offFailsUndo();
   dcsFailsUndo();

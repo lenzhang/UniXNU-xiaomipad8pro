@@ -50,7 +50,6 @@ struct PipeRect {
   unsigned pipe = kNoPipe;
   Rect src, dst;  // dst is in the paired mixer's panel coordinates, including on the right
   bool scaler = false;
-  int32_t overlap = 0;  // the columns of src past the pipe's own half, which only the filter reads
   constexpr bool used() const { return pipe < kPipeCount; }
   static constexpr uint32_t word(int32_t high, int32_t low) { return (uint32_t(high) << 16) | uint32_t(low); }
   constexpr uint32_t srcSize() const { return word(src.h, src.w); }
@@ -71,7 +70,7 @@ constexpr bool valid(PipeRect r, uint32_t width, uint32_t height)
   if (!r.scaler)
     return r.src.w == r.dst.w && r.src.h == r.dst.h && even(r.src) && even(r.dst);
   return kPipes[r.pipe].vig && r.src.w <= int32_t(kVigMaxLineWidth) &&
-         scaleAxis(uint32_t(r.src.w - r.overlap), uint32_t(r.dst.w)) && scaleAxis(uint32_t(r.src.h), uint32_t(r.dst.h));
+         scaleAxis(uint32_t(r.src.w), uint32_t(r.dst.w)) && scaleAxis(uint32_t(r.src.h), uint32_t(r.dst.h));
 }
 
 struct BaseSize {
@@ -80,24 +79,15 @@ struct BaseSize {
   constexpr bool scaled() const { return width || height; } // empty selects inherited geometry
 };
 
-// The bilinear filter takes an output column from the two source columns around it, so the left half's last ones can need the right
-// half's first: the left pipe then fetches that column too, or the seam would repeat its own last one. phase and step as scaler::rgb's.
-constexpr int32_t seamOverlap(uint32_t src, uint32_t dst)
+// Each pipe's own half. What its filter reads past the middle is the scaler's pixel extension (DpuScaler.h rgb).
+constexpr PipeRect baseRect(unsigned side, BaseSize size = {})
 {
-  const uint64_t last = uint64_t(dst - 1) * ((uint64_t(src) << 21) / dst);
-  return (last >> 21) + 1 >= src && (last & ((1u << 21) - 1)) ? 1 : 0;
-}
-
-// yuv: the video's halves stay on whole chroma samples, without the overlap.
-constexpr PipeRect baseRect(unsigned side, BaseSize size = {}, bool yuv = false)
-{
-  const Rect out{int32_t(side) * kSeam, 0, kSeam, kPanelHeight};
+  const Rect out{side ? kSeam : 0, 0, kSeam, kPanelHeight};
   if (!size.scaled())
     return {side, out, out};
   const int32_t left = int32_t(size.width / 2);
-  const int32_t overlap = side || yuv || !left ? 0 : seamOverlap(uint32_t(left), uint32_t(kSeam));
-  const Rect src{side ? left : 0, 0, side ? int32_t(size.width) - left : left + overlap, int32_t(size.height)};
-  return {side, src, out, true, overlap};
+  const Rect src{side ? left : 0, 0, side ? int32_t(size.width) - left : left, int32_t(size.height)};
+  return {side, src, out, true};
 }
 
 constexpr bool validBaseSize(BaseSize size)
@@ -114,7 +104,7 @@ constexpr bool validYuvSize(BaseSize size)
 {
   return size.width && size.height && size.width % 4 == 0 && size.height % 2 == 0 &&
          scaleAxis(size.width, kPanelWidth) && scaleAxis(size.height, kPanelHeight) &&
-         valid(baseRect(0, size, true), size.width, size.height) && valid(baseRect(1, size, true), size.width, size.height);
+         valid(baseRect(0, size), size.width, size.height) && valid(baseRect(1, size), size.width, size.height);
 }
 
 // The boot splash carve-out is the CPU compositor's scanout backing. Keep a
@@ -222,7 +212,7 @@ constexpr Plan makePlan(Topology path, uint32_t freeFetch = 0, const Geometry *g
   out.layerActive = 3;  // LM0 and LM1
   out.flush = (1u << 17) | (1u << kLmFlushBit[0]) | (1u << kLmFlushBit[1]) | flushBit(0) | flushBit(1);
   for (unsigned side = 0; side < 2; ++side) {
-    out.base[side] = baseRect(side, size, video);
+    out.base[side] = baseRect(side, size);
     if (out.overlay[side].used()) {
       out.fetchActive |= fetchBit(out.overlay[side].pipe);
       out.flush |= flushBit(out.overlay[side].pipe);

@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include "DpuSurvey.h"
 #include "DpuPanel.h"
+#include "DpuScaleFilter.h"
 
 namespace pianodpu {
 namespace cold {
@@ -945,6 +946,12 @@ struct Run {
   {
     at("DPU configuration");
     for (unsigned k = kDpuUbwcWords; k < kDpu.n; ++k) wr(kMdss + kDpu.off[k], s.dpu[k]);
+    // A scaler that was on with its separable filter lost the filter's memory with the power.
+    for (unsigned v = 0; v < kVigCount; ++v) {
+      const uint64_t b = kMdp + kPipes[v].base;
+      if ((dpuWord(b + 0xa04) & (3u << 16 | 1u)) == (2u << 16 | 1u))
+        scaler::writeFilter([&](uint32_t offset, uint32_t word) { wr(b + offset, word); });
+    }
     for (unsigned c = 0; c < kCtlCount; ++c) {
       const uint64_t b = kMdp + kCtlBase + kCtlStride * c;
       const uint32_t intf = dpuWord(b + kCtlIntfActive);

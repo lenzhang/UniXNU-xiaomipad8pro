@@ -1050,12 +1050,59 @@ types only (`-fsyntax-only`), so the first kext build is the compile check. (e) 
 not read them. (f) The QSEED mode bits, the zero chroma phase, 10-bit CSC levels and the `YSTRIDE0` upper half are the increment-1 unverified
 items and are what gate items 2, 3 and 5 test.
 
+## The scaler's filter
+
+W-559, `DpuScaleFilter.h` and `DpuScaler.h`. Host tested and modelled only; no tablet has run it yet.
+
+**At the panel's own size nothing filters.** A 3200×2136 desktop ("looks like 1600×1068", the default) runs with the scaler words the
+firmware left, which are off or a unity step, and every pixel reaches the panel as drawn. The four other sizes in System Settings go
+through the VIG pair's scaler. No GPU pass scales the desktop. `GopScale.h` scales rows on the CPU, still bilinear, only for a frame
+that cannot be scanned out directly.
+
+**What was wrong.** Like mainline Linux, the driver chose the bilinear filter (mode 3) with a zero start phase. It averages two pixels
+at almost every place, which takes contrast from thin strokes, and it moves the picture by up to half a source pixel.
+
+**The filter.** Mode 2 takes four pixels a direction with weights from a memory of 33 words at VIG + `0xb00`; bit 0 of `0xa4c` makes
+the next flush take them. Each word is one 1/64 of a pixel, up to the half, and the hardware mirrors the rest. It holds the weights
+of the pixels -1, 0, +1 and +2 from the high byte down, in 1/256, the outer two signed. The sum is 256; a middle weight of 256 is written as 0.
+The layout is known from the yzddmr6/onepluspad-2pro-macos project, which read it from a stock Android library. The vendor's
+weights are not in this repository. Ours are computed at build time from R. Keys' cubic convolution (1981) with a = -3/4:
+
+    |x| < 1:       (a + 2) |x|^3 - (a + 3) |x|^2 + 1
+    1 <= |x| < 2:  a |x|^3 - 5a |x|^2 + 8a |x| - 4a
+
+**Why this one.** A host model drew black text with CoreText at each size, scaled it to the panel with each filter and compared the
+result with Lanczos-3. What a real Mac uses for its own scaled sizes is not known to us; Lanczos-3 is the common reference. Of
+a = -0.4, -0.5, -0.6, -0.75, -1 and Lanczos-2, a = -0.75 was the closest over the four sizes together.
+
+| Looks like | Distance to Lanczos-3, bilinear as it was / bilinear centred / now (rms of 255) | Detail kept, was / now | Text edge 10–90 %, was / now / Lanczos-3 (panel pixels) | Contrast of a 1-pixel line pattern, was / now |
+|---|---|---|---|---|
+| 1800×1202 | 5.1 / 4.2 / 1.8 | 85 / 103 % | 1.31 / 1.16 / 1.15 | 81 / 93 % |
+| 1400×935 | 6.2 / 5.3 / 1.4 | 80 / 98 % | 1.41 / 1.18 / 1.14 | 80 / 92 % |
+| 1200×801 | 9.4 / 5.9 / 1.5 | 82 / 98 % | 1.51 / 1.28 / 1.25 | 88 / 91 % |
+| 1000×668 | 13.4 / 6.3 / 1.6 | 80 / 98 % | 1.67 / 1.40 / 1.37 | 77 / 89 % |
+
+The first distance includes the shift of the zero start phase, which is not softness; the second is the fair comparison. No filter makes
+these sizes as sharp as 1:1, Lanczos-3 neither: the desktop is drawn with other pixels than the panel has.
+
+**The sampling.** `axis()` puts both pipes on one grid, centred on the panel. Each pipe keeps its half of the source and gets the
+neighbours it needs from the other half through the pixel extension (`0x100`–`0x128`), so there is no step at the middle of the panel.
+
+**When the words are written.** With each change to a scaled size, in the same flush as the other registers, and never for a frame of
+the same size. The memory loses its words with the display's power: `cold::Run::dpuOn` writes them again after a sleep. The log line
+`RGB scaler filter:` shows the mode and three words read back at a change of size; it decides nothing, since it is not known yet whether
+this memory can be read.
+
+**Not done.** The video's program (`scaler::yuv`) stays bilinear. The scaler's detail enhancer stays off, as its transfer function is
+not documented. The clock and memory votes are unchanged: Linux's formula for them does not depend on the filter.
+
 ## 11. Licence note
 
 The msm DPU/DSI/SMMU and panel drivers, SunUEFI's Linux patches (GPL-2.0) and the stock panel XML are read as the specification
 only (offsets, fields, sequences, delays); nothing is copied. B1d's matrix layout is a fact from Asahi Linux's DCP driver (GPL-2.0
 OR MIT, read only); the gamma table's layout is the public iOS night-light tools' (from memory, unverified: B1d-0); B1e's DSI command
-FIFO route follows UniXNU-sm8750-common's PeripheralIO.h (BSD-2-Clause-Patent), re-written. No vendor binary was read. PianoDpu is BSD-2-Clause-Patent; its shape comes from PianoAudio
+FIFO route follows UniXNU-sm8750-common's PeripheralIO.h (BSD-2-Clause-Patent), re-written. No vendor binary was read by us (the layout of the scaler's filter words is
+a fact from another project that did, see "The scaler's filter"). PianoDpu is BSD-2-Clause-Patent; its shape comes from PianoAudio
 (this repository). GopFramebuffer and ShengUfs (BSD-2-Clause-Patent) are the named donors of B1b: B1b re-expresses their address-only
 flip, latch poll, window slots and in-place bank enable (with its SEP 7, terminate-on-fault and undo facts) in new code; the SMMU
 registers and the descriptor format follow the ARM SMMU v2 architecture and VMSAv8-64 (ARM's public specifications). K90 (APSL 2.0)

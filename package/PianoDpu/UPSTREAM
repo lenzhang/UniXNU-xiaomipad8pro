@@ -161,3 +161,9 @@ tools/stage1-kc/native-display/X1EGopDisplay.cpp (restoreMdpClockLocked after de
 
 DP DSC encoders and two-pixel INTF0 timing (2026-12-28): see UPSTREAM.dp-dsc-5k-minrate-1228,
 NOTICE.dp-dsc-5k-minrate-1228.md and LICENSE.dp-dsc-5k-minrate-1228.
+
+The scaler's sampling (W-559), yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors):
+  DpuScaleFilter.h: axis() adapts drivers/soc/display/Sm8750Dpu/DpuScale.h at f54fbf6c57a8 (9a63df60f7b4, 99dd20d1b7ff). The layout of the
+    filter's words and the place of its memory are facts from the same project. Its table DpuScaleLut.h holds the vendor's
+    coefficients and is not taken: ours are computed from R. Keys, "Cubic convolution interpolation for digital image processing",
+    IEEE Transactions on Acoustics, Speech and Signal Processing 29(6), 1981, with a = -3/4.

@@ -2,3 +2,9 @@ DpuLatchSchedule.h adapts NativeLatchSchedule.h from GopFramebuffer
 (https://github.com/UniXNU/GopFramebuffer), commit 14894a44020d1d63067336159d1391e94021ddd8.
 Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
 BSD-2-Clause-Patent. See LICENSE for the license terms.
+
+DpuScaleFilter.h adapts the scaler sampling of yzddmr6/onepluspad-2pro-macos
+(https://github.com/yzddmr6/onepluspad-2pro-macos), commit f54fbf6c57a8,
+drivers/soc/display/Sm8750Dpu/DpuScale.h. Its filter coefficients are computed here.
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+BSD-2-Clause-Patent. See LICENSE.full-suspendpanel-1227 for the license terms.

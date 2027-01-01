@@ -945,8 +945,12 @@ class Flipper {
     if (videoStaged) leaveVideo();
     if (t.scale.scaled() || scalerStaged) {
       for (unsigned side = 0; side < 2; ++side) {
-        const auto words = t.scale.scaled() ? scaler::rgb(overlay::baseRect(side, t.scale), path.pipe[side].opMode)
+        const auto words = t.scale.scaled() ? scaler::rgb(side, t.scale, path.pipe[side].opMode)
                                             : inheritedScaler[side];
+        // The filter's memory keeps its words from one frame to the next. They go in again with every other size, and after a frame
+        // that did not latch.
+        if (t.scale.scaled() && !(t.scale == current.scale))
+          scaler::writeFilter([&](uint32_t offset, uint32_t word) { hw.wr(kMdp + kPipes[side].base + offset, word); });
         scaler::write(hw, side, words);
       }
       scalerStaged = true;
@@ -2115,7 +2119,7 @@ class Flipper {
           if (got != want) return fail(C::pipeQseed, side, got, want);
         }
       } else if (current.scale.scaled()) {
-        const auto want = scaler::rgb(overlay::baseRect(side, current.scale), p.opMode);
+        const auto want = scaler::rgb(side, current.scale, p.opMode);
         constexpr uint32_t desktop[] = {scaler::kMode, scaler::kStepX, scaler::kStepY, scaler::kPreload};
         for (const uint32_t reg : desktop) {
           const uint32_t mask = scaler::rgbRegisterMask(reg), got = hw.rd(b + reg) & mask;
@@ -2784,13 +2788,18 @@ class Flipper {
   bool scalerReads(overlay::BaseSize size)
   {
     for (unsigned side = 0; side < 2; ++side) {
-      const auto got = scaler::read(hw, side), want = scaler::rgb(overlay::baseRect(side, size), path.pipe[side].opMode);
+      const auto got = scaler::read(hw, side), want = scaler::rgb(side, size, path.pipe[side].opMode);
       unsigned bad = 0;
       if (!scaler::rgbMatches(got, want, &bad)) {
         hw.note("RGB scaler VIG%u readback reg %#x got %08x want %08x", side, scaler::kRegisters[bad], got.value[bad], want.value[bad]);
         return false;
       }
     }
+    // Told, not judged: nobody has seen yet whether the filter's memory can be read.
+    const uint64_t b = kMdp + kPipes[0].base;
+    hw.note("RGB scaler filter: mode %08x, control %08x, words 0/16/32 %08x %08x %08x of %08x %08x %08x", hw.rd(b + scaler::kMode),
+            hw.rd(b + scaler::kFilterControl), hw.rd(b + scaler::kFilterBase), hw.rd(b + scaler::kFilterBase + 64),
+            hw.rd(b + scaler::kFilterBase + 128), scaler::kFilter.word[0], scaler::kFilter.word[16], scaler::kFilter.word[32]);
     return true;
   }
 
@@ -2826,8 +2835,8 @@ class Flipper {
     if (sameTarget(next, current)) {
       for (unsigned side = 0; side < 2; ++side) {
         const uint64_t pipe = kMdp + kPipes[side].base;
-        constexpr uint32_t kModeMask = (3u << 16) | scaler::kEnabled;
-        if ((hw.rd(pipe + scaler::kMode) & kModeMask) != (scaler::kRgbBilinear8 & kModeMask) ||
+        constexpr uint32_t kModeMask = scaler::kFilterField | scaler::kEnabled;
+        if ((hw.rd(pipe + scaler::kMode) & kModeMask) != (scaler::kRgbSeparable8 & kModeMask) ||
             hw.rd(pipe + kSrcSize) != overlay::baseRect(side, size).srcSize() || hw.rd(pipe + kSrc0Addr) != kSplash) {
           revert("the active RGB scaler state was lost");
           return r.result = scalerStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipPlan;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "DpuOverlayPlan.h"
+#include "DpuScaleFilter.h"
 
 namespace pianodpu::scaler {
 
@@ -9,13 +10,9 @@ constexpr uint32_t kBlock = 0xa00, kMode = kBlock + 0x04;
 constexpr uint32_t kStepX = kBlock + 0x10, kStepY = kBlock + 0x14;
 constexpr uint32_t kPreload = kBlock + 0x20;
 constexpr uint32_t kEnabled = 1u, kPixelExtensionOverride = 1u << 31;
+constexpr uint32_t kFilterField = 3u << 16;   // 2: the separable filter of DpuScaleFilter.h, 3: bilinear (the video's)
 constexpr uint32_t kRgbBilinear8 = (1u << 31) | (3u << 16) | (1u << 14) | kEnabled;
-constexpr unsigned kPhaseBits = 21;
-constexpr uint32_t kUnityStep = 1u << kPhaseBits;   // phaseStep(1, 1): the scaler left on at 1:1 passes pixels unchanged
-constexpr uint32_t phaseStep(uint32_t src, uint32_t dst)
-{
-  return uint32_t((uint64_t(src) << kPhaseBits) / dst);
-}
+constexpr uint32_t kRgbSeparable8 = (1u << 31) | (2u << 16) | (1u << 14) | kEnabled;
 
 // Layout order keeps the mode word last. Reading the same set saves the
 // firmware state verbatim before any scaled presentation changes it.
@@ -56,10 +53,11 @@ constexpr uint32_t rgbRegisterMask(uint32_t offset)
     case 0x100:
     case 0x104:
     case 0x108:
-    case kBlock + 0x90:
-    case kBlock + 0x94:
     case kPreload:
       return 0xffffffffu;
+    case kBlock + 0x90:
+    case kBlock + 0x94:
+      return kUnityStep - 1;
     case kOpMode:
       return kPixelExtensionOverride;
     case kStepX:
@@ -92,16 +90,20 @@ struct Snapshot {
   } pipe[2] = {};
 };
 
-constexpr Registers rgb(overlay::PipeRect rect, uint32_t opMode)
+// One pipe's program of a desktop: SRC_SIZE and SRC_XY are its own half, the pixel extension adds the columns past it that the filter
+// reads. Opaque RGB without subsampling, no detail enhancement. The filter's own words: writeFilter.
+constexpr Registers rgb(unsigned side, overlay::BaseSize size, uint32_t opMode)
 {
-  const uint32_t src = rect.srcSize(), out = rect.outSize();
-  const uint32_t x = phaseStep(uint32_t(rect.src.w - rect.overlap), uint32_t(rect.dst.w));
-  const uint32_t y = phaseStep(uint32_t(rect.src.h), uint32_t(rect.dst.h));
-  // Integer origins, RGB without subsampling, 4/2 preload, no LUT upload
-  // or detail enhancement. Pixel extension requests exactly the source.
-  return {{src, rect.srcXY(), out, rect.outXY(),
-           0, 0, src, 0, 0, src, 0, 0, src, opMode | kPixelExtensionOverride,
-           0, 0, 0, 0, x, y, x, y, 0x02040204, src, src, out, kRgbBilinear8}};
+  const overlay::PipeRect rect = overlay::baseRect(side, size);
+  const Axis x = axis(size.width, kPanelWidth, uint32_t(rect.dst.x), uint32_t(rect.dst.w), kSupportX);
+  const Axis y = axis(size.height, kPanelHeight, 0, kPanelHeight, kSupportY);
+  const uint32_t src = y.count << 16 | x.count, xy = y.first << 16 | x.first, out = rect.outSize();
+  const uint32_t across = x.after << 24 | x.before << 8, down = y.after << 24 | y.before << 8;
+  const uint32_t fetched = y.fetched() << 16 | x.fetched(), preload = y.preload << 8 | x.preload;
+  return {{src, xy, out, rect.outXY(),
+           across, down, fetched, across, down, fetched, across, down, fetched, opMode | kPixelExtensionOverride,
+           x.phase, y.phase, x.phase, y.phase, x.step, y.step, x.step, y.step, preload << 16 | preload, fetched, fetched, out,
+           kRgbSeparable8}};
 }
 
 template<class Hw>

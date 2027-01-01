@@ -402,6 +402,26 @@ struct DpuModel {
   }
 };
 
+// The filter's memory of one pipe, as its last write left it, and the swap that makes the next flush take it.
+template <class RigType>
+static bool filterHeld(RigType &r, unsigned side)
+{
+  const uint64_t b = kMdp + kPipes[side].base;
+  for (unsigned i = 0; i < scaler::kFilterWords; ++i)
+    if (r.dpu.rd(b + 0xb00 + 4 * i) != scaler::kFilter.word[i]) return false;
+  return r.dpu.rd(b + 0xa4c) == 1;
+}
+static size_t filterWrites(const DpuModel &d, size_t from = 0)
+{
+  size_t n = 0;
+  for (size_t i = from; i < d.writes.size(); ++i)
+    for (unsigned side = 0; side < 2; ++side) {
+      const uint64_t b = kMdp + kPipes[side].base + 0xa00;
+      n += (d.writes[i].first >= b + 0x100 && d.writes[i].first < b + 0x100 + 4 * 33) || d.writes[i].first == b + 0x4c;
+    }
+  return n;
+}
+
 // The modelled boot-loader state (dpu_host.cpp's): VIG0 left half, VIG1 right half by SRC_XY, 'BGRA' with alpha, CTL0 video on
 // INTF1+INTF2, LM0/LM1, DSC, 120 Hz; the clocks on. variant 1: VIG1 by its address (+6400) instead of SRC_XY; 2: one DMA0 pipe,
 // multirect, rect 1 at +6400.
@@ -2802,15 +2822,15 @@ static void testRgbScaler()
         CHECK(std::find_if(r.dpu.writes.begin() + writes, flush, [&](auto word) { return word.first == base + offset; }) != flush);
     }
     CHECK(r.f.current.scale == size && r.f.current.stride == q.rowBytes && !r.f.current.surface && r.f.watching());
-    CHECK(r.dpu.act(0, kSrcSize) == (size.height << 16 | (leftW + overlay::baseRect(0, size).overlap)));
+    CHECK(r.dpu.act(0, kSrcSize) == (size.height << 16 | leftW));
     CHECK(r.dpu.act(1, kSrcSize) == (size.height << 16 | rightW));
     CHECK(r.dpu.act(0, kSrcXy) == 0 && r.dpu.act(1, kSrcXy) == leftW);
     CHECK(r.dpu.act(0, kOutSize) == 0x08580640 && r.dpu.act(1, kOutSize) == 0x08580640);
     CHECK(r.dpu.act(0, kOutXy) == 0 && r.dpu.act(1, kOutXy) == 1600);
     CHECK(r.dpu.act(0, scaler::kStepX) == x0 && r.dpu.act(1, scaler::kStepX) == x1);
     for (unsigned side = 0; side < 2; ++side) {
-      CHECK(r.dpu.act(side, scaler::kStepY) == y && r.dpu.act(side, scaler::kMode) == 0x80034001);
-      CHECK(r.dpu.act(side, scaler::kPreload) == 0x02040204 && r.dpu.act(side, kYStride0) == q.rowBytes);
+      CHECK(r.dpu.act(side, scaler::kStepY) == y && r.dpu.act(side, scaler::kMode) == 0x80024001);
+      CHECK(filterHeld(r, side) && r.dpu.act(side, kYStride0) == q.rowBytes);
     }
     CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[2] == kSplash + leftW * 4 &&
           r.dpu.lastFetch.back() == kSplash + (size.height - 1) * q.rowBytes + size.width * 4 - 1);
@@ -2819,7 +2839,7 @@ static void testRgbScaler()
   };
   checkMode({2700, 1800}, 1350, 1350, 0x1b0000, 0x1b0000, 0x1af75e);
   checkMode({3600, 2400}, 1800, 1800, 0x240000, 0x240000, 0x23f47e);
-  checkMode({2701, 1801}, 1350, 1351, 0x1b0000, 0x1b051e, 0x1afb34);
+  checkMode({2701, 1801}, 1350, 1351, 0x1b028f, 0x1b028f, 0x1afb34);   // one grid for both pipes
   const auto beforeInvalid = r.dpu.writes.size();
   CHECK(r.f.requestScale(invalid, false) == kPianoDpuFlipPlan && r.dpu.writes.size() == beforeInvalid);
   auto boot = req(nullptr);
@@ -2965,8 +2985,7 @@ static void testRgbScaler()
   // Readback masks: unused UV chroma words, write-only/self-clearing kMode bits (31, 14), and unrelated OP_MODE/step upper bits
   // pass rgbMatches without tripping a false refusal.
   {
-    const auto rect = overlay::baseRect(0, {2700, 1800});
-    const auto want = scaler::rgb(rect, 0);
+    const auto want = scaler::rgb(0, {2700, 1800}, 0);
     auto got = want;
     unsigned diffIdx = 0;
     CHECK(scaler::rgbMatches(got, want, &diffIdx));
@@ -7199,14 +7218,16 @@ static void checkScaledPipes(Rig &r, FakeSurface &a, overlay::BaseSize size)
   const uint32_t half = size.width / 2, x = linuxdpu::step(half, 1600), y = linuxdpu::step(size.height, 2136);
   const uint32_t base = r.f.current.base;
   for (unsigned side = 0; side < 2; ++side) {
-    const uint32_t src = size.height << 16 | (side ? size.width - half : half + (size.width == 3600 ? 0 : 1));
+    const uint32_t src = size.height << 16 | (side ? size.width - half : half);
     CHECK(r.dpu.act(side, kSrcSize) == src && r.dpu.act(side, kSrcXy) == (side ? half : 0));
     CHECK(r.dpu.act(side, kOutSize) == (2136u << 16 | 1600u) && r.dpu.act(side, kOutXy) == side * 1600);
     CHECK(r.dpu.act(side, 0xa10) == x && r.dpu.act(side, 0xa14) == y);                    // QSEED3_PHASE_STEP_Y_H/V
-    for (uint32_t init : {0xa90u, 0xa94u, 0x100u, 0x104u}) CHECK(r.dpu.act(side, init) == 0);   // phase init, no extension
-    CHECK(r.dpu.act(side, 0xa20) == 0x02040204 && r.dpu.act(side, 0xa40) == src && r.dpu.act(side, 0xa48) == (2136u << 16 | 1600u));
-    CHECK(r.dpu.act(side, 0x108) == src);                                                 // SW_PIX_EXT_C0_REQ_PIXELS
-    CHECK(r.dpu.act(side, 0xa04) == (1u | 1u << 14 | 3u << 16 | 1u << 31));               // enable, an alpha format's bit, bilinear, blend_cfg
+    // SW_PIX_EXT_C0: five or six columns of the other half, none outside the picture; REQ_PIXELS and the scaler's source have them too.
+    const uint32_t lr = r.dpu.act(side, 0x100), more = side ? lr >> 8 & 0xff : lr >> 24, wanted = src + more;
+    CHECK(more >= 5 && more <= 6 && lr == (side ? more << 8 : more << 24) && !r.dpu.act(side, 0x104));
+    CHECK(r.dpu.act(side, 0x108) == wanted && r.dpu.act(side, 0xa40) == wanted && r.dpu.act(side, 0xa48) == (2136u << 16 | 1600u));
+    CHECK(r.dpu.act(side, 0xa04) == (1u | 1u << 14 | 2u << 16 | 1u << 31));               // enable, eight bits a colour, separable, blend_cfg
+    CHECK(filterHeld(r, side));
     CHECK(r.dpu.act(side, kSrc0Addr) == base && (r.dpu.act(side, kYStride0) & 0xffff) == desktopStride(size));
     // One word turns on the pixel extension (bit 31) and the decoder (bit 0): each as this desktop needs it.
     CHECK(r.dpu.act(side, kOpMode) == ((r.f.path.pipe[side].opMode & ~1u) | 1u << 31 | (gDesktopTiles ? 1u : 0u)));
@@ -7216,12 +7237,6 @@ static void checkScaledPipes(Rig &r, FakeSurface &a, overlay::BaseSize size)
       CHECK(r.dpu.act(side, kSrc2Addr) == base - tileLayout(size).metaBytes && r.dpu.act(side, kYStride1) == tileLayout(size).metaPitch);
       CHECK(r.dpu.act(side, kUbwcStatic) == 0xc0000000u && r.dpu.rd(kMdp + kPipes[side].base + kFetchConfig) == 0x000c0087u);
     }
-    // What the pixels at the ends of its half read, in 1/2^21 of a column: the picture's own positions across the middle, inside the
-    // columns this pipe fetches.
-    const uint64_t first = uint64_t(r.dpu.act(side, kSrcXy)) << 21, last = first + 1599ull * x;
-    const uint64_t needs = (last >> 21) + (last & 0x1fffff ? 1 : 0);
-    if (!side) CHECK(needs <= (src & 0xffff) - 1);   // the right half's last columns meet the picture's own edge
-    if (!side) CHECK((uint64_t(half) << 21) - 1600ull * x < 1600);
   }
   // The first and the last pixel of both halves come from the surface's own pages.
   const auto page = [&](uint64_t offset) { return a.pages[offset / 4096] + offset % 4096; };
@@ -7249,7 +7264,7 @@ static void testScaledDirect()
     auto qt = directTiles(r, t);
     CHECK(r.f.requestDirect(qt) == kPianoDpuFlipShown && r.f.current.ubwc);   // the native desktop before it
     const uint32_t before[] = {r.dpu.act(0, kSrcSize), r.dpu.act(1, kSrcXy), r.dpu.act(0, scaler::kMode), r.dpu.act(1, kOpMode)};
-    CHECK(gVotes.empty());
+    CHECK(gVotes.empty() && !filterWrites(r.dpu));
     for (unsigned frame = 0; frame < 4; ++frame) {
       auto &q = frame % 2 ? qb : qa;
       auto &shown = frame % 2 ? b : a, &old = frame % 2 ? a : b;
@@ -7257,6 +7272,7 @@ static void testScaledDirect()
       CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 1 && r.f.current.scale == size);
       CHECK(shown.lease.references == 1 && !old.lease.references && r.f.directBusy());
       checkScaledPipes(r, shown, size);
+      CHECK(filterWrites(r.dpu) == 2 * 34);   // with the first frame of the size, not with the next ones
     }
     // A frame the 32 MiB window cannot hold is reached through the wide view of the same slot; every other one where it always was.
     const bool wide = desktopBytes(size) > sm::kSlotBytes - 4 * 4096;

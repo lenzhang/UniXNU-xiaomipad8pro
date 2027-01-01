@@ -44,8 +44,9 @@ tiles where its surface has the room for them, else as linear BGRA rows (below).
 boot framebuffer with a software pointer. It now takes the path above: the same lease, seed and fence checks, the same release after the
 vblank, the same behaviour at a rate change. What differs:
 
-- The VIG pair reads its two source halves through QSEED3-lite, bilinear, with the steps of Linux's `_dpu_plane_setup_scaler3`.
-- The left half reads one column of the right half where the filter needs it.
+- The VIG pair reads its two source halves through QSEED3-lite, with a filter of four pixels a direction and one grid for both halves
+  ([dpu.md](dpu.md#the-scalers-filter), W-559; until then bilinear, with the steps of Linux's `_dpu_plane_setup_scaler3`).
+- Each half reads the columns of the other one that its filter needs, as the scaler's pixel extension.
 - The pointer stays on DMA4 in panel coordinates, its picture scaled in software as on a native desktop.
 - The first frame after a packed one clears the boot framebuffer: a revert reads it in the panel's own rows.
 - The core clock and the MM0 vote are checked for the source before any register is written. A refusal is `dpu-scale`.
