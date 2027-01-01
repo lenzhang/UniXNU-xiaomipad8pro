@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Fri, 1 Jan 2027 20:00:00 +0800
+Subject: [PATCH] k27 0232: a wait of a few microseconds is no sleep
+
+SPDX-License-Identifier: APSL-2.0
+
+delay() and IODelay() spend a short wait on the CPU when it is shorter than what
+an idle CPU needs to wake up (ml_delay_should_spin()). Nobody tells this kernel
+how long that is: ArmCpu registers a latency only when it is asked to. Every
+wait then gave the CPU away, also one of a microsecond, and the thread was back
+after tens of them.
+
+Up to 10 us are spent on the CPU now. cpu_idle_latency stays unknown, because
+the timers of an idle CPU go by it too.
+
+Idle power: nothing changes for a CPU that is idle, neither which state it
+takes nor for how long. A short wait costs at most 10 us of a CPU that was
+awake anyway, instead of two context switches and, when nothing else was to
+run, an entry into idle and the way out of it.
+
+Memory order: none involved. Early in the boot, before the timebase is known,
+short_wait is 0 and the wait blocks as before.
+
+From patches/surface-desktop/0033-a-wait-of-a-few-microseconds-is-no-sleep.patch
+of teyuu5757/Surface-X2-Hackintosh, commit
+069e8fd2950f99d469ee5ac67f26ace2b77c15e0 (APSL-2.0, 2026 teyuu5757).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/arm64/machine_routines.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 99ee11e..a0cb1b5 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -5145,8 +5145,16 @@ ml_delay_should_spin(uint64_t interval)
+ 		/*
+ 		 * Early boot, latency is unknown. Err on the side of blocking,
+ 		 * which should always be safe, even if slow
++		 *
++		 * piano (k27 0232): it stays unknown here, because ArmCpu registers no latency unless it is told to. A wait of one
++		 * microsecond then put the thread to sleep and came back after tens. Up to ten are spent on the CPU, as on a Mac.
++		 * cpu_idle_latency itself stays 0: the timers of an idle CPU go by it too.
+ 		 */
+-		return FALSE;
++		static uint64_t short_wait;
++		if (__improbable(short_wait == 0)) {
++			clock_interval_to_absolutetime_interval(10, NSEC_PER_USEC, &short_wait);
++		}
++		return interval <= short_wait;
+ 	}
+ }
+ 
