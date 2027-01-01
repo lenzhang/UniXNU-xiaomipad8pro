@@ -8,6 +8,7 @@ export LC_ALL=C COPYFILE_DISABLE=1
 R=${PIANO_USERLAND_ROOT:-}
 stage=/private/var/piano/userland
 state=/private/var/db/piano-userland
+ngpu=/private/var/ngpu      # the folder with the driver; its copies: ngpu.next, ngpu.shown (install.sh, "The graphics driver")
 tab=$(printf '\t')
 
 die() { echo "piano-update: $*" >&2; exit 1; }
@@ -245,6 +246,36 @@ end_compiler() {
     kill -KILL $old 2>/dev/null || :
 }
 
+shown() {       # shown FOLDER: the running system shows the driver of this copy of $ngpu
+    view=$(stat -f %i "$R/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks" 2>/dev/null) &&
+        [ "$(stat -f %i "$1/app-library/Frameworks" 2>/dev/null)" = "$view" ]
+}
+
+clean_copies() {
+    for copy in "$R$ngpu.shown" "$R$ngpu.next"; do
+        if [ -e "$copy" ] || [ -L "$copy" ]; then shown "$copy" || rm -rf "$copy"; fi
+    done
+    if [ -d "$R$ngpu.next" ]; then mv "$R$ngpu.next" "$R$ngpu.shown"; fi
+}
+
+exchange() {    # both names in one step of the file system (renameatx_np with RENAME_SWAP)
+    /usr/bin/perl -e 'exit(syscall(488, -2, $ARGV[0], -2, $ARGV[1], 2) == 0 ? 0 : 1)' "$R$ngpu.next" "$R$ngpu"
+}
+
+flush() {
+    "$R/usr/local/libexec/PianoHelper" sync-volume "$R/Library" 2>/dev/null || [ -n "$R" ] || sync
+}
+
+# The running system goes on with the whole old driver, and the next start has the whole new one.
+switch_driver() {
+    flush
+    saved=$((saved + 1))
+    echo exchange > "$work/dest-$saved"
+    stat -f %i "$R$ngpu" > "$work/old-$saved"
+    exchange || die 'the folder of the driver could not be exchanged'
+    flush
+}
+
 directory() {
     # Walk from the Data root. mkdir -p alone would follow an existing parent link.
     here=$R rest=${1#/}
@@ -330,6 +361,14 @@ merge() {
 # All replacements are on the same volume. Back up each old inode before its rename,
 # recording the destination first so an interrupt can unwind the changes in reverse.
 publish() {
+    case $1 in "$ngpu"/*)
+        # In the copy, which nothing shows and nothing needs back.
+        in_copy=$ngpu.next${1#"$ngpu"}
+        directory "${in_copy%/*}"
+        if [ -d "$R$in_copy" ] && [ ! -L "$R$in_copy" ]; then die 'occupied pack destination'; fi
+        if [ -n "$2" ]; then mv -fh "$2" "$R$in_copy"; else rm -f "$R$in_copy"; fi
+        return ;;
+    esac
     directory "${1%/*}"
     target=$R$1
     next=$((saved + 1))
@@ -350,6 +389,10 @@ publish() {
 
 restore() {
     IFS= read -r dest < "$work/dest-$saved" || return 1
+    if [ "$dest" = exchange ]; then
+        [ "$(stat -f %i "$R$ngpu")" = "$(cat "$work/old-$saved")" ] || exchange
+        return
+    fi
     target=$R$dest backup=$work/old-$saved
     if [ -d "$target" ] && [ ! -L "$target" ] && [ "$dest" = "$stage/files/$name" ]; then
         # A failed initial directory rename leaves the original in place.
@@ -371,6 +414,7 @@ cleanup() {
         saved=$((saved - 1))
     done
     rm -rf "$tmp"
+    if [ "$copied" = 1 ]; then clean_copies || failed=1; fi
     [ "$failed" = 0 ] || die "rollback incomplete; backups retained in $work"
     if [ -n "$work" ]; then rm -rf "$work"; fi
 }
@@ -411,16 +455,23 @@ activate() {
     receipt=$state/receipt.tsv
     if [ -f "$R$receipt" ]; then merge "$R$receipt" /dev/null > "$work/receipt.tsv"; fi
 
+    if grep -Fq "$tab$ngpu/" "$work/rows"; then
+        directory "$ngpu"
+        clean_copies
+        copied=1
+        cp -cRp "$R$ngpu" "$R$ngpu.next"
+    fi
     n=0 compiler=0
     while IFS="$tab" read -r _ kind _ _ _ _ digest _ dest _; do
         n=$((n + 1))
         case $kind:$dest in
-            file:*/Contents/MacOS/libpiano_a830_compiler.dylib)
+            file:/Library/*/Contents/MacOS/libpiano_a830_compiler.dylib)     # in place: the running system sees it at once
                 [ ! -f "$R$dest" ] || [ "$(sha "$R$dest")" = "$digest" ] || compiler=1 ;;
         esac
         publish "$dest" "$work/new-$n"
     done < "$work/rows"
     retire
+    if [ "$copied" = 1 ]; then switch_driver; fi
     if [ -f "$work/receipt.tsv" ]; then publish "$receipt" "$work/receipt.tsv"; fi
     publish "$stage/files/$name" "$prepared"
     # Publish the boot list last. manifest.tsv and SHA256SUMS still identify the OS stage.
@@ -429,7 +480,7 @@ activate() {
     [ "$compiler" = 0 ] || end_compiler
 }
 
-saved=0 work=''
+saved=0 copied=0 work=''
 tmp=$(mktemp -d)
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -450,5 +501,5 @@ if [ "$dry" = 1 ]; then
     echo "$name $version: verified"
 else
     activate
-    echo "$name $version: installed. Restart the tablet soon: the desktop and open programs keep the old driver until then"
+    echo "$name $version: installed. It starts with the next restart; until then everything keeps the old driver"
 fi

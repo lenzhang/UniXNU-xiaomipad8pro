@@ -27,6 +27,8 @@
 #     <x>.driver/..., /Library/PreferencePanes/<x>.prefPane/..., /Applications/PianoTabletSettings.app/...,
 #     /Library/Input Methods/PianoTouchKeyboard.app/...: from the bundle root down to the file) is made 0755
 #     root:wheel when it is not, also on an unchanged file; --check reports such a directory.
+#   - The graphics driver's files change first, and never where the running system sees them: in a copy of their folder, which takes the
+#     folder's place in one rename. The next start has the whole new driver, WindowServer included (docs/startup-jobs.md; W-563).
 #   - A receipt-tracked file dropped from the manifest is retired if unchanged.
 #     A still-staged .bundle keeps its staged layout. Saved originals from partial retirement are restored when that bundle drops out.
 #     A changed file within a signed bundle blocks retirement and leaves the prior receipt in place.
@@ -90,6 +92,13 @@ UNLOCK_KEEP=0
 VIEW=/private/var/ngpu/app-library
 VIEW_POINT=/System/Volumes/Preboot/Cryptexes/App/System/Library
 VIEW_ALIAS=/System/Cryptexes/App/System/Library
+# The graphics driver is in two folders of NGPU, addons and VIEW/Frameworks. The kernel shows both to macOS from before launchd starts.
+NGPU=/private/var/ngpu
+DRIVER_NEXT=$NGPU.next      # the copy being changed
+DRIVER_SHOWN=$NGPU.shown    # what the running system shows, when that is no longer NGPU
+DRIVER_AT=$NGPU             # where this run finds the driver's files: NGPU, or DRIVER_NEXT once one of them has to change
+DRIVER_RESTART=$STATE/driver-restart
+DRIVER_KEEP=0
 STARTUP_BIN=/usr/local/libexec/PianoHelper
 STARTUP_SYSTEM=com.unixnu.piano-system
 STARTUP_SESSION=com.unixnu.piano-session
@@ -233,6 +242,85 @@ console_uid() {
   cu=$(stat -f %u "$R/dev/console" 2> /dev/null) || cu=0
   case "$cu" in ''|*[!0-9]*) cu=0 ;; esac
   echo "$cu"
+}
+
+# The graphics driver (W-563). A view belongs to the folder it was mounted from, whatever that folder is called later (bindfs holds its
+# vnode), and the kernel looks up NGPU by name at each start. So with the two folders' parent exchanged for a changed copy, everything
+# that runs keeps the whole old driver, programs started later included, and the next start has the whole new one. Files replaced in
+# place are another matter: bindfs goes on showing those it has shown before, next to new ones.
+driver_file() {   # driver_file DEST
+  case "$1" in "$NGPU"/addons/*|"$VIEW"/Frameworks/*) return 0 ;; esac
+  return 1
+}
+
+driver_shown() {   # driver_shown FOLDER: the running system shows the driver of this copy of NGPU
+  local shown
+  shown=$(stat -f %i "$R$VIEW_POINT/Frameworks" 2> /dev/null) || return 1
+  [ "$(stat -f %i "$1/app-library/Frameworks" 2> /dev/null)" = "$shown" ]
+}
+
+driver_waits() {   # the next start has another driver than this one
+  driver_shown "$R$DRIVER_SHOWN" || driver_shown "$R$DRIVER_NEXT"
+}
+
+driver_clean() {   # the copies of earlier runs go, but not the one the running system shows (a run may have ended right after the exchange)
+  local copy
+  [ -d "$R$NGPU" ] || return 0
+  for copy in "$R$DRIVER_SHOWN" "$R$DRIVER_NEXT"; do
+    { [ -e "$copy" ] || [ -L "$copy" ]; } && ! driver_shown "$copy" || continue
+    rm -rf "$copy" || return 1
+  done
+  if [ -d "$R$DRIVER_NEXT" ]; then mv "$R$DRIVER_NEXT" "$R$DRIVER_SHOWN"; fi
+}
+
+driver_change() {   # driver_change DEST: DEST is about to change. Sets dst, and dir, to where that is done
+  driver_file "$1" && [ "$startup_phase" = driver ] || return 0
+  if [ "$DRIVER_AT" = "$NGPU" ]; then
+    mkdirs "$R$NGPU" && driver_clean && cp -cRp "$R$NGPU" "$R$DRIVER_NEXT" ||
+      { say 'graphics driver: no copy of its folder could be made'; return 1; }
+    DRIVER_AT=$DRIVER_NEXT
+  fi
+  dst=$R$DRIVER_AT${1#"$NGPU"}
+  dir=${dst%/*}
+}
+
+# Files the new driver no longer has. One that replaced somebody else's file is left to the receipt step, which puts that one back.
+driver_retire() {
+  local gone kind want dest dst dir
+  [ -f "$STATE/receipt.tsv" ] || return 0
+  gone=$(awk -F '\t' 'FILENAME == ARGV[1] {keep[tolower($9)]=1; next} !/^#/ && !keep[tolower($9)] {print $2 "\t" $7 "\t" $9}' \
+    "$MANIFEST" "$STATE/receipt.tsv") || return 1
+  while IFS=$TAB read -r kind want dest; do
+    driver_file "$dest" || continue
+    if [ -e "$STATE/prev$dest" ] || [ -L "$STATE/prev$dest" ] || [ -e "$STATE/prev-sha256$dest" ]; then in_staged_bundle "$dest" || continue; fi
+    safe_parents "$dest" && placed "$kind" "$R$DRIVER_AT${dest#"$NGPU"}" "$want" || continue
+    driver_change "$dest" && drop "$dst" || return 1
+  done <<EOF
+$gone
+EOF
+}
+
+flush() {   # what was written so far is on the disk
+  { [ -x "$R$STARTUP_BIN" ] && startup_sync; } || [ -n "$R" ] || sync
+}
+
+exchange() {   # exchange FOLDER FOLDER: both names in one step of the file system (renameatx_np with RENAME_SWAP)
+  /usr/bin/perl -e 'exit(syscall(488, -2, $ARGV[0], -2, $ARGV[1], 2) == 0 ? 0 : 1)' "$1" "$2"
+}
+
+driver_finish() {   # driver_finish FAILED: the changed copy takes the folder's place, or goes
+  [ "$DRIVER_AT" != "$NGPU" ] || return 0
+  DRIVER_AT=$NGPU
+  flush
+  if [ "$1" != 0 ] || ! exchange "$R$DRIVER_NEXT" "$R$NGPU"; then
+    rm -rf "$R$DRIVER_NEXT"
+    say 'graphics driver: not changed, the one before stays whole'
+    return 1
+  fi
+  # Cut before this start and only completed now: piano-update restarts once more.
+  if [ "$MODE" = --boot ] && driver_waits; then /usr/sbin/sysctl -n kern.bootsessionuuid > "$DRIVER_RESTART"; fi
+  flush
+  driver_clean
 }
 
 domain_of() {   # domain_of KIND: system, gui/<uid> of the console user (uid 501 and up), or nothing (an agent with nobody logged in)
@@ -929,6 +1017,7 @@ if [ "$MODE" = --live ] && grep -q '^directmetal	' "$STATE/receipt.tsv" 2>/dev/n
 fi
 
 if [ "$MODE" != --check ]; then
+  driver_clean || { say 'graphics driver: an earlier copy of its folder could not be removed'; exit 1; }
   # An installer that was cut while it added a row left half of it. The row comes before the file it is for, so that file is as it was.
   if [ -s "$STATE/pending.tsv" ] && [ -n "$(tail -c 1 "$STATE/pending.tsv")" ]; then
     say 'pending.tsv: its last row was cut; dropped'
@@ -1096,13 +1185,18 @@ if [ "$MODE" != --check ] && ours "$FIRST_LOGIN" && ! cut -f9 "$MANIFEST" | grep
 fi
 
 # 1. Files.
-for startup_phase in payload jobs; do
+failed_before=$FAILED
+FAILED=0
+for startup_phase in driver payload jobs; do
 while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$unit" in ''|'#'*) continue ;; esac
-  if startup_job "$dest"; then [ "$startup_phase" = jobs ] || continue
+  dst=$R$dest
+  if driver_file "$dest"; then
+    [ "$startup_phase" = driver ] || continue
+    dst=$R$DRIVER_AT${dest#"$NGPU"}
+  elif startup_job "$dest"; then [ "$startup_phase" = jobs ] || continue
   else [ "$startup_phase" = payload ] || continue; fi
   src=$S/$staged
-  dst=$R$dest
   safe_parents "$dest" || { say "$dest: symbolic link in destination directory"; FAILED=1; continue; }
   if [ "$MODE" = --check ] && [ "$kind" = link ]; then
     if [ ! -L "$dst" ]; then say "$dest: not a symbolic link ($unit)"; FAILED=1; continue; fi
@@ -1136,6 +1230,7 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     continue
   fi
   dir=$(dirname "$dst")
+  [ -d "$dir" ] || driver_change "$dest" || { FAILED=1; continue; }
   mkdirs "$dir" || { say "$dest: its directory could not be made: $unit not installed"; FAILED=1; continue; }
   if [ "$kind" = link ]; then
     target=$(cat "$src")
@@ -1155,6 +1250,7 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
       fi
       continue
     fi
+    driver_change "$dest" || { FAILED=1; continue; }
     if [ -d "$dst" ] && [ ! -L "$dst" ]; then say "$dest: a directory is there: link not installed ($unit)"; FAILED=1; continue; fi
     keep "$dest" "$dst" || { say "$dest: no copy of what it replaces could be kept: link not installed ($unit)"; FAILED=1; continue; }
     mark_pending
@@ -1181,6 +1277,7 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     fi
     continue
   fi
+  driver_change "$dest" || { FAILED=1; continue; }
   keep "$dest" "$dst" || { say "$dest: no copy of the file it replaces could be kept: not installed ($unit)"; FAILED=1; continue; }
   mark_pending
   drop "$dst.piano-new" || { FAILED=1; continue; }
@@ -1194,6 +1291,14 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$kind" in daemon|agent) PLIST_CHANGED="$PLIST_CHANGED$unit " ;; esac
 done < "$MANIFEST"
 
+  if [ "$startup_phase" = driver ]; then
+    if [ "$MODE" != --check ]; then
+      driver_retire || FAILED=1
+      driver_finish "$FAILED" || FAILED=1
+      DRIVER_KEEP=$FAILED
+    fi
+    [ "$failed_before" = 0 ] || FAILED=1
+  fi
   if [ "$startup_phase" = payload ] && [ "$MODE" != --check ] && [ -n "$startup_direction" ]; then
     if [ "$FAILED" != 0 ] || ! startup_sync; then
       say 'the startup layout stays as it was: a file it needs is not in place'
@@ -1209,6 +1314,12 @@ if [ "$MODE" != --check ] && [ -n "$startup_direction" ]; then
     exit 1
   fi
   say "startup layout: $startup_direction complete$([ "$startup_pending" = 0 ] || echo ', takes effect at the next boot')"
+fi
+
+if driver_waits; then
+  say 'graphics driver: the new one is in place and starts with the next restart; until then everything keeps the one before'
+  # piano-update does not take this for an update without a restart.
+  if [ "$MODE" != --check ]; then startup_mark_reboot || FAILED=1; fi
 fi
 
 # A removed policy must restore its persistent state before losing its files.
@@ -1260,6 +1371,7 @@ if [ "$MODE" != --check ]; then
       case "$unit" in ''|'#'*) continue ;; esac
       if cut -f9 "$STATE/receipt.tsv.new" | grep -qixF "$dest"; then continue; fi
       if cut -f9 "$MANIFEST" | grep -qixF "$dest" ||
+         { [ "$DRIVER_KEEP" = 1 ] && driver_file "$dest"; } ||
          { [ "$unit" = piano-passd-policy ] && [ "$PASSD_KEEP" = 1 ]; } ||
          { [ "$unit" = piano-boot-quiet ] && [ "$BOOT_QUIET_KEEP" = 1 ]; } ||
          { [ "$unit" = piano-setup-pages ] && [ "$SETUP_PAGES_KEEP" = 1 ]; } ||
@@ -1606,6 +1718,9 @@ if [ -z "$R" ] && [ "$MODE" = --live ] && [ "$FAILED" = 0 ] && [ "$startup_direc
    [ -x /usr/local/bin/piano-update ]; then
   (trap - TERM HUP INT; exec 9>&-; exec /usr/local/bin/piano-update housekeeping --delayed) >/dev/null 2>&1 &
 fi
+
+# An update restarts the tablet as soon as this ends.
+if [ "$MODE" != --check ] && [ "$CHANGED" != ' ' ]; then flush; fi
 
 result=ok
 [ "$FAILED" = 0 ] || result=failed

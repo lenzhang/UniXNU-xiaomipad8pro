@@ -684,6 +684,18 @@ off_charge() {
   else log "charging while switched off: with HyperOS's charging picture"; fi
 }
 
+# The start before this one should have brought the new graphics driver (change). Where it was cut short, install.sh --boot completed the
+# work only now, under a desktop with the old driver, and the new one needs one more start. Once for each userland.
+driver_restart() {
+  lockf -k "$STATE/install.lock" true
+  [ -s "$STATE/driver-restart" ] && [ "$(cat "$STATE/driver-restart")" = "$(sysctl -n kern.bootsessionuuid 2>/dev/null)" ] || return 0
+  have=$(stage "$P/userland")
+  [ "$(cat "$STATE/driver-restarted" 2>/dev/null)" != "$have" ] || return 0
+  echo "$have" > "$STATE/driver-restarted"
+  log 'the new graphics driver was completed only after the desktop had started: restarting once more'
+  shutdown -r now
+}
+
 boot() {
   # Mount Shared and apply any pending userland update early during system startup, before the user logs into the desktop:
   # unpacking and running install.sh --live after login lags the session, and a restart (when needed) must not interrupt it.
@@ -722,6 +734,7 @@ boot() {
       log "$version is healthy"
     fi
   fi
+  driver_restart
 }
 
 housekeeping() {
