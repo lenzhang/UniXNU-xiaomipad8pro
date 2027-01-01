@@ -60,12 +60,16 @@ constexpr uint64_t tableEntry(uint64_t pa) {return (pa & kOutMask) | 3;}
 // nG, AF, outer shareable, read-write, attribute 0, executable (the PD runs code from these pages): io-pgtable-arm.c's word for
 // a non-coherent read-write page. nG ties the TLB entry to our ASID; a global one could answer another bank's lookup.
 constexpr uint64_t pageEntry(uint64_t pa) {return (pa & kOutMask) | 1ull << 11 | 1ull << 10 | 2ull << 8 | 1ull << 6 | 3;}
+// A level-2 block: 2 MiB of contiguous memory, aligned to 2 MiB, without a level-3 table.
+constexpr uint64_t blockOf(uint64_t page) {return page & ~2ull;}
+// Sixteen level-3 entries of contiguous memory, aligned to 64 KiB in both spaces, may share one TLB entry when all carry this bit.
+// They come and go together: a buffer's tables are written before its level-2 entries and never after.
+constexpr uint64_t kContiguous = 1ull << 52, kContiguousBytes = 16 * kPage;
 // A read-only import's entries: the same word with AP[2] (no stores) and UXN | PXN (no instruction fetch), io-pgtable-arm.c's
 // for a mapping without IOMMU_WRITE and with IOMMU_NOEXEC. A store of the DSP is then a permission fault, not a write.
 constexpr uint64_t kReadOnly = 1ull << 7 | 3ull << 53;
 constexpr uint64_t readOnlyPage(uint64_t pa) {return pageEntry(pa) | kReadOnly;}
-// A level-2 block: 2 MiB of contiguous memory, aligned to 2 MiB, without a level-3 table.
-constexpr uint64_t readOnlyBlock(uint64_t pa) {return readOnlyPage(pa) & ~2ull;}
+constexpr uint64_t readOnlyBlock(uint64_t pa) {return blockOf(readOnlyPage(pa));}
 
 inline void initRoot(uint64_t *root, const uint64_t pa[kRootPages])
 {
@@ -75,8 +79,17 @@ inline void initRoot(uint64_t *root, const uint64_t pa[kRootPages])
 // The level-2 entry of the 2 MiB block at iova.
 inline uint64_t *blockEntry(uint64_t *root, uint64_t iova) {return root + 512 + (iova >> 21);}
 
+// A level-3 entry with the contiguous bit: right only when all 16 of its group are, and lie in one aligned run.
+inline bool contiguousGroup(const uint64_t *page, unsigned index)
+{
+    const uint64_t *const group = page + (index & ~15u), base = group[0] & kOutMask;
+    if (base & (kContiguousBytes - 1)) return false;
+    for (unsigned i = 0; i < 16; ++i) if (group[i] != (pageEntry(base + i * kPage) | kContiguous)) return false;
+    return true;
+}
+
 // The address the SMMU translates iova to, 0 when it faults. Table(pa) gives the CPU's view of a table page. writable: whether
-// a store goes through.
+// a store goes through. Entries this driver does not write, and contiguous bits that lie, fault.
 template <class Table>
 uint64_t walk(uint64_t rootPa, uint64_t iova, Table table, bool *writable = nullptr)
 {
@@ -89,11 +102,17 @@ uint64_t walk(uint64_t rootPa, uint64_t iova, Table table, bool *writable = null
         if (!page) return 0;
         const uint64_t entry = page[index[level]];
         at = entry & kOutMask;
-        if (level == 1 && (entry & 3) == 1)
-            return (at & (PF_IOVA_BLOCK - 1)) || entry != readOnlyBlock(at) ? 0 : at | (iova & (PF_IOVA_BLOCK - 1));
+        if (level == 1 && (entry & 3) == 1) {
+            const bool ours = entry == blockOf(pageEntry(at));
+            if ((at & (PF_IOVA_BLOCK - 1)) || (!ours && entry != readOnlyBlock(at))) return 0;
+            if (writable) *writable = ours;
+            return at | (iova & (PF_IOVA_BLOCK - 1));
+        }
         if ((entry & 3) != 3) return 0;
-        if (level == 2 && entry != pageEntry(at) && entry != readOnlyPage(at)) return 0;
-        if (level == 2 && writable) *writable = entry == pageEntry(at);
+        if (level < 2) continue;
+        const bool ours = entry & kContiguous ? contiguousGroup(page, index[2]) : entry == pageEntry(at);
+        if (!ours && entry != readOnlyPage(at)) return 0;
+        if (writable) *writable = ours;
     }
     return at | (iova & 0xfff);
 }

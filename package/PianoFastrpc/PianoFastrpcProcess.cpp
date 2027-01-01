@@ -1677,12 +1677,12 @@ int pf_uc_buffer_pin(PfClient *client, int32_t handle, uint64_t length, uint64_t
     *dsp = buffer->memory->dsp();
     return 0;
 }
-IOMemoryDescriptor *pf_uc_buffer_memory(PfClient *client, int32_t handle) {
+IOMemoryDescriptor *pf_uc_buffer_memory(PfClient *client, int32_t handle, bool *imported) {
     ClientLock hold(client, ClientAccess::Pin, handle);
     const PfBuffer *const buffer = bufferOf(client, handle);
     if (!buffer || buffer->memory->shows()) return nullptr;
-    buffer->memory->retain();
-    return buffer->memory;
+    if (imported) *imported = buffer->memory->isImport();
+    return buffer->memory->cpuView();
 }
 int pf_uc_mmap(PfClient *client, uint32_t flags, uint64_t vaddrin, uint64_t bytes, int32_t *handle, uint64_t *dsp) {
     if (flags != PF_MMAP_ADD_PAGES || vaddrin) return EOPNOTSUPP;

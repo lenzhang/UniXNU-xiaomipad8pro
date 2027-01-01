@@ -123,11 +123,15 @@ typedef struct {
     uint64_t bytes, high, limit;
     uint64_t failed, no_address, maps, unmaps, faults, fault_address;
     uint64_t read_only;                    /* of bytes: read-only imports with their tables. They may pass limit (PfDmaBudget) */
+    /* The driver's own buffers by what the SMMU maps them with: 2 MiB block entries, groups of 16 entries with the contiguous
+       bit, single 4 KiB entries. now: all live ones, the processes' arenas included; last: the newest of 2 MiB or more. */
+    struct PfDmaPages {uint64_t m2, k64, k4;} now, last;
+    uint64_t searches, misses, paused;     /* for contiguous memory; paused: not asked for, 5 s after a miss */
     unsigned blocks, bank, banks, fsr, fsynr0;
     unsigned translating;                  /* the compute banks are ours and on */
 } PfDmaFacts;
 
-/* The state's last two lines. faults=0 means that the DSP touched only mapped pages since the boot. */
+/* Two of the state's last three lines. faults=0 means that the DSP touched only mapped pages since the boot. */
 static inline int pf_dma_state_text(char *out, size_t capacity, const PfDmaFacts *f) {
     if (!f->translating) return snprintf(out, capacity, "dma off\n");
     return snprintf(out, capacity,
@@ -139,6 +143,15 @@ static inline int pf_dma_state_text(char *out, size_t capacity, const PfDmaFacts
              (unsigned long long)f->maps, (unsigned long long)f->unmaps, f->blocks,
              (unsigned long long)f->read_only,
              f->bank, f->banks, (unsigned long long)f->faults, f->fsr, f->fsynr0, (unsigned long long)f->fault_address);
+}
+
+/* The third: bytes by the size of the SMMU entry behind them. A call of its own, for the kext's limit on stack frames. */
+static inline int pf_dma_pages_text(char *out, size_t capacity, const PfDmaFacts *f) {
+    return snprintf(out, capacity,
+             "pages 2m=%llu 64k=%llu 4k=%llu last_2m=%llu last_64k=%llu last_4k=%llu searches=%llu misses=%llu paused=%llu\n",
+             (unsigned long long)f->now.m2, (unsigned long long)f->now.k64, (unsigned long long)f->now.k4,
+             (unsigned long long)f->last.m2, (unsigned long long)f->last.k64, (unsigned long long)f->last.k4,
+             (unsigned long long)f->searches, (unsigned long long)f->misses, (unsigned long long)f->paused);
 }
 
 /* machdep.piano_fastrpc_ready (world readable): exactly one line, "stage=<int> (<stage name>) up=<0|1>

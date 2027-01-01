@@ -8,6 +8,7 @@
 #define PIANO_FASTRPC_TEST_DMA_SHIM_H
 #include <functional>
 #include <map>
+#include <memory>
 #include <new>
 #include <set>
 #include <stdarg.h>
@@ -137,11 +138,26 @@ inline bool isWired(uint64_t pa) {
 // after a 2 MiB boundary; or all in one aligned piece.
 enum class Layout {Scattered, Mixed, Misaligned, Contiguous};
 inline Layout layout;
+// Contiguous memory: how many pieces of 2 MiB and of 64 KiB the system has, and what the driver's searches cost.
+inline uint64_t available[2];
+inline unsigned searched[2], missed[2];
+inline bool misplaced;                               // pieces that are not aligned as asked
+inline uint64_t pieceBytes, pieceBytesHigh;          // the pieces' kernel mappings, now and at most
+inline std::map<uint64_t, unsigned> dirty;           // pages zeroed through the CPU's cache -> lines still in it
+inline uint64_t now = 1000000;                       // the uptime in microseconds
+inline unsigned live;                                // live descriptors of every kind
 inline bool readOnlyRange;                           // the caller's mapping cannot be written
 inline uint64_t nextLarge = 0x1000000000;
-// Runs of four pages, in no order.
+// Runs of four pages, in no order. Or all in one run, by chance, this many bytes after a 2 MiB boundary.
+inline uint64_t chance = ~0ull;
 inline std::vector<uint64_t> takePages(uint64_t bytes) {
     std::vector<uint64_t> pages;
+    if (chance != ~0ull && bytes > 64 << 10) {
+        const uint64_t base = ((nextLarge + (2 << 20) - 1) & ~((2ull << 20) - 1)) + chance;
+        nextLarge = base + bytes + (2 << 20);
+        for (uint64_t o = 0; o < bytes; o += 4096) rule(wired.insert(pages.emplace_back(base + o)).second, "a page has two owners");
+        return pages;
+    }
     for (uint64_t n = 0; n < bytes / 4096; ++n) {
         if (!(n % 4)) ++nextCluster;
         pages.push_back(0x880000000 + (nextCluster * 40503 % 0x100000) * 16384 + n % 4 * 4096);
@@ -156,8 +172,10 @@ typedef uint32_t IODirection;
 typedef uint32_t IOOptionBits, IOReturn;
 typedef const void *task_t;
 struct IOLock {};
+typedef uint32_t UInt32;
+struct IOAddressRange {uint64_t address, length;};
 enum {kIODirectionIn = 1, kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryPageable = 0x400, kIOMemoryMapperNone = 0x800,
-      kIOMemoryPersistent = 0x80, kIOMapWriteCombineCache = 0x400000};
+      kIOMemoryPersistent = 0x80, kIOMemoryPhysicallyContiguous = 0x10, kIOMapWriteCombineCache = 0x400000};
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnNoMemory = 0xe00002bd;
 inline const int kKernelTask = 0;
 inline const task_t kernel_task = &kKernelTask;
@@ -205,6 +223,8 @@ inline uintptr_t phystokv(uint64_t pa) {
 inline void cacheLine(PfCacheOp op, uintptr_t at) {
     dmashim::rule(dmashim::pinned && (dmashim::barriers & 1), "cache operation outside barriers");
     if (dmashim::atCacheLine) dmashim::atCacheLine(op, at);
+    const auto line = dmashim::dirty.find((at - 0x1000000000ull) & ~0xfffull);
+    if (line != dmashim::dirty.end() && op == PfCacheOp::CleanInvalidate && !--line->second) dmashim::dirty.erase(line);
 }
 
 // A caller's virtual range, as PianoA830's BoImport pins one: withAddressRange makes it, prepare() wires its pages,
@@ -233,18 +253,40 @@ inline int mach_vm_region(const void *map, mach_vm_address_t *start, mach_vm_siz
     return 1;
 }
 
+// What the descriptors have in common.
 class IOMemoryDescriptor {
+    int references = 1;
+public:
+    IOMemoryDescriptor() {++dmashim::live;}
+    virtual ~IOMemoryDescriptor() {--dmashim::live;}
+    virtual bool pageable() const {return false;}
+    virtual IOReturn prepare(IODirection = 0) {return kIOReturnSuccess;}
+    virtual IOReturn complete(IODirection = 0) {return kIOReturnSuccess;}
+    virtual IOByteCount getLength() const = 0;
+    virtual addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *segment, IOOptionBits = 0) = 0;
+    virtual void free() {delete this;}
+    int held() const {return references;}
+    void retain() {++references;}
+    void release() {
+        dmashim::rule(references > 0, "a descriptor is released too often");
+        if (!--references) free();
+    }
+    static IOMemoryDescriptor *withAddressRange(uint64_t user, uint64_t bytes, IODirection dir, task_t task);
+    static IOMemoryDescriptor *withAddressRanges(IOAddressRange *ranges, UInt32 count, IOOptionBits options, task_t task);
+};
+
+class UserRange : public IOMemoryDescriptor {
 public:
     uint64_t address = 0, length = 0;
     IODirection direction = 0;
     bool persistent = false, prepared = false;
-    int references = 1;
     std::vector<uint64_t> pages;
-    IOMemoryDescriptor() {++dmashim::sources;}
-    virtual ~IOMemoryDescriptor() {
+    UserRange() {++dmashim::sources;}
+    ~UserRange() override {
         dmashim::rule(!prepared, "imported pages released prepared");
         if (!prepared) drop();
         --dmashim::sources;
+        ++dmashim::releases;
     }
     uint64_t run = 0;                                // the base of a contiguous range, instead of pages
     void drop() {
@@ -271,26 +313,14 @@ public:
             at += bytes;
         }
     }
-    bool holds() const {return prepared;}
-    static IOMemoryDescriptor *withAddressRange(uint64_t user, uint64_t bytes, IODirection dir, task_t task) {
-        if (!user || (user & 4095) || !bytes || (bytes & 4095) || !task) return nullptr;
-        if (dmashim::readOnlyRange && (dir & kIODirectionIn)) return nullptr;
-        auto *md = new IOMemoryDescriptor;
-        md->address = user;
-        md->length = bytes;
-        md->direction = dir;
-        md->persistent = (dir & kIOMemoryPersistent) != 0;
-        md->place();
-        return md;
-    }
-    IOReturn prepare(IODirection dir) {
+    IOReturn prepare(IODirection dir) override {
         if (dmashim::fails()) return kIOReturnNoMemory;
         dmashim::rule(!prepared && (dir & 3) == (direction & 3), "bad prepare");
         prepared = true;
         ++dmashim::prepares;
         return kIOReturnSuccess;
     }
-    IOReturn complete(IODirection dir) {
+    IOReturn complete(IODirection dir) override {
         dmashim::rule(prepared && (dir & 3) == (direction & 3), "bad complete");
         if (dmashim::atComplete) dmashim::atComplete();
         drop();
@@ -298,8 +328,8 @@ public:
         ++dmashim::completes;
         return kIOReturnSuccess;
     }
-    virtual IOByteCount getLength() const {return length;}
-    virtual addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *segment, IOOptionBits) {
+    IOByteCount getLength() const override {return length;}
+    addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *segment, IOOptionBits = 0) override {
         const uint64_t n = offset / 4096;
         if (run && prepared && offset < length) {
             if (segment) *segment = length - offset;
@@ -313,23 +343,43 @@ public:
         }
         return pages[n] + offset % 4096;
     }
-    void retain() {++references;}
-    void release() {
-        dmashim::rule(references > 0, "a descriptor is released too often");
-        if (!--references) {++dmashim::releases; delete this;}
+};
+inline IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t user, uint64_t bytes, IODirection dir, task_t task) {
+    if (!user || (user & 4095) || !bytes || (bytes & 4095) || !task) return nullptr;
+    if (dmashim::readOnlyRange && (dir & kIODirectionIn)) return nullptr;
+    auto *md = new UserRange;
+    md->address = user;
+    md->length = bytes;
+    md->direction = dir;
+    md->persistent = (dir & kIOMemoryPersistent) != 0;
+    md->place();
+    return md;
+}
+
+// The VM object behind a contiguous piece: its pages live as long as somebody wires them.
+struct PieceObject {
+    uint64_t pa, bytes;
+    int wires = 0;
+    void wire() {if (!wires++) for (uint64_t o = 0; o < bytes; o += 4096) dmashim::rule(dmashim::wired.insert(pa + o).second, "a page has two owners");}
+    void unwire() {
+        dmashim::rule(wires > 0, "a piece is unwired too often");
+        if (--wires) return;
+        for (uint64_t o = 0; o < bytes; o += 4096) {dmashim::wired.erase(pa + o); dmashim::dirty.erase(pa + o);}
     }
 };
 
-class IOBufferMemoryDescriptor {
-    int references = 1;
+class IOBufferMemoryDescriptor : public IOMemoryDescriptor {
+    bool isPageable = false;
     bool holds = false;                              // the pages are wired by prepare(), or at once without kIOMemoryPageable
     std::vector<uint64_t> pages;
     std::set<uint64_t> known;                        // pages whose address was given out: it does not change while they are wired
     std::vector<uint64_t> view;                      // the kernel's mapping
     uint64_t length = 0;
 public:
+    std::shared_ptr<PieceObject> piece;              // a contiguous one
     IOBufferMemoryDescriptor() {dmashim::objects.insert(this);}
-    virtual ~IOBufferMemoryDescriptor() {dmashim::objects.erase(this);}
+    ~IOBufferMemoryDescriptor() override {dmashim::objects.erase(this);}
+    bool pageable() const override {return isPageable;}
     static void *operator new(size_t bytes) noexcept {return dmashim::fails() ? nullptr : ::operator new(bytes, std::nothrow);}
     static void operator delete(void *object) {::operator delete(object);}
     static IOBufferMemoryDescriptor *inTaskWithOptions(task_t task, IOOptionBits options, uint64_t bytes, uint64_t align) {
@@ -337,16 +387,37 @@ public:
         if (memory && !memory->initWithPhysicalMask(task, options, bytes, align, 0)) {memory->release(); return nullptr;}
         return memory;
     }
-    bool initWithPhysicalMask(task_t task, IOOptionBits options, uint64_t bytes, uint64_t, uint64_t mask) {
+    bool initContiguous(task_t task, IOOptionBits options, uint64_t bytes, uint64_t align) {
+        using namespace dmashim;
+        const unsigned size = bytes == 2 << 20 ? 0 : 1;
+        rule(task == kernel_task && !lockHeld && align == bytes && (!size || bytes == 64 << 10) && (options & kIOMapWriteCombineCache) &&
+             !(options & kIOMemoryPageable), "a strange contiguous piece");
+        ++searched[size];
+        const bool failed = fails();
+        if (failed || !available[size]) {++missed[size]; return false;}
+        --available[size];
+        if (!size) nextLarge = (nextLarge + bytes - 1) & ~(bytes - 1);
+        piece = std::make_shared<PieceObject>(PieceObject{nextLarge + (misplaced ? 4096 : 0), bytes});
+        nextLarge += 3 * bytes;                      // no two pieces adjoin
+        piece->wire();
+        for (uint64_t o = 0; o < bytes; o += 4096) dirty[piece->pa + o] = 64;
+        length = bytes;
+        view.assign(1, 0);                           // an address of its own
+        pieceBytesHigh = std::max(pieceBytesHigh, pieceBytes += bytes);
+        return true;
+    }
+    bool initWithPhysicalMask(task_t task, IOOptionBits options, uint64_t bytes, uint64_t align, uint64_t mask) {
         dmashim::rule(!mask, "a buffer asks for a physical range");
+        if (options & kIOMemoryPhysicallyContiguous) return initContiguous(task, options, bytes, align);
         if (dmashim::fails()) return false;
+        isPageable = options & kIOMemoryPageable;
         length = bytes;
         if (task) view.assign(bytes / 8, ~0ull);
         pages.resize(bytes / 4096);
         if (!(options & kIOMemoryPageable)) {pages = dmashim::takePages(bytes); holds = true;}
         return true;
     }
-    IOReturn prepare() {
+    IOReturn prepare(IODirection = 0) override {
         if (dmashim::fails()) return kIOReturnNoMemory;
         dmashim::rule(!holds, "prepared twice");
         pages = dmashim::takePages(pages.size() * 4096);
@@ -361,9 +432,9 @@ public:
         }
         holds = false;
     }
-    IOReturn complete() {drop(); return kIOReturnSuccess;}
-    virtual IOByteCount getLength() const {return length;}
-    virtual addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *run, IOOptionBits) {
+    IOReturn complete(IODirection = 0) override {drop(); return kIOReturnSuccess;}
+    IOByteCount getLength() const override {return length;}
+    addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *run, IOOptionBits = 0) override {
         const uint64_t n = offset / 4096;
         if (!holds || n >= pages.size() || (!known.count(n) && dmashim::fails())) return 0;
         known.insert(n);
@@ -387,10 +458,95 @@ public:
         }
         return true;
     }
-    void retain() {++references;}
-    void release() {if (!--references) free();}
-    virtual void free() {
+    void free() override {
         if (holds) drop();
+        if (piece) {dmashim::pieceBytes -= length; piece->unwire();}
+        delete this;
+    }
+};
+
+// A descriptor over the kernel addresses of contiguous pieces: it finds their objects now, and the addresses may go.
+class KernelRanges : public IOMemoryDescriptor {
+public:
+    std::vector<std::shared_ptr<PieceObject>> objects;
+    uint64_t length = 0;
+    bool prepared = false;
+    KernelRanges() {++dmashim::sources;}
+    ~KernelRanges() override {dmashim::rule(!prepared, "pieces released prepared"); --dmashim::sources;}
+    IOByteCount getLength() const override {return length;}
+    IOReturn prepare(IODirection) override {
+        if (dmashim::fails()) return kIOReturnNoMemory;
+        for (const auto &object : objects) {dmashim::rule(object->wires > 0, "wires pages that are gone"); object->wire();}
+        prepared = true;
+        return kIOReturnSuccess;
+    }
+    IOReturn complete(IODirection) override {
+        dmashim::rule(prepared, "bad complete");
+        if (dmashim::atComplete) dmashim::atComplete();
+        for (const auto &object : objects) object->unwire();
+        prepared = false;
+        return kIOReturnSuccess;
+    }
+    addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *segment, IOOptionBits = 0) override {
+        dmashim::rule(!dmashim::pinned && !dmashim::lockHeld, "a descriptor is asked under a lock");
+        if (!prepared || offset >= length) return 0;
+        const PieceObject &object = *objects[offset / objects[0]->bytes];
+        if (segment) *segment = object.bytes - offset % object.bytes;
+        return object.pa + offset % object.bytes;
+    }
+};
+inline IOMemoryDescriptor *IOMemoryDescriptor::withAddressRanges(IOAddressRange *ranges, UInt32 count, IOOptionBits options, task_t task) {
+    dmashim::rule(count && task == kernel_task && (options & kIOMemoryPersistent) && (options & 3) == 3, "bad kernel ranges");
+    if (dmashim::fails()) return nullptr;
+    auto *md = new KernelRanges;
+    for (UInt32 i = 0; i < count; ++i)
+        for (IOBufferMemoryDescriptor *from : dmashim::objects)
+            if (from->piece && uintptr_t(from->getBytesNoCopy()) == ranges[i].address && from->getLength() == ranges[i].length) {
+                md->objects.push_back(from->piece);
+                md->length += ranges[i].length;
+            }
+    dmashim::rule(md->objects.size() == count, "a range that is no piece");
+    return md;
+}
+
+class IOSubMemoryDescriptor : public IOMemoryDescriptor {
+    IOMemoryDescriptor *parent;
+    uint64_t start, length;
+public:
+    IOSubMemoryDescriptor(IOMemoryDescriptor *of, uint64_t from, uint64_t bytes) : parent(of), start(from), length(bytes) {of->retain();}
+    static IOSubMemoryDescriptor *withSubRange(IOMemoryDescriptor *of, uint64_t from, uint64_t bytes, IODirection) {
+        return dmashim::fails() ? nullptr : new IOSubMemoryDescriptor(of, from, bytes);
+    }
+    IOByteCount getLength() const override {return length;}
+    addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *segment, IOOptionBits = 0) override {
+        return parent->getPhysicalSegment(start + offset, segment);
+    }
+    void free() override {parent->release(); delete this;}
+};
+class IOMultiMemoryDescriptor : public IOMemoryDescriptor {
+    std::vector<IOMemoryDescriptor *> parts;
+public:
+    static void *operator new(size_t bytes) noexcept {return dmashim::fails() ? nullptr : ::operator new(bytes, std::nothrow);}
+    static void operator delete(void *object) {::operator delete(object);}
+    bool initWithDescriptors(IOMemoryDescriptor **list, UInt32 count, IODirection, bool) {
+        for (UInt32 i = 0; i < count; ++i) {parts.push_back(list[i]); list[i]->retain();}
+        for (const IOMemoryDescriptor *part : parts) if (part->pageable() != parts[0]->pageable()) return false;
+        return !dmashim::fails();
+    }
+    IOByteCount getLength() const override {
+        IOByteCount all = 0;
+        for (const IOMemoryDescriptor *part : parts) all += part->getLength();
+        return all;
+    }
+    addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *segment, IOOptionBits = 0) override {
+        for (IOMemoryDescriptor *part : parts) {
+            if (offset < part->getLength()) return part->getPhysicalSegment(offset, segment);
+            offset -= part->getLength();
+        }
+        return 0;
+    }
+    void free() override {
+        for (IOMemoryDescriptor *part : parts) part->release();
         delete this;
     }
 };
@@ -401,7 +557,9 @@ inline void *dmashim_alloc(size_t bytes) {
     return calloc(1, bytes);
 }
 #define IOMallocType(type) dmashim_alloc(sizeof(type))
-#define IOFreeType(object, type) do {type *&erased = object; --dmashim::allocations; free(erased); erased = nullptr;} while (0)
+#define IOFreeType(object, type) do {type *&erased = object; --dmashim::allocations; ::free(erased); erased = nullptr;} while (0)
+#define IONew(type, count) static_cast<type *>(dmashim_alloc((count) * sizeof(type)))
+#define IODelete(object, type, count) do {--dmashim::allocations; ::free(object); object = nullptr;} while (0)
 #define OSDeclareDefaultStructors(name)
 #define OSDefineMetaClassAndStructors(name, super)
 
@@ -417,6 +575,7 @@ struct SmmuIo {
     }
     bool idle(uint32_t off) {return dmashim::smmu.idle(off);}
 };
+inline uint64_t uptimeUs() {return dmashim::now;}
 inline bool mapSmmu(uint64_t) {return !dmashim::fails();}
 inline void cleanTable(const uint64_t *entries, uint64_t bytes) {
     for (IOBufferMemoryDescriptor *memory : dmashim::objects) if (memory->publish(entries, bytes)) return;

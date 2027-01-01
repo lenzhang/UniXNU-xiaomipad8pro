@@ -332,12 +332,13 @@ IOReturn PianoFastrpcUserClient::externalMethod(uint32_t selector, IOExternalMet
                                         target ? target : this, reference);
 }
 
-// Return the owning DMA descriptor so CPU mappings keep the pages wired until unmapped.
+// The buffer itself, or a view that holds it: either way a CPU mapping keeps the pages wired until unmapped.
 IOReturn PianoFastrpcUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
-    IOMemoryDescriptor *const descriptor = pf_uc_buffer_memory(fClient, (int32_t)type);
+    bool imported = false;
+    IOMemoryDescriptor *const descriptor = pf_uc_buffer_memory(fClient, (int32_t)type, &imported);
     if (!descriptor) return kIOReturnBadArgument;
     // Do not create a write-combined alias of the caller's cached pages.
-    if (options) *options = static_cast<PfBufferMemory *>(descriptor)->isImport() ? kIOMapDefaultCache : kIOMapWriteCombineCache;
+    if (options) *options = imported ? kIOMapDefaultCache : kIOMapWriteCombineCache;
     *memory = descriptor;
     return kIOReturnSuccess;
 }

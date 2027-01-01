@@ -11,6 +11,7 @@
 #include <IOKit/IOLib.h>
 #include <string.h>
 #include <PianoRam.h>
+#include <kern/clock.h>
 #include <kern/cpu_data.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_region.h>
@@ -60,6 +61,12 @@ void cacheLine(PfCacheOp op, uintptr_t at) {
     else __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
 }
 
+uint64_t uptimeUs() {
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
+
 // The SMMU walks the tables without looking into the CPU's caches.
 void cleanTable(const uint64_t *entries, uint64_t bytes) {
     const uintptr_t line = cacheLineBytes(), end = uintptr_t(entries) + bytes;
@@ -90,10 +97,6 @@ void maintainPages(uint64_t pages, PfCacheOp op, PageAt pageAt) {
         enable_preemption();
     }
 }
-void maintainImport(IOBufferMemoryDescriptor *tables, uint64_t bytes, PfCacheOp op) {
-    const auto *leaf = static_cast<const uint64_t *>(tables->getBytesNoCopy());
-    maintainPages(bytes / kPage, op, [leaf](uint64_t page) {return leaf[page] & fastrpcsmmu::kOutMask;});
-}
 
 constexpr uint64_t kSmmuBytes = 0x100000;
 IOLock *gLock;
@@ -104,6 +107,7 @@ uint64_t *gRoots[PF_CLIENTS];               // each bank walks its root table fr
 IOBufferMemoryDescriptor *gRootMem[PF_CLIENTS];
 uint64_t gRootPa[PF_CLIENTS];               // each root table's physical address (off the start's stack frame)
 unsigned gBanksUp;                          // banks installed and translating
+uint64_t gMissed[2];                        // when a search for a piece of each size last failed (uptime, us; 0: never)
 PfDmaFacts gFacts;                          // the counters and the last fault; pf_dma_facts() fills in the rest
 
 uint64_t pagePa(IOBufferMemoryDescriptor *memory, uint64_t offset, IOByteCount *run = nullptr) {
@@ -136,17 +140,17 @@ void sayFault(const fastrpcsmmu::Fault &f) {
         IOLog("PianoFastrpc: SMMU fault: fsr %#x fsynr0 %#x address %#llx\n", f.fsr, f.fsynr0, (unsigned long long)f.far);
 }
 
-// Point the blocks of a buffer at its level-3 tables (null: at nothing). gLock is held.
-void setBlocks(unsigned bank, uint64_t iova, uint32_t blocks, IOBufferMemoryDescriptor *tables) {
-    uint64_t *const entry = fastrpcsmmu::blockEntry(gRoots[bank], iova);
-    for (uint32_t i = 0; i < blocks; ++i) entry[i] = tables ? fastrpcsmmu::tableEntry(pagePa(tables, i * kPage)) : 0;
-    cleanTable(entry, blocks * sizeof *entry);
-}
-uint64_t mapBlocks(unsigned bank, uint64_t bytes, IOBufferMemoryDescriptor *tables) {
+// The first `large` blocks of a buffer get their own entries, the others point at its level-3 tables. All were invalid.
+uint64_t mapBlocks(unsigned bank, uint64_t bytes, IOBufferMemoryDescriptor *tables, const uint64_t *own = nullptr,
+                   uint32_t large = 0) {
+    const uint32_t blocks = pf_iova_blocks(bytes);
     IOLockLock(gLock);
     const uint64_t iova = pf_iova_alloc(&gSpace[bank], bytes);
     if (iova) {
-        setBlocks(bank, iova, pf_iova_blocks(bytes), tables);
+        uint64_t *const entry = fastrpcsmmu::blockEntry(gRoots[bank], iova);
+        for (uint32_t i = 0; i < blocks; ++i)
+            entry[i] = i < large ? own[i] : fastrpcsmmu::tableEntry(pagePa(tables, (i - large) * kPage));
+        cleanTable(entry, blocks * sizeof *entry);
         ++gFacts.maps;
     } else ++gFacts.no_address;
     IOLockUnlock(gLock);
@@ -167,11 +171,16 @@ uint64_t mapWindow(unsigned bank, const PfReadImport *from, uint64_t block, uint
     IOLockUnlock(gLock);
     return iova;
 }
-// False when the SMMU did not confirm: a translation can be left, so the run stays taken.
+// Break before make, for every kind of entry: the level-2 entries go, and only when the SMMU confirmed that its TLB holds nothing
+// of the bank may the addresses get other entries or the pages another owner. False when it did not confirm: a translation can
+// be left, so the run stays taken.
 bool unmapBlocks(unsigned bank, uint64_t iova, uint64_t bytes) {
     SmmuIo io;
+    const uint32_t blocks = pf_iova_blocks(bytes);
     IOLockLock(gLock);
-    setBlocks(bank, iova, pf_iova_blocks(bytes), nullptr);
+    uint64_t *const entry = fastrpcsmmu::blockEntry(gRoots[bank], iova);
+    for (uint32_t i = 0; i < blocks; ++i) entry[i] = 0;
+    cleanTable(entry, blocks * sizeof *entry);
     const bool synced = fastrpcsmmu::bankSync(gBanks[bank], io);
     if (synced) {
         pf_iova_free(&gSpace[bank], iova, bytes);
@@ -195,6 +204,17 @@ void returnBudget(uint64_t bytes, bool failed) {
     IOLockLock(gLock);
     pf_dma_budget_return(&gBudget, bytes);
     if (failed) ++gFacts.failed;
+    IOLockUnlock(gLock);
+}
+// The pages of a buffer of the driver's own, in what maps them.
+void countPages(uint64_t m2, uint64_t k64, uint64_t bytes, bool added) {
+    const PfDmaFacts::PfDmaPages pages = {m2, k64, bytes - m2 - k64};
+    IOLockLock(gLock);
+    PfDmaFacts::PfDmaPages &now = gFacts.now;
+    now.m2 += added ? pages.m2 : -pages.m2;
+    now.k64 += added ? pages.k64 : -pages.k64;
+    now.k4 += added ? pages.k4 : -pages.k4;
+    if (added && bytes >= PF_IOVA_BLOCK) gFacts.last = pages;
     IOLockUnlock(gLock);
 }
 bool chargeImport(uint64_t bytes) {
@@ -250,6 +270,7 @@ bool pf_dma_init(uint64_t ram) {
     }
     __atomic_store_n(&gBanksUp, 0u, __ATOMIC_RELEASE);
     gFacts = {};
+    gMissed[0] = gMissed[1] = 0;
     pf_dma_budget_init(&gBudget, ram);
     gLock = IOLockAlloc();                  // last: the state text can be read from here on
     return gLock != nullptr;
@@ -538,33 +559,179 @@ PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView, unsign
     return nullptr;
 }
 
+// ---- a buffer's memory ----
+// The DSP's large buffers want few TLB entries: one covers 2 MiB behind a level-2 block entry, 64 KiB behind sixteen level-3
+// entries with the contiguous bit, else 4 KiB. So a buffer of 2 MiB or more asks for contiguous 2 MiB pieces, then for 64 KiB
+// ones, and the VM's pages from anywhere fill the rest.
+//
+// A search for contiguous memory that fails takes about 0.24 s and holds up the whole system (measured; PianoA830 has the same
+// rule). So the first miss ends the asking for that size: at most two failed searches for a buffer, however large. After a miss
+// no buffer asks for that size or a larger one for 5 s. Searches that succeed go on where the last one ended, so all of them
+// together pass over the memory about once.
+constexpr uint64_t kPieceBytes[2] = {PF_IOVA_BLOCK, fastrpcsmmu::kContiguousBytes};
+constexpr uint64_t kMissPauseUs = 5000000;
+constexpr IOOptionBits kWired = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone);
+constexpr IOOptionBits kPageable = kWired | IOOptionBits(kIOMemoryPageable) | IOOptionBits(kIOMapWriteCombineCache);
+
+// The work space of one make(), too large for a kernel stack.
+struct PfBatch {
+    static constexpr unsigned kPieces = 64;             // at most 128 MiB of kernel addresses, for a moment
+    IOBufferMemoryDescriptor *piece[kPieces];
+    IOAddressRange range[kPieces];
+    uint64_t block[PF_IOVA_BLOCKS];                     // the buffer's level-2 block entries
+};
+
+static bool maySearch(unsigned size) {
+    const uint64_t now = uptimeUs();
+    IOLockLock(gLock);
+    const bool may = !gMissed[size] || now - gMissed[size] >= kMissPauseUs;
+    if (!may) ++gFacts.paused;
+    IOLockUnlock(gLock);
+    return may;
+}
+static void noteSearches(unsigned size, unsigned searches, bool missed) {
+    const uint64_t now = uptimeUs();
+    IOLockLock(gLock);
+    gFacts.searches += searches;
+    if (missed) {
+        ++gFacts.misses;
+        for (unsigned larger = 0; larger <= size; ++larger) gMissed[larger] = now;
+    }
+    IOLockUnlock(gLock);
+}
+
+void PfBufferMemory::takeRuns(uint64_t bytes, PfBatch *batch) {
+    for (unsigned size = 0; size < 2; ++size) {
+        const auto want = [&] {return (bytes - runBytes) / kPieceBytes[size];};
+        if (want() && maySearch(size)) while (want() && addRun(batch, size, want())) {}
+    }
+}
+// Up to kPieces pieces as one run. False: no more of this size.
+// Each piece comes with a kernel mapping. All of a program's buffers together would fill the kernel's address range that the
+// GPU's buffers need too, so the run gets a descriptor of its own over the same VM objects (kIOMemoryPersistent), wires the
+// pages through it, and the pieces go back: that ends their mappings and their wiring, not the pages.
+__attribute__((noinline)) bool PfBufferMemory::addRun(PfBatch *batch, unsigned size, uint64_t want) {
+    const uint64_t piece = kPieceBytes[size];
+    unsigned count = 0;
+    bool missed = false;
+    while (count < want && count < PfBatch::kPieces && !missed) {
+        IOBufferMemoryDescriptor *const got = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kWired | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMapWriteCombineCache), piece, piece);
+        if (got) batch->piece[count++] = got;
+        else missed = true;
+    }
+    noteSearches(size, count + missed, missed);
+    const bool kept = count && keepRun(batch, count, piece);
+    for (unsigned i = 0; i < count; ++i) batch->piece[i]->release();
+    return kept && !missed;
+}
+__attribute__((noinline)) bool PfBufferMemory::keepRun(PfBatch *batch, unsigned count, uint64_t piece) {
+    for (unsigned i = 0; i < count; ++i) {
+        batch->range[i].address = reinterpret_cast<uintptr_t>(batch->piece[i]->getBytesNoCopy());
+        batch->range[i].length = piece;
+    }
+    Run *run = static_cast<Run *>(IOMallocType(Run));
+    if (!run) return false;
+    run->bytes = count * piece;
+    run->pages = IOMemoryDescriptor::withAddressRanges(batch->range, count, kWired | IOOptionBits(kIOMemoryPersistent), kernel_task);
+    bool ok = run->pages && run->pages->getLength() == run->bytes;
+    const bool prepared = ok && run->pages->prepare(kIODirectionInOut) == kIOReturnSuccess;
+    ok = prepared;
+    // What the entries will say is checked here, against the pages as they are wired.
+    for (uint64_t at = 0; ok && at < run->bytes; at += piece) {
+        IOByteCount segment = 0;
+        const uint64_t pa = run->pages->getPhysicalSegment(at, &segment, kIOMemoryMapperNone);
+        ok = pa && !(pa & (piece - 1)) && segment >= piece;
+        for (uint64_t page = 0; ok && page < piece; page += kPage) ok = pianoram::linearMapped(pa + page);
+        if (ok && piece == PF_IOVA_BLOCK) batch->block[large + at / piece] = fastrpcsmmu::blockOf(fastrpcsmmu::pageEntry(pa));
+    }
+    if (!ok) {
+        if (prepared) run->pages->complete(kIODirectionInOut);
+        if (run->pages) run->pages->release();
+        IOFreeType(run, Run);
+        return false;
+    }
+    Run **end = &runs;
+    while (*end) end = &(*end)->next;
+    *end = run;
+    runBytes += run->bytes;
+    if (piece == PF_IOVA_BLOCK) large += count;
+    return true;
+}
+
 // The VM's own zero-filled, write-combined pages, as PianoA830 takes its user buffers: prepare() wires them wherever they
-// are. Without a kernel view the buffer costs no kernel address space.
-bool PfBufferMemory::initDma(uint64_t bytes, bool kernelView) {
-    if (!initWithPhysicalMask(kernelView ? kernel_task : nullptr,
-                              IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPageable) |
-                              IOOptionBits(kIOMemoryMapperNone) | IOOptionBits(kIOMapWriteCombineCache),
-                              bytes, PF_POOL_ALIGN, 0)) return false;
-    if (prepare() != kIOReturnSuccess) return false;
-    wired = true;
-    const uint32_t blocks = pf_iova_blocks(bytes);
-    tables = tablePages(blocks);
-    if (!tables) return false;
-    uint64_t *const leaf = static_cast<uint64_t *>(tables->getBytesNoCopy());
+// are. Without a kernel view the buffer costs no kernel address space. Behind runs they are a descriptor of their own.
+__attribute__((noinline)) bool PfBufferMemory::takePages(uint64_t bytes, bool kernelView) {
+    if (!runs) {
+        if (!initWithPhysicalMask(kernelView ? kernel_task : nullptr, kPageable, bytes, PF_POOL_ALIGN, 0)) return false;
+        wired = prepare() == kIOReturnSuccess;
+        return wired;
+    }
+    if (!initWithPhysicalMask(nullptr, kPageable, kPage, PF_POOL_ALIGN, 0)) return false;     // the stub: never wired, no page
+    if (bytes == runBytes) return true;
+    rest = IOBufferMemoryDescriptor::inTaskWithOptions(nullptr, kPageable, bytes - runBytes, PF_POOL_ALIGN);
+    if (!rest || rest->prepare() == kIOReturnSuccess) return rest != nullptr;
+    rest->release();
+    rest = nullptr;
+    return false;
+}
+
+// Level-3 entries for all of pages, from entry `index` of the tables on. Where 64 KiB are contiguous and aligned they get the
+// contiguous bit: a table covers an aligned 2 MiB of the DSP's addresses, so every sixteenth entry starts an aligned 64 KiB.
+__attribute__((noinline)) bool PfBufferMemory::fillLeaves(IOMemoryDescriptor *pages, uint64_t bytes, uint64_t *leaves, uint64_t index) {
+    using namespace fastrpcsmmu;
     for (uint64_t offset = 0; offset < bytes;) {
         IOByteCount run = 0;
-        uint64_t pa = pagePa(this, offset, &run);
+        uint64_t pa = pages->getPhysicalSegment(offset, &run, kIOMemoryMapperNone);
         if (!pa || (pa & (kPage - 1)) || run < kPage) return false;
-        for (; run >= kPage && offset < bytes; run -= kPage) {
-            leaf[offset / kPage] = fastrpcsmmu::pageEntry(pa);
-            pa += kPage;
-            offset += kPage;
+        if (run > bytes - offset) run = bytes - offset;
+        while (run >= kPage) {
+            const bool group = run >= kContiguousBytes && !(pa & (kContiguousBytes - 1)) && !(index & 15);
+            const uint64_t step = group ? kContiguousBytes : kPage;
+            for (uint64_t at = 0; at < step; at += kPage) leaves[index++] = pageEntry(pa + at) | (group ? kContiguous : 0);
+            if (group) hinted += step;
+            pa += step;
+            run -= step;
+            offset += step;
         }
     }
-    cleanTable(leaf, blocks * kPage);
-    iova = mapBlocks(bank, bytes, tables);
+    return true;
+}
+bool PfBufferMemory::fillTables(uint64_t bytes) {
+    const uint32_t count = pf_iova_blocks(bytes) - large;
+    if (!count) return true;
+    tables = tablePages(count);
+    if (!tables) return false;
+    uint64_t *const leaves = static_cast<uint64_t *>(tables->getBytesNoCopy());
+    uint64_t index = 0, skip = large;
+    for (const Run *run = runs; run; run = run->next) {
+        // A run is all 2 MiB pieces or all 64 KiB ones.
+        if (skip) {skip -= run->bytes / PF_IOVA_BLOCK; continue;}
+        if (!fillLeaves(run->pages, run->bytes, leaves, index)) return false;
+        index += run->bytes / kPage;
+    }
+    if ((rest || !runs) && !fillLeaves(rest ? rest : this, bytes - runBytes, leaves, index)) return false;
+    cleanTable(leaves, count * kPage);
+    return true;
+}
+
+bool PfBufferMemory::initDma(uint64_t bytes, bool kernelView) {
+    // The arena keeps its one kernel view and its pages: the messages in it are small.
+    PfBatch *batch = nullptr;
+    if (bytes >= PF_IOVA_BLOCK && !kernelView) batch = static_cast<PfBatch *>(IOMallocType(PfBatch));
+    if (batch) takeRuns(bytes, batch);
+    const bool ready = takePages(bytes, kernelView) && fillTables(bytes);
+    if (ready) {
+        // A piece was zeroed through the CPU's cache, before its pages became write-combined: nothing may write those lines back
+        // over the program's data, and the DSP does not see them.
+        maintain(runBytes, PfCacheOp::CleanInvalidate);
+        iova = mapBlocks(bank, bytes, tables, batch ? batch->block : nullptr, large);
+    }
+    if (batch) IOFreeType(batch, PfBatch);
     if (!iova) return false;
     payload = bytes;                        // from here on free() returns the charge
+    if (large) returnBudget(large * kPage, false);     // the tables that were not needed
+    countPages(large * PF_IOVA_BLOCK, hinted, bytes, true);
     return true;
 }
 
@@ -622,7 +789,7 @@ bool PfBufferMemory::initImport(task_t task, uint64_t address, uint64_t bytes) {
         }
         if (ok) {
             cleanTable(leaf, blocks * kPage);
-            maintainImport(tables, bytes, PfCacheOp::Clean);
+            maintain(bytes, PfCacheOp::Clean);
         }
     }
     if (ok) iova = mapBlocks(bank, bytes, tables);
@@ -667,18 +834,64 @@ int PfBufferMemory::initWindow(PfReadImport *from, uint64_t offset, uint64_t byt
     return 0;
 }
 
+uint64_t PfBufferMemory::ownSegment(uint64_t offset, IOByteCount *length) {
+    for (const Run *run = runs; run; offset -= run->bytes, run = run->next)
+        if (offset < run->bytes) return run->pages->getPhysicalSegment(offset, length, kIOMemoryMapperNone);
+    return rest ? rest->getPhysicalSegment(offset, length, kIOMemoryMapperNone) : 0;
+}
+// The first bytes of the buffer, whole pages. A block entry has no table to read the pages from: its run knows them.
+void PfBufferMemory::maintain(uint64_t bytes, PfCacheOp op) {
+    uint64_t done = 0;
+    for (; done < bytes && done < large * PF_IOVA_BLOCK; done += PF_IOVA_BLOCK) {
+        const uint64_t pa = ownSegment(done, nullptr);
+        maintainPages(PF_IOVA_BLOCK / kPage, op, [pa](uint64_t page) {return pa + page * kPage;});
+    }
+    if (done >= bytes) return;
+    const auto *const leaf = static_cast<const uint64_t *>(tables->getBytesNoCopy());
+    maintainPages((bytes - done) / kPage, op, [leaf](uint64_t page) {return leaf[page] & fastrpcsmmu::kOutMask;});
+}
 void PfBufferMemory::cleanForDsp() {
-    if (imported) maintainImport(tables, payload, PfCacheOp::Clean);
+    if (imported) maintain(payload, PfCacheOp::Clean);
 }
 void PfBufferMemory::invalidateForCpu() {
-    if (imported) maintainImport(tables, payload, PfCacheOp::Invalidate);
+    if (imported) maintain(payload, PfCacheOp::Invalidate);
+}
+
+OSDefineMetaClassAndStructors(PfBufferView, IOMultiMemoryDescriptor)
+void PfBufferView::free() {
+    PfBufferMemory *const shown = buffer;
+    IOMultiMemoryDescriptor::free();
+    if (shown) shown->release();
+}
+IOMemoryDescriptor *PfBufferMemory::cpuView() {
+    if (!runs) {retain(); return this;}
+    UInt32 count = 0, filled = 0;
+    for (const Run *run = runs; run; run = run->next) ++count;
+    count += rest != nullptr;
+    IOMemoryDescriptor **parts = IONew(IOMemoryDescriptor *, count);
+    if (!parts) return nullptr;
+    for (const Run *run = runs; run; run = run->next) parts[filled++] = run->pages;
+    // IOMultiMemoryDescriptor refuses to mix pageable and other descriptors. A sub-range descriptor is not marked pageable.
+    IOMemoryDescriptor *const tail = rest ? IOSubMemoryDescriptor::withSubRange(rest, 0, rest->getLength(), kIODirectionInOut) : nullptr;
+    if (rest) parts[filled] = tail;
+    PfBufferView *view = !rest || tail ? new PfBufferView : nullptr;
+    if (view && view->initWithDescriptors(parts, count, kIODirectionInOut, false)) {
+        retain();
+        view->buffer = this;
+    } else if (view) {
+        view->release();
+        view = nullptr;
+    }
+    if (tail) tail->release();                          // the view has its own references
+    IODelete(parts, IOMemoryDescriptor *, count);
+    return view;
 }
 
 IOByteCount PfBufferMemory::getLength() const {
-    return imported || source ? payload : IOBufferMemoryDescriptor::getLength();
+    return imported || source || runs ? payload : IOBufferMemoryDescriptor::getLength();
 }
 addr64_t PfBufferMemory::getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options) {
-    if (!imported && !source) return IOBufferMemoryDescriptor::getPhysicalSegment(offset, length, options);
+    if (!imported && !source && !runs) return IOBufferMemoryDescriptor::getPhysicalSegment(offset, length, options);
     if (offset >= payload) return 0;
     if (source) {
         IOByteCount run = 0;
@@ -686,13 +899,13 @@ addr64_t PfBufferMemory::getPhysicalSegment(IOByteCount offset, IOByteCount *len
         if (length) *length = run < payload - offset ? run : payload - offset;
         return pa;
     }
-    return imported->getPhysicalSegment(offset, length, options);
+    return imported ? imported->getPhysicalSegment(offset, length, options) : ownSegment(offset, length);
 }
 vm_size_t PfBufferMemory::getCapacity() const {
-    return imported || source ? payload : IOBufferMemoryDescriptor::getCapacity();
+    return imported || source || runs ? payload : IOBufferMemoryDescriptor::getCapacity();
 }
 void *PfBufferMemory::getBytesNoCopy() {
-    return imported || source ? nullptr : IOBufferMemoryDescriptor::getBytesNoCopy();
+    return imported || source || runs ? nullptr : IOBufferMemoryDescriptor::getBytesNoCopy();
 }
 
 void PfBufferMemory::free() {
@@ -705,17 +918,29 @@ void PfBufferMemory::free() {
         pf_dma_unconfirmed();
         return;
     }
-    const uint64_t cost = source ? kPage : pf_dma_buffer_bytes(payload, imported != nullptr);
+    // payload 0: make() failed, and returns the whole charge itself.
+    const uint64_t cost = source ? kPage : payload ? pf_dma_buffer_bytes(payload, imported != nullptr) - large * kPage : 0;
+    if (payload && !source && !imported) countPages(large * PF_IOVA_BLOCK, hinted, payload, false);
     if (source) {
         source->release();
         source = nullptr;
     }
     if (imported) {
         // A previous reply already returned ownership. Keep any subsequent CPU stores on this final invalidate.
-        maintainImport(tables, payload, PfCacheOp::CleanInvalidate);
+        maintain(payload, PfCacheOp::CleanInvalidate);
         imported->complete(kIODirectionInOut);
         imported->release();
         imported = nullptr;
+    }
+    while (Run *run = runs) {
+        runs = run->next;
+        run->pages->complete(kIODirectionInOut);
+        run->pages->release();
+        IOFreeType(run, Run);
+    }
+    if (rest) {
+        rest->complete();
+        rest->release();
     }
     if (wired) complete();
     if (tables) tables->release();

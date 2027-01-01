@@ -356,6 +356,7 @@ __attribute__((noinline)) void transportStatus(StateText &text) {
 __attribute__((noinline)) void memoryStatus(StateText &text) {
     const PfDmaFacts facts = pf_dma_facts();
     text.add(pf_dma_state_text(text.end(), text.room(), &facts));
+    text.add(pf_dma_pages_text(text.end(), text.room(), &facts));
 }
 
 // machdep.piano_fastrpc_state (root only).

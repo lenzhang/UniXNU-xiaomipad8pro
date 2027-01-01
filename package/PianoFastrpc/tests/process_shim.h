@@ -323,6 +323,7 @@ public:
     std::atomic<unsigned> cleans{0}, invalidations{0};
     bool isImport() const {return !ownsHost;}
     const PfReadImport *shows() const {return source;}
+    IOMemoryDescriptor *cpuView() {retain(); return this;}
     uint8_t *device() {return source ? source->dram.data() + sourceOffset : ownsHost ? host : dram.data();}
     void cleanForDsp() {
         if (ownsHost) return;

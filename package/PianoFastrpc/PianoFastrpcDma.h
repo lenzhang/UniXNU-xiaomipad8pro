@@ -8,6 +8,8 @@ enum class PfCacheOp {Clean, Invalidate, CleanInvalidate};
 #else
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMultiMemoryDescriptor.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #endif
 #include "PianoFastrpcPool.h"
 #include "PianoFastrpcPlan.h"
@@ -63,6 +65,7 @@ public:
     void release();
 };
 
+struct PfBatch;                            // PianoFastrpcDma.cpp: the work space of one make()
 // One DSP buffer: its wired pages (or a caller's imported, wired pages), its level-3 tables, its address and its budget
 // charge. The table slot, every invoke that uses the buffer and every CPU mapping hold a reference, so all four go back
 // together at the last one. bank is the compute-cb index (0..PF_CLIENTS-1); dsp() is (cb reg << 32) | iova.
@@ -73,7 +76,27 @@ class PfBufferMemory : public IOBufferMemoryDescriptor {
     PfReadImport *source = nullptr;           // a window: the import it shows, retained until after the SMMU fence
     uint64_t sourceOffset = 0;
     uint64_t payload = 0;                  // mapped bytes only, excluding tables and any import stub
-    bool wired = false;
+    bool wired = false;                    // the pages are this descriptor's own
+    // A buffer of 2 MiB or more, as far as contiguous memory was there: runs of 2 MiB pieces, then runs of 64 KiB pieces, then
+    // the rest in pages. The base is then an empty stub. A run has no kernel address.
+    struct Run {
+        Run *next;
+        IOMemoryDescriptor *pages;         // retained and prepared
+        uint64_t bytes;
+    };
+    Run *runs = nullptr;
+    IOBufferMemoryDescriptor *rest = nullptr;  // retained and prepared
+    uint64_t runBytes = 0;                 // the runs' together
+    uint64_t hinted = 0;                   // the bytes behind level-3 entries with the contiguous bit
+    uint32_t large = 0;                    // the first blocks, which are level-2 block entries and have no table
+    void takeRuns(uint64_t bytes, PfBatch *batch);
+    bool addRun(PfBatch *batch, unsigned size, uint64_t want);
+    bool keepRun(PfBatch *batch, unsigned count, uint64_t piece);
+    bool takePages(uint64_t bytes, bool kernelView);
+    bool fillTables(uint64_t bytes);
+    bool fillLeaves(IOMemoryDescriptor *pages, uint64_t bytes, uint64_t *leaves, uint64_t index);
+    uint64_t ownSegment(uint64_t offset, IOByteCount *length);
+    void maintain(uint64_t bytes, PfCacheOp op);
     bool initDma(uint64_t bytes, bool kernelView);
     bool initImport(task_t task, uint64_t address, uint64_t bytes);
     int initWindow(PfReadImport *from, uint64_t offset, uint64_t bytes);
@@ -98,6 +121,8 @@ public:
     const PfReadImport *shows() const {return source;}
     // Full-page ownership transfers. The DSP may write even a nominal input. WC allocations need only dmaBarrier().
     bool isImport() const {return imported != nullptr;}
+    // What a program maps: this buffer's pages as one range. Retained; it holds a reference to the buffer. Null: no memory.
+    IOMemoryDescriptor *cpuView();
     void cleanForDsp();
     void invalidateForCpu();
     // Imported pages are read from the source descriptor; an imported buffer has no kernel view of its own.
@@ -105,5 +130,13 @@ public:
     addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options = 0) override;
     vm_size_t getCapacity() const override;
     void *getBytesNoCopy() override;
+    void free() override;
+};
+
+// A program's view of a buffer that is made of several descriptors. Its mapping holds it, and it holds the buffer.
+class PfBufferView : public IOMultiMemoryDescriptor {
+    OSDeclareDefaultStructors(PfBufferView)
+public:
+    PfBufferMemory *buffer = nullptr;
     void free() override;
 };

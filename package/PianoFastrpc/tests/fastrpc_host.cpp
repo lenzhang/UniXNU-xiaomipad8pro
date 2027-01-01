@@ -1053,7 +1053,7 @@ void pf_dma_unconfirmed()
 }
 struct DmaState {
     size_t objects = dmashim::objects.size(), wired = dmashim::wired.size(), tables = dmashim::smmu.dram.size();
-    size_t runs = dmashim::wiredRuns.size(), sources = dmashim::sources;
+    size_t runs = dmashim::wiredRuns.size(), sources = dmashim::sources, live = dmashim::live;
     int allocations = dmashim::allocations;
     uint64_t bytes = pf_dma_facts().bytes;
     unsigned blocks = pf_dma_facts().blocks;
@@ -1111,6 +1111,8 @@ static void dma_run()
         pf_dma_state_text(text, sizeof text, &facts);
         CHECK(!strcmp(text, "dma bytes=51511296 high=51511296 limit=18537897984 failed=0 no_address=0 maps=2 unmaps=0 blocks=25 read_only=0\n"
                             "smmu bank=81 banks=10 faults=0 fsr=0 fsynr0=0 fault_address=0\n"));
+        pf_dma_pages_text(text, sizeof text, &facts);
+        CHECK(!strcmp(text, "pages 2m=0 64k=0 4k=51204096 last_2m=0 last_64k=0 last_4k=24989696 searches=2 misses=2 paused=0\n"));
         a->retain();                                         // a CPU mapping outlives the handle
         a->release();
         CHECK(dma_reads_whole(a));
@@ -1179,7 +1181,19 @@ static void dma_run()
         PfBufferMemory *live = PfBufferMemory::make(3 << 20);
         const DmaState before;
         unsigned failed = 0;
+        {   // no work space to ask for contiguous memory: today's pages
+            dmashim::now += 5000000;
+            const PfDmaFacts was = pf_dma_facts();
+            dmashim::failIn = 2;
+            PfBufferMemory *b = PfBufferMemory::make((2 << 20) + 4096);
+            CHECK(b && !dmashim::failIn && dma_reads_whole(b) && pf_dma_facts().searches == was.searches);
+            b->release();
+            b = PfBufferMemory::make((2 << 20) + 4096);      // ... and none there: two searches, and then none for 5 s
+            CHECK(b && pf_dma_facts().misses == was.misses + 2);
+            b->release();
+        }
         for (int step = 1;; ++step) {
+            if (step == 2) continue;                         // the work space, above
             dmashim::failIn = step;
             PfBufferMemory *b = PfBufferMemory::make((2 << 20) + 4096);
             const bool ran = dmashim::failIn == 0;           // the step exists
@@ -1626,6 +1640,257 @@ static void dma_import()
         CHECK_EQ(m.access(st4[0], addr), pa);
         m.syncs = true;
     }
+    CHECK_EQ(dmashim::errors, 0);
+}
+
+// ---- contiguous memory for the driver's own buffers ----
+// Every entry the SMMU would read for the buffer, against the pages as the shim gave them: what maps each, and that the CPU's
+// view shows the same pages.
+struct Made {uint64_t m2 = 0, k64 = 0, k4 = 0; bool right = true;};
+static Made dma_made(PfBufferMemory *b)
+{
+    using namespace fastrpcsmmu;
+    SmmuModel &m = dmashim::smmu;
+    Made made;
+    if (!b) return {0, 0, 0, false};
+    const uint32_t cb = SmmuModel::cb(81 - b->bank);
+    const uint64_t root = m.reg[cb + kTtbr0Lo] | uint64_t(m.reg[cb + kTtbr0Hi] & 0xffff) << 32;
+    IOMemoryDescriptor *const view = b->cpuView();
+    made.right = view && view->getLength() == b->bytes() && b->getLength() == b->bytes() && b->getCapacity() == b->bytes();
+    for (uint64_t o = 0; made.right && o < b->bytes(); o += kPage) {
+        const uint64_t iova = b->iova + o, level2 = m.dram[m.dram[root][iova >> 30] & kOutMask][iova >> 21 & 511];
+        uint64_t *const kind = (level2 & 3) == 1 ? &made.m2 :
+            m.dram[level2 & kOutMask][iova >> 12 & 511] & kContiguous ? &made.k64 : &made.k4;
+        *kind += kPage;
+        IOByteCount run = 0, own = 0;
+        bool writable = false;
+        const uint64_t pa = walk(root, iova, [&](uint64_t page) {return m.dram.count(page) ? m.dram[page].data() : nullptr;}, &writable);
+        made.right = pa && writable && dmashim::isWired(pa) && view->getPhysicalSegment(o, &run) == pa && run >= kPage &&
+                     b->getPhysicalSegment(o, &own, 0) == pa && own == run;
+    }
+    if (view) view->release();
+    return made;
+}
+static void dma_large_pages()
+{
+    using namespace fastrpcsmmu;
+    constexpr uint64_t M2 = PF_IOVA_BLOCK, K64 = kContiguousBytes, K4 = kPage;
+    SmmuModel &m = dmashim::smmu;
+    const auto fresh = [](uint64_t m2, uint64_t k64) {
+        dmashim::available[0] = m2;
+        dmashim::available[1] = k64;
+        dmashim::searched[0] = dmashim::searched[1] = dmashim::missed[0] = dmashim::missed[1] = 0;
+        dmashim::now += 5000000;
+    };
+    const auto is = [](const Made &made, uint64_t m2, uint64_t k64, uint64_t k4) {
+        const PfDmaFacts f = pf_dma_facts();
+        CHECK(made.right);
+        CHECK(made.m2 == m2 && made.k64 == k64 && made.k4 == k4);
+        if (m2 + k64 + k4 >= M2) CHECK(f.last.m2 == m2 && f.last.k64 == k64 && f.last.k4 == k4);
+        CHECK(dmashim::dirty.empty());                       // no line of the zeroing is left to fall on the data
+        CHECK_EQ(dmashim::pieceBytes, 0);                    // no kernel address is kept
+    };
+    dma_start();
+    CHECK_EQ(pf_dma_start(), 0);
+    const DmaState base;
+    CHECK(!strcmp("", dmashim::errors ? "earlier errors" : ""));
+    // The sizes: m2, k64 pieces that the system has; a length; what the buffer is made of; the searches.
+    constexpr uint64_t many = 1 << 20;
+    const struct {uint64_t has2, has64, bytes, m2, k64, k4; unsigned asks2, asks64;} rows[] = {
+        {many, many, 455 * M2, 455 * M2, 0, 0, 455, 0},                      // whole blocks: no table at all
+        {many, many, M2, M2, 0, 0, 1, 0},
+        {many, many, M2 - K4, 0, 0, M2 - K4, 0, 0},                          // below 2 MiB: as before
+        {many, many, 3 * M2 + 5 * K64 + 3 * K4, 3 * M2, 5 * K64, 3 * K4, 3, 5},
+        {many, many, M2 + K4, M2, 0, K4, 1, 0},
+        {70, many, 100 * M2 + K4, 70 * M2, 30 * M2, K4, 71, 960},            // fragmented: one miss ends each size
+        {64, many, 65 * M2, 64 * M2, M2, 0, 65, 32},                         // the miss is the first ask of a batch
+        {0, 33, 2 * M2 + K64, 0, 33 * K64, 2 * M2 + K64 - 33 * K64, 1, 34},
+        {2, 0, 64 * M2, 2 * M2, 0, 62 * M2, 3, 1},
+        {0, 0, 64 * M2, 0, 0, 64 * M2, 1, 1},
+    };
+    for (const auto &row : rows) {
+        fresh(row.has2, row.has64);
+        dmashim::pieceBytesHigh = 0;
+        PfBufferMemory *b = PfBufferMemory::make(row.bytes);
+        is(dma_made(b), row.m2, row.k64, row.k4);
+        CHECK_EQ(dmashim::searched[0], row.asks2);
+        CHECK_EQ(dmashim::searched[1], row.asks64);
+        CHECK(dmashim::missed[0] <= 1 && dmashim::missed[1] <= 1);
+        CHECK(dmashim::pieceBytesHigh <= 64 * M2);
+        const PfDmaFacts f = pf_dma_facts();
+        CHECK(f.now.m2 == row.m2 && f.now.k64 == row.k64 && f.now.k4 == row.k4);
+        CHECK_EQ(f.bytes, base.bytes + row.bytes + (pf_iova_blocks(row.bytes) - row.m2 / M2) * K4);   // no charge for no table
+        CHECK(!b->getBytesNoCopy());
+        b->release();
+        CHECK(DmaState{} == base);
+        const PfDmaFacts g = pf_dma_facts();
+        CHECK(!g.now.m2 && !g.now.k64 && !g.now.k4);
+    }
+    {   // the arena asks for nothing, and its pages count
+        fresh(many, many);
+        PfBufferMemory *arena = PfBufferMemory::make(PF_POOL_BYTES, true);
+        CHECK(arena->getBytesNoCopy() && !dmashim::searched[0] && !dmashim::searched[1]);
+        CHECK_EQ(pf_dma_facts().now.k4, PF_POOL_BYTES);
+        arena->release();
+    }
+    {   // after a miss nobody searches for that size or a larger one for 5 s; a smaller one goes on
+        fresh(1, many);
+        const uint64_t paused = pf_dma_facts().paused;
+        PfBufferMemory *a = PfBufferMemory::make(2 * M2);
+        is(dma_made(a), M2, M2, 0);
+        dmashim::available[0] = many;
+        dmashim::now += 4999999;
+        PfBufferMemory *b = PfBufferMemory::make(2 * M2);
+        is(dma_made(b), 0, 2 * M2, 0);
+        CHECK(dmashim::searched[0] == 2 && pf_dma_facts().paused == paused + 1);
+        dmashim::now += 1;
+        PfBufferMemory *c = PfBufferMemory::make(2 * M2);
+        is(dma_made(c), 2 * M2, 0, 0);
+        dmashim::available[1] = 0;
+        PfBufferMemory *d = PfBufferMemory::make(2 * M2 + K64);      // a miss at 64 KiB ...
+        is(dma_made(d), 2 * M2, 0, K64);
+        PfBufferMemory *e = PfBufferMemory::make(2 * M2);            // ... means no 2 MiB either
+        is(dma_made(e), 0, 0, 2 * M2);
+        CHECK_EQ(pf_dma_facts().paused, paused + 3);
+        for (PfBufferMemory *each : {a, b, c, d, e}) each->release();
+        CHECK(DmaState{} == base);
+    }
+    {   // pieces that are not where they were asked for are not used
+        fresh(many, many);
+        dmashim::misplaced = true;
+        PfBufferMemory *b = PfBufferMemory::make(3 * M2);
+        dmashim::misplaced = false;
+        is(dma_made(b), 0, 0, 3 * M2);
+        b->release();
+        fresh(many, many);
+        dmashim::noAlias = true;                             // ... nor memory without a linear mapping
+        b = PfBufferMemory::make(3 * M2);
+        dmashim::noAlias = false;
+        is(dma_made(b), 0, 0, 3 * M2);
+        b->release();
+        CHECK(DmaState{} == base);
+    }
+    {   // ordinary pages that happen to be contiguous: the bit only where both addresses are aligned
+        fresh(0, 0);
+        dmashim::chance = 0;
+        PfBufferMemory *b = PfBufferMemory::make(M2 - K4);
+        is(dma_made(b), 0, M2 - K64, K64 - K4);
+        b->release();
+        dmashim::chance = 15 * K4;
+        b = PfBufferMemory::make(M2 - K4);
+        is(dma_made(b), 0, 0, M2 - K4);
+        b->release();
+        dmashim::chance = ~0ull;
+    }
+    {   // stores reach every kind of page; the pages and the addresses go back only after the SMMU's TLB is empty
+        fresh(2, 3);
+        PfBufferMemory *b = PfBufferMemory::make(3 * M2);
+        is(dma_made(b), 2 * M2, 3 * K64, M2 - 3 * K64);
+        CHECK(dma_reads_whole(b));
+        const uint64_t at = b->dsp();
+        for (const uint64_t o : {uint64_t(0), M2 + K4, 2 * M2 + K4, 3 * M2 - K4}) CHECK(m.access(PF_STREAM_PRIMARY, at + o, true));
+        unsigned ends = 0;
+        dmashim::atComplete = [&] {
+            ++ends;
+            for (const uint64_t o : {uint64_t(0), M2 + K4, 2 * M2 + K4, 3 * M2 - K4}) CHECK(!m.access(PF_STREAM_PRIMARY, at + o));
+        };
+        IOMemoryDescriptor *const view = b->cpuView();       // a CPU mapping outlives the handle: everything stays
+        const DmaState held;
+        b->release();
+        CHECK(DmaState{} == held && !ends && dma_reads_whole(b));
+        view->release();
+        dmashim::atComplete = nullptr;
+        CHECK_EQ(ends, 2);                                   // one run of each size
+        CHECK(DmaState{} == base);
+        // The same addresses with other kinds of entries, over other pages: nothing of the old ones answers.
+        fresh(0, 0);
+        PfBufferMemory *c = PfBufferMemory::make(3 * M2);
+        CHECK(c->dsp() == at && dma_reads_whole(c));
+        c->release();
+    }
+    {   // two views, and no memory for one: the buffer is as it was
+        fresh(1, 1);
+        PfBufferMemory *b = PfBufferMemory::make(M2 + K64 + K4);
+        const DmaState made;
+        const int references = b->held();
+        unsigned failed = 0;
+        for (int step = 1;; ++step) {
+            dmashim::failIn = step;
+            IOMemoryDescriptor *const view = b->cpuView();
+            const bool ran = !dmashim::failIn;
+            dmashim::failIn = 0;
+            if (view) view->release();
+            CHECK(DmaState{} == made && b->held() == references);
+            if (!ran) {CHECK(view); break;}
+            CHECK(!view);
+            ++failed;
+        }
+        CHECK_EQ(failed, 4);                                 // the list, the sub-range, the view and its start
+        b->release();
+        PfBufferMemory *small = PfBufferMemory::make(K4);
+        IOMemoryDescriptor *const view = small->cpuView();
+        CHECK(view == small && small->held() == 2);
+        view->release();
+        small->release();
+        CHECK(DmaState{} == base);
+    }
+    {   // every step fails once. A piece less is a smaller buffer's worth of large pages, never a wrong buffer; else nothing is left
+        unsigned refused = 0, fewer = 0;
+        for (int step = 1;; ++step) {
+            fresh(many, many);
+            const uint64_t failed = pf_dma_facts().failed;
+            dmashim::failIn = step;
+            PfBufferMemory *b = PfBufferMemory::make(3 * M2 + 2 * K64 + K4);
+            const bool ran = !dmashim::failIn;
+            dmashim::failIn = 0;
+            CHECK_EQ(dmashim::pieceBytes, 0);
+            if (b) {
+                const Made made = dma_made(b);
+                CHECK(made.right && made.m2 + made.k64 + made.k4 == b->bytes() && dmashim::dirty.empty());
+                fewer += made.m2 != 3 * M2 || made.k64 != 2 * K64;
+                b->release();
+            } else ++refused;
+            CHECK_EQ(pf_dma_facts().failed, failed + !b);
+            CHECK(DmaState{} == base);
+            if (!ran) {CHECK(b); break;}
+        }
+        CHECK(refused >= 6);
+        CHECK_EQ(fewer, 1 + 5 * 2 + 2 * 3);                  // the work space; the 5 pieces' object and memory; a run's object,
+                                                             // descriptor and wiring
+    }
+    {   // the SMMU does not confirm: pieces, pages, views and the charge stay
+        fresh(1, 1);
+        PfBufferMemory *b = PfBufferMemory::make(M2 + K64 + K4);
+        CHECK(dma_reads_whole(b));
+        const DmaState held;
+        const uint64_t at = b->dsp();
+        const unsigned unconfirmed = dmashim::unconfirmed;
+        m.syncs = false;
+        b->release();
+        m.syncs = true;
+        CHECK_EQ(dmashim::unconfirmed, unconfirmed + 1);
+        CHECK(DmaState{} == held && pf_dma_facts().now.m2 == M2);
+        CHECK(dmashim::isWired(m.access(PF_STREAM_PRIMARY, at)) && dmashim::isWired(m.access(PF_STREAM_PRIMARY, at + M2)));
+    }
+    {   // the walk refuses a contiguous bit that lies, and a block that is not aligned
+        std::vector<uint64_t> table(512);
+        const auto at = [&](uint64_t level2, unsigned page) {
+            std::map<uint64_t, std::vector<uint64_t>> pages = {{0x1000, std::vector<uint64_t>(512, tableEntry(0x2000))},
+                                                               {0x2000, std::vector<uint64_t>(512, level2)}, {0x3000, table}};
+            return walk(0x1000, page * kPage, [&](uint64_t pa) {return pages.count(pa) ? pages[pa].data() : nullptr;});
+        };
+        for (unsigned i = 0; i < 512; ++i) table[i] = pageEntry(0x40000000 + i * kPage) | kContiguous;
+        CHECK_EQ(at(tableEntry(0x3000), 21), 0x40000000 + 21 * kPage);
+        table[19] = pageEntry(0x40000000 + 19 * kPage);      // one of sixteen without the bit
+        CHECK(!at(tableEntry(0x3000), 21) && at(tableEntry(0x3000), 32));
+        table[19] = pageEntry(0x50000000) | kContiguous;     // ... or elsewhere
+        CHECK(!at(tableEntry(0x3000), 21));
+        for (unsigned i = 0; i < 512; ++i) table[i] = pageEntry(0x40001000 + i * kPage) | kContiguous;
+        CHECK(!at(tableEntry(0x3000), 21));                  // not aligned
+        CHECK_EQ(at(blockOf(pageEntry(0x40000000)), 21), 0x40000000 + 21 * kPage);
+        CHECK(!at(blockOf(pageEntry(0x40001000)), 21));
+    }
+    dmashim::available[0] = dmashim::available[1] = 0;
     CHECK_EQ(dmashim::errors, 0);
 }
 
@@ -4165,6 +4430,7 @@ static void sysctl_texts(void)
         for (wide.stage = -12; wide.stage <= 12; ++wide.stage) header = std::max(header, pf_state_header_text(nullptr, 0, &wide));
         const int text = header + pf_shell_state_text(nullptr, 0, INT32_MIN, UINT64_MAX) + pf_process_state_text(nullptr, 0, &counts) +
                          pf_serve_state_text(nullptr, 0, &counts.serve) + pf_dma_state_text(nullptr, 0, &memory) +
+                         pf_dma_pages_text(nullptr, 0, &memory) +
                          pf_transport_state_text(nullptr, 0, ~0u, ~0u, ~0ull, ~0ull);
         process.state = "starting";
         const int lines = (int)PF_CLIENTS * pf_process_line_text(nullptr, 0, &process);
@@ -4235,6 +4501,7 @@ int main(int argc, char **argv)
     dma_import();
     dma_read_import();
     dma_wired_limit();
+    dma_large_pages();
     dma_pool();
     dma_copies();
     serve();

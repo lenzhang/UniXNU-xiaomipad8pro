@@ -89,7 +89,7 @@ int pf_uc_free_buffer(PfClient *client, int32_t handle);
 /* A mapped invoke arg: length must fit the buffer; memory receives the descriptor retained. A window as an output is EACCES
  * (pf_uc_invoke), and pf_uc_buffer_memory has none for a window: no CPU mapping comes out of a read-only import. */
 int pf_uc_buffer_pin(PfClient *client, int32_t handle, uint64_t length, uint64_t *dsp, IOMemoryDescriptor **memory);
-IOMemoryDescriptor *pf_uc_buffer_memory(PfClient *client, int32_t handle);
+IOMemoryDescriptor *pf_uc_buffer_memory(PfClient *client, int32_t handle, bool *imported = nullptr);
 int pf_uc_mmap(PfClient *client, uint32_t flags, uint64_t vaddrin, uint64_t bytes, int32_t *handle, uint64_t *dsp);
 int pf_uc_munmap(PfClient *client, uint64_t dsp, uint64_t bytes);
 /* MEM_MAP / MEM_UNMAP (the mainline ioctls over a dma-buf fd): the buffer is registered with the DSP process under its own
