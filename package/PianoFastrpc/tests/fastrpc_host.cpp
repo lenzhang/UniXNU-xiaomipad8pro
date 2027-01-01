@@ -1749,25 +1749,26 @@ static void dma_large_pages()
         for (PfBufferMemory *each : {a, b, c}) each->release();
         CHECK(DmaState{} == base);
     }
-    {   // a buffer asks for 1 ms for each 2 MiB, at least 20 ms, and keeps what it has. Running out of time is no miss
-        const struct {uint64_t takes, blocks, m2, ms;} slow[] = {
-            {1000, 32, 32, 32}, {1001, 32, 32, 32}, {1100, 32, 30, 33}, {3500, 32, 10, 35}, {1000, 176, 176, 176}, {2000, 176, 88, 176},
-            {1999, 176, 89, 177}, {1999, 20, 11, 21}, {2000, 20, 10, 20}, {2000, 2, 2, 4}, {20000, 2, 1, 20}, {19999, 2, 2, 39}};
+    {   // what an ask takes beside the walk: one that takes longer than its piece is worth can happen, the second ends the asking
+        const struct {uint64_t takes, blocks, m2; unsigned times;} slow[] = {
+            {1000, 32, 32, ~0u}, {2200, 176, 176, ~0u}, {2201, 176, 2, ~0u}, {2201, 176, 176, 1}, {2201, 176, 2, 2}, {2201, 1, 1, ~0u},
+            {2201, 2, 2, ~0u}, {240000, 70, 2, ~0u}, {240000, 70, 70, 1}};
         for (const auto &row : slow) {
             fresh(many, 0);
             dmashim::searchTakes = row.takes;
             const PfDmaFacts was = pf_dma_facts();
             PfBufferMemory *each[2];
             for (PfBufferMemory *&b : each) {
+                dmashim::slowSearches = row.times;
                 b = PfBufferMemory::make(row.blocks * M2);
                 is(dma_made(b), row.m2 * M2, 0, (row.blocks - row.m2) * M2);
-                CHECK_EQ(pf_dma_facts().last_search_us, row.m2 * row.takes);
-                CHECK_EQ(pf_dma_facts().last_search_us / 1000, row.ms);
+                CHECK_EQ(pf_dma_facts().last_search_us, std::min<uint64_t>(row.m2, row.times) * row.takes);
             }
             dmashim::searchTakes = 0;
+            dmashim::slowSearches = ~0u;
             const PfDmaFacts f = pf_dma_facts();
             CHECK(f.misses == was.misses && f.paused == was.paused && f.none == was.none && f.searches == was.searches + 2 * row.m2);
-            CHECK_EQ(f.search_us, was.search_us + 2 * row.m2 * row.takes);
+            CHECK_EQ(f.search_us, was.search_us + 2 * f.last_search_us);
             for (PfBufferMemory *b : each) b->release();
         }
         // The time of a failed search counts too, and a buffer that does not search took none.
@@ -1785,36 +1786,65 @@ static void dma_large_pages()
         b->release();
         CHECK(DmaState{} == base);
     }
-    {   // a search passes 2 MiB in 12 us. One that cannot end in time is not begun, and the next buffer with more time does it
-        const struct {uint64_t away, blocks; bool gets;} far[] = {
-            {0, 1, true}, {1666, 1, true}, {1667, 1, false}, {1667, 20, false}, {1667, 24, true}, {1999, 24, true}, {2000, 23, false}};
-        for (const auto &row : far) {
+    {   // the way to a piece costs 12 us for each 2 MiB, and a piece is worth 2,200 us. Groups of pieces: how many, and how many
+        // blocks that are in use lie before each group. What a buffer of `blocks` gets, and what it walks for that
+        const struct {uint64_t away, size, groups, blocks, m2, walked;} ways[] = {
+            {0, 1, 1, 1, 1, 0}, {183, 1, 1, 1, 1, 183}, {184, 1, 1, 1, 0, 0},                  // one piece
+            {184, 1, 1, 176, 0, 0}, {1900, 1, 1, 176, 0, 0},                                  // ... whatever the buffer's size
+            {183, 1, 5, 5, 5, 5 * 183}, {184, 1, 5, 5, 0, 0},                                 // each pays for its own way
+            {365, 2, 1, 2, 2, 365}, {366, 2, 1, 2, 0, 0}, {548, 3, 1, 4, 0, 0}, {547, 3, 1, 3, 3, 547}, {365, 2, 1, 1, 0, 0},               // two share theirs, if both are wanted
+            {1800, 10, 1, 10, 10, 1800}, {1800, 10, 1, 9, 0, 0}, {1800, 9, 1, 176, 0, 0},
+            {900, 40, 2, 80, 80, 1800}, {900, 40, 2, 43, 40, 900},                           // the second group only for enough of it
+            {100, 5, 3, 12, 12, 300}, {500, 3, 2, 6, 6, 1000}, {600, 3, 2, 6, 0, 0}};
+        for (const auto &row : ways) {
             fresh(0);
+            for (uint64_t g = 0, at = dmashim::searchAt; g < row.groups; ++g, at += row.size)
+                for (uint64_t i = (at += row.away, 0); i < row.size; ++i) dmashim::setBlock((at + i) % 2048, 3);
             const PfDmaFacts was = pf_dma_facts();
-            dmashim::setBlock((dmashim::searchAt + row.away) % 2048, 3);
             dmashim::passTakes = 12;
-            dmashim::longest = 0;
             PfBufferMemory *b = PfBufferMemory::make(row.blocks * M2);
             dmashim::passTakes = 0;
-            is(dma_made(b), row.gets * M2, 0, (row.blocks - row.gets) * M2);
-            CHECK(dmashim::longest <= std::max<uint64_t>(20000, row.blocks * 1000) && !dmashim::missed);
-            CHECK_EQ(pf_dma_facts().none, was.none + (row.blocks > row.gets));
+            is(dma_made(b), row.m2 * M2, 0, (row.blocks - row.m2) * M2);
+            const PfDmaFacts f = pf_dma_facts();
+            CHECK(f.last_search_us == row.walked * 12 && f.last_search_us <= row.m2 * 2200);
+            CHECK(f.none == was.none + (row.blocks > row.m2) && f.searches == was.searches + row.m2 && !dmashim::missed);
             b->release();
         }
-        // Time that is spent shortens the reach: 15 ms for the first piece leave 5 ms, and the next one is 12 ms away.
-        fresh(0);
-        dmashim::setBlock(dmashim::searchAt, 3);
-        dmashim::setBlock((dmashim::searchAt + 1001) % 2048, 3);
+        // Pieces that came cheaply do not pay for one that is far away.
+        fresh(5, 0);
+        dmashim::setBlock((dmashim::searchAt + 5 + 184) % 2048, 3);
         dmashim::passTakes = 12;
-        dmashim::searchTakes = 15000;
-        PfBufferMemory *two = PfBufferMemory::make(2 * M2);
-        dmashim::passTakes = dmashim::searchTakes = 0;
-        is(dma_made(two), M2, 0, M2);
-        CHECK_EQ(pf_dma_facts().last_search_us, 15000);
-        two->release();
-        // Nothing anywhere, and a buffer with all the time there is: no search, and no pause for the next one.
+        PfBufferMemory *b = PfBufferMemory::make(6 * M2);
+        is(dma_made(b), 5 * M2, 0, M2);
+        CHECK(!pf_dma_facts().last_search_us);
+        b->release();
+
+        // Tablet 1, 2027-01-02: one piece in all of memory, and 352 MiB made and freed 14 times. After the free it lies right
+        // before XNU's place, a whole lap away. It took 64 ms each time; now only the first one, which is near, is asked for.
+        fresh(1, 0);
+        for (int round = 0; round < 14; ++round) {
+            b = PfBufferMemory::make(176 * M2);
+            is(dma_made(b), !round * M2, 0, (176 - !round) * M2);
+            CHECK(!pf_dma_facts().last_search_us);
+            const uint64_t place = dmashim::searchAt;
+            b->release();
+            dmashim::setBlock((place + 2047) % 2048, 3);
+        }
+        CHECK(dmashim::searched == 1 && !dmashim::missed);
+        // The same with room for the whole buffer: the lap leads to all of it.
+        fresh(176, 0);
+        for (int round = 0; round < 3; ++round) {
+            const uint64_t place = dmashim::searchAt;
+            b = PfBufferMemory::make(176 * M2);
+            is(dma_made(b), 176 * M2, 0, 0);
+            CHECK_EQ(pf_dma_facts().last_search_us, !!round * (2048 - 176) * 12);
+            b->release();
+            for (unsigned i = 0; i < 176; ++i) dmashim::setBlock((place + 2048 - !!round * 176 + i) % 2048, 3);
+        }
+        dmashim::passTakes = 0;
+        // Nothing anywhere, and a large buffer: no search, and no pause for the next one.
         fresh(0);
-        PfBufferMemory *b = PfBufferMemory::make(1000 * M2);
+        b = PfBufferMemory::make(1000 * M2);
         CHECK(b && !dmashim::searched);
         if (b) b->release();
         const uint64_t paused = pf_dma_facts().paused;
@@ -1864,12 +1894,30 @@ static void dma_large_pages()
         b = PfBufferMemory::make(M2);
         CHECK(dmashim::searched == 1);
         b->release();
+        // ... nor does a walk count on a second piece that they do not allow.
+        fresh(0);
+        for (const uint64_t at : {300, 301}) dmashim::setBlock((dmashim::searchAt + at) % 2048, 3);
+        vm_page_free_count = vm_page_free_reserved + 1023;
+        b = PfBufferMemory::make(2 * M2);
+        CHECK(!dmashim::searched);
+        b->release();
+        ++vm_page_free_count;
+        b = PfBufferMemory::make(2 * M2);
+        CHECK(dmashim::searched == 2);
+        b->release();
         vm_page_free_count = count;
     }
     {   // another driver moved XNU's place, or its memory begins elsewhere: the next piece tells where it goes on
         fresh(many);
-        dmashim::searchAt = (dmashim::searchAt + 1000) % 2048;
+        dmashim::searchAt = (dmashim::searchAt + 2047) % 2048;
+        for (unsigned i = 0; i < 2000; ++i) dmashim::setBlock((dmashim::searchAt + i) % 2048, 1);
+        for (unsigned i = 2000; i < 2048; ++i) dmashim::setBlock((dmashim::searchAt + i) % 2048, 3);
+        dmashim::setBlock((dmashim::searchAt + 1) % 2048, 3);
+        dmashim::searchAt = (dmashim::searchAt + 2) % 2048;      // the first ask walks far, and then the place is known
+        dmashim::passTakes = 12;
         PfBufferMemory *b = PfBufferMemory::make(40 * M2);
+        dmashim::passTakes = 0;
+        CHECK_EQ(pf_dma_facts().last_search_us, 1998 * 12);
         is(dma_made(b), 40 * M2, 0, 0);
         b->release();
         // A kernel with another struct vm_page: one piece, then the pause.

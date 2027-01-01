@@ -120,7 +120,7 @@ inline int allocations;                              // live IOMallocType object
 inline unsigned unconfirmed, errors;                 // pf_dma_unconfirmed() calls; broken rules
 inline int failIn;                                   // the n-th call that can fail does
 inline uint64_t nextCluster;
-inline bool lockHeld, pinned;
+inline bool lockHeld, searchHeld, pinned;            // the innermost lock; the one around a search; preemption off
 inline bool noAlias;
 inline unsigned barriers;
 inline std::function<void(PfCacheOp, uintptr_t)> atCacheLine;
@@ -141,6 +141,7 @@ inline Layout layout;
 // Contiguous memory: the driver's searches, and how long each takes (us) beside the blocks it passes.
 inline unsigned searched, missed;
 inline uint64_t searchTakes;
+inline unsigned slowSearches = ~0u;                  // ... for so many of them
 inline bool strange;                                 // a piece's pages do not read as wired
 inline bool misplaced;                               // pieces that are not aligned as asked
 inline uint64_t pieceBytes, pieceBytesHigh;          // the pieces' kernel mappings, now and at most
@@ -239,12 +240,27 @@ enum {kIODirectionIn = 1, kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryP
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnNoMemory = 0xe00002bd;
 inline const int kKernelTask = 0;
 inline const task_t kernel_task = &kKernelTask;
-inline IOLock *IOLockAlloc() {static IOLock lock; return dmashim::fails() ? nullptr : &lock;}
-inline void IOLockLock(IOLock *) {
+inline IOLock gShimLocks[2];                         // the driver makes the search's first, and keeps it over a second start
+inline IOLock *IOLockAlloc() {
+    static unsigned made;
+    return dmashim::fails() ? nullptr : &gShimLocks[made++ != 0];
+}
+inline void IOLockLock(IOLock *lock) {
     dmashim::rule(!dmashim::lockHeld, "the lock is taken twice");
+    if (lock == gShimLocks) {
+        dmashim::rule(!dmashim::searchHeld, "the search's lock is taken twice");
+        dmashim::searchHeld = true;
+        return;
+    }
+    dmashim::rule(!dmashim::searchHeld, "the innermost lock under the search's");
     dmashim::lockHeld = true;
 }
-inline void IOLockUnlock(IOLock *) {
+inline void IOLockUnlock(IOLock *lock) {
+    if (lock == gShimLocks) {
+        dmashim::rule(dmashim::searchHeld && !dmashim::lockHeld, "the search's lock is not held");
+        dmashim::searchHeld = false;
+        return;
+    }
     dmashim::rule(dmashim::lockHeld, "the lock is not held");
     dmashim::lockHeld = false;
 }
@@ -453,10 +469,10 @@ public:
     }
     bool initContiguous(task_t task, IOOptionBits options, uint64_t bytes, uint64_t align) {
         using namespace dmashim;
-        rule(task == kernel_task && !lockHeld && align == bytes && bytes == 2 << 20 && (options & kIOMapWriteCombineCache) &&
+        rule(task == kernel_task && !lockHeld && searchHeld && align == bytes && bytes == 2 << 20 && (options & kIOMapWriteCombineCache) &&
              !(options & kIOMemoryPageable), "a strange contiguous piece");
         ++searched;
-        now += searchTakes;
+        if (slowSearches && slowSearches--) now += searchTakes;
         const bool failed = fails();
         const int64_t block = failed ? -1 : findContiguous();
         if (block < 0) {++missed; return false;}
@@ -626,7 +642,7 @@ public:
     }
 };
 inline void *dmashim_alloc(size_t bytes) {
-    dmashim::rule(!dmashim::lockHeld, "allocates with the lock held");
+    dmashim::rule(!dmashim::lockHeld && !dmashim::searchHeld, "allocates with a lock held");
     if (dmashim::fails()) return nullptr;
     ++dmashim::allocations;
     return calloc(1, bytes);

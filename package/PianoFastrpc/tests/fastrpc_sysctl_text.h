@@ -127,7 +127,7 @@ typedef struct {
        bit, single 4 KiB entries. now: all live ones, the processes' arenas included; last: the newest of 2 MiB or more. */
     struct PfDmaPages {uint64_t m2, k64, k4;} now, last;
     uint64_t searches, misses, paused;     /* for contiguous memory; paused: not asked for, 5 s after a miss */
-    uint64_t none;                         /* buffers that stopped asking because no contiguous 2 MiB were in reach */
+    uint64_t none;                         /* buffers that stopped asking because no contiguous 2 MiB were worth the way */
     uint64_t search_us, last_search_us;    /* what contiguous memory took to get, in all and for the buffer in last */
     unsigned blocks, bank, banks, fsr, fsynr0;
     unsigned translating;                  /* the compute banks are ours and on */

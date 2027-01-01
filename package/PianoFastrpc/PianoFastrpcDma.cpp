@@ -109,6 +109,8 @@ uint64_t *gRoots[PF_CLIENTS];               // each bank walks its root table fr
 IOBufferMemoryDescriptor *gRootMem[PF_CLIENTS];
 uint64_t gRootPa[PF_CLIENTS];               // each root table's physical address (off the start's stack frame)
 unsigned gBanksUp;                          // banks installed and translating
+IOLock *gSearchLock;                        // one look and one search at a time. Before gLock, and never held with it
+// Both under gSearchLock.
 uint64_t gMissed;                           // when a search for a contiguous piece last failed (uptime, us; 0: never)
 uint64_t gNextBlock;                        // where XNU's search for a contiguous piece goes on, as far as we know (physical, 2 MiB)
 PfDmaFacts gFacts;                          // the counters and the last fault; pf_dma_facts() fills in the rest
@@ -278,7 +280,8 @@ bool pf_dma_init(uint64_t ram) {
     gFacts = {};
     gMissed = 0;
     pf_dma_budget_init(&gBudget, ram);
-    gLock = IOLockAlloc();                  // last: the state text can be read from here on
+    if (!gSearchLock) gSearchLock = IOLockAlloc();
+    if (gSearchLock) gLock = IOLockAlloc();     // last: the state text can be read from here on
     return gLock != nullptr;
 }
 
@@ -572,78 +575,107 @@ PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView, unsign
 // XNU has no list of contiguous memory. Its search (vm_page_find_contiguous) goes from page to page under three locks of the whole
 // system: the compressor's, the page queues' and the free pages'. It lets go of them for 10 us after every 1000 pages. Nothing can
 // stop it, and if there is no piece it passes over all memory three times: 0.42 s on a 24 GB tablet. So the driver looks first,
-// without a lock, and asks only for a piece that XNU will reach in the time that is left. If a search fails all the same, no
-// buffer asks for 5 s (PianoA830 has the same rule).
-// The limit: a 2 MiB piece saves the DSP 2.3 ms, once (DirectInfer, tablet 2, 2027-01-02), so 1 ms for each that a buffer asks for.
-constexpr uint64_t kPieceUs = 1000, kLeastUs = 20000, kMissPauseUs = 5000000;
+// without a lock, and asks only where the pieces save the DSP more time than XNU takes to get to them. If a search fails all the
+// same, no buffer asks for 5 s (PianoA830 has the same rule).
 constexpr uint64_t kPassUs = 12;            // XNU passes 2 MiB: 28 failed searches took 11,690 ms, each 3 times 11,786 blocks
+// A piece saves the DSP 2.3 ms, once, and costs 0.1 ms more than ordinary pages even without a walk (DirectInfer, tablet 2,
+// 2027-01-02: 352 MiB in 41 to 44 ms, and 20 to 22 ms).
+constexpr uint64_t kWorthUs = 2200;
+constexpr uint64_t kMissPauseUs = 5000000, kNoPiece = ~0ull;
 constexpr IOOptionBits kWired = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone);
 constexpr IOOptionBits kPageable = kWired | IOOptionBits(kIOMemoryPageable) | IOOptionBits(kIOMapWriteCombineCache);
 
 // The work space of one make(), too large for a kernel stack.
 struct PfBatch {
     static constexpr unsigned kPieces = 64;             // at most 128 MiB of kernel addresses, for a moment
-    uint64_t start, limit;                              // uptime; us
-    unsigned searches;
-    bool missed, none;                                  // a search failed; no piece was in reach
+    unsigned searches, dear;                            // dear: those that took longer than their piece is worth
+    bool missed, none, paused;                          // why it stopped: a search failed; no piece was worth it; one failed lately
     IOBufferMemoryDescriptor *piece[kPieces];
     IOAddressRange range[kPieces];
     uint64_t block[PF_IOVA_BLOCKS];                     // the buffer's level-2 block entries
 };
 
+namespace {
 // Whether XNU's search would take a page, as vm_page_is_relocatable() says. These are the fields of its struct vm_page, 48 bytes
 // for each page from vm_pages_first_pnum on: the queue at 0x2a (not: none, wired, a CPU's own free list, being written out, wired
 // for I/O), gobbled and laundry at 0x2b, at 0x2c the flags (bad: 0xa202; a page that is not free has an owner and is not busy).
-static const volatile uint8_t *vmPage(uint64_t page) {
+const volatile uint8_t *vmPage(uint64_t page) {
     return reinterpret_cast<const volatile uint8_t *>(vm_pages) + (page - vm_pages_first_pnum) * 48;
 }
-static bool takeable(uint64_t page) {
+bool takeable(uint64_t page) {
     const volatile uint8_t *const at = vmPage(page);
     const unsigned queue = at[0x2a] & 15, flags = *reinterpret_cast<const volatile uint32_t *>(at + 0x2c);
     return !(0x4093u >> queue & 1) && !(at[0x2b] & 3) && !(flags & 0xa202) && (queue == 3 || (flags & 5) == 4);
 }
-// Whether XNU's search, which goes on behind the last piece it gave, reaches a 2 MiB piece within `us`. Only a guess: no lock is
-// held, and another driver's search may have moved XNU's place.
-static bool pieceInReach(uint64_t us) {
+// Whether XNU's search for the next piece is worth its time, for a buffer that wants `want` of them: how many 2 MiB blocks it
+// passes until the pieces there pay for the way, or kNoPiece.
+// XNU goes on behind the last piece that it gave, and a buffer that does not ask leaves that place as it is. A buffer that is
+// freed lies right before it, so the next one finds the same pieces only after a whole lap of the memory. That is too long a way
+// for one piece, and a good one for many that lie together. Each further piece is asked for only if it pays from there.
+// Only a guess: no lock of XNU's is held, and another driver's search may have moved its place.
+uint64_t walkToPiece(uint64_t want) {
     constexpr uint64_t kPages = PF_IOVA_BLOCK / kPage;
-    if (vm_page_free_count < vm_page_free_reserved + kPages) return false;     // XNU wants a free page for each one it takes
+    const uint64_t spare = vm_page_free_count > vm_page_free_reserved ? vm_page_free_count - vm_page_free_reserved : 0;
+    if (want > spare / kPages) want = spare / kPages;                          // XNU wants a free page for each one it takes
     const uint64_t first = (vm_pages_first_pnum + kPages - 1) / kPages;
     const uint64_t end = (uint64_t(vm_pages_first_pnum) + vm_pages_count) / kPages;
-    uint64_t block = __atomic_load_n(&gNextBlock, __ATOMIC_RELAXED);
-    for (uint64_t passed = 0; passed < end - first && passed * kPassUs < us; ++passed, ++block) {
+    uint64_t block = gNextBlock, found = 0;
+    for (uint64_t passed = 0; passed < end - first && passed * kPassUs < want * kWorthUs; ++passed, ++block) {
         if (block < first || block >= end) block = first;
         uint64_t page = 0;
         while (page < kPages && takeable(block * kPages + page)) ++page;
-        if (page == kPages) return true;
+        if (page == kPages && passed * kPassUs < ++found * kWorthUs) return passed;
     }
-    return false;
+    return kNoPiece;
 }
+// One piece for a buffer that wants `want` more, or null. Under gSearchLock: of two buffers that look at the same last piece, one
+// would start a search that finds nothing.
+__attribute__((noinline)) IOBufferMemoryDescriptor *nextPiece(PfBatch *batch, uint64_t want) {
+    const uint64_t start = uptimeUs();
+    batch->paused = gMissed && start - gMissed < kMissPauseUs;
+    if (batch->paused) return nullptr;
+    const uint64_t walk = walkToPiece(want);
+    batch->none = walk == kNoPiece;
+    if (batch->none) return nullptr;
+    ++batch->searches;
+    // PIANOMEM-CONTIG: 2 MiB each, which the SMMU maps with one block entry. A buffer goes on with ordinary pages without it.
+    IOBufferMemoryDescriptor *const got = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kWired | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMapWriteCombineCache),
+        PF_IOVA_BLOCK, PF_IOVA_BLOCK);
+    const uint64_t now = uptimeUs();
+    batch->missed = !got;
+    gNextBlock = 0;                         // after a miss XNU begins again at the start of memory
+    if (got) {
+        // XNU's place is now behind this piece. Its first page must read as wired, here for I/O (14) or not (1): if not, struct
+        // vm_page is no longer what takeable() thinks, and that ends the asking like a failed search.
+        const uint64_t page = got->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) / kPage;
+        gNextBlock = page / (PF_IOVA_BLOCK / kPage) + 1;
+        batch->missed = page < vm_pages_first_pnum || page - vm_pages_first_pnum >= vm_pages_count ||
+                        !(0x4002u >> (vmPage(page)[0x2a] & 15) & 1);
+    }
+    if (batch->missed) gMissed = now;
+    // What the look cannot know: XNU's place was another, pages in use had to be copied out of the way, or a lock was taken.
+    if (now - start > walk * kPassUs + kWorthUs) ++batch->dear;
+    return got;
+}
+} // namespace
 
 // The time it took, in microseconds.
 uint64_t PfBufferMemory::takeRuns(uint64_t bytes, PfBatch *batch) {
-    batch->start = uptimeUs();
-    batch->limit = bytes / PF_IOVA_BLOCK * kPieceUs;
-    if (batch->limit < kLeastUs) batch->limit = kLeastUs;
-    IOLockLock(gLock);
-    const bool may = !gMissed || batch->start - gMissed >= kMissPauseUs;
-    if (!may) ++gFacts.paused;
-    IOLockUnlock(gLock);
-    if (!may) return 0;
+    const uint64_t start = uptimeUs();
     while (bytes - runBytes >= PF_IOVA_BLOCK && addRun(batch, (bytes - runBytes) / PF_IOVA_BLOCK)) {}
     // A piece was zeroed through the CPU's cache, before its pages became write-combined: nothing may write those lines back
     // over the program's data, and the DSP does not see them.
     maintain(runBytes, PfCacheOp::CleanInvalidate);
-    const uint64_t now = uptimeUs();
+    const uint64_t took = uptimeUs() - start;
     IOLockLock(gLock);
     gFacts.searches += batch->searches;
-    gFacts.search_us += now - batch->start;
+    gFacts.search_us += took;
     gFacts.none += batch->none;
-    if (batch->missed) {
-        ++gFacts.misses;
-        gMissed = now;
-    }
+    gFacts.misses += batch->missed;
+    gFacts.paused += batch->paused;
     IOLockUnlock(gLock);
-    return now - batch->start;
+    return took;
 }
 // Up to kPieces pieces as one run. False: no more.
 // Each piece comes with a kernel mapping. All of a program's buffers together would fill the kernel's address range that the
@@ -652,36 +684,20 @@ uint64_t PfBufferMemory::takeRuns(uint64_t bytes, PfBatch *batch) {
 __attribute__((noinline)) bool PfBufferMemory::addRun(PfBatch *batch, uint64_t want) {
     unsigned count = 0;
     while (count < want && count < PfBatch::kPieces) {
-        const uint64_t spent = uptimeUs() - batch->start;
-        if (spent >= batch->limit) break;
-        batch->none = !pieceInReach(batch->limit - spent);
-        if (batch->none) break;
-        ++batch->searches;
-        // PIANOMEM-CONTIG: 2 MiB each, which the SMMU maps with one block entry. What is not there in time is ordinary pages.
-        IOBufferMemoryDescriptor *const got = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task, kWired | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMapWriteCombineCache),
-            PF_IOVA_BLOCK, PF_IOVA_BLOCK);
-        batch->missed = !got;
-        if (!got) {
-            __atomic_store_n(&gNextBlock, 0, __ATOMIC_RELAXED);      // XNU begins again at the start of memory
-            break;
-        }
-        // XNU's place is now behind this piece. Its first page must read as wired, here for I/O (14) or not (1): if not, struct
-        // vm_page is no longer what takeable() thinks, and that ends the asking like a failed search.
-        const uint64_t page = got->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) / kPage;
-        __atomic_store_n(&gNextBlock, page / (PF_IOVA_BLOCK / kPage) + 1, __ATOMIC_RELAXED);
-        batch->missed = page < vm_pages_first_pnum || page - vm_pages_first_pnum >= vm_pages_count ||
-                        !(0x4002u >> (vmPage(page)[0x2a] & 15) & 1);
+        IOLockLock(gSearchLock);
+        IOBufferMemoryDescriptor *const got = nextPiece(batch, want - count);
+        IOLockUnlock(gSearchLock);
+        if (!got) break;
         // Highest kernel address first. IOKit joins ranges that follow each other into one memory entry, and XNU panics when an
         // entry of the kernel map covers two of its guard object slots, as pieces of up to 256 KiB are.
         unsigned at = count++;
         for (; at && batch->piece[at - 1]->getBytesNoCopy() < got->getBytesNoCopy(); --at) batch->piece[at] = batch->piece[at - 1];
         batch->piece[at] = got;
-        if (batch->missed) break;
+        if (batch->missed || batch->dear > 1) break;
     }
     const bool kept = count && keepRun(batch, count);
     for (unsigned i = 0; i < count; ++i) batch->piece[i]->release();
-    return kept && !batch->missed && !batch->none;
+    return kept && !batch->missed && !batch->none && !batch->paused && batch->dear <= 1;
 }
 __attribute__((noinline)) bool PfBufferMemory::keepRun(PfBatch *batch, unsigned count) {
     constexpr uint64_t piece = PF_IOVA_BLOCK;
