@@ -52,8 +52,8 @@ final class FakeTablet: @unchecked Sendable {
   func run(_ tool: String, _ arguments: [String]) -> String {
     lock.withLock { commands.append([tool] + arguments) }
     return tool.hasSuffix("log") ? "kernel: PianoWifi joined ssid=\"Lab Wi-Fi 5G\" from 198.51.100.7 on Xiaomi-Pad-8-Pro-3fa9 (3FA9)\n"
-      : tool.hasSuffix("ps") ? "  PID  PPID STAT %CPU %MEM RSS ELAPSED COMM\n  1 0 Ss 0.0 0.1 1000 01:00 /Users/zhangsan/bin/tool\n"
-      : tool.hasSuffix("piano-pen-pair") && arguments == ["status"] ? kPenHid + "\n" : ""  // privacy-scan: ok (made up)
+      : tool.hasSuffix("ps") ? "  PID  PPID STAT %CPU %MEM RSS ELAPSED COMM\n  1 0 Ss 0.0 0.1 1000 01:00 /Users/zhangsan/bin/tool\n"  // privacy-scan: ok (made up)
+      : tool.hasSuffix("piano-pen-pair") && arguments == ["status"] ? kPenHid + "\n" : ""
   }
 }
 
