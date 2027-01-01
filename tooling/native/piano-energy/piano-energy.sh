@@ -147,13 +147,13 @@ say "$(sysctl -n kern.bootargs | tr ' ' '\n' | grep '^piano-version=') | up $((U
 
 # scene NAME HZ LEAST-PICTURES PROGRAM ARGUMENTS: the session's half opens it and says "begin"
 scene() {
-  local name=$1 hz=$2 least=$3 label=$1@$2 marks=$W/$1@$2.m n=0 why; shift 3
+  local name=$1 hz=$2 least=$3 label=$1@$2 marks=$W/$1@$2.m n=0 alive why; shift 3
   gate "$label" || return 0
   : > "$marks"
   session "$@" >> "$marks" 2> /dev/null & JOB=$!
   [ "$name" != drag ] || "$UXT" mark begin drag >> "$marks"
-  until grep -q '^M [0-9.]* begin' "$marks"; do
-    if grep -q '^V' "$marks" || ! kill -0 "$JOB" 2>/dev/null || [ $n -gt 150 ]; then
+  while alive=1; kill -0 "$JOB" 2>/dev/null || alive=0; ! grep -q '^M [0-9.]* begin' "$marks"; do   # in this order: it may begin and end between
+    if grep -q '^V' "$marks" || [ $alive = 0 ] || [ $n -gt 150 ]; then
       why=$(sed -n 's/^V [^ ]* //p' "$marks" | head -1); void "$label" "${why:-it did not begin}"; stop_scene; return 0
     fi
     sleep 0.2; n=$((n + 1))
