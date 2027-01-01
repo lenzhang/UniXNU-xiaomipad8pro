@@ -10,6 +10,8 @@ from unittest import mock
 from tablet_files import Release, tablet
 from test_setup_server import Protocol
 import feedback
+import memory_check
+import menu_config
 import setup_server as setup
 
 INSTALL = (dict(action='mode', value='install'), dict(action='layout', id='android-macos'), dict(action='default_account'))
@@ -124,6 +126,61 @@ class StoppedRun(Protocol):
         self.assertEqual((page['screen'], page['feedback'], page['stopped']), ('error', 'sent', True))
         self.act(server, dict(action='back'))
         self.assertEqual(self.check(sent[-1])['screen'], 'welcome')
+
+    def run_with_memory(self, t, assemble=None, suspect=True):
+        """An installation on T, in an environment that has just started, with wrong data when SUSPECT: then ASSEMBLE, or the real one. Every
+        test finds wrong lines at the top gear only. Returns (the page at the end, the gear as macOS's system is assembled, what was printed)."""
+        release, seen = Release(t), []
+        print.reset_mock()   # tablet_files.Case has print
+        with mock.patch.multiple(memory_check, gear=4761, settled=0, doubtful=False, MARK=t.root / 'mem', SLOWER=t.root / 'order',
+                                 test=lambda: memory_check.gear == 4761):
+            (t.root / 'order').touch()
+            server, sent = self.server(t, release=release)
+            server.online = lambda: True
+            real = server.options['assembly']['assemble']
+
+            def assembles(**options):
+                seen.append(memory_check.gear)
+                if suspect:
+                    memory_check.suspect()
+                return (assemble or real)(**options)
+            server.options['assembly']['assemble'] = assembles
+            with mock.patch.object(threading, 'excepthook', lambda args: None):
+                self.act(server, dict(action='back'), *INSTALL, dict(action='confirm'))
+            server.over.set()
+        memory_check.waiting.clear()
+        return json.loads(sent[-1])['screen'], *seen, '\n'.join(str(call.args[0]) for call in print.mock_calls if call.args)
+
+    def macos_words(self, t):
+        args = menu_config.parse(t.files()[tablet.MENU].decode())['macos']['args']
+        return [word for word in args.split() if word.startswith('piano-ddr-')]
+
+    def test_the_gear_of_a_run_that_was_not_finished_is_the_next_ones_and_macos_s(self):
+        """W-540: the tablet dies, or the run ends with an error; the user starts again, and no data goes wrong this time."""
+        for name, end in (('dies', SystemExit('the tablet is gone')), ('fails', OSError(5, 'Input/output error'))):
+            with self.subTest(name):
+                t = self.tablet()
+                self.assertEqual(self.run_with_memory(t, mock.Mock(side_effect=end))[1], 4761)
+                self.assertEqual(t.files()[tablet.GEAR], b'4224\n')
+                screen, gear, log = self.run_with_memory(t, suspect=False)
+                self.assertEqual((screen, gear), ('done', 4224))
+                self.assertIn('unfinished run settled: 4224', log)
+                self.assertEqual(self.macos_words(t), ['piano-ddr-max=4224'])
+                self.assertNotIn(tablet.GEAR, t.files())   # the log is written once more after the end, the gear is not
+                self.assertIn(tablet.LOG, t.files())
+
+    def test_without_the_file_or_with_nonsense_in_it_the_run_is_as_ever(self):
+        for text in (None, b'\xff\x00 no gear'):
+            with self.subTest(text=text):
+                t = self.tablet()
+                self.run_with_memory(t, mock.Mock(side_effect=OSError(5, 'Input/output error')), suspect=False)
+                self.assertNotIn(tablet.GEAR, t.files())
+                if text:
+                    (t.data('esp') / tablet.GEAR).write_bytes(text)
+                screen, gear, log = self.run_with_memory(t, suspect=False)
+                self.assertEqual((screen, gear, log.count('which is no gear of this DDR: ignored')), ('done', 4761, int(bool(text))))
+                self.assertEqual(self.macos_words(t), [])
+                self.assertNotIn(tablet.GEAR, t.files())
 
     def test_a_console_of_hyperos_is_not_taken(self):
         t = self.tablet()

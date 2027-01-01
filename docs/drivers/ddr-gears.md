@@ -65,8 +65,14 @@ comments and Android's use; not measured). One gear is asked for in two ways:
 Without a mark and without wrong data there is no word, and the menu is the same byte for byte. An installation that keeps the ESP and an update
 keep the words of an earlier run; a new mark replaces the old one, and of two limits the lower one stays. They stay on the line and never move
 into the device tree, where the next update would not find them (`tooling/adt/boot_args.py` `KEEP`). A mark that names no gear of the table is
-ignored with one line in the installer's log, and the kernel ignores such a number too. An installation that was stopped after wrong data and goes
-on after a restart without any more of it does not know the test's result.
+ignored with one line in the installer's log, and the kernel ignores such a number too.
+
+**An installation that is not finished** leaves the gear its memory test settled at on the ESP, in MHz in `EFI/UniXNU/Installer/ddr-gear.txt`
+beside the state and the log (`tablet.py` `GEAR`). The next run reads it before it begins, asks for that gear at once and hands it on to macOS,
+also when no data goes wrong any more (`memory_check.begin`). Without the file nothing changes; a number that is no gear of the table is ignored
+with one line in the log. It is removed when an installation or update is finished: macOS's own entry has the limit then. It is not among the
+kept downloads, as their filesystem is mounted only while macOS is assembled, and made anew when its check finds a fault. The file is written
+with the log: right after the test, or, where the ESP may not be mounted then (it holds downloads of its own), when the run ends with an error.
 
 **The drivers**: every voter tells the one RPMh engine before its first vote (`package/include/PianoDdrGears.h`), and the engine changes the
 word for MC0 in the two places where it makes one (`Sm8750Rpmh.c` `ddr_word`):

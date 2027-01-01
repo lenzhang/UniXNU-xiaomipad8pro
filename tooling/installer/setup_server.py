@@ -607,6 +607,7 @@ class Server(tablet.Events, Network):
             if progress.status_key == 'memory':
                 progress.status_key, progress.stage, progress.detail = before
                 self.refresh(True)
+            self.record()   # with the gear it settled at, before anything else goes wrong
 
     def refresh(self, force=False):
         now = time.monotonic()
@@ -671,7 +672,8 @@ class Server(tablet.Events, Network):
         try:
             with self.log_turn, installer.esp(write=True) as root:
                 if (root / tablet.DIR).is_dir():
-                    installer.put(root, tablet.LOG, self.log_file(in_transaction and not self.over.is_set()))
+                    for rel, data in installer.records(self.log_file(in_transaction and not self.over.is_set())).items():
+                        installer.put(root, rel, data)
                     self.esp_ready = True
         except Exception as error:
             self.report(f'Log not copied to the ESP: {error}')
@@ -710,7 +712,7 @@ class Server(tablet.Events, Network):
                         options['auto_continue'] = handoff
                 self.installer = self.make(self.mode, **options)
                 self.over, self.recorded = threading.Event(), set()
-                memory_check.begin(self.testing_memory, lambda: self.status('repair'))
+                memory_check.begin(self.testing_memory, lambda: self.status('repair'), self.esp.get('ddr_gear', ''))
                 threading.Thread(target=self.keep_record, args=(self.over,), daemon=True).start()
                 try:
                     self.installer.run()

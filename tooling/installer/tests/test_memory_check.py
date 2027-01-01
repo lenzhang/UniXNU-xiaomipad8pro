@@ -225,6 +225,24 @@ class Gears(unittest.TestCase):
         self.run_at(right, b'ddr_freq=4000000')
         self.assertEqual(self.said.getvalue().count('4000, which is no gear of this DDR: ignored\n'), 1)
 
+    def test_what_an_unfinished_run_settled_at_counts_from_the_start(self):
+        """(the file's text, Android's mark) -> (the gear from the start, what the knob was asked for, what macOS is told)."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        self.addCleanup(memory_check.waiting.clear)
+        ignored = 'which is no gear of this DDR: ignored\n'
+        for text, mark, want, lines in (
+                ('4224\n', b'', (4224, '4224', (0, 4224)), 0), ('3187\n', b'ddr_freq=4761000', (3187, '3187', (4761, 3187)), 0),
+                ('', b'', (4761, '', (0, 0)), 0), ('4000\n', b'', (4761, '', (0, 0)), 1), ('\ufffd\0x', b'', (4761, '', (0, 0)), 1),
+                ('-4224', b'', (4761, '', (0, 0)), 1)):
+            (folder / 'mem').write_bytes(mark + bytes(5000))
+            (folder / 'order').write_text('')
+            with self.subTest(text=text), contextlib.redirect_stdout(io.StringIO()) as said, \
+                    mock.patch.multiple(memory_check, gear=4761, settled=0, MARK=folder / 'mem', SLOWER=folder / 'order'):
+                memory_check.begin(None, earlier=text)
+                self.assertEqual((memory_check.gear, (folder / 'order').read_text(), memory_check.left_out()), want)
+                self.assertEqual((said.getvalue().count(ignored), 'unfinished run' in said.getvalue()), (lines, bool(text)))
+
     def test_a_right_tablet_tells_macos_nothing_and_a_mark_alone_is_no_test(self):
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)

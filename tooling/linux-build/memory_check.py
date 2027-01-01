@@ -42,15 +42,16 @@ MARK = '/dev/disk/by-partlabel/mem'
 # The LLCC's banks, and in each the count of ECC errors in its tags and in its data (llcc_v6_edac_reg_offset, *_ecc_error_status1).
 BANKS, ERRORS = (0x24800000, 0x25800000, 0x24c00000, 0x25c00000), (0x47450, 0x820f8)
 gear = GEARS[0]
-settled = 0   # the gear that settle() went down to since the start, 0: none
+settled = 0   # the gear that settle() went down to, in this run or in the one before that was not finished, 0: none
 waiting = []   # how this run shows its test, until the test is made
 doubtful = False   # data came out wrong in this run
 repairing = None   # tells the user that something is done again
 
 
-def begin(show, repair=lambda: None):
-    """A new run. SHOW(test) calls TEST and tells the user meanwhile; REPAIR() tells them that something is done again."""
-    global doubtful, repairing
+def begin(show, repair=lambda: None, earlier=''):
+    """A new run. SHOW(test) calls TEST and tells the user meanwhile; REPAIR() tells them that something is done again. EARLIER: the text
+    that a run which was not finished left of its SETTLED (tablet.py GEAR), '' without one."""
+    global doubtful, repairing, settled
     waiting[:], doubtful, repairing = [show], False, repair
     left_out = marked()
     if left_out is not None:
@@ -58,6 +59,13 @@ def begin(show, repair=lambda: None):
               f'{"" if left_out in (0, *TABLE) else ", which is no gear of this DDR: ignored"}', flush=True)
     if left_out == gear:
         slower(next(mhz for mhz in GEARS if mhz < gear))
+    if earlier:
+        mhz = int(earlier) if earlier.strip().isdecimal() else 0
+        print(f'MEMORY DDR gear at which the test of an unfinished run settled: '
+              f'{mhz if mhz in TABLE else f"{earlier!r}, which is no gear of this DDR: ignored"}', flush=True)
+        if mhz in TABLE and mhz < gear:
+            settled = mhz
+            slower(mhz)
 
 
 def suspect():
