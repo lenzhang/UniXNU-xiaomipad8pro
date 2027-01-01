@@ -744,7 +744,8 @@ restores the latest level. `tooling/k27/test-piano-suspend.py` exercises both wr
 
 With 0214 no sleep ever asked for the CPU subsystem's system state, and the APPS RSC replays its sleep set nowhere else: CX, the AOSS and
 DDR stayed up all night, whatever the drivers had given back. 0227 to 0229 ran on tablet 1 (2027-01-01): `ss3` is entered and left in
-every sleep, the longest 470 s, and CX still stays up. 0230 as it is here has not run on a tablet.
+every sleep, the longest 470 s. CX stayed up for the CDSP alone, which PianoCdsp shut down before each sleep (`docs/drivers/cdsp.md`):
+with `piano-cdsp=0` CX was off for 94.3 % and DDR for 95.6 % of a sleep of 300 s. 0230 as it is here has not run on a tablet.
 
 - [0227](0227-k27-cpus-start-one-at-a-time.patch): XNU waits for each CPU it starts before it starts the next. Two at once can leave one
   without its wake from CPU_SUSPEND (found by onepluspad-2pro-macos on this SoC; it fits cpu3 and cpu5 here, not proven).
@@ -756,6 +757,6 @@ every sleep, the longest 470 s, and CX still stays up. 0230 as it is here has no
 - [0229](0229-k27-an-unattended-trial-returns-to-the-installed-system.patch): two words for the image of a trial with nobody at the tablet, nothing without them.
   `piano-reset-to=system` (with `piano-reset-after=N`) makes every reset start the installed system; `piano-sleep-shallow=N` keeps the
   first N sleeps at `cl5`.
-- [0230](0230-k27-what-of-ours-stays-voted-in-a-system-sleep.patch): the line `own:` of `machdep.piano_rpmh_tcs` (our clock votes, whether the
-  RSC sent the sets, which votes stand asleep); an alarm whose second went by while it was written is set again;
+- [0230](0230-k27-what-of-ours-stays-voted-in-a-system-sleep.patch): the line `own:` of `machdep.piano_rpmh_tcs` (our clock votes, and
+  which votes of ours stand asleep); an alarm whose second went by while it was written is set again;
   `machdep.piano_sleep_max_next` up to 3600 s; with `piano-sleep-shallow=N` a lost sleep does not bar `ss3` from the next boot. `tooling/k27/test-piano-suspend.py`.

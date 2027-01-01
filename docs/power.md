@@ -587,22 +587,30 @@ up in 31 sleeps: display 31 qup 31; of the last sleep: aosd 0.0% (0) cxsd 0.0% (
 
 **Who holds CX, when it is not us.** Two readouts, both also one console line per sleep:
 
-- `own:`, the last line of `machdep.piano_rpmh_tcs` (root, 0230): the GCC's three branch vote words at the entry; how many commands of
-  the sleep and wake sets the RSC issued and the AOP took, before and after the sleep; and each vote of ours that is not 0 asleep, by
-  name. `issued 17 -> 17` alone says little (a second sleep finds the first one's marks); `0 -> 0` says
-  that no command was marked as sent. Trial 3 (tablet 1, 2027-01-01) read `0 -> 0` in two `ss3` sleeps of 30 s, while the AOP's own
-  statistics had `apss` asleep for both: which of the two is right is open.
+- `own:`, the last line of `machdep.piano_rpmh_tcs` (root, 0230): the GCC's three branch vote words at the entry, and each vote of ours
+  that is not 0 asleep, by name.
 - `machdep.piano_cx_monitor=1` (root, off by default, PianoPower), then a sleep, then `machdep.piano_cx_holders` (root): once a second
   the AOP writes down which processor or power client holds CX, `tz`, `hyp`, `apps`, `adsp`, `cdsp`, `gpu`, `display`, `pcie0-cesta` and so
   on: `cx: the AOP's log of this sleep: 25 lines of 1000 ms, CX off in 0, held by: ...`. It is the stock kernel's own tool for a
   sleep without CX collapse. It wakes the AOP for each line: off for a measurement of the battery.
-  Trial 3, a sleep of 30 s in `ss3`: `cdsp` and `ddr-aux` held CX at level 5 in every line, `adsp` and `apps` in none.
+  Trials of 2027-01-01 on tablet 1. The CDSP shut down before the sleep: `cdsp` and `ddr-aux` held CX at level 5 in every line of an `ss3`
+  sleep of 378 s. The CDSP never started (`piano-cdsp=0`): CX off in 31 of 31 lines, `cxsd` 94.3 % and `ddr` 95.6 % of 300 s, held by
+  nobody; `ddr-aux` is DDR's own vote and went with it. Awake with an idle CDSP: no `cdsp` in any line but the first after its start.
+  In that sleep CX came back 5045 times for about 3 ms, and `aosd` stayed 0: the ADSP woke about as often (SMEM's `adsp` count, 18.5 a
+  second over the sleep and the 40 s awake around it). What it does there is open.
+
+**Whether our sleep set is sent.** The firmware triggers it when the CPU subsystem goes down, not Linux and not us (the comment at
+Linux's `rpmh_rsc_cpu_pm_callback`). The commands' CMD_STATUS bits read 0 before and after and say nothing about it. What does:
+`machdep.piano_rpmh_subsys`, `apss`: 0 after two `cl5` sleeps, then 30.0 and 60.0 s after one and two `ss3` sleeps of 30 s (tablet 1, trial
+3); and the AOP's list, which has `apps` awake and not in `ss3`.
 
 The serial engines: PianoTouch, PianoAudio (the speaker amplifiers) and PianoUsbHost (the USB-C switch) give their clock votes in
 0x52008 back for a sleep; a clock that two of them use has one count (`package/include/PianoGccBranches.h`). In trial 3 the
 word was 0x40000200 at the entry, without a serial engine's bit (0xb3c2580 of them in trial 2); wrapper 2's word 0x52010 still had
-0x1009f. A branch vote is not a vote
-on CX (an inference from Linux, where CX goes off by RPMh votes alone); it costs the clock's own power.
+0x1009f: wrapper 2's common clocks and its engines 0 and 3 (the buses of the second backlight chip and of pack B's gauge, which our
+drivers work as plain pins) and wrapper 1's engine 7 (the debug UART). No driver of ours votes the three engines; the boot chain left them on (inferred;
+Linux turns unused clocks off at boot). A branch vote is not a vote on CX: in trial 3 the AOP's list had no `apps` with that word up. It
+costs the clock's own power.
 
 `machdep.piano_rpmh_tcs` (root, read only) shows the TCSes, the table with both values and the last suspend's verdict;
 `machdep.piano_rpmh_subsys` (PianoPower) the sleep statistics the subsystems publish. The proof of CX collapse is the AOP's `cxsd` count and time

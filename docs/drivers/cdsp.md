@@ -37,7 +37,7 @@ form (`up=1` on both kexts, FastRPC at `stage=8 (serving)`).
 PianoA830 retains ownership of the host CX vote. PianoCdsp combines its MXC
 request with the camera and video requests through the shared regulator helper.
 It releases its MXC and NSP proxy requests at handover and sends a zero
-bandwidth vote to CO0 on stop. While FastRPC has active client sessions and a
+bandwidth vote to CO0 on stop and for the length of a system sleep. While FastRPC has active client sessions and a
 valid board thermal sample below the 45 / 48 / 55 C hysteresis latch
 (`PianoCdspPlan.h`, `PianoCdspDdr.h`), PianoCdsp also installs an active-session
 peak bandwidth overlay on the shared apps DRV-2 voter (`Sm8750RpmhCdspIcc`)
@@ -52,8 +52,13 @@ wired contiguous memory for the internal pool and for each client buffer.
 If low DMA memory is unavailable, the relevant stage or allocation fails.
 A request that loses its reply after being sent can still have DMA in flight.
 FastRPC keeps those pages wired and stops serving user requests for that boot.
-Wake restarts PianoCdsp. FastRPC currently requires a fresh boot after losing
-the CDSP edge.
+
+**System sleep** (W-522). A CDSP that is up and handed over stays loaded and running, as on Linux, whose remoteproc driver has no
+suspend step. PianoCdsp takes its DDR and CO0 votes back before the sleep and puts them in again at the wake; an idle CDSP collapses by
+itself and holds neither CX nor DDR. Open FastRPC processes outlive the sleep; a job that still runs keeps CX up until it is done. Until
+2027-01-01 the driver shut the CDSP down before every sleep, and the AOP kept the votes of that moment: `cdsp` held CX at level 5 for the
+whole sleep ([power.md](../power.md) §3.8). Only a CDSP that is still starting, or broken, gets the whole stop (PAS shutdown); then the
+wake loads it again and FastRPC starts anew. `machdep.piano_cdsp_state`: `sleeps_up=N` and `stops=N` count the two.
 
 The unsigned PD's shell (`fastrpc_shell_unsigned_3`) and the libc++ pair come
 in place from `dsp_a` and `dsp_b` through `DspVolume` (read-only ext4,
