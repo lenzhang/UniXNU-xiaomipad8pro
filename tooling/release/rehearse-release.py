@@ -580,7 +580,8 @@ def gate_g4_cross_kext_and_gpu_abi(rel, kc_path=None):
             if records and not problems:
                 try:
                     ksyms = cki.kernel_symbols(kpath)
-                    _, _, failures, _ = cki.analyze(records, ksyms)
+                    _, _, failures, _, refused = cki.analyze(records, ksyms)
+                    problems.extend(refused)
                     if failures:
                         sample = '; '.join(f'{k}:{sym} (in {owners})' for k, sym, _, owners in failures[:5])
                         problems.append(f'{len(failures)} unresolved cross-kext symbol(s): {sample}')
@@ -719,12 +720,12 @@ def gate_g5_userland_camera_wallpaper_sip(rel):
                     '/usr/local/libexec/piano-wallpaper-sync',
                     '/usr/local/libexec/piano-update/piano-esp-fat',
                     '/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist',
-                    '/Library/Preferences/FeatureFlags/Domain/DiskArbitration.plist',
-                    '/Library/Preferences/FeatureFlags/Domain/FSKit.plist',
                 )
                 for req in required_dests:
                     if req not in active_dests:
                         problems.append(f'userland-update.tar missing required destination {req}')
+                for dest in sorted(d for d in active_dests if d.startswith('/Library/Preferences/FeatureFlags/')):
+                    problems.append(f'{dest} is staged: FSKit keeps its defaults, exFAT and FAT need it (W-548)')
                 if _version_tuple(manifest_ver) >= (1, 3, 0):
                     v130_dests = (
                         '/Applications/PianoMonitor.app/Contents/Resources/VERSION',
@@ -850,7 +851,7 @@ def _audit_install_cmd(raw_bytes):
         for m in re.finditer(r'\b(?:goto|call)\s+:([A-Za-z_][A-Za-z0-9_]*)', stripped, re.I):
             if m[1].lower() != 'eof':
                 targets.add(m[1].lower())
-        stripped = re.sub(r'%\w+:"=[^"%]*%', '%VALUE%', stripped)   # %NAME:"=% removes every quote from a value: none of the line's own
+        stripped = stripped.replace(':"=%', ':=%')   # %NAME:"=% takes the quotes out of NAME, and is no quote itself
         if stripped.count('"') % 2 != 0:
             problems.append(f'install.cmd line {lineno}: unbalanced double quotes')
         in_quote = False
@@ -2423,7 +2424,7 @@ def _synthesize_prev_dist(cur_rel, out_dir):
         cpio_p.unlink()
         initrd_sha = sha256_bytes(ramdisk)
         cmdline = (
-            'rdinit=/init piano.installer=1 console=tty0 panic=10 log_buf_len=2M '
+            'rdinit=/init piano.installer=1 console=tty0 fbcon=map:1 vt.global_cursor_default=0 panic=10 log_buf_len=2M '
             f'cpuidle.off=1 deferred_probe_timeout=-1 piano.initrd_sha256={initrd_sha}'
         ).encode()
         payload = boot_hook['write_v2_boot'](

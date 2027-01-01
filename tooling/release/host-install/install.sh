@@ -20,6 +20,7 @@ PREFETCH_APPLE=0
 PREFETCH_ONLY=0
 NO_PREFETCH=0
 NO_USB_CACHE=0
+LOG_ONLY=0
 
 print_banner() {
   printf '%s\n' '================================================================'
@@ -43,6 +44,7 @@ usage() {
       --prefetch-only   仅在电脑上完成预下载与 SHA-256 校验（无需连接平板），可用于提前准备离线包或 U 盘
       --no-usb-cache    跳过 fastboot boot 后通过 USB 自动向平板导入 cache/ 缓存
       --usb-port PORT   指定维护环境 USB 串口路径（默认按序列号自动识别）
+      --log             只取日志：安装程序正在平板上运行时，通过 USB 把它的日志存到本脚本旁边（不含序列号、网络名称和密码）
       --fix-slot-a      当活动槽位为 B 时强制执行 fastboot --set-active=a（仅限独立单系统 macOS，或确认 HyperOS 已移至 A 槽）
       --skip-sha256     跳过 PREBUILT-SHA256SUMS 中的 installer.img SHA-256 校验
   -h, --help            显示此帮助信息并退出
@@ -176,6 +178,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-usb-cache)
       NO_USB_CACHE=1
+      shift
+      ;;
+    --log)
+      LOG_ONLY=1
       shift
       ;;
     --fix-slot-a)
@@ -990,18 +996,24 @@ except (OSError, ValueError, KeyError, TypeError):   # a manifest without the li
 PY
 }
 
-run_usb_cache_push() {
+# With the installer on the tablet, over its USB serial port. push: give it ./cache/, then fetch its log. log: only the log, saved beside
+# this script; fails where there is no such tablet.
+run_usb_session() {
   PY_BIN=$(find_python3)
   if [ -z "$PY_BIN" ]; then
-    printf '\n[提示] 未检测到 python3，跳过通过 USB 导入本地 cache/（平板仍可连接 Wi-Fi 在线下载）。\n'
-    return 0
+    printf '\n[提示] 未检测到 python3，不能通过 USB 与平板通信：不导入本地 cache/（平板仍可连接 Wi-Fi 在线下载），也不取安装日志。\n'
+    return 1
   fi
-  printf '\n[USB 缓存导入] 正在等待平板维护环境就绪并导入本地安装依赖包（请暂勿拔线）...\n'
+  if [ "$1" = push ]; then
+    printf '\n[USB 缓存导入] 正在等待平板维护环境就绪并导入本地安装依赖包（请暂勿拔线）...\n'
+  fi
+  PIANO_HOST_JOB="$1" \
+  PIANO_HOST_LOG_DIR="$SCRIPT_DIR" \
   PIANO_HOST_IMAGE="$IMAGE" \
   PIANO_HOST_CACHE="$CACHE_DIR" \
-  PIANO_HOST_SERIAL="$SELECTED_SERIAL" \
+  PIANO_HOST_SERIAL="${SELECTED_SERIAL:-$SERIAL}" \
   PIANO_HOST_PORT="$USB_PORT" \
-  PIANO_USB_WAIT_SECONDS="${PIANO_USB_WAIT_SECONDS:-35}" \
+  PIANO_USB_WAIT_SECONDS="${PIANO_USB_WAIT_SECONDS:-$2}" \
   "$PY_BIN" - <<'PY'
 import base64
 from collections import deque
@@ -1016,10 +1028,13 @@ import select
 import shlex
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
 
+JOB = os.environ['PIANO_HOST_JOB']
+LOG_DIR = Path(os.environ['PIANO_HOST_LOG_DIR'])
 IMAGE = Path(os.environ['PIANO_HOST_IMAGE'])
 CACHE = Path(os.environ['PIANO_HOST_CACHE'])
 SERIAL_NO = os.environ.get('PIANO_HOST_SERIAL', '').strip()
@@ -1029,6 +1044,10 @@ REMOTE_RUN = os.environ.get('PIANO_REMOTE_RUN_DIR', '/run').rstrip('/') or '/run
 MAX_FILE_BYTES = 128 << 20
 HEADROOM_BYTES = 1536 << 20
 CHUNK = 2 << 20
+PRODUCT = 'Piano RAM installer'
+# What the installer says about itself, without serial numbers, network names, addresses and passwords. One from before installer-log has the
+# parts of it, and the filter. The same line is in install.cmd.
+LOG_COMMAND = r'''if [ -x /bin/installer-log ]; then installer-log; else cd /run/piano && { for f in touch.log firmware.log setup.log; do echo "==== $f"; tail -n 80 $f; done; echo "==== kernel"; dmesg | grep -iE "nt36532|THP|panel_follower|input: " | tail -n 80; grep N: /proc/bus/input/devices; grep "spi[0-9.]*$" /proc/interrupts; } 2>&1 | python3 -c 'import re,sys; sys.path.insert(0, "/opt/piano/src/tooling/installer"); import feedback; known = re.findall(r"serialno=(\S+)", open("/run/piano/abl-cmdline").read()); print(feedback.sanitize(sys.stdin.read(), [(s, "<SERIAL>") for s in known]))'; fi'''
 
 
 def sha256_file(path):
@@ -1053,14 +1072,16 @@ def parse_sums(path):
     return out
 
 
-def linux_usb_serial(tty_name):
+def is_installer(tty_name):
+    """By the serial number where one is known, else by the name the installer gives itself: another device is never spoken to."""
+    name, want = ('serial', SERIAL_NO) if SERIAL_NO else ('product', PRODUCT)
     try:
-        return Path('/sys/class/tty', tty_name, 'device', '..', 'serial').read_text().strip()
+        return Path('/sys/class/tty', tty_name, 'device', '..', name).read_text().strip() == want
     except OSError:
-        return None
+        return False
 
 
-def macos_ports(serial_no):
+def macos_ports():
     try:
         out = subprocess.check_output(['/usr/sbin/ioreg', '-alir', '-c', 'IOUSBHostDevice'], stderr=subprocess.DEVNULL)
         roots = plistlib.loads(out) if out else []
@@ -1071,8 +1092,9 @@ def macos_ports(serial_no):
     while pending:
         entry, owner = pending.pop()
         if 'IOUSBHostDevice' in entry.get('IOObjectInheritance', ()):
-            owner = entry.get('USB Serial Number', entry.get('kUSBSerialNumberString'))
-        if owner == serial_no and 'IOCalloutDevice' in entry:
+            owner = (entry.get('USB Serial Number', entry.get('kUSBSerialNumberString')) if SERIAL_NO
+                     else entry.get('USB Product Name', entry.get('kUSBProductString')))
+        if owner == (SERIAL_NO or PRODUCT) and 'IOCalloutDevice' in entry:
             ports.add(entry['IOCalloutDevice'])
         pending.extend((c, owner) for c in entry.get('IORegistryEntryChildren', ()))
     return ports
@@ -1081,19 +1103,24 @@ def macos_ports(serial_no):
 def find_ports():
     if EXPLICIT_PORT:
         return [EXPLICIT_PORT] if Path(EXPLICIT_PORT).exists() else []
-    linux = [p for p in glob.glob('/dev/ttyACM*') if not SERIAL_NO or linux_usb_serial(Path(p).name) == SERIAL_NO]
+    linux = [p for p in glob.glob('/dev/ttyACM*') if is_installer(Path(p).name)]
     if linux and Path('/run/udev/control').exists():
         done = {os.path.realpath(lk) for lk in glob.glob('/dev/serial/by-id/*')}
         linux = [p for p in linux if p in done]
     mac = glob.glob('/dev/cu.usbmodem*')
-    if mac and SERIAL_NO:
-        matches = macos_ports(SERIAL_NO)
+    if mac:
+        matches = macos_ports()
         mac = [p for p in mac if p in matches]
     return [p for p in (linux + mac) if Path(p).exists()]
 
 
 class UsbChannel:
-    def __init__(self, port):
+    """installer-server's commands. I: the tablet shows that a computer is working on it. L: it goes on with what it does; an installer from
+    before 2027 does not answer those."""
+
+    def __init__(self, port, kind):
+        self.kind = kind
+        self.settled = False
         self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         tty.setraw(self.fd)
         st = termios.tcgetattr(self.fd)
@@ -1128,21 +1155,29 @@ class UsbChannel:
         return self.lines.popleft().rstrip(b'\r')
 
     def settle(self, deadline):
-        tok = f'I{self.session}-0'
+        """Until the server answers this session. It may only just be starting: asked again every second."""
+        tok = f'{self.kind}{self.session}-0'
         probe = f'\n{tok} :\n'.encode()
-        self.write_all(probe, deadline)
         while True:
-            line = self.read_line(deadline)
-            if line == f'END {tok} 0'.encode():
-                return
-            if line.startswith(b'END I'):
-                self.write_all(probe, deadline)
+            self.write_all(probe, deadline)
+            again = min(deadline, time.monotonic() + 1)
+            try:
+                while True:
+                    line = self.read_line(again)
+                    if line == f'END {tok} 0'.encode():
+                        self.settled = True
+                        return
+                    if line.startswith(b'END '):
+                        break
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    raise
 
     def run(self, command, data=None, timeout=120):
         self.seq += 1
-        tok = f'I{self.session}-{self.seq}'
+        tok = f'{self.kind}{self.session}-{self.seq}'
         deadline = time.monotonic() + timeout
-        if self.seq == 1:
+        if not self.settled:
             self.settle(deadline)
         self.write_all((tok + ' ' + command + '\n').encode(), deadline)
         out = bytearray()
@@ -1166,6 +1201,33 @@ class UsbChannel:
             out += line + b'\n'
 
 
+def fetch_log(chan):
+    """The installer's log into a file beside the script."""
+    chan.kind, chan.settled = 'L', False
+    try:
+        chan.settle(time.monotonic() + 5)
+    except TimeoutError:
+        chan.kind = 'I'
+    try:
+        text = chan.run(LOG_COMMAND, timeout=60)
+    finally:
+        if chan.kind == 'I':
+            run = shlex.quote(REMOTE_RUN)
+            chan.run(f'(sleep 0.2; rm -f {run}/installer-host; : >{run}/piano/host-cache-done) >/dev/null 2>&1 &')
+    if len(SERIAL_NO) >= 4:
+        text = re.sub(re.escape(SERIAL_NO), '<SERIAL>', text, flags=re.I)
+    name = time.strftime('installer-log-%Y%m%d-%H%M%S.txt')
+    for folder in (LOG_DIR, Path(tempfile.gettempdir())):
+        try:
+            (folder / name).write_text(text + '\n', encoding='utf-8')
+        except OSError:
+            continue
+        print(f'\n[日志] 已保存平板上安装程序的日志（不含序列号、网络名称、地址和密码），反馈问题时请附上它：\n       {folder / name}', flush=True)
+        print('       The installer\'s log was saved there. Please attach it when you report a problem.', flush=True)
+        return
+    raise RuntimeError('日志无法写入磁盘')
+
+
 known_sums = {}
 known_sums.update(parse_sums(IMAGE.parent / 'PREBUILT-SHA256SUMS'))
 known_sums.update(parse_sums(CACHE / 'PREBUILT-SHA256SUMS'))
@@ -1173,13 +1235,13 @@ known_sums.update(parse_sums(CACHE / 'CACHE-SHA256SUMS'))
 
 items = []
 large_skipped = []
-if IMAGE.is_file() and IMAGE.stat().st_size <= MAX_FILE_BYTES:
+if JOB == 'push' and IMAGE.is_file() and IMAGE.stat().st_size <= MAX_FILE_BYTES:
     img_sha = sha256_file(IMAGE)
     want_img = known_sums.get('installer.img')
     if not want_img or want_img == img_sha:
         items.append((IMAGE, 'installer.img', img_sha, IMAGE.stat().st_size))
 
-for path in sorted(CACHE.rglob('*')):
+for path in sorted(CACHE.rglob('*')) if JOB == 'push' else ():
     if not path.is_file() or path.is_symlink():
         continue
     if path.name.endswith(('.part', '.part.json', '.NEW', '.tmp')):
@@ -1200,9 +1262,6 @@ for path in sorted(CACHE.rglob('*')):
         continue
     items.append((path, rel, actual, size))
 
-if not items:
-    sys.exit(0)
-
 deadline = time.monotonic() + WAIT_SECONDS
 port = None
 while time.monotonic() < deadline:
@@ -1213,10 +1272,23 @@ while time.monotonic() < deadline:
     time.sleep(1.0)
 
 if not port:
+    if JOB == 'log':
+        sys.exit(3)
     print('      [提示] 未在超时时间内检测到维护环境 USB 通道，已跳过电脑缓存导入；平板可连接 Wi-Fi 继续安装。', flush=True)
     sys.exit(0)
 
-chan = UsbChannel(port)
+if JOB == 'log' or not items:
+    chan = UsbChannel(port, 'L')
+    try:
+        fetch_log(chan)
+    except Exception as error:
+        print(f'      [提示] 没有取到安装日志：{error}', flush=True)
+        sys.exit(1)
+    finally:
+        chan.close()
+    sys.exit(0)
+
+chan = UsbChannel(port, 'I')
 try:
     q_run = shlex.quote(REMOTE_RUN)
     q_cache = shlex.quote(f'{REMOTE_RUN}/piano/cache')
@@ -1276,16 +1348,34 @@ try:
         f"printf 'ok\\n' >{q_ready}; "
         f"(sleep 0.2; rm -f {q_host}; : >{q_done}) >/dev/null 2>&1 &"
     )
-finally:
+except BaseException:
     chan.close()
+    raise
 
 print(f'      [完成] 已通过 USB 导入 {len(items)} 个安装依赖文件（{total_bytes >> 20} MiB，100% SHA-256 校验通过）！', flush=True)
 if large_skipped:
     print('      [提示] cache/apple/ 中的超大系统镜像（>128 MiB）未写入平板内存；如需全离线全新安装，可将整个目录拷入 USB-C 闪存盘插到平板上自动读取。', flush=True)
+try:
+    time.sleep(0.5)   # the tablet has its page back first
+    fetch_log(chan)
+except Exception as error:
+    print(f'      [提示] 没有取到安装日志：{error}', flush=True)
+finally:
+    chan.close()
 PY
-  if [ "$?" -ne 0 ]; then
+  session_rc=$?
+  if [ "$session_rc" -ne 0 ] && [ "$1" = push ]; then
     printf '      [提示] USB 缓存导入中断，平板仍可通过 Wi-Fi 在线完成下载。\n'
   fi
+  return "$session_rc"
+}
+
+# A tablet that is not in fastboot mode may be at the installer already: then somebody is back for its log.
+fetch_log_instead() {
+  run_usb_session log 3 || return 0
+  printf '\n       平板上的安装程序正在运行，没有重新启动它。要从头再来，请关机后按住电源键 + 音量下进入 Fastboot，再运行本脚本。\n'
+  printf '       The installer is running on the tablet and was left alone. To start it anew, bring the tablet to fastboot mode and run this again.\n'
+  exit 0
 }
 
 if [ "$PREFETCH_ONLY" -eq 1 ]; then
@@ -1295,6 +1385,14 @@ if [ "$PREFETCH_ONLY" -eq 1 ]; then
   run_host_prefetch
   printf '\n[完成] 安装依赖包已准备就绪：%s\n' "$CACHE_DIR"
   exit 0
+fi
+
+if [ "$LOG_ONLY" -eq 1 ]; then
+  printf '\n[日志] 正在通过 USB 读取平板上安装程序的日志...\n'
+  run_usb_session log 15 && exit 0
+  die "没有取到日志：没有找到正在运行安装程序的平板，或它没有应答。" \
+      "No log: no tablet with the installer on its screen was found, or it did not answer. Nothing was written to the tablet: leave the installer on the screen, connect the tablet with a USB data cable and run ./install.sh --log again." \
+      "请让平板停在安装程序的页面，用 USB 数据线直连电脑，再运行 ./install.sh --log"
 fi
 
 # [1/5] fastboot check
@@ -1342,6 +1440,7 @@ if [ -n "$SERIAL" ]; then
     SELECTED_SERIAL="$SERIAL"
   else
     if [ "$DEV_COUNT" -eq 0 ]; then
+      fetch_log_instead
       die "未检测到任何 Fastboot 设备（指定序列号不可用）。" \
           "No tablet in fastboot mode. Nothing was written to the tablet: turn it off, hold power and volume down, and connect it with a USB data cable." \
           "请将平板关机后按住电源键 + 音量下进入 Fastboot，并确认使用支持数据传输的 USB 线直连电脑。"
@@ -1354,6 +1453,7 @@ if [ -n "$SERIAL" ]; then
     fi
   fi
 elif [ "$DEV_COUNT" -eq 0 ]; then
+  fetch_log_instead
   die "未检测到已连接的 Fastboot 设备。" \
       "No tablet in fastboot mode. Nothing was written to the tablet: turn it off, hold power and volume down, and connect it with a USB data cable." \
       "请将平板关机后按住电源键 + 音量下进入 Fastboot。" \
@@ -1485,8 +1585,14 @@ fb boot "$IMAGE" || die "fastboot boot 失败，请检查 USB 连接与平板屏
                         "The start failed. Nothing was written to the tablet: check the cable and the screen, bring the tablet back to fastboot mode and run this again."
 
 printf '\n[完成] installer.img 已发送至平板。\n'
-if [ "$NO_USB_CACHE" -eq 0 ] && [ -d "$CACHE_DIR" ] && [ -n "$(find "$CACHE_DIR" -maxdepth 3 -type f 2>/dev/null | head -n 1)" ]; then
-  run_usb_cache_push
+if [ "$NO_USB_CACHE" -eq 0 ]; then
+  if [ -d "$CACHE_DIR" ] && [ -n "$(find "$CACHE_DIR" -maxdepth 3 -type f 2>/dev/null | head -n 1)" ]; then
+    run_usb_session push 35
+  else
+    run_usb_session log 35 || :
+  fi
+  printf '\n       以后触摸没有反应或安装出错时：让平板停在那一页、连着 USB 线，运行 ./install.sh --log 取得日志。\n'
+  printf '       If the touch screen does nothing or the installation stops: leave that page on, keep the cable in, and run ./install.sh --log\n'
 fi
 printf '       维护环境仅在内存中启动，不改写分区；平板亮屏进入触屏向导后即可\n'
 printf '       在平板上完成后续安装或更新（可保留数据线充电或拔线）。\n'

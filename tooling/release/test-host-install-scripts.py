@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -103,6 +104,9 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+PWSH = os.environ.get('PIANO_PWSH') or shutil.which('pwsh')
+
+
 class HostInstallTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='piano-host-install-')
@@ -145,6 +149,8 @@ class HostInstallTest(unittest.TestCase):
     def run_sh(self, *args, env_override=None, include_fastboot=True):
         env = os.environ.copy()
         env.pop('ANDROID_SERIAL', None)
+        # No test speaks to a tablet that happens to be connected to this computer.
+        env['PIANO_USB_SERIAL_PORT'], env['PIANO_USB_WAIT_SECONDS'] = '/nonexistent/port', '0'
         env['MOCK_FB_STATE'] = str(self.state_path)
         env['MOCK_FB_LOG'] = str(self.log_path)
         if include_fastboot:
@@ -451,6 +457,7 @@ class HostInstallTest(unittest.TestCase):
             '--prefetch-only',
             '--no-usb-cache',
             '--usb-port',
+            '--log',
             '--fix-slot-a',
             '--skip-sha256',
             '--help',
@@ -545,6 +552,20 @@ class HostInstallTest(unittest.TestCase):
             depth += bool(re.search(r'\(\s*$', code)) - bool(re.match(r'\s*\)', code))
             changed = changed if depth else set()
         self.assertEqual(stale, [])
+
+    def test_11d_only_these_labels_of_install_cmd_are_reached_from_the_line_above(self):
+        """The batch part does not run here. A block put between a step and the label of the next one would take every start along."""
+        reached, before = [], ''
+        for line in map(str.strip, INSTALL_CMD.read_text('utf-8').splitlines()):
+            if not line or line.startswith('::') or line.lower().startswith('rem '):
+                continue
+            if line.startswith(':') and not re.match(r'(?:endlocal & )?(?:goto|exit)\b', before, re.I):
+                reached.append(line[1:])
+            before = line
+        self.assertEqual(reached, ['parse_args', 'step3', 'product_ok', 'unlocked_ok', 'slot_switch_failed', 'slot_done', 'started',
+                                   'uefi_prefetch_try', 'trim_l', 'trim_r', 'trim_done'])
+        text = INSTALL_CMD.read_text('utf-8')
+        self.assertIn('\nset "SELECTED_SERIAL=%FIRST_SERIAL%"\ngoto :device_ok\n', text)
 
     def test_12_pack_maint_release_copies_launchers_without_adding_to_sums(self):
         dist = self.root / 'packed'
@@ -711,9 +732,6 @@ class HostInstallTest(unittest.TestCase):
         self.assertFalse((bad_cache / 'piano-prebuilt-kernel.tar.zst').exists())
 
     def test_14_usb_cache_handoff_over_pty_to_installer_server(self):
-        import pty
-        import time
-
         cache_dir = self.dist / 'cache'
         (cache_dir / 'uefi').mkdir(parents=True)
         k_data = b'usb-pushed-kernel-' * 1024
@@ -728,55 +746,186 @@ class HostInstallTest(unittest.TestCase):
             f'{"f" * 64}  corrupt.tar.zst\n'
         )
 
-        remote_run = self.root / 'remote_run'
-        remote_run.mkdir()
-        server_script = self.root / 'test-server.sh'
-        raw_server = (REPO / 'tooling/installer/server').read_text()
-        patched_server = (
-            raw_server
-            .replace('export PATH=/usr/sbin:/usr/bin:/bin LC_ALL=C', 'export LC_ALL=C')
-            .replace('/run/', f'{remote_run}/')
-            .replace('</proc/uptime', f'<{remote_run}/uptime')
+        remote_run, slave_name = self.tablet(log='TOUCH state: ok\n')
+        res = self.run_sh(
+            '--usb-port', slave_name,
+            env_override={
+                'PIANO_REMOTE_RUN_DIR': str(remote_run),
+                'PIANO_USB_WAIT_SECONDS': '5',
+            },
         )
-        (remote_run / 'uptime').write_text('42.10 0.00\n')
-        server_script.write_text(patched_server)
-        server_script.chmod(0o755)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('100% SHA-256 校验通过', res.stdout)
+        self.assertEqual((remote_run / 'piano/cache/installer.img').read_bytes(), self.image_bytes)
+        self.assertEqual((remote_run / 'piano/cache/piano-prebuilt-kernel.tar.zst').read_bytes(), k_data)
+        self.assertEqual((remote_run / 'piano/cache/uefi' / u_sha).read_bytes(), u_data)
+        self.assertFalse((remote_run / 'piano/cache/corrupt.tar.zst').exists())
+        self.assertTrue((remote_run / 'piano/cache/CACHE-READY').is_file())
+        for _ in range(30):
+            if (remote_run / 'piano/host-cache-done').exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue((remote_run / 'piano/host-cache-done').is_file())
+        self.assertFalse((remote_run / 'installer-host').exists())
+        self.assertEqual(self.saved_log(), 'TOUCH state: ok\n')
 
-        master_fd, slave_fd = pty.openpty()
-        slave_name = os.ttyname(slave_fd)
-        srv_proc = subprocess.Popen(
-            ['sh', str(server_script)],
-            stdin=master_fd,
-            stdout=master_fd,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-        )
-        try:
-            res = self.run_sh(
-                '--usb-port', slave_name,
-                env_override={
-                    'PIANO_REMOTE_RUN_DIR': str(remote_run),
-                    'PIANO_USB_WAIT_SECONDS': '5',
-                },
-            )
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn('100% SHA-256 校验通过', res.stdout)
-            self.assertEqual((remote_run / 'piano/cache/installer.img').read_bytes(), self.image_bytes)
-            self.assertEqual((remote_run / 'piano/cache/piano-prebuilt-kernel.tar.zst').read_bytes(), k_data)
-            self.assertEqual((remote_run / 'piano/cache/uefi' / u_sha).read_bytes(), u_data)
-            self.assertFalse((remote_run / 'piano/cache/corrupt.tar.zst').exists())
-            self.assertTrue((remote_run / 'piano/cache/CACHE-READY').is_file())
-            for _ in range(30):
-                if (remote_run / 'piano/host-cache-done').exists():
-                    break
-                time.sleep(0.05)
-            self.assertTrue((remote_run / 'piano/host-cache-done').is_file())
-            self.assertFalse((remote_run / 'installer-host').exists())
-        finally:
-            srv_proc.terminate()
-            os.close(slave_fd)
-            os.close(master_fd)
-            srv_proc.wait(timeout=5)
+    def tablet(self, old=False, log=None):
+        """installer-server at the other end of a serial port, as the tablet runs it: (its /run, the port). OLD: one from before the L commands and
+        installer-log. LOG: what installer-log prints there."""
+        import pty
+
+        run = self.root / 'remote_run'
+        (run / 'piano').mkdir(parents=True)
+        (run / 'uptime').write_text('42.10 0.00\n')
+        (run / 'piano/abl-cmdline').write_text('androidboot.serialno=TESTDEV1 x=1\n')
+        if log is not None:
+            (run / 'log.txt').write_text(log)
+            (run / 'installer-log').write_text(f'#!/bin/sh\ncat {run}/log.txt\n')
+            (run / 'installer-log').chmod(0o755)
+        text = (REPO / 'tooling/installer/server').read_text()
+        if old:
+            text, lines = re.subn(r'(?m)^ *L\[0-9\]\*\).*\n', '', text)
+            self.assertEqual(lines, 1)
+        here = (f's#/bin/installer-log#{run}/installer-log#; s#then installer-log#then {run}/installer-log#; '
+                f's#cd /run/piano#cd {run}/piano#; s#"/run/piano/abl#"{run}/piano/abl#; s#/opt/piano/src#{REPO}#')
+        for what, to in (('export PATH=/usr/sbin:/usr/bin:/bin LC_ALL=C', 'export LC_ALL=C'), ('/run/', f'{run}/'),
+                         ('</proc/uptime', f'<{run}/uptime'), ('-c "$command"', f'-c "$(printf %s "$command" | sed \'{here}\')"')):
+            self.assertIn(what, text)
+            text = text.replace(what, to)
+        script = self.root / 'test-server.sh'
+        script.write_text(text)
+        master, slave = pty.openpty()
+        name = os.ttyname(slave)
+        server = subprocess.Popen(['sh', str(script)], stdin=master, stdout=master, stderr=subprocess.DEVNULL, close_fds=True)
+
+        def over():
+            server.terminate()
+            os.close(slave)
+            os.close(master)
+            server.wait(timeout=5)
+        self.addCleanup(over)
+        return run, name
+
+    def saved_log(self):
+        found = list(self.dist.glob('installer-log-*.txt'))
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0].name, r'^installer-log-\d{8}-\d{6}\.txt$')
+        return found[0].read_text('utf-8')
+
+    def test_14a_the_log_of_a_running_installer_beside_the_script(self):
+        """--log needs no fastboot and no image, leaves the page of the tablet alone, and the tablet's serial number out."""
+        run, port = self.tablet(log='==== touch screen\nTOUCH state: T3\n触摸 of TestDev1\nEND I5-5 0\n')
+        self.image.unlink()
+        result = self.run_sh('--log', '-s', 'TESTDEV1', '--usb-port', port, include_fastboot=False, env_override={'PIANO_USB_WAIT_SECONDS': '5'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.saved_log(), '==== touch screen\nTOUCH state: T3\n触摸 of <SERIAL>\nEND I5-5 0\n')
+        self.assertIn(str(next(self.dist.glob('installer-log-*.txt'))), result.stdout)
+        self.assertFalse((run / 'installer-host').exists())
+        self.assertFalse((run / 'piano/host-cache-done').exists())
+
+    def test_14b_the_log_of_an_installer_from_before_installer_log(self):
+        """v1.3.7 and older: the parts that its environment has, filtered there; its page shows the computer and gets back."""
+        run, port = self.tablet(old=True)
+        (run / 'piano/touch.log').write_text('THP stream failed or was removed\npiano TESTDEV1 at 192.0.2.4\n')
+        (run / 'piano/setup.log').write_text('touch /dev/input/event4\n')
+        result = self.run_sh('--log', '--usb-port', port, env_override={'PIANO_USB_WAIT_SECONDS': '5', 'PIANO_REMOTE_RUN_DIR': str(run)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = self.saved_log()
+        for part in ('==== touch.log\nTHP stream failed or was removed\npiano <SERIAL> at <IP>\n', '==== setup.log\ntouch /dev/input/event4\n'):
+            self.assertIn(part, text)
+        self.assertNotIn('TESTDEV1', text)
+        until = time.monotonic() + 5
+        while not (run / 'piano/host-cache-done').exists() and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertTrue((run / 'piano/host-cache-done').exists())
+        self.assertFalse((run / 'installer-host').exists())
+
+    def test_14c_a_second_start_with_the_installer_on_the_screen_brings_its_log(self):
+        """What a user does who was told to run the script again: nothing in fastboot mode, and the installer is there."""
+        self.set_state({'devices': []})
+        _, port = self.tablet(log='TOUCH state: T4\n')
+        result = self.run_sh('--usb-port', port, '--no-prefetch', env_override={'PIANO_USB_WAIT_SECONDS': '5'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.saved_log(), 'TOUCH state: T4\n')
+        self.assertIn('was left alone', result.stdout)
+        self.assertNotIn('boot', [word for call in self.read_log() for word in call])
+
+    def test_14d_no_tablet_and_no_log(self):
+        result = self.run_sh('--log')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('No log: no tablet with the installer', result.stderr)
+        self.set_state({'devices': []})
+        result = self.run_sh('--no-prefetch')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('No tablet in fastboot mode', result.stderr)
+        self.assertEqual(list(self.dist.glob('installer-log-*')), [])
+
+    def test_14e_the_log_after_a_start_without_a_cache(self):
+        run, port = self.tablet(log='TOUCH state: ok\n')
+        result = self.run_sh('--usb-port', port, '--no-prefetch', env_override={'PIANO_USB_WAIT_SECONDS': '5'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.saved_log(), 'TOUCH state: ok\n')
+        self.assertFalse((run / 'installer-host').exists())
+        # Nothing there, or asked not to: the start has succeeded all the same.
+        for arguments in (('--no-prefetch',), ('--no-prefetch', '--no-usb-cache', '--usb-port', port)):
+            result = self.run_sh(*arguments)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.saved_log()
+
+    def powershell(self):
+        """install.cmd's ::PS: lines as it runs them: session(job, port). Only the port is this computer's, and has no modem lines."""
+        if not PWSH:
+            self.skipTest('no PowerShell on this computer (pwsh, or its path in PIANO_PWSH)')
+        text = '\n'.join(line[6:] for line in INSTALL_CMD.read_text('utf-8').splitlines() if line.startswith('::PS: '))
+        command = re.search(r"(?s)\$LogCommand = @'\n(.*?)\n'@", text)[1]
+        for what, to in (('$port.DtrEnable = $true\n', ''), ('$port.RtsEnable = $true\n', ''),
+                         ('$comPort = $null\n', '$comPort = $null\nfunction Find-PianoComPort($Serial, $Explicit) { return $Explicit }\n'),
+                         ('df -Pk /run ', f'df -Pk {self.root} '), (command, 'LOG COMMAND')):
+            self.assertEqual(text.count(what), 1, what)
+            text = text.replace(what, to)
+        # The log's own line stays as it is: tablet() puts its paths in.
+        text = text.replace('/run/', f'{self.root}/remote_run/').replace('LOG COMMAND', command)
+        script = self.root / 'session.ps1'
+        script.write_text(text, encoding='utf-8-sig')
+        return lambda job, port: subprocess.run([PWSH, '-NoProfile', '-File', script], capture_output=True, text=True, timeout=60, env=dict(
+            os.environ, PIANO_HOST_JOB=job, PIANO_HOST_WAIT='3', PIANO_HOST_LOG_DIR=str(self.dist), PIANO_HOST_IMAGE=str(self.image),
+            PIANO_HOST_CACHE=str(self.dist / 'cache'), PIANO_HOST_SERIAL='TESTDEV1', PIANO_HOST_PORT=port, POWERSHELL_TELEMETRY_OPTOUT='1'))
+
+    def test_14g_install_cmds_half_gets_the_log_and_gives_the_cache(self):
+        session = self.powershell()
+        (self.dist / 'cache').mkdir()
+        (self.dist / 'cache/piano-prebuilt-kernel.tar.zst').write_bytes(b'kernel' * 300000)
+        run, port = self.tablet(log='TOUCH state: T3\n触摸 of TestDev1\n')
+        result = session('log', port)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.saved_log().lstrip('\ufeff').splitlines(), ['TOUCH state: T3', '触摸 of <SERIAL>'])
+        self.assertFalse((run / 'installer-host').exists())
+        next(self.dist.glob('installer-log-*.txt')).unlink()
+        result = session('push', port)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((run / 'piano/cache/piano-prebuilt-kernel.tar.zst').read_bytes(), b'kernel' * 300000)
+        self.assertEqual((run / 'piano/cache/installer.img').read_bytes(), self.image_bytes)
+        self.assertIn('T3', self.saved_log())
+        self.assertFalse((run / 'installer-host').exists())
+
+    def test_14h_install_cmds_half_and_an_installer_from_before_installer_log(self):
+        session = self.powershell()
+        run, port = self.tablet(old=True)
+        (run / 'piano/touch.log').write_text('THP stream failed or was removed\n触摸 TESTDEV1 at 192.0.2.4\n')
+        result = session('log', port)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('THP stream failed or was removed\n触摸 <SERIAL> at <IP>\n', self.saved_log())
+        until = time.monotonic() + 5
+        while not (run / 'piano/host-cache-done').exists() and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertTrue((run / 'piano/host-cache-done').exists())
+        self.assertFalse((run / 'installer-host').exists())
+
+    def test_14f_both_scripts_ask_for_the_same_log(self):
+        line = re.search(r"LOG_COMMAND = r\'\'\'(.*)\'\'\'", INSTALL_SH.read_text())[1]
+        self.assertNotIn('\n', line)
+        self.assertTrue(line.isascii())
+        self.assertIn("\n::PS: $LogCommand = @'\n::PS: " + line + "\n::PS: '@\n", INSTALL_CMD.read_bytes().decode().replace('\r\n', '\n'))
 
     def test_16_every_refusal_of_a_tablet_or_a_file_is_in_english_too(self):
         """The line after what was found says it in English, with what was (not) written and one next step."""
@@ -786,7 +935,7 @@ class HostInstallTest(unittest.TestCase):
                                          ('install.cmd', INSTALL_CMD.read_text(), r'echo \[错误\]', '--prefetch|预下载|选项 |未知参数')):
             lines = text.splitlines()
             refusals = [i for i, line in enumerate(lines) if re.search(start, line) and not re.search(other, line)]
-            self.assertEqual(len(refusals), 17, name)
+            self.assertEqual(len(refusals), 18, name)
             self.assertEqual([lines[i] for i in refusals if not written.search(lines[i + 1])], [], name)
 
     def cmd_block(self, prefix):
@@ -850,7 +999,7 @@ class HostInstallTest(unittest.TestCase):
     def apple_step(self, rows, server, proxies=(), cache=None):
         """install.sh's own program for Apple's pieces, with SERVER(url, first, last) -> (status, content range, blocks) as the network."""
         text = INSTALL_SH.read_text()
-        step = text[text.index('\nprepare_apple_pieces() {'):text.index('\nrun_usb_cache_push() {')]
+        step = text[text.index('\nprepare_apple_pieces() {'):text.index('\nrun_usb_session() {')]
         program = step[step.index("<<'PY'"):].split('\n', 1)[1].split('\nPY\n')[0]
         cache = cache or self.root / 'cache-apple'
         cache.mkdir(exist_ok=True)

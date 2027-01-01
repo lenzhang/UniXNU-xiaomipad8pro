@@ -35,6 +35,7 @@ set "PREFETCH_APPLE=0"
 set "PREFETCH_ONLY=0"
 set "NO_PREFETCH=0"
 set "NO_USB_CACHE=0"
+set "LOG_ONLY=0"
 set "FASTBOOT="
 set "PY_CMD="
 set "PY_ARG="
@@ -55,6 +56,7 @@ if /i "%~1"=="--prefetch-apple" goto :arg_prefetch_apple
 if /i "%~1"=="--prefetch-only" goto :arg_prefetch_only
 if /i "%~1"=="--no-prefetch" goto :arg_no_prefetch
 if /i "%~1"=="--no-usb-cache" goto :arg_no_usb_cache
+if /i "%~1"=="--log" goto :arg_log
 if /i "%~1"=="--fix-slot-a" goto :arg_fix_slot
 if /i "%~1"=="--skip-sha256" goto :arg_skip_sha
 echo [错误] 未知参数: %~1
@@ -133,6 +135,11 @@ set "NO_USB_CACHE=1"
 shift
 goto :parse_args
 
+:arg_log
+set "LOG_ONLY=1"
+shift
+goto :parse_args
+
 :arg_fix_slot
 set "FIX_SLOT_A=1"
 shift
@@ -157,6 +164,7 @@ echo       --prefetch-only   仅在电脑上完成预下载与 SHA-256 校验（
 echo       --no-prefetch     不在电脑上预取 UEFI 模块（175 个小文件，共约 7.6 MB）和 Apple 的内核文件（约 31 MiB），改由平板自己下载
 echo       --no-usb-cache    跳过 fastboot boot 后通过 USB 自动向平板导入 cache\ 缓存
 echo       --usb-port COMx   指定维护环境 USB 串口号（如 COM5，默认按设备序列号自动识别）
+echo       --log             只取日志：安装程序正在平板上运行时，通过 USB 把它的日志存到本脚本旁边（不含序列号、网络名称和密码）
 echo       --fix-slot-a      当活动槽位为 B 时强制执行 fastboot --set-active=a（仅限独立单系统 macOS，或确认 HyperOS 已移至 A 槽）
 echo       --skip-sha256     跳过 PREBUILT-SHA256SUMS 中的 installer.img SHA-256 校验
 echo   -h, --help            显示此帮助信息并退出
@@ -173,6 +181,7 @@ goto :cleanup
 :args_done
 call :print_banner
 
+if "%LOG_ONLY%"=="1" goto :log_only
 if not "%PREFETCH_ONLY%"=="1" goto :step1
 echo.
 echo [1/2] 检查 installer.img 与 SHA-256 校验...
@@ -189,6 +198,17 @@ call :run_host_prefetch
 if not "%EXIT_CODE%"=="0" goto :cleanup
 echo.
 echo [完成] 安装依赖包已准备就绪: %CACHE_DIR%
+goto :cleanup
+
+:log_only
+echo.
+echo [日志] 正在通过 USB 读取平板上安装程序的日志...
+call :run_usb_session log 15
+if "%USB_RC%"=="0" goto :cleanup
+echo [错误] 没有取到日志：没有找到正在运行安装程序的平板，或它没有应答。
+echo        No log: no tablet with the installer on its screen was found, or it did not answer. Nothing was written to the tablet: leave the installer on the screen, connect the tablet with a USB data cable and run install.cmd --log again.
+echo        请让平板停在安装程序的页面，用 USB 数据线直连电脑，再运行 install.cmd --log
+set "EXIT_CODE=1"
 goto :cleanup
 
 :prefetch_only_uefi
@@ -254,6 +274,10 @@ for /f "usebackq tokens=1,2" %%A in ("%TMP_OUT%") do (
 )
 
 set "SELECTED_SERIAL="
+rem A tablet that is not in fastboot mode may be at the installer already: then somebody is back for its log.
+set "USB_RC=1"
+if "%DEV_COUNT%"=="0" call :run_usb_session log 3
+if "%USB_RC%"=="0" goto :log_instead
 if defined SERIAL (
     if "%SERIAL_MATCH%"=="1" (
         set "SELECTED_SERIAL=%SERIAL%"
@@ -289,6 +313,13 @@ if %DEV_COUNT% GTR 1 (
     goto :cleanup
 )
 set "SELECTED_SERIAL=%FIRST_SERIAL%"
+goto :device_ok
+
+:log_instead
+echo.
+echo        平板上的安装程序正在运行，没有重新启动它。要从头再来，请关机后按住电源键 + 音量下进入 Fastboot，再运行本脚本。
+echo        The installer is running on the tablet and was left alone. To start it anew, bring the tablet to fastboot mode and run this again.
+goto :cleanup
 
 :device_ok
 echo       已选定 1 台 Fastboot 设备。
@@ -419,7 +450,14 @@ if errorlevel 1 (
 
 echo.
 echo [完成] installer.img 已发送至平板。
-if "%NO_USB_CACHE%"=="0" if exist "%CACHE_DIR%\*" call :run_usb_cache_push
+if "%NO_USB_CACHE%"=="1" goto :started
+set "USB_JOB=log"
+if exist "%CACHE_DIR%\*" set "USB_JOB=push"
+call :run_usb_session %USB_JOB% 35
+echo.
+echo        以后触摸没有反应或安装出错时：让平板停在那一页、连着 USB 线，再双击 install.cmd，它会把日志存到旁边。
+echo        If the touch screen does nothing or the installation stops: leave that page on, keep the cable in, and start install.cmd again. It saves the log.
+:started
 echo        维护环境仅在内存中启动，不改写分区；平板亮屏进入触屏向导后即可
 echo        在平板上完成后续安装或更新（可保留数据线充电或拔线）。
 goto :cleanup
@@ -607,24 +645,35 @@ set "PIANO_HOST_CACHE="
 set "PIANO_HOST_APPLE_FULL="
 goto :eof
 
-:run_usb_cache_push
+:run_usb_session
+rem With the installer on the tablet, over its USB serial port. push: give it cache\, then fetch its log. log: only the log, saved beside this
+rem script. %2: how many seconds to wait for the port. USB_RC: 0 when that has worked, for log only with a log.
+set "USB_RC=1"
 where powershell.exe >nul 2>nul
 if errorlevel 1 (
-    echo [提示] 未检测到 PowerShell，跳过通过 USB 导入本地 cache\（平板仍可连接 Wi-Fi 在线下载）。
+    echo [提示] 未检测到 PowerShell，不能通过 USB 与平板通信：不导入本地 cache\（平板仍可连接 Wi-Fi 在线下载），也不取安装日志。
     goto :eof
 )
-echo.
-echo [USB 缓存导入] 正在等待平板维护环境就绪并导入本地安装依赖包（请暂勿拔线）...
+if "%~1"=="push" (
+    echo.
+    echo [USB 缓存导入] 正在等待平板维护环境就绪并导入本地安装依赖包（请暂勿拔线）...
+)
 set "PIANO_CMD_SELF=%~f0"
+set "PIANO_HOST_JOB=%~1"
+set "PIANO_HOST_WAIT=%~2"
+set "PIANO_HOST_LOG_DIR=%SCRIPT_DIR%"
 set "PIANO_HOST_IMAGE=%IMAGE%"
 set "PIANO_HOST_CACHE=%CACHE_DIR%"
 set "PIANO_HOST_SERIAL=%SELECTED_SERIAL%"
+if not defined SELECTED_SERIAL set "PIANO_HOST_SERIAL=%SERIAL%"
 set "PIANO_HOST_PORT=%USB_PORT%"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$s = (Get-Content -LiteralPath $env:PIANO_CMD_SELF -Encoding UTF8 | Where-Object { $_.StartsWith('::PS: ') } | ForEach-Object { $_.Substring(6) }) -join [char]10; Invoke-Expression $s"
-if errorlevel 1 (
-    echo       [提示] USB 缓存导入中断，平板仍可通过 Wi-Fi 在线完成下载。
-)
+set "USB_RC=%ERRORLEVEL%"
+if not "%USB_RC%"=="0" if "%~1"=="push" echo       [提示] USB 缓存导入中断，平板仍可通过 Wi-Fi 在线完成下载。
 set "PIANO_CMD_SELF="
+set "PIANO_HOST_JOB="
+set "PIANO_HOST_WAIT="
+set "PIANO_HOST_LOG_DIR="
 set "PIANO_HOST_IMAGE="
 set "PIANO_HOST_CACHE="
 set "PIANO_HOST_SERIAL="
@@ -1052,14 +1101,20 @@ endlocal & exit /b %EXIT_CODE%
 ::PA: } catch { exit 3 }
 
 ::PS: $ErrorActionPreference = 'Stop'
+::PS: $Job = $env:PIANO_HOST_JOB
 ::PS: $ImagePath = $env:PIANO_HOST_IMAGE
 ::PS: $CacheDir = $env:PIANO_HOST_CACHE
 ::PS: $TargetSerial = if ($env:PIANO_HOST_SERIAL) { $env:PIANO_HOST_SERIAL.Trim() } else { '' }
 ::PS: $ExplicitPort = if ($env:PIANO_HOST_PORT) { $env:PIANO_HOST_PORT.Trim() } else { '' }
-::PS: $WaitSec = if ($env:PIANO_USB_WAIT_SECONDS) { [double]$env:PIANO_USB_WAIT_SECONDS } else { 35.0 }
+::PS: $WaitSec = if ($env:PIANO_USB_WAIT_SECONDS) { [double]$env:PIANO_USB_WAIT_SECONDS } else { [double]$env:PIANO_HOST_WAIT }
 ::PS: $MaxFileBytes = 128MB
 ::PS: $HeadroomBytes = 1536MB
 ::PS: $ChunkBytes = 1MB
+::PS: # What the installer says about itself, without serial numbers, network names, addresses and passwords. One from before installer-log has the
+::PS: # parts of it, and the filter. The same line is in install.sh.
+::PS: $LogCommand = @'
+::PS: if [ -x /bin/installer-log ]; then installer-log; else cd /run/piano && { for f in touch.log firmware.log setup.log; do echo "==== $f"; tail -n 80 $f; done; echo "==== kernel"; dmesg | grep -iE "nt36532|THP|panel_follower|input: " | tail -n 80; grep N: /proc/bus/input/devices; grep "spi[0-9.]*$" /proc/interrupts; } 2>&1 | python3 -c 'import re,sys; sys.path.insert(0, "/opt/piano/src/tooling/installer"); import feedback; known = re.findall(r"serialno=(\S+)", open("/run/piano/abl-cmdline").read()); print(feedback.sanitize(sys.stdin.read(), [(s, "<SERIAL>") for s in known]))'; fi
+::PS: '@
 ::PS:
 ::PS: function Get-Sha256Hex([string]$Path) {
 ::PS:     return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
@@ -1124,21 +1179,29 @@ endlocal & exit /b %EXIT_CODE%
 ::PS:     $Port.BaseStream.Flush()
 ::PS: }
 ::PS:
-::PS: function Invoke-PianoCmd([System.IO.Ports.SerialPort]$Port, [uint32]$Sess, [ref]$Seq, [string]$Cmd, [byte[]]$Payload = $null) {
-::PS:     $Seq.Value++
-::PS:     if ($Seq.Value -eq 1) {
-::PS:         $probeTok = "I$Sess-0"
-::PS:         $probeBytes = [System.Text.Encoding]::ASCII.GetBytes("`n$probeTok :`n")
-::PS:         Write-PortBytes $Port $probeBytes
-::PS:         $deadline = [DateTime]::UtcNow.AddSeconds(30)
-::PS:         while ($true) {
-::PS:             if ([DateTime]::UtcNow -gt $deadline) { throw 'USB 握手超时' }
-::PS:             try { $ln = $Port.ReadLine().TrimEnd("`r") } catch [System.TimeoutException] { continue }
-::PS:             if ($ln -eq "END $probeTok 0") { break }
-::PS:             if ($ln.StartsWith('END I')) { Write-PortBytes $Port $probeBytes }
+::PS: # Until installer-server answers this session. It may only just be starting: asked again every second. $false: not within $Seconds.
+::PS: function Wait-PianoServer([System.IO.Ports.SerialPort]$Port, [uint32]$Sess, [string]$Kind, [double]$Seconds) {
+::PS:     $probeTok = "$Kind$Sess-0"
+::PS:     $probeBytes = [System.Text.Encoding]::ASCII.GetBytes("`n$probeTok :`n")
+::PS:     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+::PS:     $before = $Port.ReadTimeout
+::PS:     $Port.ReadTimeout = 1000
+::PS:     try {
+::PS:         while ([DateTime]::UtcNow -lt $deadline) {
+::PS:             Write-PortBytes $Port $probeBytes
+::PS:             try {
+::PS:                 do { $ln = $Port.ReadLine().TrimEnd("`r") } until ($ln.StartsWith('END '))
+::PS:                 if ($ln -eq "END $probeTok 0") { return $true }
+::PS:             } catch [System.TimeoutException] { }
 ::PS:         }
-::PS:     }
-::PS:     $tok = "I$Sess-$($Seq.Value)"
+::PS:         return $false
+::PS:     } finally { $Port.ReadTimeout = $before }
+::PS: }
+::PS:
+::PS: # $Kind I: the tablet shows that a computer is working on it. L: it goes on with what it does.
+::PS: function Invoke-PianoCmd([System.IO.Ports.SerialPort]$Port, [uint32]$Sess, [ref]$Seq, [string]$Cmd, [byte[]]$Payload = $null, [string]$Kind = 'I') {
+::PS:     $Seq.Value++
+::PS:     $tok = "$Kind$Sess-$($Seq.Value)"
 ::PS:     $cmdBytes = [System.Text.Encoding]::ASCII.GetBytes("$tok $Cmd`n")
 ::PS:     Write-PortBytes $Port $cmdBytes
 ::PS:     $started = $false
@@ -1172,15 +1235,45 @@ endlocal & exit /b %EXIT_CODE%
 ::PS:     return "'" + $Value.Replace("'", "'`"'`"'") + "'"
 ::PS: }
 ::PS:
-::PS: if (-not (Test-Path -LiteralPath $CacheDir -PathType Container)) { exit 0 }
+::PS: # The installer's log into a file beside this script.
+::PS: function Save-PianoLog([System.IO.Ports.SerialPort]$Port, [uint32]$Sess, [ref]$Seq) {
+::PS:     $kind = 'L'
+::PS:     if (-not (Wait-PianoServer $Port $Sess 'L' 5)) {
+::PS:         $kind = 'I'
+::PS:         if (-not (Wait-PianoServer $Port $Sess 'I' 30)) { throw 'USB 握手超时' }
+::PS:     }
+::PS:     $ascii = $Port.Encoding
+::PS:     $Port.Encoding = [System.Text.UTF8Encoding]::new($false)
+::PS:     try {
+::PS:         $text = Invoke-PianoCmd $Port $Sess $Seq $LogCommand.Trim() $null $kind
+::PS:     } finally {
+::PS:         $Port.Encoding = $ascii
+::PS:         if ($kind -eq 'I') { [void](Invoke-PianoCmd $Port $Sess $Seq '(sleep 0.2; rm -f /run/installer-host; : >/run/piano/host-cache-done) >/dev/null 2>&1 &') }
+::PS:     }
+::PS:     if ($TargetSerial.Length -ge 4) { $text = $text -replace [regex]::Escape($TargetSerial), '<SERIAL>' }
+::PS:     $name = 'installer-log-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss') + '.txt'
+::PS:     foreach ($dir in @($env:PIANO_HOST_LOG_DIR, [System.IO.Path]::GetTempPath())) {
+::PS:         $file = [System.IO.Path]::Combine($dir, $name)
+::PS:         try { [System.IO.File]::WriteAllText($file, $text + "`r`n", [System.Text.UTF8Encoding]::new($true)) } catch { continue }
+::PS:         Write-Host ''
+::PS:         Write-Host '[日志] 已保存平板上安装程序的日志（不含序列号、网络名称、地址和密码），反馈问题时请附上它：'
+::PS:         Write-Host "       $file"
+::PS:         Write-Host "       The installer's log was saved there. Please attach it when you report a problem."
+::PS:         return
+::PS:     }
+::PS:     throw '日志无法写入磁盘'
+::PS: }
+::PS:
+::PS: if ($Job -eq 'push' -and -not (Test-Path -LiteralPath $CacheDir -PathType Container)) { $Job = 'log' }
+::PS: $items = [System.Collections.Generic.List[object]]::new()
+::PS: $largeSkipped = 0
+::PS: if ($Job -eq 'push') {
 ::PS: $known = @{}
 ::PS: $imgParent = Split-Path -Parent $ImagePath
 ::PS: Read-SumsFile (Join-Path $imgParent 'PREBUILT-SHA256SUMS') $known
 ::PS: Read-SumsFile (Join-Path $CacheDir 'PREBUILT-SHA256SUMS') $known
 ::PS: Read-SumsFile (Join-Path $CacheDir 'CACHE-SHA256SUMS') $known
 ::PS:
-::PS: $items = [System.Collections.Generic.List[object]]::new()
-::PS: $largeSkipped = 0
 ::PS: if (Test-Path -LiteralPath $ImagePath -PathType Leaf) {
 ::PS:     $imgInfo = Get-Item -LiteralPath $ImagePath
 ::PS:     if ($imgInfo.Length -le $MaxFileBytes) {
@@ -1209,7 +1302,7 @@ endlocal & exit /b %EXIT_CODE%
 ::PS:     $items.Add([pscustomobject]@{ Path = $f.FullName; Rel = $rel; Sha = $actual; Size = [int64]$f.Length })
 ::PS: }
 ::PS:
-::PS: if ($items.Count -eq 0) { exit 0 }
+::PS: }
 ::PS: $comPort = $null
 ::PS: $waitUntil = [DateTime]::UtcNow.AddSeconds($WaitSec)
 ::PS: while ([DateTime]::UtcNow -lt $waitUntil) {
@@ -1218,6 +1311,7 @@ endlocal & exit /b %EXIT_CODE%
 ::PS:     Start-Sleep -Milliseconds 1000
 ::PS: }
 ::PS: if (-not $comPort) {
+::PS:     if ($Job -eq 'log') { exit 3 }
 ::PS:     Write-Host '      [提示] 未在超时时间内检测到维护环境 USB 通道，已跳过电脑缓存导入；平板可连接 Wi-Fi 继续安装。'
 ::PS:     exit 0
 ::PS: }
@@ -1235,6 +1329,11 @@ endlocal & exit /b %EXIT_CODE%
 ::PS: $port.WriteTimeout = 30000
 ::PS: $port.Open()
 ::PS: try {
+::PS:     if ($items.Count -eq 0) {
+::PS:         try { Save-PianoLog $port $sess ([ref]$seq) } catch { Write-Host "      [提示] 没有取到安装日志：$_"; exit 1 }
+::PS:         exit 0
+::PS:     }
+::PS:     if (-not (Wait-PianoServer $port $sess 'I' 30)) { throw 'USB 握手超时' }
 ::PS:     $freeRaw = Invoke-PianoCmd $port $sess ([ref]$seq) "mkdir -p /run/piano/cache && df -Pk /run | awk 'NR==2 {print `$4}'"
 ::PS:     $freeBytes = 4GB
 ::PS:     $lastLine = ($freeRaw -split "`n")[-1].Trim()
@@ -1291,6 +1390,8 @@ endlocal & exit /b %EXIT_CODE%
 ::PS:     if ($largeSkipped -gt 0) {
 ::PS:         Write-Host '      [提示] cache\apple\ 中的超大系统镜像（>128 MiB）未写入平板内存；如需全离线全新安装，可将整个目录拷入 USB-C 闪存盘插到平板上自动读取。'
 ::PS:     }
+::PS:     Start-Sleep -Milliseconds 500
+::PS:     try { Save-PianoLog $port $sess ([ref]$seq) } catch { Write-Host "      [提示] 没有取到安装日志：$_" }
 ::PS: } finally {
 ::PS:     if ($port.IsOpen) { $port.Close() }
 ::PS:     $port.Dispose()
