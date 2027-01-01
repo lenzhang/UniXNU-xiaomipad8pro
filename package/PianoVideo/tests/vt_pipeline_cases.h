@@ -40,13 +40,12 @@ static void pipelineCase(const char *scenario){
     return webkit?h.submitLargeFrame(s->uuid,h.token(i),i,hevcAU,flags):h.submitFrame(s->uuid,h.token(i),i,flags);
   };
 
-  // Window and teardown exercise synchronous callers. The delivery regressions
-  // use existing async credits so they fail independently on the serial parent.
-  const bool synchronous=is("window")||is("slow-sync")||is("invalidate")||is("close")||webkit;
+  // Five asynchronous callers; in "slow-sync" the fifth is a synchronous one behind four asynchronous pictures.
+  const bool slowSync=is("slow-sync");h.syncOriginals=slowSync;
   // Hold the first FBD when testing firmware ordering. Both tokens must be in
   // hardware before the peer deliberately reports the second one first.
   if(is("reordered-fbd"))native.copyImages=false;
-  for(unsigned i=1;i<=5;++i)assert(!submit(i,synchronous?0:1));
+  for(unsigned i=1;i<=5;++i)assert(!submit(i,slowSync&&i==5?0:1));
   {
     std::lock_guard<std::mutex> lock(h.queueMutex);
     unsigned successes=0;
@@ -112,7 +111,7 @@ static void pipelineCase(const char *scenario){
     }
     h.drain();assert(h.images==1&&h.admissions==4&&!h.dfinReplies);
     if(is("slow-sync")){
-      testClockMs=11200; // over the async hold budget, within sync and Demt deadlines
+      testClockMs=11200; // over an async admission's 900 ms budget, within the synchronous call's and the Demt's deadlines
       const auto polls=native.polls.load();
       awaitPipeline([&]{return native.polls>=polls+3;});
       assert(!native.cancelled&&h.admissions==4);
@@ -241,7 +240,7 @@ static void pipelineGolden(const char *samplesPath,const char *pixelsPath){
     h.serve(surfaces);
     {std::lock_guard<std::mutex> lock(lookup.mutex);lookup.proceed=true;}
     const auto submit=[&](unsigned i){
-      assert(!h.submitLargeFrame(s->uuid,h.token(i),i,aus.at(i-1),0,i-1,30,1));
+      assert(!h.submitLargeFrame(s->uuid,h.token(i),i,aus.at(i-1),1,i-1,30,1));
     };
     for(unsigned i=1;i<=4;++i)submit(i);
     for(unsigned i=1;i<=12;++i){

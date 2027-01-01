@@ -4039,6 +4039,65 @@ static void cadenceAndTiming(){
 }
 #include "vt_pipeline_cases.h"
 
+// W-543: a caller that leaves kVTDecodeFrame_EnableAsynchronousDecompression clear reads its picture as soon as
+// VTDecompressionSessionDecodeFrame returns; VideoToolbox has no wait of its own behind the decoder call, so the dfrm reply
+// must follow the Demt ACK in a pipelined session too. Apple's video wallpaper reader (flags 0 and 2) saw no picture at all.
+static void synchronousCallerCase(bool direct){
+  const auto replies=[](Harness &h){
+    std::lock_guard<std::mutex> l(h.queueMutex);unsigned n=0;
+    for(const auto &m:h.messages){Header header;if(vtwire::header(m.data(),uint32_t(m.size()),header)&&header.type==cc("dfrm"))++n;}
+    return n;
+  };
+  native.reset();native.direct=direct;native.plan=0;native.copyImages=!direct;native.submitLimit=1000;
+  {std::lock_guard<std::mutex> l(lookup.mutex);lookup.entered=false;lookup.proceed=true;lookup.locked=false;
+   lookup.held=lookup.released=lookup.locks=lookup.unlocks=0;}
+  Harness h(false);
+  std::memset(h.client->name,0,sizeof h.client->name);std::strcpy(h.client->name,"AnyPlayer");
+  assert(!h.createDecoder(cc("avc1"))&&!h.startDecoder()&&replyStatus(h)==0);
+  auto *s=h.session();assert(s->pipeline&&!s->syncCompletion&&s->direct==direct);h.messages.clear();
+  auto *surfaces=new TestSurface;surfaces->pooled=true;h.serve(surfaces);
+  h.distinctSurfaces=true;h.syncOriginals=true;h.allowEmpty=true;
+  // Flags 0 and 2, one at a time, as a blocked caller submits them.
+  for(unsigned i=1;i<=6;++i){
+    const bool hidden=i%3==0;
+    h.holdAck=!hidden;
+    assert(!h.submitFrame(s->uuid,h.token(i),i,hidden?2:0));
+    if(!hidden){
+      while(!h.completions[h.token(i)])h.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      assert(h.admissions==i-1&&!replies(h));   // the picture is out but not acknowledged: DecodeFrame must still block
+      assert(!h.acknowledge(h.lastImageAck));
+    }
+    while(h.admissions<i)h.pump();
+    assert(h.completions[h.token(i)]==1);   // the callback ran before DecodeFrame can return
+  }
+  assert(h.images==4&&h.empties==2&&!h.errors&&!h.originalErrors&&!h.pending);
+  // Two asynchronous pictures are outstanding when another thread makes a synchronous call: both keep their reply at
+  // admission, order is kept, and only the synchronous call waits for its picture.
+  h.holdAck=true;
+  assert(!h.submitFrame(s->uuid,h.token(7),7,1)&&!h.submitFrame(s->uuid,h.token(8),8,1)&&replies(h)==2);
+  assert(!h.submitFrame(s->uuid,h.token(9),9,0)&&replies(h)==2);
+  for(unsigned i=7;i<=9;++i){
+    while(!h.completions[h.token(i)])h.pump();
+    assert(h.emitOrder.back()==h.token(i)&&h.admissions==8&&!replies(h));
+    assert(!h.acknowledge(h.lastImageAck));
+  }
+  while(h.admissions<9)h.pump();
+  assert(h.images==7&&!h.errors&&!h.originalErrors&&!h.pending);
+  // Invalidate with the synchronous picture delivered but not acknowledged: one original reply, no second emission.
+  assert(!h.submitFrame(s->uuid,h.token(10),10,0));
+  while(!h.completions[h.token(10)])h.pump();
+  h.allowEmpty=false;h.invalidating=true;h.requestType(cc("dinv"),140);
+  awaitPipeline([&]{return native.closes==1;});
+  assert(!h.acknowledge(h.lastImageAck));
+  while(!h.dinvReplies)h.pump();
+  h.workerThread.join();h.drain();
+  assert(!h.dinvStatus&&!h.pending&&h.admissions+h.originalErrors==10&&h.originalErrors<=1);
+  for(const auto &[t,n]:h.completions){(void)t;assert(n==1);}
+  assert(!native.loans&&!lookup.held&&!lookup.locked);
+  std::printf("synchronous caller in a pipelined session PASS: %s, 8 calls answered behind their picture, async admission unchanged\n",direct?"direct":"copy");
+}
+
 static void narrowDirectDelivery(bool vp9) {
   constexpr unsigned width=1920, height=1080, rows=1088;
   const uint32_t codec=vp9?cc("vp09"):cc("avc1");
@@ -5436,6 +5495,7 @@ int main(int argc,char **argv){
   if(argc==2&&!std::strcmp(argv[1],"narrow-direct")){narrowDirectDelivery(false);narrowDirectDelivery(true);return 0;}
   if(argc==2&&!std::strcmp(argv[1],"partial-page")){partialPageCases();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"sample-pool")){samplePoolCases();epochCases();return 0;}
+  if(argc==2&&!std::strcmp(argv[1],"sync-caller")){synchronousCallerCase(false);synchronousCallerCase(true);return 0;}
   if(argc==2&&!std::strcmp(argv[1],"serial")){serialSwitchCase();return 0;}
   if(argc==2){pipelineCase(argv[1]);return 0;}
 
@@ -5532,6 +5592,7 @@ int main(int argc,char **argv){
   aerialDelivery();
   aerialCadence();
   firstPictureRecoveryCase();
+  synchronousCallerCase(false);synchronousCallerCase(true);
   hevcAtBudget(true);
   hevcAtBudget(false);
   arenaPressureCase();

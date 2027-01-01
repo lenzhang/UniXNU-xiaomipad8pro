@@ -711,7 +711,9 @@ bool advanceEmission(Session *s){
   if(!e.ack.replied){IOLockUnlock(s->lock);return true;}
   auto *f=e.accepted?s->frames.find(e.token):nullptr;
   const int error=e.replyError;
-  const bool valid=!error&&(!e.accepted||(f&&f->completion.ack()&&s->frames.retire(e.token)));
+  // A synchronous original's dfrm reply goes out behind this ACK, before its credit retires.
+  const bool valid=!error&&(!e.accepted||(f&&f->completion.ack()&&
+    (!f->completion.synchronous||syncReply(s,*f,s->currentError))&&s->frames.retire(e.token)));
   if(!valid || frameLogging()) IOLog("PianoVideoVT V6: Demt ACK token %llu wait-ms %llu\n",e.token,e.waitUs/1000);
   if(valid&&e.accepted&&e.image){
     if(!s->direct){e.timing.ack=e.waitUs;recordCopyTiming(e.timing);}
@@ -2059,12 +2061,12 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
   if(unavailable()){
     IOLockUnlock(s->lock);r.decision="state-or-credit-or-duplicate";return kBadState;
   }
-  // A success before Demt transfers completion to the asynchronous callback
-  // even for a synchronous caller. Reuse its publication, timeout, ,inf and
-  // cancellation contract. A held fifth request cannot enter hardware.
+  // The caller's own flag decides who completes the picture. Without the asynchronous bit it reads the picture as soon as
+  // VTDecompressionSessionDecodeFrame returns, and VideoToolbox has no wait of its own behind the decoder call (27.3:
+  // only Invalidate and a format change wait), so the dfrm reply must follow the Demt ACK, in a pipelined session too.
   // Row 66: a sync-completion client's frames are synchronous originals whatever flag the
   // guest set, so its dfrm reply waits for the Demt ACK and no frame is tracked at DecodeFrame's return.
-  const uint32_t flags=canvas?r.flags:s->syncCompletion?(r.flags&~1u):(s->pipeline?(r.flags|1u):r.flags);
+  const uint32_t flags=!canvas&&s->syncCompletion?(r.flags&~1u):r.flags;
   auto *record=s->frames.accept(uint64_t(r.token),flags,false);
   if(!record){IOLockUnlock(s->lock);r.decision="credit-or-duplicate";return kBadState;}
   record->completion.begin(flags,request,nowMs());s->lastFrameMs=nowMs();
@@ -2115,13 +2117,11 @@ int admitSample(Session *s,const Header &h,const uint8_t *m,uint32_t n,uint32_t 
   const bool synchronous=f->completion.synchronous;
   const bool deferred=synchronous||!s->frames.replyReady()||s->frames.nextAdmission()!=f;
   bool sent=false;
-  if(s->pipeline&&!(r.flags&1)&&frameLogging())
-    IOLog("PianoVideoVT V9: sync admitted token %llu request %llu ordered callback 1 selector-return 1\n",uint64_t(r.token),h.request);
   if(synchronous){
     if (frameLogging())
       IOLog("PianoVideoVT V9: sync admitted token %llu request %llu worker-ready 1 selector-return 1 deadline-ms 8000\n",uint64_t(r.token),h.request);
   }else if(deferred){
-    const unsigned budget=(r.flags&1)?900:unsigned(pianovideo::stream::Completion::SyncDeadlineMs);
+    constexpr unsigned budget=900;   // the guest gives an asynchronous dfrm reply 1.1 s
     auto &in=s->inputs[unsigned(f-s->frames.frames)];in.reply=h.request;in.deadline=nowMs()+budget;
     if (frameLogging())
       IOLog("PianoVideoVT V7e: admission held token %llu request %llu live %u pending %u deadline-ms %u selector-return 1\n",

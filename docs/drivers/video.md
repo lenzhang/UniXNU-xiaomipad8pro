@@ -546,6 +546,18 @@ without waiting for a future admission, and answers the original request only af
 send failure and the eight-second request deadline have one completion owner. Async AVC retains its four published/eight
 credit window and completion-barrier finish.
 
+**A synchronous caller (W-543).** `VTDecompressionSessionDecodeFrame` without `kVTDecodeFrame_EnableAsynchronousDecompression`
+promises that the output callback has run when it returns. VideoToolbox 27.3 does not wait for it: behind the decoder call it
+waits only for Invalidate and for a format change. The paravirtual decoder returns when our `dfrm` reply arrives (it gives a
+synchronous one 10 s instead of 1.1 s), so the promise is ours: reply after the `Demt` ACK. Until 2027-01-01 a pipelined
+session (AVC and HEVC) set the asynchronous bit for every caller and replied at admission; such a caller found no picture.
+Apple's video wallpaper player decodes this way (flags 0, or 2 for a sample not to be displayed), takes an empty call for a
+dropped sample and reads on to the end of the movie: the Tahoe wallpaper was never ready and WallpaperAgent took the default
+one. The default one worked because its process, `WallpaperAerials`, has the synchronous rule by name (row 66, a crash that
+needs a picture still tracked after the call). Now the caller's own flag decides, in every session; asynchronous callers keep
+the window above. The rule by name stays as it was. Tests: `vt_cancel_host sync-caller`; on a Mac or the tablet
+`tooling/native/video-sync-call.m`, which a Mac passes with both wallpapers' movies. The tablet has not run it yet.
+
 A client's IOSurface is reached with the client's own rights: the ID it names goes to `IOSurfaceRoot::lookupSurface` with
 the task that opened the VideoToolbox user client, and a surface that task may not see is refused (`PianoVideoVT: surface N
 refused to pid P`). No IOSurfaceRoot client is opened in that task: stopping one clears the creator of every surface the
