@@ -13,6 +13,7 @@ sys.path.insert(0, str(REPO / 'tooling/adt'))
 import boot_args  # noqa: E402
 
 UUID = re.compile(rb'[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
+INTERNAL = 'internal-use-only-unit'   # of /chosen: with it, a system may be Apple-internal (lp-sip0 bit 4)
 SEED = 'random-seed'   # of /chosen: what XNU's random numbers start from
 SLOTS = ('PackedRAMDisk', 'TrustCache')   # of /chosen/memory-map: the files beside the kernel, scratch-data.img and .trustcache
 _MAC = {'serial-number': 'serial-number', 'mlb-serial-number': 'mlb-serial-number'}   # of the root node: identity key
@@ -85,15 +86,24 @@ def personalise(template, values, hw_serial, boot):
     return data
 
 
-def with_product(data, template):
-    """DATA, the device tree of a macOS that is kept (adopted.System), with /product as the release's TEMPLATE has it: the names macOS
-    shows and what it draws for this display. Nothing of one tablet is in that node, and no other part of an update brings it."""
-    root, new = _load(data)[0], child(_load(template)[0], 'product')
-    old = child(root, 'product')
-    if old is None or new is None:
-        return data
-    old[:] = new
-    return boot_args.serialize(root)
+def with_release(data, template):
+    """DATA, the device tree of a macOS that is kept (adopted.System), with what the release's TEMPLATE decides for every tablet: /product,
+    the names macOS shows and what it draws for this display, and what the system may do (/chosen/asmb lp-sip0, and whether it is one of
+    Apple's own, internal-use-only-unit, W-530). Nothing of one tablet is in these, and no other part of an update brings them."""
+    root, chosen = _load(data)
+    release, release_chosen = _load(template)
+    old, new = child(root, 'product'), child(release, 'product')
+    changed = old is not None and new is not None
+    if changed:
+        old[:] = new
+    asmb, policy = child(chosen, 'asmb'), child(release_chosen, 'asmb')
+    allowed = policy and get(policy, 'lp-sip0')
+    if asmb and allowed:
+        put(asmb, 'lp-sip0', allowed)
+        if get(release_chosen, INTERNAL) is None:
+            chosen[0][:] = [p for p in chosen[0] if p[0] != INTERNAL]
+        changed = True
+    return boot_args.serialize(root) if changed else data
 
 
 def blank(data):

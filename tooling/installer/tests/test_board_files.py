@@ -151,12 +151,29 @@ class DeviceTree(unittest.TestCase):
             root[1].insert(0, node('product', values))
             return dump(root)
         kept = tree([('product-name', b'Old\0'), ('gone', b'1')], b'MINE\0')
-        root = load(device_tree.with_product(kept, tree([('product-name', b'New\0'), ('artwork-device-subtype', bytes(4))])))[0]
+        root = load(device_tree.with_release(kept, tree([('product-name', b'New\0'), ('artwork-device-subtype', bytes(4))])))[0]
         self.assertEqual([(p[0], bytes(p[2])) for p in device_tree.child(root, 'product')[0] if p[0] != 'name'],
                          [('product-name', b'New\0'), ('artwork-device-subtype', bytes(4))])
         self.assertEqual(device_tree.get(root, 'serial-number'), b'MINE\0')
         self.assertEqual(len(root[1]), 3)
-        self.assertEqual(device_tree.with_product(kept, release_tree()), kept)   # a release without the node changes nothing
+        self.assertEqual(device_tree.with_release(kept, release_tree()), kept)   # a release without the node changes nothing
+
+    def test_a_kept_system_is_as_apple_internal_as_the_release(self):
+        # W-530: an update brings a kept macOS the release's security policy too; its own values, and its volumes, stay
+        load, dump = device_tree._load, device_tree.boot_args.serialize
+        def tree(sip, internal, own=b'PLACEHOLDER\0'):  # noqa: E306
+            root, chosen = load(release_tree())
+            device_tree.put(root, 'serial-number', own)
+            chosen[1].append(node('asmb', [('lp-sip0', sip.to_bytes(8, 'little')), ('lp-sip1', b'\1\0\0\0')]))
+            if internal:
+                device_tree.put(chosen, 'internal-use-only-unit', b'\1\0\0\0')
+            return dump(root)
+        fixed = tree(3, False, b'MINE\0')
+        for sip, internal in ((0x13, True), (0x13, False), (3, True), (2, False), (3, False)):
+            self.assertEqual(device_tree.with_release(tree(sip, internal, b'MINE\0'), tree(3, False)), fixed, (sip, internal))
+        old = tree(0x13, True, b'MINE\0')
+        self.assertEqual(device_tree.with_release(old, tree(0x13, True)), old)   # back to an older release: its kernel needs the bit
+        self.assertEqual(device_tree.with_release(old, release_tree()), old)     # a release that says nothing changes nothing
 
     def test_a_release_without_the_places_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'chip identity'):

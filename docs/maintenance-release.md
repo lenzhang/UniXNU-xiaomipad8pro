@@ -11,10 +11,29 @@ Since `4672e98a3` on `main`, the kernel mounts the APFS group's Preboot volume b
 NPU/FastRPC userland drivers and [DirectMetal](directmetal-directinfer.md) pack tools are also on `main`. The trust cache covers its
 own driver; others are refused.
 
-Fresh 27.3.1 (`26C91`) installs use `lp-sip0 = 0x13` (`csr_config = 0x813`, with `internal-use-only-unit = 1` and `amfi_unrestrict_task_for_pid=1`) so `launchd` keeps `DYLD_SHARED_CACHE_DIR` on the unpacked `Preboot` volume and `sysextd` accepts the [ad-hoc PianoCamera extension](drivers/camera.md#zero-team-id-ad-hoc-extension-2026-12-28)
-without a Team ID or manual SIP change. This enables `CSR_ALLOW_UNTRUSTED_KEXTS` and `CSR_ALLOW_APPLE_INTERNAL` system-wide, relaxing the signature
-requirement for other system extensions too. The [December 20 FairPlay playback failure](results-20261220.md)
-predates this change. No additional breakage has been verified.
+The device tree has `lp-sip0 = 3` (`csr_config = 0x803`): `CSR_ALLOW_UNTRUSTED_KEXTS`, with which `sysextd` accepts the
+[ad-hoc PianoCamera extension](drivers/camera.md#zero-team-id-ad-hoc-extension-2026-12-28) without a Team ID or a manual SIP change, and
+`CSR_ALLOW_UNRESTRICTED_FS`. Both hold system-wide, for other system extensions too. The
+[December 20 FairPlay playback failure](results-20261220.md) predates all of this.
+
+### Not an Apple-internal system (W-530)
+
+v1.0.0 to v1.3.7 also set bit 4 (`lp-sip0 = 0x13` with `internal-use-only-unit = 1`), `CSR_ALLOW_APPLE_INTERNAL`. It was there for one
+answer. `launchd` of 27.3 is a hardened program, and AMFI lets such a program read `DYLD_SHARED_CACHE_DIR` only on an Apple-internal
+system that also has `amfi_unrestrict_task_for_pid=1`; our kernel gives `launchd` that variable, as the shared cache is on `Preboot`. But
+every program can ask for the bit. MobileAsset then used Apple's internal servers, which nobody outside Apple reaches, so nothing that
+macOS loads on demand ever arrived: wallpapers, voices, fonts, dictionaries, models.
+
+Now the kernel adds that one permission to AMFI's answer, for process 1 and only when the kernel itself set the variable
+(`patches/k27-full-volume/0002`), and the device tree has no bit 4.
+
+- **The kernel and the device tree belong together.** A new kernel starts with an old device tree; a kernel without the patch does not
+  start macOS with the new one. A payload folder holds both, so an update and a return to the version before change both. Gate G5.2 of
+  `rehearse-release.py` refuses bit 4, `internal-use-only-unit`, and a kernel without the patch.
+- **A kept macOS** (installed by a computer, `adopted.System`) keeps its device tree in an update. `device_tree.with_release()` brings it
+  the release's `lp-sip0` and takes `internal-use-only-unit` out.
+- **What to look at:** `csrutil status` must not say "Apple Internal", and `sysctl kern.osvariant_status` must have 2 (no), not 3 (yes),
+  in bits 2 and 3. `tooling/native/piano-public-mac-check.sh` does this and loads one wallpaper, as root on the tablet.
 
 ## The files
 
@@ -130,7 +149,7 @@ python3 tooling/release/rehearse-release.py --dist DIST --prev-dist PREV_DIST --
 It audits the packed bytes of `DIST` across seven historical pitfall gates (`G1`–`G7`: `installer.img` boot-v2 and initramfs
 metadata/SHA-256 consistency, mandatory runtime tools and charging/display kernel modules, BOE and CSOT touch Y-orientation without
 single-unit overrides, cross-kext symbol resolution and GPU ABI v6 match against `--kc`, userland `SHA256SUMS` plus pre-trusted
-`PianoCamera` system extension and `lp-sip0`, `install.sh` / `install.cmd` syntax and Slot-B protection, and `guard.py` privacy/blob
+`PianoCamera` system extension, `lp-sip0` and no Apple-internal system, `install.sh` / `install.cmd` syntax and Slot-B protection, and `guard.py` privacy/blob
 compliance), then unpacks `/opt/piano/src/tooling/installer` and `/bin/piano-self-image` from `DIST/installer.img` to rehearse six
 virtual-tablet scenarios over a local mock HTTP server (64-entry factory GPT fresh install, Slot-B / HyperOS 4.0.5 cross-set
 `vpu35_4v.mbn` extraction, modified `boot_a` recovery, two-pass wireless OTA from `--prev-dist` with zero Pass-2 `installer.img`

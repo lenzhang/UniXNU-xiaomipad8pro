@@ -55,7 +55,7 @@ platform code, but sysextd checks the bundle's signature itself. With `csr_check
 it logs `code signing information: SIP is off, requirement string is "always"` and accepts ad-hoc; otherwise it uses
 the Apple-anchored requirement (`anchor apple or (anchor apple generic and ... certificate leaf[...])`).
 
-Both ADTs enable `CSR_ALLOW_UNTRUSTED_KEXTS` (bit 0) and `CSR_ALLOW_UNRESTRICTED_FS` (bit 1) with `lp-sip1 = 1` (`configs/k27-adt.toml` defaults to `lp-sip0 = 3` / `csr_config = 0x803`; `configs/k273-adt.toml` defaults to `lp-sip0 = 0x13` / `csr_config = 0x813` with `internal-use-only-unit = 1` for 26C91 GA `Preboot` `DYLD_SHARED_CACHE_DIR`).
+Both ADTs enable `CSR_ALLOW_UNTRUSTED_KEXTS` (bit 0) and `CSR_ALLOW_UNRESTRICTED_FS` (bit 1) with `lp-sip1 = 1` (`configs/k27-adt.toml` defaults to `lp-sip0 = 3` / `csr_config = 0x803`, and so does `configs/k273-adt.toml` since W-530; v1.0.0 to v1.3.7 had `0x13` / `0x813`, an Apple-internal system, see [maintenance release](../maintenance-release.md)).
 Fresh installs therefore meet sysextd's signing requirement for the ad-hoc PianoCamera extension without a Team ID
 or manual SIP change. The relaxation applies system-wide. `systemextensionsctl developer on` checks the same bit.
 On older ADTs with bit 0 clear, the trust cache and AMFI launch settings alone cannot satisfy that requirement.

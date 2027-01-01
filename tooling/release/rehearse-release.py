@@ -58,6 +58,7 @@ import userland_seed  # noqa: E402
 
 PAGE = 4096
 EM_AARCH64 = 183
+LAUNCHD_CACHE_MARK = b"k27: launchd's dyld policy"   # a kernel with patches/k27-full-volume 0002 says this at launchd's start
 RETIRED_APPS = (
     '/Applications/PianoTabletSettings.app',
     '/Applications/PianoRemote.app',
@@ -787,7 +788,8 @@ def gate_g5_userland_camera_wallpaper_sip(rel):
 
     checks.append('G5.1 userland SHA256SUMS, clean /Applications, camera pre-trust, static wallpaper, piano-esp-fat, ESP internal disk & FD-9 lock')
 
-    # Sub-check 10: kernel.adt /chosen/asmb/lp-sip0 allows camera SystemExtension (0x3 or 0x13)
+    # Sub-check 10: kernel.adt /chosen/asmb/lp-sip0 allows the camera SystemExtension (bit 0), and the system is not Apple-internal
+    # (W-530): then the kernel itself has to let launchd use its shared cache directory, or macOS does not start.
     adt_bytes = setup.get('setup/kernel.adt')
     if not adt_bytes:
         problems.append('piano-prebuilt-setup.tar.zst missing setup/kernel.adt')
@@ -800,11 +802,16 @@ def gate_g5_userland_camera_wallpaper_sip(rel):
                 problems.append('setup/kernel.adt missing /chosen/asmb/lp-sip0 property')
             else:
                 sip_val = int.from_bytes(raw_sip, 'little')
-                if sip_val not in (0x3, 0x13):
-                    problems.append(f'setup/kernel.adt /chosen/asmb/lp-sip0={sip_val:#x}, expected 0x3 or 0x13 for camera sysext')
+                if sip_val != 0x3:
+                    problems.append(f'setup/kernel.adt /chosen/asmb/lp-sip0={sip_val:#x}, expected 0x3: bit 0 for the camera sysext, and '
+                                    'never bit 4, which makes macOS Apple-internal (W-530)')
+            if device_tree.get(chosen, 'internal-use-only-unit') is not None:
+                problems.append('setup/kernel.adt /chosen has internal-use-only-unit: macOS takes the tablet for an Apple-internal one (W-530)')
         except ValueError as exc:
             problems.append(f'setup/kernel.adt invalid ADT: {exc}')
-    checks.append('G5.2 kernel.adt lp-sip0 camera sysext policy')
+    if LAUNCHD_CACHE_MARK not in rel.archives.get('kernel', {}).get(prebuilt.KERNEL, b''):
+        problems.append(f'{prebuilt.KERNEL} is built without patches/k27-full-volume 0002: launchd does not find the shared cache (W-530)')
+    checks.append('G5.2 kernel.adt lp-sip0: camera sysext allowed, not Apple-internal, and the kernel that needs')
     return checks, problems
 
 

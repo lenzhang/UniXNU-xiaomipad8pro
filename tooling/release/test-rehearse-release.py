@@ -96,7 +96,7 @@ def make_arm64_elf():
     return bytes(hdr)
 
 
-def make_adt_with_sip0(sip_value=0x13):
+def make_adt_with_sip0(sip_value=0x3, internal_unit=False):
     raw = test_board_files.release_tree()
     root, chosen = device_tree._load(raw)
     asmb = device_tree.child(chosen, 'asmb')
@@ -104,6 +104,8 @@ def make_adt_with_sip0(sip_value=0x13):
         asmb = [[['name', 5, b'asmb\0', None]], []]
         chosen[1].append(asmb)
     device_tree.put(asmb, 'lp-sip0', int(sip_value).to_bytes(8, 'little'))
+    if internal_unit:
+        device_tree.put(chosen, 'internal-use-only-unit', (1).to_bytes(4, 'little'))
     return device_tree.blank(boot_args.serialize(root))
 
 
@@ -297,7 +299,9 @@ class SyntheticReleaseFactory:
         installer_json_version=None,
         touch_extra=b'BOE panel: Y reversed\0CSOT panel: Y reversed\0',
         ufs_extra=b'UFS 4.0 EFI\0UFS 4.0 Shared\0Physical Interconnect Location\0Internal\0',
-        sip0=0x13,
+        sip0=0x3,
+        internal_unit=False,
+        kernel_tail=rehearse_mod.LAUNCHD_CACHE_MARK + b' 0x%llx\0',
         include_retired_app=False,
         corrupt_userland_sums=False,
         tamper_embedded_sums=False,
@@ -313,7 +317,7 @@ class SyntheticReleaseFactory:
         try:
             # 1) kernel & kexts
             (stage / 'kernel').mkdir(parents=True)
-            (stage / prebuilt.KERNEL).write_bytes(make_macho(2))
+            (stage / prebuilt.KERNEL).write_bytes(make_macho(2, tail=kernel_tail))
             (stage / prebuilt.RECORD).write_text(json.dumps({'version': version}) + '\n')
 
             fw_units = {}
@@ -360,7 +364,7 @@ class SyntheticReleaseFactory:
             sel_path = stage / 'selector.bin'
             sel_path.write_bytes(make_selector())
             adt_path = stage / 'kernel.adt'
-            adt_path.write_bytes(make_adt_with_sip0(sip0))
+            adt_path.write_bytes(make_adt_with_sip0(sip0, internal_unit))
             if not corrupt_userland_sums:
                 maint_mod.release_files.stage(stage, sel_path, self.uefi_dir, adt_path, live_dir)
             else:
@@ -601,6 +605,25 @@ class RehearseReleaseTest(unittest.TestCase):
         self.assertTrue(any('exec 9>&-' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('UFS 4.0 EFI' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('lp-sip0' in p for p in g5_problems), g5_problems)
+
+    def test_06b_an_apple_internal_system_fails_g5(self):
+        """The device tree of v1.0.0 to v1.3.7 fails G5, and so does a kernel that still needs it (W-530)."""
+        rows = (
+            (dict(), ()),
+            (dict(sip0=0x13, internal_unit=True), ('lp-sip0=0x13', 'internal-use-only-unit')),
+            (dict(sip0=0x13), ('lp-sip0=0x13',)),
+            (dict(internal_unit=True), ('internal-use-only-unit',)),
+            (dict(sip0=0x2), ('lp-sip0=0x2',)),
+            (dict(kernel_tail=b''), ('without patches/k27-full-volume 0002',)),
+        )
+        for index, (change, wanted) in enumerate(rows):
+            with self.subTest(change), tempfile.TemporaryDirectory(dir=self.base) as tmp:
+                dist = self.factory.build_dist(self.base / f'sip-{index}', version='1.2.0', **change)
+                _, problems = rehearse_mod.gate_g5_userland_camera_wallpaper_sip(rehearse_mod.UnpackedRelease(dist, tmp, load_archives=True))
+                ours = [p for p in problems if 'W-530' in p]
+                self.assertEqual(len(ours), len(wanted), problems)
+                for text, problem in zip(wanted, ours):
+                    self.assertIn(text, problem)
 
     def test_07_sim8_cross_version_v121_to_current_raw_fat32_and_bundles_gate(self):
         """Sim8 must verify the 1.2.1 -> VERSION raw-FAT32 upgrade (no Shared, mount_msdos disabled), and G5/Sim8/G6 must
