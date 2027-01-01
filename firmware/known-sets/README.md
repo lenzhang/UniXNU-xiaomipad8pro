@@ -21,17 +21,27 @@ firmware blob is ever committed here (or anywhere in this repository).
 | `vpu35_4v.mbn` | **changed** (2413256 B vs OS3's 2409160): the video pin refuses; an unsigned sibling appears |
 | `amss20.bin` | changed (6930496 B, = the OS4.0.6 OTA's `amss.bin`); first 512 KiB changed; the name-based Wi-Fi selection (`bd_p81.elf`, `regdb_xiaomi.bin`, …) survives |
 | Bluetooth | the `gngbt*` files are **gone**: OS4 ships `brhbtfw10.tlv` (ROM 0x10) and `brhbtfw20.mbn` (ROM 0x20) — the kext's `gngbtfw20.mbn` name gate no longer matches |
-| ADSP `image/adsp.*` | rebuilt (37 of 56 segments differ) but the MCA property registry is identical — see `mca` in the JSONs |
+| ADSP `image/adsp.*` | rebuilt (37 of 56 segments differ) and whether the MCA ids moved by one is open — see `mca` in the JSONs |
 
 ## MCA property ids (the silent-failure pin)
 
-`package/PianoPower/PianoMca.h` expected HyperOS 4 to insert a property at 0x2100b and shift the later ones by
-one. pad2's OS4.0.5.0 charger firmware proves the opposite: the property registry records in the ADSP
-(`adsp.b10`, 64-byte descriptors with the id at +0x10 and the class mask 0x21000 at +0x14) match record-for-record
-with identical ids after the segments' +8 byte layout shift, and no PD-class id appears or disappears anywhere in
-the 56 segments. The OS4 set therefore carries the **same** ids as OS3 (with the evidence in its `mca` block), and
-MiPPS stays allowed. A set whose ids are not derivable sets `mca.mipps = "refuse"` and the driver falls back to
-plain PD.
+The charger firmware of HyperOS OS4.0.6.0 has one more USB-C property, at 0x2100b, and every id from there on is one higher
+than in OS3.0.303: PD state 0x2100d → 0x2100e, pd_verified 0x21010 → 0x21011, the source's list 0x21011 → 0x21012, the PPS request
+0x21017 → 0x21018, the fixed one 0x21018 → 0x21019, and so on to 0x21027 → 0x21028. 0x21001–0x2100a and the charger, pump
+and gauge classes are unchanged. This is read in the getter and setter tables of the two `adsp.b19` (W-525);
+Project-SunUEFI's Linux driver carries the same table for OS4.0.6.0. A wrong id is not refused: the firmware
+answers with the neighbour's value, or takes the write and does nothing.
+
+An earlier version of this section said the opposite, from four records in `adsp.b10` that are the same in both systems.
+OS4.0.6.0 has those records too, with the moved table: they are not the ids.
+
+The tablet's charger firmware (the `modem` partition) and the files a set is chosen by need not be of one version, so the
+set does not decide this. Both sets carry the OS3 ids, and the codec moves them when the firmware shows the other table:
+where a PD source has no list at 0x21011 it reads 0x21012 in the same cycle, and only the moved table has a list there
+(`PianoMca.c`, `list_above`). OS4.0.5.0 is open: its `adsp.b19` has the size of OS4.0.6.0's, but pad2 read sensible USB-C
+values under the OS3 ids on 2026-12-06, and which firmware it ran then is not recorded.
+
+A set whose ids are not derivable sets `mca.mipps = "refuse"` and the driver falls back to plain PD.
 
 ## Selection
 

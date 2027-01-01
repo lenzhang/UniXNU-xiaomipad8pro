@@ -48,8 +48,8 @@ struct CpMcaObservation {
   bool ready = false;
   bool own = false;   // the rows are the source's own list, as UCSI gives it
 
-  // W-525: a whole cycle read the firmware's list as empty and UCSI gave the source's own (ChargeContract.h, pdo_ask). This firmware side
-  // also gives no PD state for such a source (0x2100d reads 1, as with no cable).
+  // W-525: a whole cycle found no list with the firmware, at neither id (PianoMca.c, list_above), and UCSI gave the source's own
+  // (ChargeContract.h, pdo_ask). Such a firmware's PD state proves nothing either.
   static bool ownList(const PianoMca &m, const PianoChargeContract &c)
   {
     return piano_mca_has(&m, McaPdos) && !m.pdos && c.pdo_origin == PIANO_CONTRACT_PDO_UCSI && c.pdo_ask == PIANO_CONTRACT_ASK_YES;

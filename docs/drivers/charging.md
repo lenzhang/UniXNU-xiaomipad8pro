@@ -615,9 +615,9 @@ is not sinking; all normal with the gauges still negative → image I (the board
   images are written there only in level 2.
 - **TLMM:** the gauge pins are switched to GPIOs and back every report; a wrong SDA/SCL assignment gives "no ack" lines, not
   damage (open drain only). The SC8541 shares bus A and is never addressed.
-- **Protocol assumptions:** owner 0x800c for port notifications; PD ids of the OS3 firmware (HyperOS 4 moves 0x2100b–0x21026 by
-  one: keep `piano-power-hv` off with other firmware; the §5e diag reads 0x2100c, 0x2100d, 0x21015 and 0x21020–0x21022 are
-  Linux's ids and would show a neighbouring property there, harmless as reads but misleading); FCC cannot be read back; the Rp
+- **Protocol assumptions:** owner 0x800c for port notifications; PD ids of the OS3 firmware (HyperOS 4.0.6 has those from 0x2100b on one
+  higher; the codec finds that with the first PD source, `charging-buck-session.md`, W-525. The §5e diag names the OS3 ids; before
+  that source it shows a neighbouring property on such a firmware, harmless as reads but misleading); FCC cannot be read back; the Rp
   bit meaning.
 - **Board configuration (image I):** three writes of the stock values Linux and the stock driver send on every DSP start; the
   allowlist takes nothing else. With 0x201a the DSP itself sources VBUS when a USB device (Rd) is attached (Linux never turns VBUS

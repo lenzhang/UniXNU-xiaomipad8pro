@@ -2417,7 +2417,8 @@ const char *PianoPower::mippsWait(uint64_t now) const
   // MiPPS is an authentication over PD unstructured VDMs: it needs a live PD session. A fresh UCSI status of a
   // connected PD sink is that evidence; the firmware's 0x2000c alone is a cached classification and can say PD_PPS for
   // a plain 5 V source (2026-12-02 RCA A6): with PD=0 no attempt is started (the exchange can never be answered) and
-  // the ordinary non-PD policy handles the source. 0x2100d is no condition: it can read 1 under a valid contract (W-525).
+  // the ordinary non-PD policy handles the source. 0x2100d is no condition (W-525): with
+  // an id that is another property's it read 1 under a valid contract.
   if (!(piano_contract_status_fresh(&fContract, now) && fContract.connected && fContract.sink && fContract.pd)) return "ucsi-pd-sink";
   if (!piano_mca_has(&fMca, McaVerify) || fMca.value[McaVerify] != 0) return "verify-process";
   if (fLink.st.hv != PIANO_CHG_HV_OFF || fLink.st.contract_transition) return "voltage-in-force";
@@ -3837,6 +3838,11 @@ void PianoPower::logMcaEvents()
   if (e & McaEvPanEnabled) note("mca: unsequenced 0x800c answer during enable");
   if (e & McaEvPanSilent) note("mca: no answer from owner 0x800c to the port enable in 1 s: asking again every second");
   if (e & McaEvUcsiSilent) note("ucsi: no answer from owner 0x800b in 5 s");
+  if (e & McaEvIdsMoved)
+    note("mca: a PD source and no list at 0x21011, but %u objects at 0x21012: this charger firmware has its USB-C properties "
+         "one id higher from 0x2100b on, as HyperOS 4.0.6 has, and they are asked so from here on", m.pdos);
+  if (e & McaEvNoList)
+    note("mca: a PD source and no list at 0x21011 nor at 0x21012 in %u cycles: only UCSI can give it", unsigned(PIANO_MCA_NO_LIST));
   if (e & McaEvBoardDone) note("mca: board configuration taken (CP state, OTG configuration, CID): the policy follows");
   if (e & McaEvBoardGaveUp) note("mca: board configuration not taken after 5 cycles (sent %#x): the policy goes on without it", m.board_done);
   if (e & McaEvWrite) {

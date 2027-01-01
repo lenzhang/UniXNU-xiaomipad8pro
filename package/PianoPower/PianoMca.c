@@ -53,7 +53,8 @@ _Static_assert(McaFields <= 32, "PianoMca.valid has one bit per field");
  * on the wire is the active firmware set's id for the same key (PianoFwSets.h, piano-fwset, default os3), and what comes back is
  * mapped before any decision. os3 maps every id to itself: today's bytes on the wire, today's decisions. A set that lacks a key
  * resolves to 0: the cycle skips the read, a queued write or auxiliary request of it is refused, MiPPS is refused outright
- * (piano_fwset_mipps). pad2's OS4.0.5.0 set resolves to the same values as os3 (the evidence is in its known-set JSON). */
+ * (piano_fwset_mipps). The set says what is asked first; whether the charger firmware numbers its USB-C properties as OS4.0.6.0 does
+ * is the firmware's own to show (list_above). */
 static const struct {uint32_t property; const char *key;} kAllProps[] = {
     {PIANO_MCA_STATUS, "status"},
     {PIANO_MCA_USB_TYPE, "usb_type"},
@@ -115,6 +116,14 @@ static void fwset_resolve(void)
     const PianoFwSet *s = piano_fwset_active();
     for (unsigned i = 0; i < KALL_PROPS; ++i) sPropWire[i] = piano_fwset_mca_id(s, kAllProps[i].key);
 }
+
+/* W-525: the charger firmware of HyperOS OS4.0.6.0 has one more USB-C property, at 0x2100b: each from there on answers one id higher than
+ * in OS3.0.303 (adsp.b19, the read and the write table; the charger and pump classes are the same). Asked
+ * with the OS3 ids it answers all the same, with the neighbour's value: the data role for the PD state (1), pd_verified for the source's
+ * list (0: an empty one), and PPS and 9 V requests go nowhere. Five reports show a tablet that stood at 5 V that way. */
+#define MOVED_FIRST 0x2100bu
+#define MOVED_LAST 0x21027u
+static int moves(uint32_t property) {return property >= MOVED_FIRST && property <= MOVED_LAST;}
 
 /* canonical -> the id on the wire; 0 refuses. An id outside the table (there is none today) passes as itself. */
 static uint32_t mca_wire(uint32_t property)
@@ -182,7 +191,7 @@ static void reset_attach(PianoMca *m)
 void piano_mca_link(PianoMca *m, int up)
 {
     m->cursor = NO_CYCLE;
-    m->in_flight = m->refresh_wanted = m->refresh_restarts = 0;
+    m->in_flight = m->refresh_wanted = m->refresh_restarts = m->above = 0;
     m->queued = m->sent_write = 0;
     aux_end(m->pen, -54);   /* its owner is told: the rail's state is its to settle */
     piano_mca_pan_cancel(m);
@@ -500,9 +509,9 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
     if (m->cursor == NO_CYCLE || m->cursor >= McaFields) return 0;
     zero(out, PIANO_MCA_REQUEST_BYTES);
     header(out, PIANO_MCA_OWNER, PIANO_MCA_OP_READ);
-    put32(out + 12, mca_wire(kFields[m->cursor].property));
+    m->sent_property = kFields[m->cursor].property + m->above;   /* above: only McaPdos, and only while its id is its own (ask_above) */
+    put32(out + 12, mca_wire(m->sent_property));
     put32(out + 16, next_seq(m));
-    m->sent_property = kFields[m->cursor].property;
     m->sent_opcode = PIANO_MCA_OP_READ;
     m->in_flight = 1;
     return PIANO_MCA_REQUEST_BYTES;
@@ -767,7 +776,7 @@ static void policy(PianoMca *m)
 
 static void advance(PianoMca *m)
 {
-    m->in_flight = 0;
+    m->in_flight = m->above = 0;
     m->cursor++;
     skip_to_wanted(m);
 }
@@ -819,7 +828,7 @@ void piano_mca_timeout(PianoMca *m)
         drop_write(m);
         return;
     }
-    m->valid &= ~(1u << m->cursor);
+    if (!m->above) m->valid &= ~(1u << m->cursor);
     advance(m);
     finish(m);
 }
@@ -965,6 +974,66 @@ int piano_mca_otg_notify(const uint8_t *data, uint32_t length)
     return McaOtgNone;
 }
 
+/* The source list's seven triplets; the last usable slot + 1, 0 for an empty list, -1 for none at all. Preserve MCA's returned tuple
+ * positions and holes: the post-MiPPS list can be APDO-first while UCSI selects a wire object outside this array. Unusable slots after
+ * the first are empty and marked in odd (value[McaPdos] bits 8-14; its bits 0-7 are the count). */
+static int read_list(const PianoMca *m, const uint8_t *payload, uint32_t have, uint32_t pdo[7][3], uint32_t *odd)
+{
+    int n = 0;
+    zero(pdo, 7 * sizeof pdo[0]);
+    if (have < 7 * 12) return -1;
+    for (unsigned i = 0; i < 7; ++i) {
+        const uint32_t lo = le32(payload + 12 * i), hi = le32(payload + 12 * i + 4);
+        uint32_t ma = le32(payload + 12 * i + 8);
+        if (!lo && !hi && !ma) {if (!i) break; continue;}
+        /* Keep the vendor APDO's cable capability for CP. Standard RDO decoding still caps it at 5 A. */
+        const uint32_t cap = m->pump && lo != hi ? 6000u : 5000u;
+        if ((m->pdo_clamp || (m->pump && lo != hi)) && ma > cap && ma <= (lo == hi ? 10230u : 6350u)) ma = cap;
+        if (lo < 3300 || hi < lo || hi > 21000 || !ma || ma > cap) {
+            if (!i) return -1;
+            *odd |= 1u << i;
+            continue;
+        }
+        pdo[i][0] = lo; pdo[i][1] = hi; pdo[i][2] = ma;
+        n = (int)i + 1;
+    }
+    return n;
+}
+
+/* W-525: a PD source has a list, its own 5 V at least, so where 0x21011 shows none the next id is read too, in the same cycle: a read
+ * like any other, in every cycle that finds none. */
+static int ask_above(PianoMca *m)
+{
+    if (m->above) {
+        if (m->no_list < 255 && ++m->no_list == PIANO_MCA_NO_LIST) m->events |= McaEvNoList;
+        return 0;
+    }
+    if (m->pdos || !piano_mca_has(m, McaType) || !is_pd(m->value[McaType])) {m->no_list = 0; return 0;}
+    if (mca_wire(PIANO_MCA_PDOS) != PIANO_MCA_PDOS || mca_wire(PIANO_MCA_PDOS + 1) != PIANO_MCA_PDOS + 1) return 0;
+    m->in_flight = 0;
+    m->above = 1;
+    return 1;
+}
+
+/* Only the moved table answers the id above with a list that holds 5 V: in the other it is one small number (the last vendor command
+ * answered), and nothing behind it. Then every id from 0x2100b on is one higher, until the next start of this driver (the tablet's
+ * firmware does not change before), and the cycle starts again: nothing was decided on the neighbours' values yet. */
+static int list_above(PianoMca *m, const uint8_t *payload, uint32_t have)
+{
+    uint32_t odd = 0;
+    const int n = read_list(m, payload, have, m->pdo, &odd);
+    int i = 0;
+    while (i < n && !(m->pdo[i][0] == 5000 && m->pdo[i][1] == 5000)) i++;
+    if (i >= n) {zero(m->pdo, sizeof m->pdo); return 0;}
+    m->pdos = (uint8_t)n;   /* for the log; not valid before the cycle has read it again */
+    for (unsigned k = 0; k < KALL_PROPS; ++k) if (sPropWire[k] && moves(kAllProps[k].property)) sPropWire[k] = kAllProps[k].property + 1;
+    for (unsigned f = 0; f < McaFields; ++f) if (moves(kFields[f].property)) m->valid &= ~(1u << f);
+    m->events |= McaEvIdsMoved;
+    m->in_flight = m->above = m->cursor = 0;
+    skip_to_wanted(m);
+    return 1;
+}
+
 int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
 {
     if (!data || length < 12) {m->ignored++; return McaIgnored;}
@@ -1034,36 +1103,19 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
     const unsigned field = m->cursor;
     const uint8_t *payload = data + 24;
     const uint32_t have = length - 24;
-    if (retcode) {
+    if (m->above) {
+        if (!retcode && list_above(m, payload, have)) return McaAnswer;
+    } else if (retcode) {
         m->errors++;
         m->valid &= ~(1u << field);
     } else if (field == McaPdos) {
-        m->pdos = 0;
-        zero(m->pdo, sizeof m->pdo);
-        int good = have >= 7 * 12;
         uint32_t odd = 0;
-        /* Preserve MCA's returned tuple positions and holes. The post-MiPPS list can be APDO-first while UCSI selects
-         * a wire object outside this array. Unusable slots after the first are empty and marked in bits 8-14 of
-         * value[McaPdos]; the count is in bits 0-7. */
-        for (unsigned i = 0; good && i < 7; ++i) {
-            const uint32_t lo = le32(payload + 12 * i), hi = le32(payload + 12 * i + 4);
-            uint32_t ma = le32(payload + 12 * i + 8);
-            if (!lo && !hi && !ma) {if (!i) break; continue;}
-            /* Keep the vendor APDO's cable capability for CP. Standard RDO decoding still caps it at 5 A. */
-            const uint32_t cap = m->pump && lo != hi ? 6000u : 5000u;
-            if ((m->pdo_clamp || (m->pump && lo != hi)) && ma > cap && ma <= (lo == hi ? 10230u : 6350u)) ma = cap;
-            if (lo < 3300 || hi < lo || hi > 21000 || !ma || ma > cap) {
-                if (!i) {good = 0; break;}
-                odd |= 1u << i;
-                continue;
-            }
-            m->pdo[i][0] = lo; m->pdo[i][1] = hi; m->pdo[i][2] = ma;
-            m->pdos = (uint8_t)(i + 1);
-        }
+        const int n = read_list(m, payload, have, m->pdo, &odd);
+        m->pdos = (uint8_t)(n > 0 ? n : 0);
         if (odd) m->errors++;
-        m->value[field] = good ? (int32_t)(m->pdos | odd << 8) : 0;
-        if (good) m->valid |= 1u << field;
-        else {m->pdos = 0; m->valid &= ~(1u << field); m->errors++;}
+        m->value[field] = n >= 0 ? (int32_t)(m->pdos | odd << 8) : 0;
+        if (n >= 0) m->valid |= 1u << field;
+        else {m->valid &= ~(1u << field); m->errors++;}
     } else {
         const int byte = one_byte(field) || (m->source_reads && field == McaOtgPlugin);
         if (have >= (byte ? 1u : 4u)) {
@@ -1074,6 +1126,7 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
             m->valid &= ~(1u << field);
         }
     }
+    if (field == McaPdos && (!retcode || m->above) && ask_above(m)) return McaAnswer;
     advance(m);
     /* An explicit owner refresh (pump, source or the due sweep) can still bring the bus read
      * forward at an answer boundary. Raw notifications no longer request a restart here.

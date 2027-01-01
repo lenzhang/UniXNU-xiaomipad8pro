@@ -140,22 +140,52 @@ VBUS 8.0–9.6 V. An empty, refused or malformed answer leaves the session
 without a list, as before; a timeout ends the asking until the ADSP link comes
 up again.
 
-Both reads can end at the same store in the firmware. If that store is empty,
-GET_PDOS is empty too, and the firmware acknowledges a 9 V request and ignores it;
-the source then stays at 5 V. `buck-source` in `machdep.piano_power_charge` (in
-the feedback bundle) tells the cases apart: `list=0` with `ask=1/N/0` and
-`buck-pdo` lines is a list only UCSI had; `ask=1/N/N` is an empty store; `pd` is
-the firmware's PD state, `volt` the voltage request wanted and the one taken.
-`list` and `offers` count the firmware's list only; `used` is the list decided with.
+`buck-source` in `machdep.piano_power_charge` (in the feedback bundle) tells the cases
+apart: `list=0` with `ask=1/N/0` and `buck-pdo` lines is a list only UCSI had;
+`ask=1/N/N` is an empty store; `pd` is the firmware's PD state, `volt` the voltage
+request wanted and the one taken. `list` and `offers` count the firmware's list only;
+`used` is the list decided with.
 
-Both voltage requests end in one function that first looks at the firmware's copy of
-the list, the one behind 0x21011 (read in `adsp.b19`, `0x60027570`; not measured on a
-tablet whose 0x21011 is empty). With that copy empty 0x21018 (fixed) is an error
-(0x202, `0x60028170`), the 5 V request of a withdrawal too, and 0x21017 (PPS) is
-**acknowledged and nothing is done**. So by that firmware no request of ours raises
-such a source, whoever makes it, and the tablet stays at 5 V. What does not fit: a
-full list for GET_PDOS should fill that copy as well, and the report has one without
-the other. Why is not known; a request that is tried is what will show it.
+**Why it was empty: it was asked under the wrong number (W-525).** In the firmware GET_PDOS
+and the list property read one and the same store (`adsp.b19`, `0x602b13a8`, filled from
+each event of the policy engine), so a whole list for the one and none for the other
+cannot be. OS4.0.6.0's charger firmware has one more USB-C property, at 0x2100b, and
+every id from there on is one higher than in OS3.0.303 (the getter and setter tables in
+`adsp.b19`; `firmware/known-sets/README.md`). Asked with the ids of OS3.0.303:
+
+| Asked | OS3.0.303 | OS4.0.6.0 | So macOS saw |
+| --- | --- | --- | --- |
+| 0x2100d | PD state (2: a contract) | data role (1: UFP) | `pd=1` |
+| 0x21011 | the source's list | pd_verified (0) | `list=0` |
+| 0x21017 | the PPS request | cable orientation, a write does nothing | a request taken, and no effect |
+| 0x21018 | the fixed request, mV | the PPS request | nothing: 9000 is no valid word there |
+
+Five reports (v1.3.6 and v1.3.7) have exactly `pd=1 list=0` under a PD contract, with
+different chargers, plugged before the start or up to 20 minutes after it, and after
+several replugs. So a new attach does not bring the list, and a reset of the connector
+(UCSI has one) could not either: it was there all the time. The reports do not name their
+HyperOS version; that these tablets run such a firmware is inferred from the two values.
+
+So where a PD source has no list at 0x21011, the codec reads the next id in the same cycle
+(`PianoMca.c`, `ask_above`). OS3.0.303 has one small number there, the last vendor command
+answered. A list with a 5 V object there can only be the moved table's: from then on every id
+from 0x2100b on is asked one higher, until the next start, and the cycle starts again
+before anything is decided on the neighbours' values (`list_above`). It is a read like any
+other; nothing is reset and no authentication is asked for. The log has one line, with both
+counts:
+
+```
+mca: a PD source and no list at 0x21011, but 4 objects at 0x21012: this charger firmware has its USB-C properties one id higher from 0x2100b on, as HyperOS 4.0.6 has, and they are asked so from here on
+mca: a PD source and no list at 0x21011 nor at 0x21012 in 8 cycles: only UCSI can give it
+```
+
+Until the first PD source since the start the old ids are asked; what the firmware says of
+the port by then (plug-in, sink/source, Type-C mode, CC toggle) is the neighbour's value
+on such a firmware, as before. In the second case everything stays as described above and below.
+
+A firmware without a list answers 0x21018 (fixed) with an error (0x202, `0x60028170`), the
+5 V request of a withdrawal too, and acknowledges 0x21017 (PPS) without doing anything
+(read in `adsp.b19`, `0x60027570`).
 
 The rules for such a source (W-525), each bounded:
 
@@ -179,7 +209,9 @@ a PPS voltage. On the bench, if the firmware passes it on: the pump 21 W, the bu
 9 V 23 W at the input (3 A is all the charger declares, so the pump gains nothing
 there); if it ignores it: 5 V as before. Its `icl=1400` is not what limited it: the input gave 1200 mA under any
 limit at that bus voltage. Host replay: `tests/mipps_attach_host.cpp`, cases `pps` and
-`pump`.
+`pump`. That tablet most likely has the moved table: with it the same replay finds the
+list 0.3 s after the plug and then behaves as with the other, pump 21 W, buck 23 W (case
+`os4`). Not measured on a tablet.
 
 `left=why/status/enable/ms` is the last raised voltage that was given up: the reason
 (`PIANO_CHG_FALLBACK_*`), the charger status (`0x2001`) and the enable bit (`0x2003`)

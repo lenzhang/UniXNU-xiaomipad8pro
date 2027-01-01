@@ -49,8 +49,8 @@ python3 "$D/tooling/firmware/make-fwset-header.py" --sets "$D/firmware/known-set
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/mipps_mca_host.cpp" "$T/ChargeMipps.o" \
   "$T/PianoMca.o" "$T/PianoFwSets.o" -o "$T/mipps_mca_host"
 "$T/mipps_mca_host" | tail -1 || { echo "Error: PianoPower MiPPS transport host tests failed" >&2; exit 1; }
-# The firmware-set selection of the codec (fwset_mca_host.cpp): os3 byte-identical, os4 = os3 by the pad2 registry
-# evidence, the shift fixture moves the wire only, the noid fixture skips/refuses what it does not know.
+# The firmware-set selection of the codec (fwset_mca_host.cpp): os3 byte-identical, os4 starts with the same ids and
+# the moved ones (OS4.0.6.0) are taken once the firmware shows them, the shift fixture moves the wire only, the noid fixture skips/refuses what it does not know.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$G" "$P/tests/fwset_mca_host.cpp" "$T/PianoMca.o" "$T/PianoFwSets.o" -o "$T/fwset_mca_host"
 "$T/fwset_mca_host" || { echo "Error: PianoPower firmware-set host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/contract_host.cpp" -o "$T/contract_host"

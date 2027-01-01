@@ -50,10 +50,11 @@ extern "C" {
 
 /* Properties; bits 31:16 are the class (0 charger and battery, 2 USB and PD). The ids here are the OS3 firmware's and the canonical
  * ones of the codec: every request maps them through the active firmware set (piano_fwset_active, the boot arg piano-fwset, default
- * os3) at send, and every answer back. pad2's OS4.0.5.0 charger firmware carries the SAME ids (the property registry in its adsp.b10
- * matches OS3's record for record; the +1 shift this comment expected does not exist in that build), so os4 behaves like os3 here; a
- * set whose table lacks a key has the codec skip the read or refuse the write, and piano_fwset_mipps false refuses MiPPS (plain PD
- * only). */
+ * os3) at send, and every answer back. A set whose table lacks a key has the codec skip the read or refuse the write, and
+ * piano_fwset_mipps false refuses MiPPS (plain PD only). OS4.0.6.0's charger firmware has each USB-C property from 0x2100b on one id
+ * higher (W-525: its code against OS3.0.303's; the match of adsp.b10 this comment once named says nothing about the ids). The
+ * set does not decide that, since the files on disk and the charger firmware need not be of one version: the first PD source shows it
+ * (PianoMca.c list_above). */
 #define PIANO_MCA_STATUS 0x2001u
 /* The input path, read only here (§5c): the charger firmware can suspend the USB input independently of the input current limit and
  * the charger's enable bit, and its automatic input-current limiting (AICL) walks the limit down when the source sags. Ids from the
@@ -148,7 +149,9 @@ enum {
     McaEvAttach = 1u << 0, McaEvDetach = 1u << 1, McaEvWrite = 1u << 2, McaEvHvOn = 1u << 3, McaEvHvBlocked = 1u << 4,
     McaEvRefused = 1u << 5, McaEvHvAsked = 1u << 6, McaEvBoardDone = 1u << 7, McaEvBoardGaveUp = 1u << 8,
     McaEvPanEnabled = 1u << 9, McaEvPanSilent = 1u << 10, McaEvUcsiSilent = 1u << 11,
+    McaEvIdsMoved = 1u << 12, McaEvNoList = 1u << 13,   /* W-525: the PD source's list is one id higher / at neither id */
 };
+#define PIANO_MCA_NO_LIST 8   /* cycles in a row without a PD source's list, for the log */
 enum {McaHvOff = 0, McaHvAsked = 1, McaHvOn = 2, McaHvBlocked = 3};
 
 typedef struct {
@@ -163,6 +166,7 @@ typedef struct {
     uint8_t refresh_restarts;   /* chg-events: answer-boundary restarts since the last completed pass-through; capped so a
                                  * notification storm cannot pin the cycle at field 0 forever (the finish()-time restart is the fallback) */
     uint8_t source_reads, source_blocks_writes, source_uncertain;
+    uint8_t above, no_list;     /* W-525: McaPdos is read at the id above its own; cycles in a row in which neither had a PD source's list */
     uint32_t seq, sent_property, sent_opcode;
     /* the writes the policy queued, sent between cycles; sent_write: one of them is in flight (the built-in policy uses 4 entries,
      * an external one all 6) */
@@ -311,8 +315,8 @@ int piano_mca_board_settled(const PianoMca *m);
  * only for qc3_allowed. */
 int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t value, uint8_t bytes);
 /* W-525: 0x21018 = 5000 leaves as this 0x21017 word, 5 V at 500..3000 mA (0, or any other word: as itself). For a source raised by PPS
- * out of the list only UCSI has: the firmware looks 0x21018 up in its own copy of the list, which is empty, and refuses it. The queue,
- * the policy's acknowledgement and the log keep the 5 V request. */
+ * out of the list only UCSI has: a firmware without a list refuses 0x21018. The queue, the policy's acknowledgement and the log keep the
+ * 5 V request. */
 void piano_mca_5v_as_pps(PianoMca *m, uint32_t word);
 uint32_t piano_mca_take_events(PianoMca *m);
 /* The link's charger generation is configured: a whole cycle ended with no write due or in flight (so the board configuration and the

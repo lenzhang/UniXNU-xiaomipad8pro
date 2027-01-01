@@ -192,6 +192,9 @@ struct Firmware {
   std::vector<std::vector<uint32_t>> list;   // 0x21011's triplets
   std::vector<uint32_t> own;                 // the source's own words, as UCSI gives them (GET_PDOS)
   int pdState = -1;                          // 0x2100d
+  // OS4.0.6.0's charger firmware: one more property at 0x2100b and each behind it one id higher. What is asked with the ids of HyperOS 3
+  // meets the neighbour; the model below goes on with those.
+  bool os4 = false;
   uint32_t busUv = 4950000, rdo = 0, changed = 0;   // changed: more UCSI status change bits (6: a new PD contract)
   std::function<bool(bool write, uint32_t property, const uint8_t *in, uint8_t *out, uint32_t *error)> hook;   // true: answered here
 
@@ -256,7 +259,8 @@ struct Firmware {
       std::vector<uint8_t> r(PIANO_MCA_RESPONSE_BYTES);
       std::memcpy(r.data(), p, 16);
       std::memcpy(&r[20], p + 16, 4);
-      const uint32_t property = get32(p + 12), word = get32(p + 20);
+      const uint32_t id = get32(p + 12), word = get32(p + 20);
+      const uint32_t property = !os4 || id < 0x2100b || id > 0x21028 ? id : id == 0x2100b ? 0x2ffff : id - 1;
       uint32_t error = 0;
       if (hook && hook(op == PIANO_MCA_OP_WRITE, property, p + 20, &r[24], &error)) {
         put32(&r[16], error);
@@ -279,6 +283,7 @@ extern "C" {
 int piano_adsp_send(PianoAdspChannel *, const void *data, uint32_t length) {return gFw.take(data, length);}
 uint32_t piano_qrtr_charger_pd(uint32_t *ups) {*ups = 1; return SERVREG_STATE_UP;}
 void piano_adsp_wake() {}
+void piano_adsp_sleep_monitor() {}
 int piano_usbc_arbiter_pan(const uint8_t *, uint32_t) {return 0;}
 int piano_usbc_relay_receive(const uint8_t *, uint32_t) {return 0;}
 int piano_usbc_relay_attached() {return 0;}
@@ -375,7 +380,8 @@ class PianoPower : public IOService {
   bool portHeld() const {return fMca.source_blocks_writes || pianopen::penPowerDirty();}
   void stepQuiet(uint64_t) {}
   void publishDpUsbc(uint64_t = 0) {}
-  void logMcaEvents() {fMca.events = 0;}
+  uint32_t events = 0;   // all that were to be logged
+  void logMcaEvents() {events |= fMca.events; fMca.events = 0;}
   void logMcaNotification(const uint8_t *, uint32_t) {}
   void logFirmwareContract() {}
 #ifdef MIPPS_ATTACH

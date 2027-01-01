@@ -15,6 +15,7 @@ CpSession gSession;
 struct Adapter {
   // the charger
   bool ucsiOnly = false;       // the firmware reads its list as empty and 0x2100d as 1
+  bool os4 = false;            // it has its list, and HyperOS 4's ids
   bool answers = true;         // it knows the vendor messages
   uint32_t silentAt = 0;       // no answer from this command on
   uint32_t resetAt = 0;        // it resets the connection at this command
@@ -75,6 +76,7 @@ struct Plug : Bench {
   void source()
   {
     gFw.pd = true;
+    gFw.os4 = gA.os4;
     gFw.busUv = 5000000;
     gFw.rdo = 0x1304b12cu;
     gA.verified = gA.pending = gA.state = 0; gA.listAt = 0;
@@ -363,8 +365,9 @@ void idle()
 // Report 636833aa (v1.3.7, no key in the build): a PPS charger that is no Xiaomi one, in before the system starts. Type 11, the firmware on
 // its own PPS request for 5 V (object 7), 0x2100d = 1, 0x21011 empty, seven objects that only UCSI gives. It stood at 5 V for good:
 // icl=1400, 4684 mV x 1200 mA, fallback=9 (AUTH). The way from the charger loses what those two readings say, and the PMIC's own regulation
-// draws no more than keeps the bus at 4684 mV. The firmware's own copy of the list is the one 0x21011 shows, empty: adsp.b19 answers 0x21018
-// with an error then (0x60028170), and acknowledges 0x21017 and does nothing (0x60027570: Ignores). Takes is what the charger itself would do.
+// draws no more than keeps the bus at 4684 mV. That tablet most likely has the charger firmware of OS4.0.6.0 or one like it, where the two ids are other
+// properties (hyperOs4 below); a firmware without the list answers 0x21018 with an error (adsp.b19 0x60028170), and acknowledges 0x21017 and
+// does nothing (0x60027570: Ignores). Takes is what the charger itself would do.
 struct PpsPlug : Plug {
   enum Answer {Takes, Ignores, Refuses, Only9} words = Takes;   // 0x21017; Only9: what the pump asks is ignored
   bool gives5 = true;          // 0x21017 = 5 V is taken where 9 V is; else answered with an error
@@ -411,7 +414,14 @@ struct PpsPlug : Plug {
     if (!gFw.plugged) return false;
     if (write) {
       if (property == PIANO_MCA_ICL && word > 1900 && dipMs && !dipAt) dipAt = gNow;
-      if (property == PIANO_MCA_PD_FIXED) {*error = 0x202; return true;}
+      if (property == PIANO_MCA_PD_FIXED) {
+        CHECK(word == 5000 || word == 9000);
+        if (gFw.list.empty()) {*error = 0x202; return true;}
+        raises += source == 5000 && word > 5000;
+        source = word; asked = ~0ull >> 1;                        // a fixed contract stands without more words
+        gFw.rdo = word == 9000 ? 0x230280a0u : 0x1304b12cu; change = true;
+        return true;
+      }
       if (property != PIANO_MCA_PPS) return answer(write, property, in, out, error);
       const uint32_t mv = (word >> 16) * 20, ma = (word & 0xffff) * 50;
       CHECK(ma >= 1000 && ma <= gives * 1000 && (mv == 9000 || mv == 5000 || (gCpHook && mv >= 6000 && mv <= 11000)));
@@ -430,6 +440,13 @@ struct PpsPlug : Plug {
     case PIANO_MCA_AICL_STATUS: put32(out, uint32_t(amps() * 1000)); return true;
     }
     return answer(write, property, in, out, error);
+  }
+  // a charger firmware that has the list: its PPS objects first and no fixed one above 9 V
+  void listed(bool os4)
+  {
+    gFw.os4 = gA.os4 = os4;
+    gFw.pdState = 2;
+    gFw.list = {{5000, 11000, 3000}, {5000, 20000, 3000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
   }
   void start() {plugIn(); gFw.type = PIANO_CHG_T_PPS; gFw.connectChange = false;}   // the cable was in: no change to announce
   void live(uint64_t ms)
@@ -556,6 +573,62 @@ void pumpOnUcsiOnly()
   }
 }
 
+// W-525: OS4.0.6.0's charger firmware under the ids of OS3.0.303, as five reports show it: 0x2100d = 1 is its data role, the empty
+// 0x21011 its pd_verified. The list is found one id higher in the first cycle with a PD source, and nothing was asked before.
+void hyperOs4()
+{
+  for (const bool pump : {false, true}) {
+    unsigned raises[2] = {};
+    for (const bool os4 : {false, true}) {
+      gCase = std::string(os4 ? "HyperOS 4" : "HyperOS 3") + ", report 636833aa's charger" + (pump ? ", the pump" : "");
+      PpsPlug b(pump);
+      b.listed(os4);
+      b.start();
+      uint64_t found = 0;
+      for (unsigned i = 0; i < 2000; ++i) {
+        b.live(100);
+        if (!found && b.p.fMca.pdos == 4 && piano_mca_has(&b.p.fMca, McaPdState) && b.p.fMca.value[McaPdState] == 2) found = gNow - b.at;
+      }
+      std::printf("  %s: the list after %llu ms, then %.0f mV x %.0f mA (pump %.0f), %.1f W\n", gCase.c_str(), (unsigned long long)found, b.busMv(),
+                  (b.amps() + b.pumpAmps()) * 1000, b.pumpAmps() * 1000, b.watts());
+      CHECK(!(b.p.events & McaEvIdsMoved) == !os4 && !(b.p.events & McaEvNoList) && found && found <= 1000);
+      CHECK(!b.p.fContract.pdo_asks && b.watts() > 20 && !b.ended);
+      CHECK(pump ? gSession.st.state == PIANO_CPS_CC && b.pumpAmps() > 2 : b.source == 9000 && b.p.fLink.st.hv == PIANO_CHG_HV_ON);
+      raises[os4] = b.raises;
+      // the table stays found: the next charger is read right from its first cycle on
+      b.unplug();
+      b.live(3000);
+      b.source = 5000; gFw.pd = true; gFw.rdo = PpsPlug::kOwnRdo; b.p.events = 0;
+      b.plugIn(); gFw.type = PIANO_CHG_T_PPS;
+      b.live(30000);
+      CHECK(!(b.p.events & McaEvIdsMoved) && b.p.fMca.pdos == 4 && b.watts() > 20);
+    }
+    CHECK(raises[0] == raises[1]);
+  }
+  // A Xiaomi charger on it: the exchange runs to its end under the ids that moved (adapter ID, UVDM state, pd_verified), as on HyperOS 3
+  uint32_t last[2] = {};
+  for (const bool os4 : {false, true}) {
+    gCase = os4 ? "HyperOS 4, a Xiaomi charger" : "HyperOS 3, a Xiaomi charger";
+    Adapter a;
+    a.os4 = os4;
+    Plug b(a);
+    b.plugIn();
+    b.go(40000);
+    CHECK(!(b.p.events & McaEvIdsMoved) == !os4 && gA.exchanges == 1 && gA.verified == 1 && !b.nineInExchange && gFw.busUv == 9000000);
+    last[os4] = b.icl();
+  }
+  CHECK(last[0] && last[0] == last[1]);
+  // Neither id has a list: one more read in a cycle, a line in the log, and all as before (ppsOfUcsiOnly)
+  {
+    gCase = "no list at either id";
+    PpsPlug b;
+    b.start();
+    b.live(60000);
+    CHECK(!(b.p.events & McaEvIdsMoved) && (b.p.events & McaEvNoList) && !b.p.fMca.pdos && piano_mca_has(&b.p.fMca, McaPdos));
+    CHECK(b.p.fContract.pdo_origin == PIANO_CONTRACT_PDO_UCSI && b.p.fLink.st.hv == PIANO_CHG_HV_ON);
+  }
+}
+
 // Pure helpers.
 void table()
 {
@@ -572,7 +645,7 @@ int main(int argc, char **argv)
 {
   testKeys();
   const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"idle", idle},
-                                                           {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"table", table}};
+                                                           {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"os4", hyperOs4}, {"table", table}};
   bool ran = false;
   for (const auto &c : cases) {
     if (argc > 1 && std::strcmp(argv[1], c.name)) continue;
