@@ -4,6 +4,7 @@
 // (tools/tablet/OPDTouchControl/TouchEnhancements/ and OPDInteractionCore.swift, BSD-2-Clause-Patent,
 // Copyright (c) 2026, UniXNU contributors and OPPO Pad Mini (OPD2515) Native macOS Port contributors).
 #import "TouchAssistObjc.h"
+#include "TouchSwipe.h"
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <IOKit/hid/IOHIDKeys.h>
@@ -16,6 +17,9 @@
 #include <dlfcn.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+static BOOL pianoShouldIgnoreBundle(NSString *bundleID);
+static BOOL pianoSwipeWindowAt(CGPoint at, PianoSwipeWindow *window);
 
 static const int64_t kPianoAssistSyntheticTag = 0x504E4F53LL;  // 'PNOS'
 
@@ -1033,6 +1037,16 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
     TouchSelectionTracker _selTracker;
     TouchFsPull _fsPull;
 
+    // Two fingers sideways: what the trackpad sends for it, to the window below them
+    TouchSwipe _swipe;
+    enum { PianoSwipeIdle, PianoSwipeAsking, PianoSwipeGoing } _swipeState;
+    unsigned _swipeGen;
+    BOOL _swipeLifted;      // before the answer
+    float _swipeWaiting;    // how far they went before the answer
+    float _swipeWay;        // how far they went in all
+    CGPoint _swipeAt;
+    PianoSwipeWindow _swipeWindow;
+
     // Action Bar UI
     PianoAssistPanel *_actionBarPanel;
     NSView *_actionBarHost;
@@ -1152,6 +1166,8 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
 
 - (void)forgetTouches {
     [self dismissOverlays];
+    [self cancelSwipe];
+    memset(&_swipe, 0, sizeof(_swipe));
     touch_sel_tracker_init(&_selTracker);
     touch_fs_pull_reset(&_fsPull);
 }
@@ -1622,6 +1638,8 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
         }
     }
 
+    [self swipeContacts:pts count:count];
+
     // 2. Direct-touch text selection tracker.
     if (_draggingHandle) {
         touch_sel_tracker_follow(&_selTracker, count, now);
@@ -1657,6 +1675,134 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
     touch_sel_tracker_on_scroll_or_key(&_selTracker);
     [self hideSelectionUI];
     if (_fsExpanded) [self hideFullScreenUI];
+}
+
+#pragma mark - Two fingers sideways: the trackpad's swipe between pages
+
+- (void)swipeContacts:(const TouchContactPoint *)pts count:(unsigned)count {
+    float dx = 0;
+    switch (touch_swipe_update(&_swipe, pts, count, &dx)) {
+        case TOUCH_SWIPE_NONE:
+            return;
+        case TOUCH_SWIPE_ASK: {
+            const NSPoint at = NSMakePoint((pts[0].x + pts[1].x) / 2, (pts[0].y + pts[1].y) / 2);
+            // Touch Display › Swipe between pages, the user's own switch.
+            if (@available(macOS 27, *)) if (!NSEvent.touchSwipeNavigationEnabled) return;
+            if (_draggingHandle || [self pointInsideOwnOverlays:at]) return;
+            _swipeState = PianoSwipeAsking, _swipeLifted = NO, _swipeWaiting = dx, _swipeWay = 0;
+            _swipeAt = CGPointMake(at.x, pianoPrimaryScreenMaxY() - at.y);
+            const CGPoint where = _swipeAt;
+            const unsigned gen = ++_swipeGen;
+            BOOL (^find)(CGPoint, PianoSwipeWindow *) = self.mockSwipeWindow ?: ^BOOL(CGPoint p, PianoSwipeWindow *w) { return pianoSwipeWindowAt(p, w); };
+            dispatch_async(_axQueue, ^{
+                PianoSwipeWindow window = {0};
+                const BOOL found = find(where, &window);
+                dispatch_async(dispatch_get_main_queue(), ^{ [self swipeAnswer:gen found:found window:window]; });
+            });
+            return;
+        }
+        case TOUCH_SWIPE_MOVE:
+            if (_swipeState == PianoSwipeAsking) _swipeWaiting += dx;
+            else if (_swipeState == PianoSwipeGoing) [self swipeMove:dx];
+            return;
+        case TOUCH_SWIPE_END:
+            if (_swipeState == PianoSwipeAsking) _swipeLifted = YES;
+            else if (_swipeState == PianoSwipeGoing) [self swipeEnd];
+            return;
+        case TOUCH_SWIPE_CANCEL:
+            [self cancelSwipe];
+            return;
+    }
+}
+
+- (void)swipeAnswer:(unsigned)gen found:(BOOL)found window:(PianoSwipeWindow)window {
+    if (gen != _swipeGen || _swipeState != PianoSwipeAsking) return;
+    _swipeState = found ? PianoSwipeGoing : PianoSwipeIdle;
+    if (!found) return;
+    _swipeWindow = window;
+    // The first event says which way; AppKit counts the distance from the gestures alone.
+    [self sendSwipe:TOUCH_SCROLL_BEGAN dx:_swipeWaiting];
+    [self sendSwipe:TOUCH_GESTURE_BEGAN dx:0];
+    [self swipeMove:_swipeWaiting];
+    if (_swipeLifted) [self swipeEnd];
+}
+
+- (void)swipeMove:(float)dx {
+    _swipeWay += dx;
+    [self sendSwipe:TOUCH_SCROLL_MOVED dx:dx];
+    [self sendSwipe:TOUCH_GESTURE_MOVED dx:dx];
+}
+
+- (void)swipeEnd {
+    [self sendSwipe:TOUCH_SCROLL_ENDED dx:0];
+    [self sendSwipe:TOUCH_GESTURE_STILL dx:0];
+    [self sendSwipe:TOUCH_GESTURE_ENDED dx:0];
+    _swipeState = PianoSwipeIdle;
+}
+
+// Not a swipe after all: the page goes back where it was.
+- (void)cancelSwipe {
+    ++_swipeGen;
+    if (_swipeState == PianoSwipeGoing) {
+        [self swipeMove:-_swipeWay];
+        [self swipeEnd];
+    }
+    _swipeState = PianoSwipeIdle;
+}
+
+- (void)sendSwipe:(TouchSwipePart)part dx:(float)dx {
+    CGEventRef event = touch_swipe_event(part, dx, _swipeAt);
+    if (!event) return;
+    // Straight to the window, as WindowServer addresses it: its number, and the place from its top left corner. The pointer stays where it is.
+    static void (*place)(CGEventRef, CGPoint);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ place = (void (*)(CGEventRef, CGPoint))dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation"); });
+    CGEventSetIntegerValueField(event, kCGEventSourceUserData, kPianoAssistSyntheticTag);
+    CGEventSetIntegerValueField(event, (CGEventField)51, _swipeWindow.number);
+    if (place) place(event, CGPointMake(_swipeAt.x - _swipeWindow.origin.x, _swipeAt.y - _swipeWindow.origin.y));
+    if (self.onMockSwipeEvent) self.onMockSwipeEvent(event, _swipeWindow.pid);
+    else if (_liveMonitors) CGEventPostToPid(_swipeWindow.pid, event);
+    CFRelease(event);
+}
+
+// What scrolls sideways follows the fingers already, and a web page has Apple's own swipe, with one finger.
++ (BOOL)swipeIsFreeOver:(NSArray<NSArray *> *)elements {
+    for (NSArray *element in elements)
+        if ([element[0] isEqual:@"AXWebArea"] || [element[1] boolValue]) return NO;
+    return elements.count > 0;
+}
+
+static BOOL pianoSwipeWindowAt(CGPoint at, PianoSwipeWindow *window) {
+    if (!AXIsProcessTrusted()) return NO;
+    *window = (PianoSwipeWindow){0};
+    // The front window there, an application's: below the Dock, which has a clear one over the whole screen.
+    for (NSDictionary *info in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID))) {
+        const int layer = [info[(__bridge id)kCGWindowLayer] intValue];
+        CGRect frame = CGRectNull;
+        if (layer < 0 || layer >= CGWindowLevelForKey(kCGDockWindowLevelKey) || ![info[(__bridge id)kCGWindowAlpha] doubleValue] ||
+            !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge id)kCGWindowBounds], &frame) || !CGRectContainsPoint(frame, at)) continue;
+        *window = (PianoSwipeWindow){[info[(__bridge id)kCGWindowOwnerPID] intValue], [info[(__bridge id)kCGWindowNumber] unsignedIntValue], frame.origin};
+        break;
+    }
+    if (window->pid <= 0 || window->pid == getpid() ||
+        pianoShouldIgnoreBundle([NSRunningApplication runningApplicationWithProcessIdentifier:window->pid].bundleIdentifier)) return NO;
+    id app = CFBridgingRelease(AXUIElementCreateApplication(window->pid));
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.18f);
+    AXUIElementRef hit = NULL;
+    if (AXUIElementCopyElementAtPosition((__bridge AXUIElementRef)app, (float)at.x, (float)at.y, &hit) != kAXErrorSuccess || !hit) return NO;
+    id (^attribute)(id, CFStringRef) = ^id(id of, CFStringRef name) {
+        CFTypeRef value = NULL;
+        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)of, 0.18f);
+        return AXUIElementCopyAttributeValue((__bridge AXUIElementRef)of, name, &value) == kAXErrorSuccess ? CFBridgingRelease(value) : nil;
+    };
+    NSMutableArray<NSArray *> *elements = [NSMutableArray new];
+    for (id up = CFBridgingRelease(hit); up && elements.count < 64; up = attribute(up, kAXParentAttribute)) {
+        NSString *role = attribute(up, kAXRoleAttribute);
+        if (!role || [role isEqual:(__bridge NSString *)kAXWindowRole]) break;
+        id bar = [role isEqual:(__bridge NSString *)kAXScrollAreaRole] ? attribute(up, kAXHorizontalScrollBarAttribute) : nil;
+        [elements addObject:@[role, @(bar && [attribute(bar, kAXEnabledAttribute) boolValue])]];
+    }
+    return [PianoTouchAssist swipeIsFreeOver:elements];
 }
 
 #pragma mark - 3-Finger Fullscreen Pull & Split Tiling UI

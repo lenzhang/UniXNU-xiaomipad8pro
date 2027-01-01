@@ -47,6 +47,12 @@ typedef struct {
     pid_t pid;
 } PianoSelectionInfo;
 
+typedef struct {
+    pid_t pid;
+    CGWindowID number;
+    CGPoint origin;   // of the window, from the top left of the first display
+} PianoSwipeWindow;
+
 @interface PianoTouchAssist : NSObject
 @property (nonatomic, copy, nullable) void (^sendShortcut)(uint8_t modifiers, uint8_t usage);
 @property (nonatomic, copy, nullable) NSRect (^keyboardFrameProvider)(void);
@@ -82,6 +88,11 @@ typedef struct {
 - (void)setMockFullScreen:(BOOL)isFullScreen nativeAX:(BOOL)nativeAX pid:(pid_t)pid screenFrame:(NSRect)screenFrame visibleFrame:(NSRect)visibleFrame;
 @property (nonatomic, copy, nullable) void (^onMockFullScreenAction)(TouchFsTileKind tileKind, pid_t pid);
 - (void)tapFullScreenTileKind:(TouchFsTileKind)tileKind;
+// The swipe between pages (TouchSwipe.h): whether the elements from the finger up to the window leave it free, each as @[role, whether it
+// scrolls sideways]; for a test, the window that gets it and where its events go.
++ (BOOL)swipeIsFreeOver:(NSArray<NSArray *> *)elements;
+@property (nonatomic, copy, nullable) BOOL (^mockSwipeWindow)(CGPoint at, PianoSwipeWindow *window);
+@property (nonatomic, copy, nullable) void (^onMockSwipeEvent)(CGEventRef event, pid_t pid);
 @end
 
 NS_ASSUME_NONNULL_END

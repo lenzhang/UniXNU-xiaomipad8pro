@@ -51,3 +51,9 @@ OPDLiquidGlassUI.swift), BSD-2-Clause-Patent, Copyright (c) 2026, UniXNU contrib
 and OPPO Pad Mini (OPD2515) Native macOS Port contributors. Adapted in C/Objective-C
 to Piano's zero-timer CALayer TouchBoard, 61-byte native TouchScreenHid Report ID 1
 digitizer and PianoTouchKeyboard input method.
+
+The event stream of a trackpad's swipe between pages (TouchSwipe.h, touch_swipe_event) is
+written in C after theofanisv/touch-bridge, as published in vipincr/touch-bridge
+b5b82dcc761f533549ceaef85e86ce497bbadb41 (rust/crates/touchplatform/src/event.rs and
+docs/backlog.md, item 5), MIT, Copyright (c) 2026 theofanisv. Licence text in
+LICENSES/MIT.txt at the repository root. The recognizer and where it applies are ours.

@@ -821,6 +821,7 @@ The 2026-11-23 runs published this same router and device. The descriptor then h
 | two-finger double tap | smart magnify (1) |
 | two-finger single tap | nothing |
 | any of them | no scrollWheel event, no momentum |
+| one or two fingers sideways, for "back" | nothing, unless the application has a recognizer of its own (WebKit: one finger). Since W-524 PianoTouchKeyboard sends a trackpad's swipe for two fingers ([on-screen-keyboard.md](../on-screen-keyboard.md)) |
 | direct touches in a view that takes them | a recognizer began and moved; a palm cancels |
 
 That is AppKit's direct-touch design, not a gap of the driver. It is inferred from those rows, not read from AppKit. A touch screen

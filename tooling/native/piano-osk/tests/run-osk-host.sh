@@ -25,6 +25,12 @@ fi
 xcrun clang "${flags[@]}" -fobjc-arc -DPIANO_OSK_HOST_TEST osk_u2_u3_host.m "$out/TouchAssist.o" \
   -framework AppKit -framework ApplicationServices -framework Carbon -framework IOKit -framework QuartzCore -o "$out/osk_u2_u3_host"
 "$out/osk_u2_u3_host"
+# Two fingers sideways against AppKit's own swipe tracker. Without the trackpad's gestures beside the scroll the page must not turn.
+xcrun clang "${flags[@]}" -fobjc-arc -DPIANO_OSK_HOST_TEST touch_swipe.m "$out/TouchAssist.o" \
+  -framework AppKit -framework ApplicationServices -framework Carbon -framework IOKit -framework QuartzCore -o "$out/touch_swipe"
+"$out/touch_swipe"
+if defaults read -g AppleEnableSwipeNavigateWithScrolls 2>/dev/null | grep -qx 0; then :
+elif "$out/touch_swipe" plain 2>/dev/null; then echo 'FAIL: the page turns without the gestures' >&2; exit 1; fi
 xcrun swiftc -O -import-objc-header osk_u2_u3_swift_bridge.h osk_u2_u3_swift_test.swift -o "$out/osk_u2_u3_swift_test"
 "$out/osk_u2_u3_swift_test"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc touch_look.m ../TouchBoard.m -framework AppKit -framework Carbon -framework CoreImage \

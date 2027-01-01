@@ -60,7 +60,15 @@ the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm whole, or 10.2 x 10
   downward from the top quarter of a full-screen window reveals a pull pill that exits full-screen directly on a deep pull (`≥ 82` pt)
   or expands an Exit / Split tiling card (`左半屏 | 右半屏 | 填充 | 退出全屏`) on a short pull (`24..82` pt), without interfering with
   1- or 2-finger scrolling.
-  None of it is there at the login window, on a locked screen, during secure input (a password field) or while the glass is a virtual
+- **Two fingers sideways = the trackpad's swipe between pages (`TouchSwipe.h`, W-524)**: AppKit turns no touch into a swipe; its article
+  "Adopting gesture recognizers in your app" leaves that to each application. WebKit has done it, for one finger, so Safari goes back
+  with one finger as on Apple's touch displays. An application that follows the trackpad's swipe (`trackSwipeEventWithOptions:`) got
+  nothing. Two fingers that go sideways now reach the window below them as what a trackpad sends: the scroll with its phases, and beside
+  it the gesture stream from which AppKit reads the distance. Without that stream AppKit cancels every such swipe (measured on macOS
+  27.2.1, `tests/touch_swipe.m`). Nothing is sent over a web page, over something that scrolls sideways (the touch moves it already), or
+  with Touch Display › Swipe between pages off. An application without a trackpad swipe has none with the fingers either.
+
+  None of this is there at the login window, on a locked screen, during secure input (a password field) or while the glass is a virtual
   trackpad (`machdep.piano_touch_mode` = 1). The touch screen's reports are in the panel's axes, so they are turned by the display's
   rotation before they are compared with windows and text.
 

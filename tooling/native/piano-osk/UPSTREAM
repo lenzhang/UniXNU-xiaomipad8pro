@@ -25,3 +25,8 @@ handles / Liquid Glass action bar, and 3-finger top-quarter fullscreen swipe-dow
 in TouchHands.h, TouchLayout.h, TouchBoard.{h,m} and TouchKeyboard.m adapt the geometry,
 gesture thresholds, AX text-range/WebKit marker inspection and Liquid Glass UI patterns to
 Piano's CALayer zero-timer keyboard and 61-byte TouchScreenHid Report ID 1 digitizer.
+
+Additional upstream: vipincr/touch-bridge (fork of theofanisv/touch-bridge)
+b5b82dcc761f533549ceaef85e86ce497bbadb41 (rust/crates/touchplatform/src/event.rs)
+Copyright (c) 2026 theofanisv. SPDX-License-Identifier: MIT
+The fields of the trackpad's scroll gesture stream in TouchSwipe.h.
