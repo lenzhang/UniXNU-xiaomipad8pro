@@ -131,7 +131,7 @@ struct NativeGopDisplay : FamilyDrop {
         gopaccount::Accounting accounting;
         gopcompose::InFlight<IOMFBSwapIORequest> flight;
         gopcompose::fliptrace::JobInfo traceDropped;
-        bool completingCursor = false;
+        bool completingCursor = false, showing = false;
         unsigned submitting = 0;
         uint64_t timeouts = 0;
     } timeline, *fSwapTimeline = &timeline;

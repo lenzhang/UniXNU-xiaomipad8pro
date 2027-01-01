@@ -198,7 +198,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
         } completionVbl;
         uint64_t dpLatch = 0;
         gopcompose::InFlight<IOMFBSwapIORequest> flight;
-        bool completingCursor = false;
+        bool completingCursor = false, showing = false;
         unsigned submitting = 0;
         uint64_t timeouts = 0;
         uint64_t vsyncStamp = 0;

@@ -11,19 +11,34 @@
 #include "../GopSwapTickets.h"
 #include "../GopTimedPresent.h"
 #include "../SwapChainTimeline.h"
+#include "iosurface_memory_fixture.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <type_traits>
 #include <vector>
 
 #define NATIVE_GOP_IOMFB_ABI 2
 
-using IOReturn = int32_t;
 struct IOMobileFramebufferUserClient;
-struct OSObject {
+class OSObject {
+public:
     unsigned requestReleases = 0;
     void release() { ++requestReleases; }
 };
+constexpr unsigned kSwapLayerCount = 4;   // gopcompose::kLayers
+struct IOFence : OSObject { unsigned completions = 0; };
+// An IOSurface as the family's surface_unmap treats it: each call takes back one wiring and one device lock.
+struct IOSurface : OSObject {
+    IOMemoryDescriptor memory;
+    int deviceLocks = 0;
+};
+static IOReturn ioFenceComplete(OSObject *fence, IOReturn result)
+{
+    assert(!result);
+    ++static_cast<IOFence *>(fence)->completions;
+    return result;
+}
 struct IOMFBSwapIORequest : OSObject {
     explicit IOMFBSwapIORequest(uint32_t id) : id(id) {}
     uint32_t id;
@@ -35,6 +50,8 @@ struct IOMFBSwapIORequest : OSObject {
     bool aborted = false;
     uint64_t submittedAt = 0;
     uint32_t layers = 1, fenceReady = 1;
+    IOSurface *surface[kSwapLayerCount] = {};
+    OSObject *layerFence[kSwapLayerCount] = {};
 };
 struct SwapInfoBlob;
 struct IOMFBSwapIORequestHeadName;
@@ -68,7 +85,6 @@ struct Gate {
     void commandWakeup(void *,bool){++wakes;}
 };
 
-static constexpr IOReturn kIOReturnSuccess = 0;
 static constexpr IOReturn kIOReturnBusy = -1;
 static constexpr IOReturn kIOReturnOffline = -2;
 static constexpr IOReturn kIOReturnUnsupported = -5, kIOReturnNotReady = -6;
@@ -78,6 +94,7 @@ static constexpr IOReturn kIOReturnUnsupported = -5, kIOReturnNotReady = -6;
 struct IOMobileFramebufferLegacy : OSObject {
     IOReturn abort_swap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *, unsigned);
     IOReturn swap_complete_gated();
+    IOReturn dropSwap_gated(IOMFBSwapIORequest *, bool shown);
     IOReturn familyResult = kIOReturnBusy;
     virtual IOReturn swap_wait(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int)
     {
@@ -91,7 +108,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     struct SwapState : gopswap::SwapChainTimeline {
         gopaccount::Accounting accounting;
         gopcompose::InFlight<IOMFBSwapIORequest> flight;
-        bool completingCursor = false;
+        bool completingCursor = false, showing = false;
         unsigned submitting = 0;
         uint64_t timeouts = 0;
         struct {
@@ -147,7 +164,9 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     std::vector<Release> releases;
     std::vector<SwapInfo> presented;
     void familyComplete(bool shown);
-    void dropSwap_gated(IOMFBSwapIORequest *, bool shown);
+    void clear_up_swap_queue_gated();
+    IOReturn dropSwap_gated(IOMFBSwapIORequest *, bool shown);
+    void releaseUnshownLayers(IOMFBSwapIORequest *);
     void observeTickets();
     void traceDrop(IOMFBSwapIORequest *) {}
     bool cursorHoldIndependent(IOMFBSwapIORequest *) const { return false; }   // ordinary desktop requests in this fixture
@@ -170,7 +189,16 @@ constexpr auto kSwapDropReasons = &IOMFBSwapIORequest::dropReasons;
 constexpr auto kSwapInfoA = &IOMFBSwapIORequest::requested;
 constexpr auto kSwapInfoTime = &NativeGopDisplay::familyTime;
 constexpr auto kSwapInfoB = &IOMFBSwapIORequest::sequence;
+constexpr size_t kSwapMainSurface = 0, kSwapLayerFences = 8 * kSwapLayerCount;
 template<class T> T &at(IOMFBSwapIORequest *s,T IOMFBSwapIORequest::*field){return s->*field;}
+template <class T>
+T &at(IOMFBSwapIORequest *swap, size_t offset)
+{
+    if constexpr (std::is_same_v<T, IOSurface *>)
+        return swap->surface[(offset - kSwapMainSurface) / 8];
+    else
+        return swap->layerFence[(offset - kSwapLayerFences) / 8];
+}
 
 template <typename T>
 T &at(NativeGopDisplay *display, T NativeGopDisplay::*field)
@@ -206,6 +234,21 @@ inline void NativeGopDisplay::familyComplete(bool shown)
     notify_swap_done_gated(current->id, nullptr, nullptr, 0);
     if (shown)
         shownID = current->id;
+    for (unsigned i = 0; !shown && i < kSwapLayerCount; ++i) {   // surface_complete, then surface_unmap with no DMA command
+        auto *&surface = current->surface[i];
+        if (!(current->layers >> i & 1) || !surface)
+            continue;
+        if (auto *&fence = current->layerFence[i]) {
+            ioFenceComplete(fence, 0);
+            fence->release();
+            fence = nullptr;
+        }
+        if (surface->memory.wiring.wired)   // XNU ignores a complete() too many, in silence
+            surface->memory.complete();
+        --surface->deviceLocks;
+        surface->release();
+        surface = nullptr;
+    }
     ++current->surfaceReleases;
     if (current->dropReasons == 0 || current->dropReasons == 15)
         lastCompleted = current->id;
@@ -213,12 +256,24 @@ inline void NativeGopDisplay::familyComplete(bool shown)
     current = nullptr;
 }
 
-inline void NativeGopDisplay::dropSwap_gated(IOMFBSwapIORequest *swap, bool shown)
+inline IOReturn IOMobileFramebufferLegacy::dropSwap_gated(IOMFBSwapIORequest *swap, bool shown)
 {
-    assert(queue == swap && !current);
-    current = swap;
-    queue = swap->next;
-    familyComplete(shown);
+    auto *display = static_cast<NativeGopDisplay *>(this);
+    assert(display->queue == swap && !display->current);
+    display->current = swap;
+    display->queue = swap->next;
+    display->familyComplete(shown);
+    return kIOReturnSuccess;
+}
+
+// The external display's swap_wait still runs the family's: after 5 s without a wakeup it clears the queue up by itself.
+inline void NativeGopDisplay::clear_up_swap_queue_gated()
+{
+    while (queue) {
+        current = queue;
+        queue = queue->next;
+        familyComplete(false);
+    }
 }
 
 inline IOReturn IOMobileFramebufferLegacy::swap_complete_gated()

@@ -202,6 +202,7 @@ static constexpr size_t kSwapInfoA = 1072;
 static constexpr size_t kSwapSubmittedAt = 1080;  // swap_submit stores get_current_absolute_time() (continuous ticks) before queueing
 static constexpr size_t kSwapInfoB = 1136;
 static constexpr size_t kSwapMainSurface = 3336;
+static constexpr size_t kSwapLayerFences = 3304;
 static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
 static constexpr size_t kSwapLayer1X = 97;
 static constexpr size_t kSwapLayer1Y = 101;
@@ -248,6 +249,7 @@ static constexpr size_t kSwapInfoA = 912;          // swap info words 3 and 4
 static constexpr size_t kSwapSubmittedAt = 920;   // as in k27.3, the family's own submission timestamp
 static constexpr size_t kSwapInfoB = 976;
 static constexpr size_t kSwapMainSurface = 2944;   // layer i's surface at + 8 * i
+static constexpr size_t kSwapLayerFences = 2912;   // layer i's IOFence at + 8 * i (abort_swap_gated, surface_complete)
 static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
 // Layer 1's origin on the panel, two unaligned s32 (added 2026-11-12, read the same way from AppleParavirtDisplay's code, in the
 // k27 collection kc27.bin with the k27 tree's scripts/kc-disasm.py): AppleParavirtDisplay::program_hardware_gated(bool)
@@ -315,6 +317,7 @@ IOReturn ioSurfaceCopyPortNameForSurfaceInTask(void *, task *, IOSurface *, uint
 uint32_t ioSurfacePlaneCount(const IOSurface *) __asm("__ZNK9IOSurface13getPlaneCountEv");
 uint64_t ioSurfaceBytesPerElement(const IOSurface *) __asm("__ZNK9IOSurface18getBytesPerElementEv");
 uint32_t ioSurfaceUnlockSeed(const IOSurface *) __asm("__ZNK9IOSurface13getUnlockSeedEv");
+IOReturn ioFenceComplete(OSObject *, IOReturn) __asm("__ZN7IOFence8completeEi");
 #if PIANO_GOP_IOSURFACE_ID
 uint32_t ioSurfaceID(const IOSurface *) __asm("__ZNK9IOSurface12getSurfaceIDEv");   // the flip trace names a surface by its id
 #else
@@ -621,6 +624,7 @@ private:
     bool completeInFlight();
     void discardInFlight();
     void finishRequest(IOMFBSwapIORequest *, bool shown);
+    void releaseUnshownLayers(IOMFBSwapIORequest *);
     void noteIdleSwap(bool cursorOnly);
     void noteDpuActivity();
     struct SwapDrain {
@@ -1145,6 +1149,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     gopdirect::LeaseStats leaseStats;
     gopbootcover::State bootCover; // copy worker, initialized before it starts
     bool bootCoverInterrupted = false; // a real display-off, published by the family gate
+    bool showing = false; // gate: the family retires the current swap as shown, its surfaces become the displayed ones
     // The boot displayed surface (docs/results-2026-11-16.md, W-257): borrowed as displayed layer 0 until the first ready,
     // non-dropped swap so WindowServer configures the display and shows the cinematic boot windows Installer Progress acquires.
     // Here, not in the class, which is at its 16 KiB limit.
@@ -4336,7 +4341,9 @@ IOReturn NativeGopDisplay::dropSwap_gated(IOMFBSwapIORequest *swap, bool complet
     fSwapTimeline->accounting.queue.drop(swap);
     traceDrop(swap);
     const uint32_t id = swap ? at<uint32_t>(swap, kSwapID) : 0;
+    fSwapTimeline->showing = complete;
     const auto status = IOMobileFramebufferLegacy::dropSwap_gated(swap, complete);
+    fSwapTimeline->showing = false;
     swapChanged_gated(id);
     return status;
 }
@@ -4362,7 +4369,9 @@ IOReturn NativeGopDisplay::swap_complete_gated()
 {
     IOMFBSwapIORequest *cur = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
     const uint32_t curID = cur ? at<uint32_t>(cur, kSwapID) : 0;
+    fSwapTimeline->showing = true;
     IOMobileFramebufferLegacy::swap_complete_gated();
+    fSwapTimeline->showing = false;
     if (!cur || at<IOMFBSwapIORequest *>(this, kCurrentSwap) == cur)
         return kIOReturnNotReady;
     if (fSwapTimeline->completingCursor)
@@ -10375,7 +10384,8 @@ IOReturn NativeGopDisplay::get_dot_pitch(unsigned int *pitch)
 }
 
 // AppleParavirtDisplay's hooks with nothing to do on a CPU-copied scanout: the swap and its layers need no mapping, there is no
-// gamma or color hardware (the family's defaults are unsupported, AppleParavirtDisplay accepts them).
+// gamma or color hardware (the family's defaults are unsupported, AppleParavirtDisplay accepts them). releaseUnshownLayers keeps the
+// family from undoing the mapping that was never made.
 IOReturn NativeGopDisplay::verify_swap(IOMFBSwapIORequest *swap)   // AppleParavirtDisplay returns 1 (IOMobileFramebufferLegacy: 0)
 {
     fSwapTimeline->accounting.queue.verify(swap);
@@ -10585,14 +10595,39 @@ void NativeGopDisplay::flushSwapInfo_gated()
     }
 }
 
+// W-570: swap_layer_map wires nothing here, but the family retires a swap that was not shown (a drop, a clear-up) through
+// surface_unmap, which is not virtual: one IOSurface::complete(), one complete() of its memory and one deviceUnlockSurface() for each
+// surface left in the request. That took away the wiring of whoever else held the surface, and a GPU lease that was reading its
+// pages met "IOGMD: not wired for the IODMACommand" and stopped the kernel. So the surfaces leave the request first, the way
+// abort_swap_gated releases a layer that was never mapped. A layer's fence completes as surface_complete would do it.
+void NativeGopDisplay::releaseUnshownLayers(IOMFBSwapIORequest *swap)
+{
+    const uint32_t mask = at<uint32_t>(swap, kSwapLayers);
+    for (unsigned layer = 0; layer < kSwapLayerCount; ++layer) {
+        auto *&surface = at<IOSurface *>(swap, kSwapMainSurface + 8 * layer);
+        if (!(mask >> layer & 1) || !surface)
+            continue;
+        if (auto *&fence = at<OSObject *>(swap, kSwapLayerFences + 8 * layer)) {
+            ioFenceComplete(fence, kIOReturnSuccess);
+            fence->release();
+            fence = nullptr;
+        }
+        reinterpret_cast<OSObject *>(surface)->release();
+        surface = nullptr;
+    }
+}
+
+// The family calls this for every swap it retires, shown or not, before it takes the surfaces over or returns them.
 IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInfoBlob *, unsigned int *, unsigned int)
 {
     // Direct clear-up completions bypass both dropSwap and slot 416.
     // Other completions and the synthetic request have no queue token.
-    fSwapTimeline->accounting.queue.clear(at<IOMFBSwapIORequest *>(this, kCurrentSwap));
+    IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
+    fSwapTimeline->accounting.queue.clear(swap);
+    if (swap && !fSwapTimeline->showing)
+        releaseUnshownLayers(swap);
     if (!presentationOnline())
         return kIOReturnOffline;
-    IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
     uint64_t absoluteLatch = 0, period = 0;
     const uint64_t presented = (fFrameInfoMode || fRelbufInfo) ? fFrameInfoPending.take(swapID, fRelbufInfo ? &absoluteLatch : nullptr, &period) : 0;
     if (!swap)

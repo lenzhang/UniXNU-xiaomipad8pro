@@ -312,8 +312,59 @@ static void testAbortOrder()
     }
 }
 
+// W-570: the GPU's display lease has a surface wired and reads its pages. Nothing wired it for the swap that carries it, so a swap
+// that is not shown gives back the swap's reference and fence alone. The old driver took the lease's wiring here, and the lookup
+// below was "IOGMD: not wired for the IODMACommand".
+static void testUnshownSwapKeepsOthersWiring()
+{
+    enum class Way { drop, clearUp, offline, shown };
+    for (Way way : {Way::drop, Way::clearUp, Way::offline, Way::shown}) {
+        NativeGopDisplay display;
+        IOSurface leased, cursor, unused;
+        IOFence fence;
+        IOMFBSwapIORequest swap{5};
+        swap.layers = 3;
+        swap.surface[0] = &leased;
+        swap.surface[1] = &cursor;
+        swap.surface[2] = &unused;   // not a layer of this swap: the family leaves it, and so does the driver
+        swap.layerFence[0] = &fence;
+        display.queue = &swap;
+        display.timeline.noteSubmit(5);
+        display.online = way != Way::offline;
+
+        assert(!leased.memory.prepare());   // the lease
+        uint64_t length = 0;
+        assert(leased.memory.getPhysicalSegment(0, &length, kIOMemoryMapperNone));
+        if (way == Way::clearUp)
+            display.clear_up_swap_queue_gated();
+        else
+            assert(!display.dropSwap_gated(&swap, way == Way::shown));
+        assert(leased.memory.getPhysicalSegment(4096, &length, kIOMemoryMapperNone));
+        assert(leased.memory.wiring.wired == 1 && !leased.deviceLocks && !cursor.deviceLocks && !unused.requestReleases);
+        const unsigned returned = way != Way::shown;   // a shown swap's surfaces become the displayed ones
+        assert(leased.requestReleases == returned && cursor.requestReleases == returned);
+        assert(fence.completions == returned && fence.requestReleases == returned);
+        assert(swap.requestReleases == 1 && !display.current && !display.timeline.showing);
+    }
+}
+
+// A completed swap's surfaces stay in the request for the family to take over.
+static void testCompletedSwapHandsItsSurfacesOver()
+{
+    NativeGopDisplay display;
+    display.fFrameInfoMode = true;
+    IOSurface surface;
+    IOMFBSwapIORequest swap{6};
+    swap.surface[0] = &surface;
+    display.current = &swap;
+    assert(!display.swap_complete_gated());
+    assert(swap.surface[0] == &surface && !surface.requestReleases && !display.timeline.showing);
+}
+
 int main()
 {
+    testUnshownSwapKeepsOthersWiring();
+    testCompletedSwapHandsItsSurfacesOver();
     // A later desktop crossing wrap cannot retire a different queued
     // desktop, even when the family exposes the newer last-completed ID.
     {

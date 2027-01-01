@@ -23,7 +23,8 @@ def main():
                          'void NativeGopDisplay::dropHeldSwap_gated', 'void NativeGopDisplay::dropFailedSwaps_gated',
                          'gophold::Verdict NativeGopDisplay::holdDefers',
                          'void NativeGopDisplay::completeDisplaySwap_gated', 'void NativeGopDisplay::flushSwapInfo_gated',
-                         'IOReturn NativeGopDisplay::notify_swap_done_gated'], args.revision)
+                         'IOReturn NativeGopDisplay::dropSwap_gated', 'IOReturn NativeGopDisplay::notify_swap_done_gated'],
+                        args.revision, optional=['void NativeGopDisplay::releaseUnshownLayers'])
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / 'gop_swap_wait_host.cpp'
         cases = (TESTS / 'gop_swap_wait_host.inc').read_text()
