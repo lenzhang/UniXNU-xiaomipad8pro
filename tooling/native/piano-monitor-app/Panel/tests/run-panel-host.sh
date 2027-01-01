@@ -28,6 +28,13 @@ frameworks=(-lc++ -framework AppKit -framework CoreServices -framework QuartzCor
 nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -I. tests/panel_events.m "${objects[@]}" \
   "${frameworks[@]}" -o "$work/events"
 nice -n 19 "$work/events"
+nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -Wall -Wextra -I. tests/panel_anchor.m "${objects[@]}" \
+  "${frameworks[@]}" -o "$work/panel_anchor"
+nice -n 19 "$work/panel_anchor"
+# The tablet's watcher of an open panel: here only that it builds and finds none.
+nice -n 19 xcrun clang -target arm64-apple-macos26.0 -fobjc-arc -Wall -Wextra tests/panel_still.m -framework AppKit -o "$work/panel_still"
+still=0; nice -n 19 "$work/panel_still" 0.2 "no such app" || still=$?
+[ "$still" = 2 ]
 nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -Wall -Wextra -I. tests/bar_width.m "$app.objects/MenuBarRenderer.o" "$app.objects/Registry.o" \
   "${frameworks[@]}" -o "$work/bar_width"
 for language in zh-Hans en; do nice -n 19 "$work/bar_width" -AppleLanguages "($language)"; done

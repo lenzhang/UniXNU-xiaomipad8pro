@@ -8,6 +8,7 @@
 #import "PianoPanel.h"
 #import "Controls.h"
 #import "MenuBarRenderer.h"
+#import "PanelAnchor.h"
 #import "Prefs.h"
 #import "Profile.h"
 #import "StatusFormat.h"
@@ -46,6 +47,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSStatusBarButton *_observedButton;
 
     PianoSamples _samples;
+    NSWindow *_panelAnchor;      // what the open panel hangs on
+    NSRect _panelScreen;         // the screen it was placed for
     uint64_t _lastPopoverCloseTick;
     CFRunLoopSourceRef _limitedPowerSource;
 }
@@ -222,7 +225,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)onScreenParametersChange:(NSNotification *)notification {
     (void)notification;
-    [self fitPanel];
+    [self keepPanelOnScreen];
     if ([self isSuspended]) return;
     [self updateStatusBarImage];
 }
@@ -297,10 +300,42 @@ static NSString *barWidths(id<PianoPanelServices> services, ErhaiPrefs prefs) {
     CGImageRelease(cgImg);
 }
 
-// The height below the menu bar, less the popover's arrow and a margin.
-- (void)fitPanel {
-    NSScreen *screen = self.statusItem.button.window.screen ?: NSScreen.mainScreen;
-    if (screen) [self.services fitPanel:NSHeight(screen.visibleFrame) - 28.0];
+// Once for each opening. The anchor is a clear window of our own that lets every press through: nothing moves it but this.
+- (void)showPanel {
+    NSRect item = self.statusItem.button.window.frame;
+    NSScreen *screen = nil;
+    for (NSScreen *each in NSScreen.screens) if (!screen && piano_panel_item_seen(item, each.frame)) screen = each;
+    if (!screen) screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    if (!screen) return;
+    _panelScreen = screen.frame;
+    const CGFloat bottom = fmin(NSMaxY(screen.visibleFrame), NSMaxY(screen.frame) - screen.safeAreaInsets.top);
+    const NSRect place = piano_panel_anchor(item, screen.frame, bottom);
+    if (!_panelAnchor) {
+        _panelAnchor = [[NSWindow alloc] initWithContentRect:place styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        _panelAnchor.releasedWhenClosed = NO;
+        _panelAnchor.opaque = NO;
+        _panelAnchor.backgroundColor = NSColor.clearColor;
+        _panelAnchor.hasShadow = NO;
+        _panelAnchor.ignoresMouseEvents = YES;
+        _panelAnchor.accessibilityElement = NO;
+        _panelAnchor.level = NSStatusWindowLevel;   // the panel takes it over; it is the item's
+        _panelAnchor.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorTransient |
+                                          NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+    }
+    [_panelAnchor setFrame:place display:NO];
+    [_panelAnchor orderFrontRegardless];
+    // The height below the menu bar, less the popover's arrow and a margin.
+    [self.services fitPanel:NSMinY(place) - NSMinY(screen.visibleFrame) - 28.0];
+    NSView *view = _panelAnchor.contentView;
+    [self.popover showRelativeToRect:view.bounds ofView:view preferredEdge:NSRectEdgeMinY];
+}
+
+// The tablet was turned, its display scaled, or the panel's display taken away: the old place may be off the screen. Another refresh rate
+// or a Dock that comes or goes tells the same and moves nothing.
+- (void)keepPanelOnScreen {
+    if (!self.popover.shown) return;
+    for (NSScreen *screen in NSScreen.screens) if (NSEqualRects(screen.frame, _panelScreen)) return;
+    [self showPanel];
 }
 
 - (void)refreshBoot {
@@ -398,8 +433,7 @@ static NSString *barWidths(id<PianoPanelServices> services, ErhaiPrefs prefs) {
             return;
         }
         [NSApp activateIgnoringOtherApps:YES];
-        [self fitPanel];
-        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+        [self showPanel];
     }
 }
 
@@ -419,6 +453,7 @@ static NSString *barWidths(id<PianoPanelServices> services, ErhaiPrefs prefs) {
 
 - (void)popoverDidClose:(NSNotification *)notification {
     (void)notification;
+    if (!self.popover.shown) [_panelAnchor orderOut:nil];   // not when it is open again
     _lastPopoverCloseTick = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 }
 
