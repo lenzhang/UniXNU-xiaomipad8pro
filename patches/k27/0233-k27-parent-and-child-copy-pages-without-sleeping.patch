@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Fri, 1 Jan 2027 20:00:00 +0800
+Subject: [PATCH] k27 0233: parent and child copy pages without sleeping
+
+SPDX-License-Identifier: APSL-2.0
+
+After a fork both processes write to the same pages at once, such as the ones
+of malloc and of the stack. Both want the lock of the same copy object, or the
+page the other one is copying. The later one slept, 50 us and more for each
+page, although the other needs a few microseconds.
+
+It now looks again every 2 us before it sleeps as before: 16 times for the lock
+(vm_fault_page(), vm_object_copy_delayed()) and 8 times for the page
+(vm_fault_internal()). A page that is being read from the disk or written out
+(absent, cleaning, laundry) is not waited for like this.
+
+Locks: in each of the three places the thread has let go of every lock it
+would have let go of for the sleep, and starts over afterwards as it did after
+the sleep. So no new state is seen and no lock order changes.
+
+Needs 0232, or the 2 us are a sleep themselves.
+
+Idle power: none. At most 32 us more of a CPU that is running, and only when
+two threads meet.
+
+From patches/surface-desktop/
+0034-parent-and-child-copy-pages-without-sleeping.patch of
+teyuu5757/Surface-X2-Hackintosh, commit
+069e8fd2950f99d469ee5ac67f26ace2b77c15e0 (APSL-2.0, 2026 teyuu5757). Ours also
+excludes a page in the laundry.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/vm/vm_fault.c           | 24 +++++++++++++++++++++++-
+ osfmk/vm/vm_object.c          |  7 ++++++-
+ osfmk/vm/vm_object_internal.h |  8 ++++++++
+ 3 files changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 90b36af..831771c 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2426,7 +2426,16 @@ dont_look_for_page:
+ 			vm_object_unlock(object);
+ 			try_failed_count++;
+ 
+-			mutex_pause(try_failed_count);  /* wait a bit */
++			/*
++			 * piano (k27 0233): after a fork, parent and child write to the same pages at the same time. Whoever has the
++			 * lock copies one page, a few microseconds; a thread put to sleep is back after fifty or more. Look again a
++			 * few times first. The lock of first_object is not held here.
++			 */
++			if (try_failed_count <= PIANO_COPY_LOOKS_LOCK) {
++				delay(PIANO_COPY_LOOK_US);
++			} else {
++				mutex_pause(try_failed_count - PIANO_COPY_LOOKS_LOCK);  /* wait a bit */
++			}
+ 			vm_object_lock(object);
+ 
+ 			continue;
+@@ -5109,6 +5118,7 @@ vm_fault_internal(
+ 
+ 	bool     rtfault = (cthread->sched_mode == TH_MODE_REALTIME);
+ 	bool     page_sleep_needed = false;
++	unsigned int copy_looks = 0;    /* k27 0233 */
+ 	uint64_t fstart = 0;
+ 
+ 	if (rtfault) {
+@@ -5499,6 +5509,18 @@ RetryFault:
+ 				vm_fault_unlock_ctx(ctx, vml_ctx_for_vaddr);
+ 				vm_lock_contention_event_with_excl_ctx(vml_ctx_for_vaddr, &vm_fault_excl_busy_count, VMLP_EVENT_LC_VM_FAULT_EXCL_BUSY);
+ 
++				/*
++				 * piano (k27 0233): a page that is being copied is ready in a few microseconds (see vm_fault_page()).
++				 * One that is being read (absent) or written out (cleaning, laundry) is not: sleep for those at once.
++				 */
++				if (m->vmp_busy && !m->vmp_absent && !m->vmp_cleaning && !m->vmp_laundry &&
++				    copy_looks < PIANO_COPY_LOOKS_PAGE) {
++					copy_looks++;
++					vm_object_unlock(cur_object);
++					delay(PIANO_COPY_LOOK_US);
++					goto RetryFault;
++				}
++
+ 				PIANO_VM_COUNT(page_sleep);
+ 				result = vm_page_sleep(cur_object, m, fault_info->interruptible, LCK_SLEEP_UNLOCK);
+ 				if (result == THREAD_AWAKENED || result == THREAD_RESTART) {
+diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
+index 267e5fa..abcd078 100644
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -3890,7 +3890,12 @@ Retry:
+ 			if (collisions++ == 0) {
+ 				copy_delayed_lock_contention++;
+ 			}
+-			mutex_pause(collisions);
++			/* piano (k27 0233): as in vm_fault_page(), the other thread is done in a few microseconds */
++			if (collisions <= PIANO_COPY_LOOKS_LOCK) {
++				delay(PIANO_COPY_LOOK_US);
++			} else {
++				mutex_pause(collisions - PIANO_COPY_LOOKS_LOCK);
++			}
+ 
+ 			/* Heisenberg Rules */
+ 			copy_delayed_lock_collisions++;
+diff --git a/osfmk/vm/vm_object_internal.h b/osfmk/vm/vm_object_internal.h
+index c9e809d..948d744 100644
+--- a/osfmk/vm/vm_object_internal.h
++++ b/osfmk/vm/vm_object_internal.h
+@@ -79,6 +79,14 @@ extern uint16_t vm_object_pagein_throttle;
+  */
+ #define vm_object_lock_try_scan(object) _vm_object_lock_try(object)
+ 
++/*
++ * piano (k27 0233): how often a thread that meets another one copying the same page looks again before it sleeps, and how long
++ * it waits in between. Together at most 32 us for a lock and 16 us for a page, both below the 50 us and more that a sleep costs.
++ */
++#define PIANO_COPY_LOOKS_LOCK   16
++#define PIANO_COPY_LOOKS_PAGE   8
++#define PIANO_COPY_LOOK_US      2
++
+ #define vm_object_is_contended_for_kdbg(object) lck_rw_is_contended_for_kdbg(&(object)->Lock)
+ /*
+  * CAUTION: the following vm_object_lock_assert_held*() macros merely

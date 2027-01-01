@@ -762,7 +762,7 @@ with `piano-cdsp=0` CX was off for 94.3 % and DDR for 95.6 % of a sleep of 300 s
   which votes of ours stand asleep); an alarm whose second went by while it was written is set again;
   `machdep.piano_sleep_max_next` up to 3600 s; with `piano-sleep-shallow=N` a lost sleep does not bar `ss3` from the next boot. `tooling/k27/test-piano-suspend.py`.
 
-### Shorter ways through the kernel (0231 to 0232)
+### Shorter ways through the kernel (0231 to 0233)
 
 What [teyuu5757/Surface-X2-Hackintosh](https://github.com/teyuu5757/Surface-X2-Hackintosh) at `069e8fd` does in the kernel and this one
 did not, measured against its patches one by one in [kernel-paths.md](../../docs/kernel-paths.md). No switches. None of them changes
@@ -773,3 +773,5 @@ for the tablet: [`tooling/benchmarks/smallwork`](../../tooling/benchmarks/smallw
   device is cleaned by address. The set/way loop read the geometry in the wrong format and never reached the other cluster.
 - [0232](0232-k27-a-wait-of-a-few-microseconds-is-no-sleep.patch): `delay()` and `IODelay()` of up to 10 us stay on the CPU. Before, each
   one put the thread to sleep, because nobody tells this kernel the latency of an idle CPU.
+- [0233](0233-k27-parent-and-child-copy-pages-without-sleeping.patch): after a fork, a thread that meets the other process copying the same
+  page looks again for 16 to 32 us before it sleeps. Needs 0232.
