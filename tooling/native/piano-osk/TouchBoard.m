@@ -121,6 +121,9 @@ static CGImageRef draw(NSSize size, CGFloat scale, void (^drawing)(void)) {
     KeyTouches *touches = [[KeyTouches alloc] initWithTarget:nil action:nil];
     touches.allowedTouchTypes = NSTouchTypeMaskDirect;
     [self addGestureRecognizer:touches];
+    // While a view's recognizer has a finger, AppKit keeps every recognizer outside that view from the next one, in any window: with
+    // a thumb on one half the other half was dead. So from macOS 27 on, unless the view says this.
+    if (@available(macOS 27.0, *)) self.exclusiveGestureBehavior = NSViewExclusiveGestureBehaviorNotExclusive;
     [self arrange];
     return self;
 }
@@ -475,16 +478,15 @@ static Paint ink(Cap look, BOOL dark) {
     return [self.window convertPointToScreen:[self convertPoint:viewPt toView:nil]];
 }
 
+// The same place from the other half's corner.
 - (NSPoint)point:(NSPoint)p on:(TouchBoard *)half {
     return [half pointOf:[half convertPoint:[half.window convertPointFromScreen:[self screenPointOfTopLeft:p]] fromView:nil]];
 }
 
-// While a finger is down on one half, WindowServer gives that half's window every finger that follows, wherever it lands. A finger
-// belongs to the half it came down on until it lifts; what two fingers do together is measured here, where both arrive.
+// Each half is a window and gets its own fingers. The left one counts them all, because a pinch can have one on each, and hands a key
+// to the half it is on. A finger belongs to the half it came down on until it lifts.
 - (TouchBoard *)halfAt:(NSPoint)p {
-    TouchBoard *half = self.other;
-    if (NSPointInRect(p, self.bounds)) return self;
-    return half && _part != kTouchWhole && half.part != kTouchWhole && NSPointInRect([self point:p on:half], half.bounds) ? half : nil;
+    return _part == kTouchLeftHalf && p.x >= NSWidth(self.bounds) ? self.other : self;
 }
 
 // The other half, when it has the finger.
@@ -515,7 +517,7 @@ static Paint ink(Cap look, BOOL dark) {
 - (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
     if (self.deaf) return;
     TouchBoard *half = [self halfAt:p];
-    if (half && half != self) return [half press:finger point:[self point:p on:half] at:time];
+    if (half != self) return [half press:finger point:[self point:p on:half] at:time];
     const float w = (float)NSWidth(self.bounds), h = (float)NSHeight(self.bounds);
     if (_floating && touch_mini_in_bottom_bar((float)p.x, (float)p.y, w, h)) {
         if (touch_mini_in_expand_button((float)p.x, (float)p.y, w, h)) {
@@ -583,7 +585,8 @@ static Paint ink(Cap look, BOOL dark) {
 }
 
 - (void)moveTouch:(id<NSCopying>)finger point:(NSPoint)p {
-    contactPoints[finger] = [NSValue valueWithPoint:p];
+    // A forgotten one is not counted again: its window may be gone, and then nobody says that it lifted.
+    if (contactPoints[finger]) contactPoints[finger] = [NSValue valueWithPoint:p];
     if (pinchConsumedGesture) return;
 
     if (pinch.active && pinchFirst && pinchSecond &&
@@ -663,23 +666,30 @@ static Paint ink(Cap look, BOOL dark) {
     NSSet<NSTouch *> *began = [event touchesMatchingPhase:NSTouchPhaseBegan inView:self];
     NSSet<NSTouch *> *moved = [event touchesMatchingPhase:NSTouchPhaseMoved inView:self];
     NSSet<NSTouch *> *ended = [event touchesMatchingPhase:NSTouchPhaseEnded | NSTouchPhaseCancelled inView:self];
+    if (_part == kTouchRightHalf && self.other) [self.other began:began moved:moved ended:ended on:self at:event.timestamp];
+    else [self began:began moved:moved ended:ended on:self at:event.timestamp];
+}
 
-    for (NSTouch *t in moved)
-        [self moveTouch:(id<NSCopying>)t.identity point:[self pointOf:[t locationInView:self]]];
-    for (NSTouch *t in ended)
-        [self endTouch:(id<NSCopying>)t.identity point:[self pointOf:[t locationInView:self]] at:event.timestamp];
+- (void)began:(NSSet<NSTouch *> *)began moved:(NSSet<NSTouch *> *)moved ended:(NSSet<NSTouch *> *)ended on:(TouchBoard *)half
+           at:(NSTimeInterval)time {
+    NSPoint (^at)(NSTouch *) = ^(NSTouch *t) {
+        const NSPoint p = [half pointOf:[t locationInView:half]];
+        return half == self ? p : [half point:p on:self];
+    };
+    for (NSTouch *t in moved) [self moveTouch:(id<NSCopying>)t.identity point:at(t)];
+    for (NSTouch *t in ended) [self endTouch:(id<NSCopying>)t.identity point:at(t) at:time];
 
     // If two fingers arrive in the very same event with pinch spacing, defer both until pinch vs tap resolves.
     if (began.count == 2 && contactPoints.count == 0 && !self.deaf && !dragBarFinger && !expandBarFinger && shown.kind != TOUCH_CURSOR) {
         NSArray<NSTouch *> *pair = began.allObjects;
-        const NSPoint p1 = [self pointOf:[pair[0] locationInView:self]];
-        const NSPoint p2 = [self pointOf:[pair[1] locationInView:self]];
-        if (touch_pinch_begin(&pinch, (float)p1.x, (float)p1.y, event.timestamp, (float)p2.x, (float)p2.y, event.timestamp)) {
+        const NSPoint p1 = at(pair[0]);
+        const NSPoint p2 = at(pair[1]);
+        if (touch_pinch_begin(&pinch, (float)p1.x, (float)p1.y, time, (float)p2.x, (float)p2.y, time)) {
             id<NSCopying> f1 = (id<NSCopying>)pair[0].identity, f2 = (id<NSCopying>)pair[1].identity;
             contactPoints[f1] = [NSValue valueWithPoint:p1];
             contactPoints[f2] = [NSValue valueWithPoint:p2];
-            contactTimes[f1] = @(event.timestamp);
-            contactTimes[f2] = @(event.timestamp);
+            contactTimes[f1] = @(time);
+            contactTimes[f2] = @(time);
             deferredDownPoints[f1] = [NSValue valueWithPoint:p1];
             deferredDownPoints[f2] = [NSValue valueWithPoint:p2];
             pinchFirst = f1;
@@ -688,8 +698,7 @@ static Paint ink(Cap look, BOOL dark) {
         }
     }
 
-    for (NSTouch *t in began)
-        [self beginTouch:(id<NSCopying>)t.identity point:[self pointOf:[t locationInView:self]] at:event.timestamp];
+    for (NSTouch *t in began) [self beginTouch:(id<NSCopying>)t.identity point:at(t) at:time];
 }
 
 - (void)magnifyWithEvent:(NSEvent *)event {
@@ -739,28 +748,11 @@ static Paint ink(Cap look, BOOL dark) {
 }
 @end
 
-// What AppKit asks a window for when a finger comes down, and what it asks with (macOS 27.2.1, _touchTargetViewForPosition).
-@protocol TouchPlace
-- (NSPoint)point;  // in the window
-@end
-@interface NSWindow (TouchPlace)
-- (NSView *)hitTestForContext:(id<TouchPlace>)context;
-@end
-
-@implementation TouchPanel
-// A finger without a view reaches no gesture recognizer. One on the other half is outside this window, which has no view there.
-- (NSView *)hitTestForContext:(id<TouchPlace>)context {
-    TouchBoard *board = self.board;
-    return [super hitTestForContext:context] ?: [board halfAt:[board pointOf:[board convertPoint:context.point fromView:nil]]] ? board : nil;
-}
-@end
-
-TouchPanel *touchPanel(TouchBoard *board) {
+NSPanel *touchPanel(TouchBoard *board) {
     // Borderless and without activation: it can never be the key window, the text keeps the focus.
-    TouchPanel *panel = [[TouchPanel alloc] initWithContentRect:NSZeroRect
-                                                      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                                        backing:NSBackingStoreBuffered defer:NO];
-    panel.board = board;
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSZeroRect
+                                                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                  backing:NSBackingStoreBuffered defer:NO];
     panel.level = kCGAssistiveTechHighWindowLevel;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
                                NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;

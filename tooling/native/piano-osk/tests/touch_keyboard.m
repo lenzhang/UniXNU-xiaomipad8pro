@@ -205,7 +205,7 @@ bool piano_island_host_shown;   // macOS's Dynamic Island
 static BOOL onScreen, rightOnScreen;
 static NSPanel *rightPanelRef;
 static unsigned placed, rightPlaced;
-@interface NotedPanel : TouchPanel
+@interface NotedPanel : NSPanel
 @end
 @implementation NotedPanel
 - (void)orderFrontRegardless {
@@ -554,9 +554,8 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
     assert(onScreen);
 }
 
-// Fingers on the glass as the system brings them (AppKit 27.2.1, -[NSEvent _initDigitizerTouchesFromIOHidEvent:...]): while one is
-// down, every later one comes to the window of the first. That window is asked for the view at its place, and a finger without a view
-// reaches no gesture recognizer.
+// Fingers on the glass as the system brings them: each to the window under it, in an event of its own. AppKit's own manager is asked
+// whether the view's recognizer may have it, as -[_NSGestureEnvironmentBase _gatherActiveGestureRecognizersForTouchEvent:...] does.
 @interface GlassTouch : NSObject
 @property(copy) NSString *identity;
 @property NSPoint screen;
@@ -579,23 +578,26 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
     return found;
 }
 @end
-@interface NSObject (HitTest)
-+ (id)contextWithPoint:(NSPoint)point radius:(CGFloat)radius source:(NSUInteger)source;
-- (NSView *)hitTestForContext:(id)context;
+@interface NSObject (ExclusiveViews)
++ (id)sharedManager;
+- (BOOL)shouldAddActiveGestureRecognizer:(NSGestureRecognizer *)recognizer;
+- (void)setExclusiveView:(NSView *)view;
+- (void)didEndAllTouches;
 @end
 static NSMutableDictionary<NSString *, GlassTouch *> *onGlass;
-static TouchBoard *firstBoard;
 static NSTimeInterval glassTime = 100;
 // What FINGER does 20 ms after the last event. True: a key's board hears of it.
 static BOOL glass(Keyboard *k, NSString *finger, NSTouchPhase phase, NSPoint screen) {
     if (!onGlass) onGlass = [NSMutableDictionary new];
     for (GlassTouch *t in onGlass.allValues) t.phase = NSTouchPhaseStationary;
     if (phase == NSTouchPhaseBegan) {
-        if (!onGlass.count) for (TouchBoard *b in k.allBoards) if (NSPointInRect(screen, b.window.frame)) firstBoard = b;
         GlassTouch *t = onGlass[finger] = [GlassTouch new];
         t.identity = finger;
-        NSPanel *window = (NSPanel *)firstBoard.window;
-        t.view = [window hitTestForContext:[NSClassFromString(@"NSHitTestContext") contextWithPoint:[window convertPointFromScreen:screen] radius:16 source:2]];
+        for (TouchBoard *b in k.allBoards) if (NSPointInRect(screen, b.window.frame) && !t.view) t.view = b;
+        NSGestureRecognizer *own = t.view.gestureRecognizers.firstObject;
+        id views = [NSClassFromString(@"_NSGestureExclusiveViewManager") sharedManager];  // since macOS 27
+        if (views && ![views shouldAddActiveGestureRecognizer:own]) t.view = nil;
+        if (t.view) [views setExclusiveView:t.view];
     }
     GlassTouch *t = onGlass[finger];
     t.screen = screen, t.phase = phase;
@@ -604,6 +606,7 @@ static BOOL glass(Keyboard *k, NSString *finger, NSTouchPhase phase, NSPoint scr
     event.all = onGlass.allValues;
     if (phase == NSTouchPhaseEnded) [onGlass removeObjectForKey:finger];
     if (t.view) [(TouchBoard *)t.view touches:(NSEvent *)event];
+    if (!onGlass.count) [[NSClassFromString(@"_NSGestureExclusiveViewManager") sharedManager] didEndAllTouches];
     return t.view != nil;
 }
 // The middle of a key on the glass.
@@ -683,13 +686,24 @@ static void testBothHalves(Keyboard *k, NSData *abc) {
     // A finger on each half, toward each other: the keyboard floats, and what was begun is no letter that stays down. Not on the lock screen.
     for (int locked = 1; locked >= 0; --locked) {
         sendMode(locked ? OSK_ALWAYS : OSK_MANUAL);
+        if (!locked) [k applyModeCommand:TOUCH_CMD_SPLIT];  // and raised again
         const NSPoint d = onKey(left, keyOf(0x07)), l = onKey(right, keyOf(0x0f));  // it stands elsewhere
         assert(onScreen && rightOnScreen && glass(k, @"one", NSTouchPhaseBegan, d) && glass(k, @"two", NSTouchPhaseBegan, l));
         for (int i = 1; i <= 5; ++i) {
-            if (!k.isFloating) glass(k, @"one", NSTouchPhaseMoved, NSMakePoint(d.x + 30 * i, d.y));
-            if (!k.isFloating) glass(k, @"two", NSTouchPhaseMoved, NSMakePoint(l.x - 30 * i, l.y));
+            glass(k, @"one", NSTouchPhaseMoved, NSMakePoint(d.x + 30 * i, d.y));
+            glass(k, @"two", NSTouchPhaseMoved, NSMakePoint(l.x - 30 * i, l.y));
         }
         assert(k.isFloating == !locked);
+        if (!locked) {  // the right half's window went away under the finger, and its lift with it
+            [onGlass removeObjectForKey:@"two"], glass(k, @"one", NSTouchPhaseEnded, d);
+            const NSPoint f = onKey(left, keyOf(0x07)), h = onKey(left, keyOf(0x0d));
+            glass(k, @"one", NSTouchPhaseBegan, f), glass(k, @"three", NSTouchPhaseBegan, h);
+            for (int i = 1; i <= 5; ++i) glass(k, @"one", NSTouchPhaseMoved, NSMakePoint(f.x - 20 * i, f.y)), glass(k, @"three", NSTouchPhaseMoved, NSMakePoint(h.x + 20 * i, h.y));
+            assert(!k.isFloating);
+            glass(k, @"three", NSTouchPhaseEnded, h), glass(k, @"one", NSTouchPhaseEnded, f);
+            assert(idle(k));
+            break;
+        }
         glass(k, @"two", NSTouchPhaseEnded, l), glass(k, @"one", NSTouchPhaseEnded, d);
         assert(idle(k));
         if (locked) {

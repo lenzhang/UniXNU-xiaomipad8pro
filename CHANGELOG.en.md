@@ -7,6 +7,8 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 
 ## [Unreleased]
 
+- **The split on-screen keyboard should no longer lose letters when two thumbs type in turn (`W-580`)**: with one thumb still down, the letter of the other half was lost, either way round; the change in v1.3.8 had no effect. The split keyboard is two windows. From macOS 27 on, once a gesture recognizer in one window has a finger, the system keeps new fingers from the recognizers of other windows until all fingers are up. The keyboard now says, with a public setting of the system, that its halves may be used at once; a pinch with a finger on each half still works. On a Mac, the system's own dispatch code gave the same wrong letters as the tablet before the change, and every letter after it. **Host only, tablet pending**.
+
 ## [v1.3.8] — 2027-01-02
 
 Every user should update (see [docs/release-notes/v1.3.8.en.md](docs/release-notes/v1.3.8.en.md)). The GPU driver is now DirectMetal `v1.3.5`.

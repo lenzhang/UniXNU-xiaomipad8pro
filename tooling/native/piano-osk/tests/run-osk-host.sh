@@ -121,8 +121,10 @@ fault 'a finger that rolls while it lifts types the second character' TouchHands
 fault "the floating keyboard takes a tap's roll for a pull" TouchHands.h 'return way > 30.0f ? way : 30.0f;' 'return way;'
 fault 'a second finger on the same key makes a pull of the first' TouchBoard.m '![(NSObject *)finger isEqual:latest]' 'false'
 fault 'a hand that rests on the keys stops the cursor' TouchBoard.m 'if (shown.kind != TOUCH_CURSOR) {' 'if (true) {'
-fault 'a finger on the other half has no view, and nobody hears of it' TouchBoard.m ' ?: [board halfAt:[board pointOf:[board convertPoint:context.point fromView:nil]]] ? board : nil;' ';'
-fault 'a finger on the other half types nothing' TouchBoard.m 'if (half && half != self) return [half press:finger point:[self point:p on:half] at:time];' ''
+fault 'a thumb on one half keeps the other half from the next finger' TouchBoard.m 'self.exclusiveGestureBehavior = NSViewExclusiveGestureBehaviorNotExclusive;' ';'
+fault 'a pinch with a finger on each half is none' TouchBoard.m 'if (_part == kTouchRightHalf && self.other)' 'if (false)'
+fault 'a finger on the right half types on the left one' TouchBoard.m 'if (half != self) return [half press:finger point:[self point:p on:half] at:time];' ''
+fault 'a finger whose window went away stays in the count' TouchBoard.m 'if (contactPoints[finger]) contactPoints' 'contactPoints'
 fault 'the thumb on one space bar moves the cursor of the other' TouchBoard.m 'if (half) half->latest = nil;' ''
 fault 'a key stays down after a pinch on the lock screen' TouchBoard.m '[deferredDownPoints removeObjectForKey:finger];
         [self lift:finger at:time];' '[deferredDownPoints removeObjectForKey:finger];'

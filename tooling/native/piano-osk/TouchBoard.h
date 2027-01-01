@@ -38,9 +38,5 @@
 - (void)endTouch:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time;
 @end
 
-@interface TouchPanel : NSPanel
-@property (weak) TouchBoard *board;
-@end
-
 // The window, not on the screen yet: its content view has one subview, the backdrop, which has the board.
-TouchPanel *touchPanel(TouchBoard *board);
+NSPanel *touchPanel(TouchBoard *board);
