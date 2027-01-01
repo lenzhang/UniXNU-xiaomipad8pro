@@ -64,6 +64,23 @@ removed its own for the same reason. `airportd`'s launch match is satisfied by P
 `IOClassNameOverride`, as before. SystemConfiguration's test (`IOObjectConformsTo` on en0's controller) no longer holds: see the
 tablet check below.
 
+## Not a second "Wi-Fi" port
+
+configd lists every `IONetworkInterface` node, and calls it Wi-Fi when its parent is an `IO80211Controller`. `IOSkywalkFamily` puts
+such a node (`IOSkywalkLegacyEthernetInterface`, for software older than Skywalk) below an Ethernet interface of Skywalk that has no
+`IOInterfaceUnit` yet, so ours got one. `awdl0` and `llw0` of a Mac (27.2.1, Apple silicon) have none and are not listed.
+
+`PianoAwdlInterface` has `HiddenInterface` = true from before it is attached. SystemConfiguration looks for the key from the node up
+through its parents (`createInterface`, `SCNetworkInterface.c`, configd-1405.120.5), leaves the interface out of
+`SCNetworkInterfaceCopyAll`, and configd makes no network service for it. The Mac's own `anpi0` has the same key. In 27.3's shared
+cache only SystemConfiguration contains it; `sharingd`, `wifip2pd`, `airportd` and `rapportd` (27.2.1) do not, so AirDrop cannot
+choose by it. `HiddenConfiguration` is a different key and wrong here: on a built-in interface configd then runs a DHCP service of
+its own. There is no `llw0` here.
+
+A tablet that ran an earlier version can keep a saved service for `awdl0` in `preferences.plist`. configd does not remove it; it
+does what it did before, and Settings may go on showing it. `networksetup -removenetworkservice <name>` removes it for good, as no
+new one is made. The entry in `NetworkInterfaces.plist` only holds the name and is harmless.
+
 ## Building
 
 `tooling/k27/build-native-piano-awdl.sh` runs the gate's self-test, `awdl_state_host`, checks the collection against the pinned manifest
@@ -76,6 +93,7 @@ and refuses another one, builds, and checks vtables and imports of the objects. 
 | --- | --- | --- |
 | Boot, AirDrop off | en0 joins; `networksetup -listallhardwareports` still says Wi-Fi for en0; no AWDL line in the log | en0 is listed as Ethernet, or does not join |
 | AirDrop on | `awdl0` up; log: vdev 1 started; en0 stays joined | firmware assert, en0 leaves |
+| `networksetup -listallhardwareports \| grep -A1 'Port: Wi-Fi$'`, `awdl0` up | one port, `Device: en0` (or `en1`); before this change `Device: awdl0` came first | `awdl0` is listed, or en0 is not |
 | Another account's device, both ways | listed, asks, the file's SHA-256 is the same | en0 ends, or the hash differs |
 | The same account's device, both ways | listed as one's own | not listed: read `defaults read /Library/Preferences/com.apple.Sharing PINPairingAirDrop` |
 | en0 transfer during an AirDrop | goes on; exception links returned equals consumed | the counters part |

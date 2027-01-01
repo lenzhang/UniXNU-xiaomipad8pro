@@ -153,6 +153,10 @@ IOReturn PianoAwdlInterface::activate(IOService *controller, IOWorkLoop *loop, c
 
   controller_ = controller;
   setName("PianoAwdlInterface");
+  // IOSkywalkFamily puts an IONetworkInterface node for older software below this one, and configd would list it as a second
+  // "Wi-Fi" port with a network service. Its key for that, set before the node exists. Not HiddenConfiguration: on a built-in
+  // interface that one makes configd run a DHCP service of its own.
+  setProperty("HiddenInterface", true);
   if (!attach(controller)) return failActivate(2u, kIOReturnError);
   attached_ = true;
 
