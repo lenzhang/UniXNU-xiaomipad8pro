@@ -25,7 +25,7 @@ METHODS = [N + 'scaleCursor', N + 'compressedFlip', N + 'openDecoded', 'void Nat
            'void NativeGopDisplay::recordCursor', 'void NativeGopDisplay::recordLatch', 'void NativeGopDisplay::traceFence', V + 'traceShown', V + 'traceVsync', 'void NativeGopDisplay::invalidateCursorHoldImage',
            N + 'runCursorPosition', V + 'prepareCursorRetry', 'bool NativeGopDisplay::cursorCanOutliveBase',
            'bool NativeGopDisplay::runCursorJob', 'void NativeGopDisplay::cursorRefusal', 'uint32_t NativeGopDisplay::callDirectFrame',
-           N + 'restoreDirect', N + 'endDirectLease', N + 'keepDirect', N + 'releasePanelSurface', N + 'copyPanelPicture', V + 'clearScanout', 'bool NativeGopDisplay::panelFenceReady', 'void NativeGopDisplay::noteJobFence',
+           N + 'restoreDirect', N + 'endDirectLease', N + 'keepDirect', N + 'releasePanelSurface', 'NativeGopDisplay::PanelCopy __attribute__((noinline)) NativeGopDisplay::copyPanelPicture', V + 'clearScanout', 'bool NativeGopDisplay::panelFenceReady', 'void NativeGopDisplay::noteJobFence',
            'bool NativeGopDisplay::openSource', 'bool NativeGopDisplay::runJob', 'int NativeGopDisplay::copyBootArtwork', 'bool NativeGopDisplay::coverBootSwap',
            'bool NativeGopDisplay::directProducerReady', 'bool NativeGopDisplay::directSourcesCurrent',
            V + 'recordDirectLeaseFailure', 'gopfence::Acquire NativeGopDisplay::waitDirectFallback', N + 'runOrdinaryFallback', 'void NativeGopDisplay::leaveUndrawn', 'bool NativeGopDisplay::leaveDirectUndrawn',

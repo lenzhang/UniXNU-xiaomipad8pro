@@ -3,7 +3,8 @@
 """Once WindowServer has shown a frame, the picture of the start is never on the panel again (W-452).
 
 Runs the production copy loop and looks at the pixels the panel scans after each step: a refresh-rate change, a lease lost while
-nothing is drawn, a frame the GPU has not finished, the display going off, a revert of PianoDpu's own.
+nothing is drawn, a frame the GPU has not finished, the display going off, a revert of PianoDpu's own. A GPU that is busy never makes the
+panel black (W-568).
 --driver runs the same steps on another NativeGopDisplay.cpp."""
 
 from argparse import ArgumentParser
@@ -92,6 +93,7 @@ int main()
 
   goptiles::desktop.want(true);
   goptiles::desktop.connected(1);
+  static bool leased;
 
   step("refresh-rate change: the frame stays, its lease ends, the next frame is direct again", {
     [](NativeGopDisplay &d) { assert(onPanel(d) == kBoot); show(d, a); },
@@ -140,7 +142,6 @@ int main()
   // The flip trace names it: the jobs that wrote a surface after the fence its frame was judged finished by (W-457).
   for (const bool direct : {true, false}) {
     const uint64_t before = gFlipTrace->counts[unsigned(gopcompose::fliptrace::Count::written)];
-    static bool leased;
     leased = direct;
     step(direct ? "a surface written while it is on the panel, a direct frame" : "a surface written while it is on the panel, a flip", {
       [](NativeGopDisplay &d) { d.fDirectEnabled = leased; show(d, a); },
@@ -178,6 +179,57 @@ int main()
     [](NativeGopDisplay &d) { assert(d.dpu.base == &a); d.ordinaryReady = false; show(d, b, 50000); },
     [](NativeGopDisplay &d) { assert(d.fUnfinished && !d.dpu.base && onPanel(d) == kA); }});
 
+  // The GPU is busy with a long job: it neither finishes the next frame nor decodes the last one's tiles (tablet 1, W-568).
+  static IOSurface rows;
+  rows = picture(imageA);
+  static const auto held = [](NativeGopDisplay &d) {
+    return onPanel(d) == kA && d.dpu.base == &a && !a.lease.refs && !d.scratch.flight.empty() && d.fDoneSerial < d.fWaitSerial &&
+           !d.fUnfinished;
+  };
+  for (const bool direct : {true, false}) {
+    leased = direct;
+    step(direct ? "the GPU is busy: the last frame stays until the next one is done" : "the same without direct scanout", {
+      [](NativeGopDisplay &d) { d.fDirectEnabled = leased; compress(a, imageA); show(d, a); },
+      [](NativeGopDisplay &d) { assert(onPanel(d) == kA); d.ordinaryReady = false; show(d, b, 50000); },
+      [](NativeGopDisplay &d) { assert(held(d) && "never black, and its producer does not get the surface back"); },
+      [](NativeGopDisplay &d) { assert(held(d)); d.ordinaryReady = true; },
+      [](NativeGopDisplay &d) { assert(onPanel(d) == kB && d.fDoneSerial == d.fWaitSerial && !d.fUnfinished && !d.fUnfinishedJobs); }});
+  }
+
+  step("the GPU is busy and the next frame was written again: the last one stays until it can be copied", {
+    [](NativeGopDisplay &d) { compress(a, imageA); show(d, a); },
+    [](NativeGopDisplay &d) { show(d, b); ++b.seed; },
+    [](NativeGopDisplay &d) { assert(held(d)); },
+    [](NativeGopDisplay &d) { assert(held(d)); gGpu.rows = &rows; },
+    [](NativeGopDisplay &d) {
+      assert(onPanel(d) == kA && !d.dpu.base && d.fUnfinished && d.fDoneSerial == d.fWaitSerial);
+      gGpu.rows = nullptr;
+      show(d, b);
+    },
+    [](NativeGopDisplay &d) { assert(onPanel(d) == kB); }});
+
+  step("the display goes off while the GPU is busy: black at once, then the next frame", {
+    [](NativeGopDisplay &d) { compress(a, imageA); show(d, a); },
+    [](NativeGopDisplay &d) { d.ordinaryReady = false; show(d, b, 50000); },
+    [](NativeGopDisplay &d) { assert(held(d)); park(d, true); },
+    [](NativeGopDisplay &d) {
+      assert(d.fDirectBarrierOK && !d.dpu.base && onPanel(d) == kCleared);
+      d.fDirectBarrier = false;
+      d.ordinaryReady = true;
+    },
+    [](NativeGopDisplay &d) { assert(onPanel(d) == kB); }});
+
+  step("WindowServer ends while the GPU is busy: its swap is over, the frame stays until the next WindowServer's", {
+    [](NativeGopDisplay &d) { compress(a, imageA); show(d, a); },
+    [](NativeGopDisplay &d) { d.ordinaryReady = false; show(d, b, 50000); },
+    [](NativeGopDisplay &d) { assert(held(d)); d.fDirectClosedThrough = d.fWaitSerial; },
+    [](NativeGopDisplay &d) {
+      assert(onPanel(d) == kA && d.fDoneSerial == d.fWaitSerial);
+      d.ordinaryReady = true;
+      show(d, b);
+    },
+    [](NativeGopDisplay &d) { assert(onPanel(d) == kB && d.dpu.base == &b); }});
+
   step("the display goes off, from a direct frame and from a kept one: black", {
     [](NativeGopDisplay &d) { show(d, a); },
     [](NativeGopDisplay &d) { park(d, true); },
@@ -209,7 +261,7 @@ int main()
     [](NativeGopDisplay &d) { assert(d.dpu.base == &artwork && splashIs(kBoot)); show(d, a); },
     [](NativeGopDisplay &d) { assert(onPanel(d) == kA && splashIs(kCleared)); }}, true);
 
-  std::puts("NativeGopDisplay boot pixels: 13 scenarios passed");
+  std::puts("NativeGopDisplay boot pixels: 18 scenarios passed");
 }
 '''
 

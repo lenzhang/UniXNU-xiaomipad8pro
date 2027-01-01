@@ -1015,7 +1015,8 @@ private:
     bool __attribute__((noinline)) endDirectLease();
     bool __attribute__((noinline)) keepDirect(bool keepCursor = false);
     bool __attribute__((noinline)) releasePanelSurface(bool keepCursor = false, bool dark = false);
-    bool __attribute__((noinline)) copyPanelPicture();
+    enum class PanelCopy { done, later, never };
+    PanelCopy __attribute__((noinline)) copyPanelPicture();
     void __attribute__((noinline)) clearScanout();
     bool fCopyAnyPicture = false;   // copy worker: copyBootArtwork takes any frame, not the boot artwork alone
     bool fBootPixels = true;        // copy worker: the boot framebuffer can still hold the picture of the start
@@ -5806,7 +5807,10 @@ bool __attribute__((noinline)) NativeGopDisplay::keepDirect(bool keepCursor)
 
 // A swap completes without its picture, so the surface on the panel goes back to its producer, which may draw it again. Its picture
 // is copied to the boot framebuffer while PianoDpu's window still holds it (after the lease: a decoder cannot import leased tiles).
-// Black when it cannot be read, or when the panel goes off (dark): a wake must not show the desktop of before.
+// False: it cannot be copied yet. The GPU decodes the tiles, and it is often its being late that brought us here. The surface then
+// stays on the panel and the swap stays open, so its producer does not get it back; the caller's job runs again and shows its own
+// frame or copies this one (black for 2 s behind a long job of an app's otherwise, tablet 1, 2027-01-01, W-568).
+// Black when the panel goes off (dark): a wake must not show the desktop of before. And when PianoDpu has no settled frame to read.
 bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(bool keepCursor, bool dark)
 {
     const bool direct = fDirectNeedsShadow;
@@ -5825,7 +5829,10 @@ bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(bool keepCu
         }
         return true;
     }
-    if (dark || !copyPanelPicture())
+    const auto copy = dark ? PanelCopy::never : copyPanelPicture();
+    if (copy == PanelCopy::later)
+        return false;
+    if (copy == PanelCopy::never)
         clearScanout();
     if (!keepCursor && !clearCursorPlane())
         return false;
@@ -5841,22 +5848,23 @@ bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(bool keepCu
     return true;
 }
 
-// The frame on the panel, as rows in the boot framebuffer. True too when the boot framebuffer itself is on the panel.
-bool __attribute__((noinline)) NativeGopDisplay::copyPanelPicture()
+// The frame on the panel, as rows in the boot framebuffer. Done too when the boot framebuffer itself is on the panel.
+NativeGopDisplay::PanelCopy __attribute__((noinline)) NativeGopDisplay::copyPanelPicture()
 {
     if (!findFlipService())
-        return false;
+        return PanelCopy::never;
     PianoDpuScanoutRequest read{copyBootArtwork, this, ENXIO, decodeBootArtwork};
     fCopyAnyPicture = true;
     const auto status = fDpu->callPlatformFunction(kPianoDpuScanoutFunction, false, &read, nullptr, nullptr, nullptr);
     fCopyAnyPicture = false;
     if (status == kIOReturnSuccess && !read.error)
-        return true;
+        return PanelCopy::done;
+    const bool later = status == kIOReturnBusy || (status == kIOReturnSuccess && read.error == EBUSY);
     static unsigned failures;
     if (++failures <= 8 || failures % 100 == 0)
-        GOPLOG("the last frame could not be copied (%#x, error %d): the panel is black until the next one (%u so far)\n", status,
-               int(read.error), failures);
-    return false;
+        GOPLOG("the last frame could not be copied (%#x, error %d): %s (%u so far)\n", status, int(read.error),
+               later ? "it stays on the panel and the swap after it waits" : "the panel is black until the next one", failures);
+    return later ? PanelCopy::later : PanelCopy::never;
 }
 
 void __attribute__((noinline)) NativeGopDisplay::clearScanout()
@@ -6835,15 +6843,19 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     case gopcompose::Verdict::Unfinished:   // the previous composition stays on the panel; the ticks retry (swap_begin_gated)
         if (!job.refresh) {
             const bool keepCursor = cursorCanOutliveBase(job);
-            if (!keepCursor && !clearCursorPlane()) return false;
-            fPanel.current = false;   // the next job composes the whole panel
-            fUnfinishedJobs++;
             if (fPanel.flipped) {     // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
-                releasePanelSurface(keepCursor);
+                if (!releasePanelSurface(keepCursor)) {
+                    fSwapTimeline->frameHeld = true;   // it is there still: the swap waits, the job asks for its fence again
+                    return false;
+                }
                 fPanel.flipped = false;
                 fPanel.cursor = Rect();
                 GOPLOG("flip mode: a copy of the last frame is on the panel until the GPU finishes the next one\n");
+            } else if (!keepCursor && !clearCursorPlane()) {
+                return false;
             }
+            fPanel.current = false;   // the next job composes the whole panel
+            fUnfinishedJobs++;
             static unsigned undrawn;
             if (++undrawn <= 8 || undrawn % 100 == 0)
                 GOPLOG("the GPU had not finished %s after %u ms (fence %u): not copied, the previous frame stays; retried at the next "
@@ -8561,10 +8573,13 @@ static int readDecoded(IOMemoryMap *scanout, OSObject *object, OSObject *backing
 int NativeGopDisplay::decodeBootArtwork(void *context, OSObject *surface, OSObject *memory, const PianoDpuCompressed &c)
 {
     auto *display = static_cast<NativeGopDisplay *>(context);
-    if (c.width != display->fVideo.v_width || c.height != display->fVideo.v_height)
+    const pianodpu::overlay::BaseSize size{c.width, c.height};
+    const bool native = c.width == display->fVideo.v_width && c.height == display->fVideo.v_height;
+    if (!native && !(display->fCopyAnyPicture && pianodpu::overlay::validBaseSize(size)))
         return ENOTSUP;
     return readDecoded(display->fScanoutMap, surface, memory, c, [&](OSObject *, IOMemoryMap *map, const NGPImage &rows) {
-        return display->saveBootArtwork(map, rows.offset, uint32_t(rows.pitch));
+        return native ? display->saveBootArtwork(map, rows.offset, uint32_t(rows.pitch))
+                      : display->saveStretched(map, rows.offset, uint32_t(rows.pitch), size);
     });
 }
 

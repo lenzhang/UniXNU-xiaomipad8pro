@@ -148,7 +148,7 @@ uint64_t ticketNowUs() { return clockUs; }
 void invalidateForRead(const uint8_t *, uint64_t) {}
 void *IOMallocData(size_t bytes) { return std::malloc(bytes); }
 void IOFreeData(void *p, size_t) { std::free(p); }
-constexpr int kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOReturnOffline = 2;
+constexpr int kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOReturnOffline = 2, kIOReturnBusy = 3;
 using IOReturn = int;
 class OSSymbol {};
 // The GPU client behind the presenter: it is asked for rows and never for tiles.
@@ -446,7 +446,8 @@ struct NativeGopDisplay {
   bool endDirectLease();
   bool keepDirect(bool keepCursor = false);
   bool releasePanelSurface(bool keepCursor = false, bool dark = false);
-  bool copyPanelPicture();
+  enum class PanelCopy { done, later, never };
+  PanelCopy copyPanelPicture();
   bool fCopyAnyPicture = false, fBootPixels = true;
   void clearScanout();
   bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence = false);

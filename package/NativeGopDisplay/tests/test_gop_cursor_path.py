@@ -27,7 +27,7 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            # caaf54b29 marked the definition noinline; the anchor must carry the attribute
            'bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(',
            'bool __attribute__((noinline)) NativeGopDisplay::endDirectLease(', 'bool __attribute__((noinline)) NativeGopDisplay::keepDirect(',
-           'bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(', 'bool __attribute__((noinline)) NativeGopDisplay::copyPanelPicture(',
+           'bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(', 'NativeGopDisplay::PanelCopy __attribute__((noinline)) NativeGopDisplay::copyPanelPicture(',
            'void __attribute__((noinline)) NativeGopDisplay::clearScanout(',
            'bool NativeGopDisplay::panelFenceReady(', 'void NativeGopDisplay::noteJobFence(', 'bool NativeGopDisplay::runJob(',
            'static gopbootcover::Picture bootPicture(', 'int NativeGopDisplay::copyBootArtwork(',
@@ -714,7 +714,13 @@ static void scaledDesktopTiles()
         gGpu.rows = nullptr;   // nobody decodes: the picture is held for another try, never read as rows
         ++b.seed;
         assert(!d.openSource(&b, &source, &mapped, true) && d.scratch.frameHeld);
+        // The frame on the panel: it stays until its rows are there, then its copy fills the panel.
+        assert(!d.releasePanelSurface() && d.dpu.base == &a && d.fPanel.flipped && !d.dpu.bootFlips);
+        gGpu.rows = &rows;
       }
+      assert(d.releasePanelSurface() && !d.dpu.base && !d.fPanel.flipped && d.dpu.bootFlips == 1);
+      for (size_t at : {size_t(0), size_t(700) * 12800 + 6400, size_t(2135) * 12800 + 12796})
+        assert(d.fScanout[at] == 0x5a && d.fScanout[at + 1] == 0x5a && d.fScanout[at + 2] == 0x5a);
       assert(d.restoreDirect());
     }
   gGpu = {};
