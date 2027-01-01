@@ -67,14 +67,20 @@ static inline void touch_arm_flick(TouchHands *h, bool canFlick) {
     if (h->kind == TOUCH_WAITS && !touch_space_waits(h)) h->canFlick = canFlick;
 }
 
-// Downward key flick geometry (top-left coordinates: +y is downward).
-// Commits at ~10..18 pt downward travel within a wide, natural ~108-degree downward fan (dy >= |dx| * 0.72).
+// How far down a finger goes for the key's second character, in points. A finger that types also moves: it rolls while it lifts, and
+// a fast one is on its way to the next key before it is up, by our estimate 2 to 3 mm in all. So this is a pull a tap does not make: three fifths of
+// the key, 7.6 mm on the whole keyboard in landscape. An iPad asks for 45 points, 8.7 mm, and for three fifths of the key for
+// one of its kinds of key (UIKitCore 27.2.1, -[UIKeyboardLayoutStar updatePanAlternativesForTouchInfo:]). The floating keyboard's
+// keys are so small that three fifths of one come close to a tap's own movement: at least 30 points, 4.4 mm.
+static inline float touch_flick_way(float rowHeight) {
+    const float way = rowHeight * 0.6f;
+    return way > 30.0f ? way : 30.0f;
+}
+
+// +y is downward. More down than sideways, with room for the slant of a thumb.
 static inline bool touch_flick_test(float dx, float dy, float rowHeight) {
-    float need = rowHeight * 0.20f;
-    if (need < 10.0f) need = 10.0f;
-    if (need > 18.0f) need = 18.0f;
     const float adx = dx < 0.0f ? -dx : dx;
-    return dy >= need && dy >= adx * 0.72f;
+    return dy >= touch_flick_way(rowHeight) && dy >= adx * 0.72f;
 }
 
 // The finger has stayed. COUNT: how many forms the letter has with itself; one is none to choose from, and the key goes on repeating.
@@ -130,7 +136,8 @@ static inline TouchQueue touch_move(TouchHands *h, unsigned key, TouchPart part,
         }
     } else if (h->kind == TOUCH_FLICK) {
         h->x = x, h->y = y;
-        if (y - h->startY < 5.0f) h->kind = TOUCH_NO_HOLD;
+        // Back more than half the way: the finger has changed its mind, and the letter stays.
+        if (y - h->startY < touch_flick_way(height / kTouchRows) / 2) h->kind = TOUCH_NO_HOLD;
     } else if (h->kind == TOUCH_ALTERNATES) {
         if (h->canFlick && h->chosen == 0 && touch_flick_test(x - h->startX, y - h->startY, height / kTouchRows)) {
             h->kind = TOUCH_FLICK;

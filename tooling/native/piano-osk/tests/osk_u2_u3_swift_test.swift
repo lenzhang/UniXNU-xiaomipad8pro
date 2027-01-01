@@ -93,8 +93,11 @@ private func testKeyFlickStateMachine() {
     _ = touch_press(&hands, qKey, 80, 40, true)
     touch_arm_flick(&hands, true)
     check(hands.kind == TOUCH_WAITS)
-    // Angled ~48-degree natural thumb flick downward (dx = 14, dy = 16).
-    _ = touch_move(&hands, qKey, kTouchWhole, 94, 56, 410, 219)
+    // The roll of a finger that lifts, 3.5 mm down, is no flick on the floating keyboard either.
+    _ = touch_move(&hands, qKey, kTouchWhole, 90, 63.6, 410, 219)
+    check(hands.kind == TOUCH_WAITS)
+    // Angled ~48-degree natural thumb flick downward (dx = 28, dy = 32).
+    _ = touch_move(&hands, qKey, kTouchWhole, 108, 72, 410, 219)
     check(hands.kind == TOUCH_FLICK)
     var stroke = TouchStroke(usage: 0x1e, modifiers: 0)
     let out = touch_lift(&hands, qKey, true, &stroke, 1)

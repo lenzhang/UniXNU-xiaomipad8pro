@@ -75,6 +75,7 @@ static CGImageRef draw(NSSize size, CGFloat scale, void (^drawing)(void)) {
     TouchPinch pinch;
     BOOL pinchConsumedGesture;
     id<NSCopying> dragBarFinger, expandBarFinger;
+    id<NSCopying> latest;  // the finger that came down last: it holds, flicks and moves the cursor
     NSPoint dragLastScreen;
     CGFloat magnifyAccum;
     BOOL magnifyCommitted;
@@ -459,6 +460,7 @@ static Paint ink(Cap look, BOOL dark) {
     touch_pinch_reset(&pinch);
     pinchConsumedGesture = NO;
     dragBarFinger = expandBarFinger = nil;
+    latest = nil;
 }
 
 // From the top left corner.
@@ -506,6 +508,7 @@ static Paint ink(Cap look, BOOL dark) {
     [self lift:finger at:time];
     if (key == kTouchKeyCount) return;
     fingers[finger] = @(key);
+    if (shown.kind != TOUCH_CURSOR) latest = finger;  // a hand that rests on the keys does not take the cursor over
     [self.hands press:key on:self point:p at:time];
 }
 
@@ -520,7 +523,10 @@ static Paint ink(Cap look, BOOL dark) {
         return;
     }
     NSNumber *key = fingers[finger];
-    if (key && shown.kind != TOUCH_NO_HOLD && key.unsignedIntValue == shown.key) [self.hands move:shown.key on:self point:p];
+    // Two fingers can be on one key. The way is measured from where the later one came down, so only that one's moves count: the
+    // first one's place, lower on the key, would look like a pull downward.
+    if (!key || ![(NSObject *)finger isEqual:latest]) return;
+    if (shown.kind != TOUCH_NO_HOLD && key.unsignedIntValue == shown.key) [self.hands move:shown.key on:self point:p];
 }
 
 - (void)beginTouch:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {

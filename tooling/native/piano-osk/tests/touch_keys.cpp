@@ -400,23 +400,23 @@ static void testFlicks() {
     t.down(q, true);
     touch_arm_flick(&t.hands, true);
     assert(t.hands.kind == TOUCH_WAITS && !t.idle());
-    t.move(q, 804, 422);  // dy = +22 (>= 18.8 threshold, within downward cone)
+    t.move(q, 804, 452);  // the key is 85.4 points high, three fifths of it 51.2
     assert(t.hands.kind == TOUCH_FLICK && t.idle());
     t.up(q, true, digit1, 1);
     assert(t.all() == Text({q, kTouchDelete, 0x1e}) && t.idle() && t.hands.kind == TOUCH_NO_HOLD);
 
-    // 2. Natural angled thumb flick (~48 deg, dx = 16, dy = 18) on A -> '@' succeeds forgivingly and leaves modifiers clean.
+    // 2. Natural angled thumb flick (~48 deg, dx = 48, dy = 53) on A -> '@' succeeds forgivingly and leaves modifiers clean.
     t.down(a, true);
     touch_arm_flick(&t.hands, true);
-    t.move(a, 816, 418);
+    t.move(a, 848, 453);
     assert(t.hands.kind == TOUCH_FLICK && t.idle());
     t.up(a, true, atSign, 1);
     assert(t.all() == Text({a, kTouchDelete, 0x1f | kUp}) && t.idle());
 
-    // 3. Predominantly sideways movement (dx = 34, dy = 18 -> dy < |dx| * 0.72) is NOT a downward flick.
+    // 3. Predominantly sideways movement (dx = 80, dy = 53 -> dy < |dx| * 0.72) is NOT a downward flick.
     t.down(w, true);
     touch_arm_flick(&t.hands, true);
-    t.move(w, 834, 418);
+    t.move(w, 880, 453);
     assert(t.hands.kind == TOUCH_WAITS && !t.idle());
     t.up(w, true, digit1, 1);
     assert(t.all() == Text({w}) && t.idle());
@@ -428,28 +428,111 @@ static void testFlicks() {
     touch_arm_flick(&t.hands, true);
     t.take(touch_held(&t.hands, 5));
     assert(t.hands.kind == TOUCH_ALTERNATES && t.hands.chosen == 0);
-    t.move(e, 804, 422);
+    t.move(e, 804, 452);
     assert(t.hands.kind == TOUCH_FLICK && t.idle());
     t.up(e, false, digit3, 1);
     assert(t.all() == Text({e, kTouchDelete, 0x20}) && t.idle());
 
-    // 4. Sliding back upward near startY cancels an in-progress flick cleanly.
+    // 5. Sliding back by more than half the way cancels an in-progress flick cleanly; less does not.
     t.down(q, true);
     touch_arm_flick(&t.hands, true);
-    t.move(q, 800, 424);
+    t.move(q, 800, 454);
     assert(t.hands.kind == TOUCH_FLICK && t.idle());
-    t.move(q, 800, 402);  // y - startY = 2 < 5 -> cancelled
+    t.move(q, 800, 427);
+    assert(t.hands.kind == TOUCH_FLICK);
+    t.move(q, 800, 425);
     assert(t.hands.kind == TOUCH_NO_HOLD && t.idle());
     t.up(q, false, digit1, 1);
     assert(t.all() == Text({q}) && t.idle());
 
-    // 5. Unarmed press (e.g. modifier chord or non-flick key) ignores downward motion.
+    // 6. Unarmed press (e.g. modifier chord or non-flick key) ignores downward motion.
     t.down(q, true);
     touch_arm_flick(&t.hands, false);
-    t.move(q, 800, 430);
+    t.move(q, 800, 460);
     assert(t.hands.kind == TOUCH_WAITS && !t.idle());
     t.up(q, true, digit1, 1);
     assert(t.all() == Text({q}) && t.idle());
+}
+
+// Fingers as a touch panel reports them: one place every 1/240 s, a little off each time. A finger lands, stays 30 to 180 ms and lifts.
+// While it lifts its contact rolls, mostly toward the hand, which is down the screen, by up to 3.5 mm. Typing fast, the next
+// finger is down before this one is up, often by the other thumb. None of that may give a key's second character, on any keyboard;
+// a pull down over the key always does.
+static void testTraces() {
+    // The last one: at "1800 x 1202" the floating keyboard's keys are the smallest there are, in millimetres.
+    struct { const char *name; float w, h; TouchPart part; double wide = 1600; } boards[] = {
+        {"landscape", 1600, touch_height(1600, 1068), kTouchWhole},
+        {"portrait", 1068, touch_height(1068, 1600), kTouchWhole},
+        {"left half", 1068.f * 33 / 62, touch_height(1068, 1068), kTouchLeftHalf},
+        {"right half", 1068.f * 32 / 62, touch_height(1068, 1068), kTouchRightHalf},
+        {"floating", 410, 219, kTouchWhole},
+        {"floating, more space", 410, 219, kTouchWhole, 1800},
+    };
+    const TouchStroke second[1] = {{0x1e, 0}};  // 1
+    struct Finger { unsigned usage; float x, y, slant, roll; int lands, lifts; bool pulls; };
+    unsigned taps = 0, pulls = 0, overlaps = 0;
+    double farthest = 0;
+    for (const auto &b : boards) {
+        const double ptPerMm = b.wide / 236.8;
+        std::mt19937 dice(580);
+        auto between = [&](double lo, double hi) { return lo + (hi - lo) * (dice() / 4294967295.0); };
+        std::vector<unsigned> letters;
+        for (unsigned key = 0; key < kTouchKeyCount; ++key)
+            if (kTouchKeys[key].usage >= 0x04 && kTouchKeys[key].usage <= 0x1d && touch_rect(key, b.part, b.w, b.h).w > 0) letters.push_back(key);
+        for (int round = 0; round < 200; ++round) {
+            // Fifteen letters: 60 to 200 ms from one to the next, each finger down for 30 to 180 ms.
+            std::vector<Finger> text;
+            Text want;
+            int at = 0, last = 0;
+            for (int n = 0; n < 15; ++n) {
+                unsigned key = letters[dice() % letters.size()];
+                // Two fingers on one key are two boards' matter (touch_keyboard.m): here the key is free when it is pressed again.
+                while (!text.empty() && kTouchKeys[key].usage == text.back().usage) key = letters[dice() % letters.size()];
+                const TouchRect r = touch_rect(key, b.part, b.w, b.h);
+                const bool pull = dice() % 10 == 0;
+                Finger f = {};
+                f.usage = kTouchKeys[key].usage;
+                f.x = r.x + r.w * (float)between(0.1, 0.9), f.y = r.y + r.h * (float)between(0.1, 0.9);
+                f.pulls = pull;
+                f.roll = (float)(pull ? std::max(8.0 * b.h / kTouchRows / 85.4, 4.6) * between(1, 1.6) : between(-1, 3.5));
+                f.slant = (float)between(-0.9, 0.9);  // sideways for each mm down
+                // A pull is made alone, as a deliberate gesture is: it starts when the others are up and ends before the next.
+                f.lands = pull ? std::max(at, last) + 5 : at;
+                for (const Finger &o : text) if (o.usage == f.usage && o.lifts >= f.lands) f.lands = o.lifts + 1;
+                f.lifts = f.lands + (int)between(pull ? 20 : 7, 43);
+                if (f.lands < last) ++overlaps;
+                last = std::max(last, f.lifts);
+                at = (pull ? last + 5 : f.lands + (int)between(14, 48));
+                text.push_back(f);
+                want.push_back(f.usage);
+                if (pull) want.push_back(kTouchDelete), want.push_back(0x1e), ++pulls;
+                else ++taps, farthest = std::max(farthest, std::fabs((double)f.roll));
+            }
+            Typist t;
+            for (int now = 0; now <= last; ++now)
+                for (const Finger &f : text) {
+                    const unsigned key = keyOf(f.usage);
+                    if (now == f.lands) {
+                        t.take(touch_press(&t.hands, key, f.x, f.y, true));
+                        touch_arm_flick(&t.hands, true);
+                    } else if (now > f.lands && now < f.lifts) {
+                        // A tap stays and then rolls in its last 30 ms; a pull takes its whole time.
+                        const int from = f.pulls ? f.lands : std::max(f.lands, f.lifts - 8);
+                        const double part = now <= from ? 0 : double(now - from) / (f.lifts - 1 - from);
+                        const double down = (f.roll * part + between(-0.15, 0.15)) * ptPerMm, side = f.slant * down;
+                        t.take(touch_move(&t.hands, key, b.part, f.x + (float)side, f.y + (float)down, b.w, b.h));
+                    } else if (now == f.lifts) {
+                        t.take(touch_lift(&t.hands, key, true, second, 1));
+                    }
+                }
+            const Text got = t.all();
+            if (got != want) std::fprintf(stderr, "%s, round %d: a tap gave a second character or a pull gave none\n", b.name, round);
+            assert(got == want && t.idle());
+        }
+    }
+    assert(taps > 10000 && pulls > 1000 && overlaps > 3000 && farthest > 3.4);
+    std::printf("  traces: %u taps (%u before the finger before was up, rolling up to %.1f mm) gave their letters, %u pulls their symbols\n",
+                taps, overlaps, farthest, pulls);
 }
 
 // Ten fingers, each key down until some later one, in every overlap: what is typed is what was pressed, in that order.
@@ -491,6 +574,7 @@ int main() {
     testCursor();
     testForms();
     testFlicks();
+    testTraces();
     testTenFingers();
     std::puts("touch keys PASS");
     return 0;

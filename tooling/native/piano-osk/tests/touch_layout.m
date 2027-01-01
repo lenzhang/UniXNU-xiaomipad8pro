@@ -104,7 +104,7 @@ int main(void) {
                 NSMutableString *text = [@"x" mutableCopy];
                 type(text, layout, NO, &last, &dead, touch_press(&h, key, 100, 100, true));
                 touch_arm_flick(&h, true);
-                type(text, layout, NO, &last, &dead, touch_move(&h, key, kTouchWhole, 100, 126, 1600, 427));
+                type(text, layout, NO, &last, &dead, touch_move(&h, key, kTouchWhole, 100, 152, 1600, 427));
                 assert(h.kind == TOUCH_FLICK);
                 type(text, layout, NO, &last, &dead, touch_lift(&h, key, true, how.bytes, (unsigned)(how.length / sizeof(TouchStroke))));
                 assert([text isEqual:[@"x" stringByAppendingString:want]]);

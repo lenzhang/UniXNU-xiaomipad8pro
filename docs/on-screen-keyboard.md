@@ -40,7 +40,10 @@ the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm whole, or 10.2 x 10
   Pinyin a held letter is the input method's.
 - Flicking downward on the three letter rows types secondary digits and common symbols in one stroke without switching modes
   (`Q..P` → `1..0`, `A..L` → `@ # $ & * ( ) ' "`, `Z..M` → `% - + = / ; :`, shown as subtle top-corner legends when the active
-  layout can type them).
+  layout can type them). The finger has to go down by three fifths of a key, 7.6 mm on the whole keyboard in landscape and at least
+  30 points on the floating one; back by more than half of that it is the letter again. An iPad asks for 45 points, 8.7 mm, and for
+  three fifths of the key for one kind of key (read in UIKitCore 27.2.1). Up to v1.3.7 it was 1.5 to 2.5 mm, which a finger that
+  rolls while it lifts reaches, so fast typing gave symbols (`W-580`). With two fingers on one key only the later one's way counts.
 - Two-finger pinch-in on the keyboard shrinks it into a draggable **Floating Mini Keyboard** (~410 pt wide with a bottom grabber bar
   and right-corner expand button, clamped inside `visibleFrame` across rotations); two-finger pinch-out or tapping the expand button
   restores full-width docked mode. `PianoMonitor` and scripts can also switch modes via distributed or Darwin notification

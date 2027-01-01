@@ -276,7 +276,7 @@ int main(int argc, char **argv) {
                     const unsigned qKey = keyOf(0x14);
                     touch_press(&miniHands, qKey, 20, 20, true);
                     touch_arm_flick(&miniHands, true);
-                    touch_move(&miniHands, qKey, kTouchWhole, 20, 44, miniSz.w, miniKeysH);
+                    touch_move(&miniHands, qKey, kTouchWhole, 20, 52, miniSz.w, miniKeysH);
                     assert(miniHands.kind == TOUCH_FLICK);
                     [mini showHands:&miniHands capsLock:NO];
                     NSBitmapImageRep *miniFlick = pictures[@"mini-flick"] = screenWith(mini, screen, dark);

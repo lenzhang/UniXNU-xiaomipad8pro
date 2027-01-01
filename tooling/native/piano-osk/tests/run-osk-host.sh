@@ -115,6 +115,12 @@ fault 'a space that comes after the next letter' TouchHands.h 'touch_flush(h, &q
     h->kind = holds' 'h->kind = holds'
 fault 'the space before the trackpad stays in the text' TouchHands.h 'if (!touch_space_waits(h)) touch_add(&q, touch_down(&h->state, key));' 'touch_add(&q, touch_down(&h->state, key));'
 fault 'the letter stays beside its accented form' TouchHands.h '{{kTouchDelete, 0}}' '{{kTouchSpace, 0}}'
+fault 'a finger that rolls while it lifts types the second character' TouchHands.h 'rowHeight * 0.6f;
+    return way > 30.0f ? way : 30.0f;' 'rowHeight * 0.2f;
+    return way < 10.0f ? 10.0f : way > 18.0f ? 18.0f : way;'
+fault "the floating keyboard takes a tap's roll for a pull" TouchHands.h 'return way > 30.0f ? way : 30.0f;' 'return way;'
+fault 'a second finger on the same key makes a pull of the first' TouchBoard.m '![(NSObject *)finger isEqual:latest]' 'false'
+fault 'a hand that rests on the keys stops the cursor' TouchBoard.m 'if (shown.kind != TOUCH_CURSOR) latest' 'latest'
 fault 'the shift of the letter falls on the dead key' TouchKeys.h 's->now.modifiers = strokes[i].modifiers, out' 's->now.modifiers |= strokes[i].modifiers, out'
 fault 'a modifier tapped twice sends no second press' TouchKeys.h 'touch_set(s, &s->now.modifiers, modifier, false, &out);' ''
 fault 'a key smaller than a finger' TouchKeys.h '4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 5,' '4, 6, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 3,'

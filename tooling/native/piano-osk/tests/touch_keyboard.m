@@ -642,13 +642,13 @@ static void testScreenChanges(TestKeyboard *k) {
     [k applyModeCommand:TOUCH_CMD_DOCKED];
 }
 
-static void flickKeyOn(TouchBoard *board, NSString *finger, unsigned key, CGFloat dy) {
+static void flickKeyOn(TouchBoard *board, NSString *finger, unsigned key, CGFloat ofKey) {
     const float w = (float)board.bounds.size.width, h = [board keysHeight];
     const TouchRect r = touch_rect(key, board.part, w, h);
     assert(r.w > 0);
     const NSPoint p0 = NSMakePoint(r.x + r.w * 0.5, r.y + r.h * 0.35);
     [board press:finger point:p0 at:40.0];
-    [board move:finger point:NSMakePoint(p0.x, p0.y + dy)];
+    [board move:finger point:NSMakePoint(p0.x, p0.y + r.h * ofKey)];
     [board lift:finger at:40.08];
 }
 
@@ -663,23 +663,66 @@ static void testFloatingPinchFlicksAndPill(Keyboard *k, NSData *abc) {
 
     // 1. Key Flicks on docked keyboard: Q -> 1, P -> 0, A -> @, M -> :, plus upward cancel on W -> w.
     const unsigned q = keyOf(0x14), p = keyOf(0x13), a = keyOf(0x04), m = keyOf(0x10), wKey = keyOf(0x1a);
-    flickKeyOn(k.board, @"f", q, 26);
+    flickKeyOn(k.board, @"f", q, 0.7);
     assert([typed(abc) isEqual:@"q<1"] && idle(k));
-    flickKeyOn(k.board, @"f", p, 26);
+    flickKeyOn(k.board, @"f", p, 0.7);
     assert([typed(abc) isEqual:@"p<0"] && idle(k));
-    flickKeyOn(k.board, @"f", a, 26);
+    flickKeyOn(k.board, @"f", a, 0.7);
     assert([typed(abc) isEqual:@"a<@"] && idle(k));
-    flickKeyOn(k.board, @"f", m, 26);
+    flickKeyOn(k.board, @"f", m, 0.7);
     assert([typed(abc) isEqual:@"m<:"] && idle(k));
     // Flick down then return upward before lifting: keeps 'w'.
     const TouchRect wr = touch_rect(wKey, k.board.part, (float)k.board.bounds.size.width, [k.board keysHeight]);
     [k.board press:@"f" point:NSMakePoint(wr.x + wr.w * 0.5, wr.y + wr.h * 0.4) at:41.0];
-    [k.board move:@"f" point:NSMakePoint(wr.x + wr.w * 0.5, wr.y + wr.h * 0.4 + 26.0)];
+    [k.board move:@"f" point:NSMakePoint(wr.x + wr.w * 0.5, wr.y + wr.h * 1.1)];
     assert(k.handsNow->kind == TOUCH_FLICK);
     [k.board move:@"f" point:NSMakePoint(wr.x + wr.w * 0.5, wr.y + wr.h * 0.4 + 2.0)];
     assert(k.handsNow->kind == TOUCH_NO_HOLD);
     [k.board lift:@"f" at:41.1];
     assert([typed(abc) isEqual:@"w"] && idle(k));
+
+    // Both thumbs on one key, as in "ll" typed fast: the second comes down high on it while the first is still there, lower. The
+    // first one's place is no pull of the second's. Touches as the panel gives them, through the whole path.
+    const unsigned l = keyOf(0x0f);
+    const TouchRect lr = touch_rect(l, k.board.part, (float)k.board.bounds.size.width, [k.board keysHeight]);
+    const NSPoint low = NSMakePoint(lr.x + lr.w * 0.5, lr.y + lr.h * 0.92), high = NSMakePoint(lr.x + lr.w * 0.5, lr.y + lr.h * 0.1);
+    [k.board press:@"left" point:low at:42.0];
+    [k.board press:@"right" point:high at:42.06];
+    [k.board moveTouch:@"left" point:NSMakePoint(low.x, low.y + 2)];
+    assert(k.handsNow->kind != TOUCH_FLICK);
+    [k.board moveTouch:@"right" point:NSMakePoint(high.x, high.y + 3)];
+    [k.board endTouch:@"left" point:low at:42.1];
+    [k.board endTouch:@"right" point:high at:42.14];
+    NSString *twice = typed(abc);
+    assert(![twice containsString:@"<"] && [twice hasPrefix:@"l"] && idle(k));
+
+    // The space bar held moves the cursor, and goes on doing so with a hand resting on the keys.
+    const unsigned space = keyOf(kTouchSpace);
+    const TouchRect sr = touch_rect(space, k.board.part, (float)k.board.bounds.size.width, [k.board keysHeight]);
+    const NSPoint bar = NSMakePoint(sr.x + sr.w * 0.5, sr.y + sr.h * 0.5);
+    [k.board press:@"thumb" point:bar at:42.5];
+    pass(0.6);
+    assert(k.handsNow->kind == TOUCH_CURSOR);
+    [k.board press:@"palm" point:low at:43.0];
+    [sent removeAllObjects];
+    [k.board moveTouch:@"thumb" point:NSMakePoint(bar.x + lr.w, bar.y)];
+    assert(sent.count);
+    [k.board endTouch:@"palm" point:low at:43.1];
+    [k.board endTouch:@"thumb" point:bar at:43.2];
+    [sent removeAllObjects];
+    assert(idle(k));
+
+    // A finger that lifts toward the hand: 3 mm down in the last frames, on every letter.
+    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+        if (kTouchKeys[key].usage < 0x04 || kTouchKeys[key].usage > 0x1d) continue;
+        const TouchRect r = touch_rect(key, k.board.part, (float)k.board.bounds.size.width, [k.board keysHeight]);
+        const NSPoint at = NSMakePoint(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        [k.board beginTouch:@"roll" point:at at:43.0];
+        for (int frame = 1; frame <= 8; ++frame) [k.board moveTouch:@"roll" point:NSMakePoint(at.x - frame * 0.5, at.y + 20.3 * frame / 8)];
+        [k.board endTouch:@"roll" point:NSMakePoint(at.x - 4, at.y + 20.3) at:43.09];
+        NSString *letter = typed(abc);
+        assert(letter.length == 1 && ![letter containsString:@"<"] && idle(k));
+    }
 
     // 2. Forgiving two-finger pinch-in (thumb down first, index finger 0.28 s later, thumb anchored while index pinches in) ->
     //    shrinks into draggable Floating Mini Keyboard (~380-440 pt wide) and syncs "floating" to com.piano.osk.
@@ -703,7 +746,7 @@ static void testFloatingPinchFlicksAndPill(Keyboard *k, NSData *abc) {
 
     // Typing and key flicks work identically inside Floating Mini mode.
     touch(k, @"tap", a), [k.board lift:@"tap" at:51.05];
-    flickKeyOn(k.board, @"flick", q, 22);
+    flickKeyOn(k.board, @"flick", q, 0.8);
     assert([typed(abc) isEqual:@"aq<1"] && idle(k));
 
     // 3. Bottom drag bar moves and clamps inside visibleFrame across huge drags and rotation.
