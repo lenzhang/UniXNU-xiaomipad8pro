@@ -354,11 +354,11 @@ class VirtualTrackpad {
       }
       if (existing >= 0) {
         nextFilters[nextCount] = filters_[existing];
-        nextFilters[nextCount].step(t.rawX, t.rawY, nowMs);
+        nextFilters[nextCount].step(t.steadyX, t.steadyY, nowMs);
         nextFingers[nextCount] = fingers_[existing];
         nextFingers[nextCount].state = kMtStateTouching;
       } else {
-        nextFilters[nextCount].start(t.rawX, t.rawY, nowMs);
+        nextFilters[nextCount].start(t.steadyX, t.steadyY, nowMs);
         nextFingers[nextCount] = allocFinger(nextFingers, nextCount);
       }
       panelQ10ToMt(nextFilters[nextCount].xQ10, nextFilters[nextCount].yQ10, rotation,

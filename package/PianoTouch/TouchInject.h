@@ -130,6 +130,7 @@ inline unsigned injectAt(const InjectScript &sc, uint32_t t, int32_t threshold, 
         p.row = uint16_t(r);
         p.col = uint16_t(c);
         p.area = area;
+        p.load = 100 * area;   // a segment with another area is a finger that presses harder or lighter (TouchTrack.h steady)
         p.blobPeaks = 1;   // a palm here is one by its size (the tracker's palmNodes rule)
         p.strong = true;
         p.r0 = uint8_t(r - half < 0 ? 0 : r - half > 255 ? 255 : r - half);

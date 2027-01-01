@@ -9,6 +9,10 @@
 //     point (TouchMatrix.h lowPercent), and ends after `hold` frames in a row without one (a dropout shorter than that keeps it, ID
 //     and position), or at the first frame without one once it was last seen liftMs ago (frames that come slowly: the lift is not
 //     held back by `hold` slow frames); its position moves only when it moved more than jitterPx (a resting finger sends nothing);
+//   - a still finger (steady): the centre of a fingertip that flattens moves too. A contact that stayed within stillPx for stillMs is
+//     held where it is until the finger moved more than holdPx, or more than that while it presses harder or lighter (its load
+//     changed: pressPx for all of it). Then it moves at once by what is past that, and the rest is made up over twice its distance:
+//     no jump. A finger that has not rested is never held: its position is the decoder's, in the same frame;
 //   - palm rejection: a point whose blob has palmNodes nodes or more, or palmPeaks peaks or more, is a palm. A palm never starts a
 //     contact; a contact whose point turns into one is a palm until it lifts (sticky), and so is a new contact inside a recent palm's
 //     bounding box (palm zones, palmLingerMs after the palm was last seen there): a palm that lifts shrinks to a fingertip-sized
@@ -31,6 +35,10 @@ struct TrackConfig {
   int32_t fastPeak = 400;        // a first frame this strong counts at once (0: always `confirm` frames)
   int32_t gatePx = 400;          // the farthest a contact is followed from one frame to the next
   int32_t jitterPx = 2;          // its position changes only past this
+  uint32_t stillMs = 250;        // a finger that stayed within stillPx this long is still (0: never)
+  int32_t stillPx = 3;           // 0.22 mm in 250 ms: slower than any stroke
+  int32_t holdPx = 5;            // a still finger moves past this: 0.37 mm, the noise
+  int32_t pressPx = 20;          // and this much more, by the share its load changed: 1.5 mm
   uint32_t palmNodes = 48;       // a blob this large is a palm (0: no palm by size)
   uint32_t palmPeaks = 3;        // a blob with this many peaks is a palm (0: no palm by peaks)
   uint32_t palmLingerMs = 500;   // a palm zone lasts this long after the palm was last seen in it
@@ -43,6 +51,7 @@ struct Track {
   bool palm = false, matched = false;
   uint8_t seen = 0, missed = 0;
   int32_t x = 0, y = 0;            // panel pixels, jitter filtered: what the gestures see
+  int32_t steadyX = 0, steadyY = 0;   // the same before the jitter filter: rawX / rawY, or where a still finger is held (the trackpad's)
   int32_t rawX = 0, rawY = 0, vx = 0, vy = 0;
   int32_t peak = 0, maxPeak = 0;
   uint16_t area = 0, maxArea = 0;
@@ -50,6 +59,15 @@ struct Track {
   uint32_t frames = 0;             // frames it was matched in
   uint64_t downMs = 0;             // when it became active
   uint64_t seenMs = 0;             // when it was last matched
+};
+// The hold of a still finger (detail::steady), one a slot: beside the track, for every note carries a copy of that.
+struct Hold {
+  bool still = false;
+  int32_t offX = 0, offY = 0;      // steadyX - rawX as last accepted: what a hold left
+  int32_t restX = 0, restY = 0;
+  int32_t heldLoad = 0, newLoad = 0;
+  uint64_t restMs = 0;             // within stillPx of restX / restY since then
+  uint64_t loadMs = 0;             // while held: the load within an eighth of newLoad since then
 };
 struct PalmZone {
   bool live = false;
@@ -67,14 +85,15 @@ struct TrackNote {
 struct Tracker {
   TrackConfig cfg;
   Track t[kMaxTracks];
+  Hold hold[kMaxTracks];
   PalmZone zones[kMaxPalmZones];
   uint8_t nextId = 1;
   uint64_t lastMs = 0;
   uint32_t downs = 0, ups = 0, palms = 0, palmPoints = 0, noSlot = 0, frames = 0;
   TrackNote notes[3 * kMaxTracks];
-  // The pairs within the gate, nearest first. Kept off the kernel stack.
+  // The pairs within the gate, nearest first. Kept off the kernel stack, and small: PianoTouch may have 16 KiB.
   struct Pair {
-    int64_t d2;
+    uint32_t d2;   // px squared: a gate of 400 px a frame
     uint8_t slot, point;
   };
   Pair pairs[kMaxPairs];
@@ -163,6 +182,75 @@ inline void activate(Tracker &tr, unsigned slot, uint64_t now)
   note(tr, TrackNoteKind::down, slot);
 }
 inline int32_t absolute(int32_t v) { return v < 0 ? -v : v; }
+inline int32_t length(int64_t x, int64_t y)
+{
+  const int64_t v = x * x + y * y;
+  int64_t r = 0;
+  for (int64_t bit = int64_t(1) << 15; bit; bit >>= 1)   // both axes inside the panel: below 2^16
+    if ((r + bit) * (r + bit) <= v) r += bit;
+  return int32_t(r);
+}
+// A vector made shorter: `to` of its length `from`.
+inline void shorten(int32_t &x, int32_t &y, int32_t to, int32_t from)
+{
+  x = int32_t(int64_t(x) * to / from);
+  y = int32_t(int64_t(y) * to / from);
+}
+inline void rest(Hold &h, int32_t x, int32_t y, uint64_t now)
+{
+  h.restX = x;
+  h.restY = y;
+  h.restMs = now;
+}
+// A new contact: where it is, not still.
+inline void settle(Track &k, Hold &h, int32_t x, int32_t y, uint64_t now)
+{
+  k.x = k.steadyX = k.rawX = x;
+  k.y = k.steadyY = k.rawY = y;
+  h = Hold();
+  rest(h, x, y, now);
+}
+// The contact is now at (x, y) with this load: steadyX / steadyY.
+inline void steady(Track &k, Hold &h, const TrackConfig &c, int32_t x, int32_t y, int32_t load, uint64_t now)
+{
+  const int32_t went = length(x - h.restX, y - h.restY);
+  const bool rested = c.stillMs && went <= c.stillPx && now - h.restMs >= c.stillMs;
+  if (h.still) {
+    const int32_t more = load > h.heldLoad ? load : h.heldLoad, change = absolute(load - h.heldLoad);
+    const int32_t reach = c.holdPx + (more > 0 ? int32_t(int64_t(c.pressPx) * change / more) : 0);
+    int32_t ex = x + h.offX - k.steadyX, ey = y + h.offY - k.steadyY;
+    const int32_t e = length(ex, ey);
+    if (e <= reach) {
+      if (absolute(load - h.newLoad) > more / 8) {
+        h.newLoad = load;
+        h.loadMs = now;
+      }
+      // At rest again with another pressure: what the press moved is taken, and only holdPx holds from here.
+      if (rested && change > more / 8 && now - h.loadMs >= c.stillMs && length(k.steadyX - x, k.steadyY - y) <= c.holdPx + c.pressPx) {
+        h.offX = k.steadyX - x;
+        h.offY = k.steadyY - y;
+        h.heldLoad = load;
+      }
+      if (went > c.stillPx) rest(h, x, y, now);
+      return;
+    }
+    h.still = false;
+    shorten(ex, ey, reach, e);
+    h.offX -= ex;
+    h.offY -= ey;
+    rest(h, x, y, now);
+  } else if (went > c.stillPx) {
+    const int32_t off = length(h.offX, h.offY);
+    if (off) shorten(h.offX, h.offY, off > went / 2 ? off - went / 2 : 0, off);
+    rest(h, x, y, now);
+  } else if (rested && length(h.offX, h.offY) <= 2 * c.holdPx) {
+    h.still = true;
+    h.heldLoad = h.newLoad = load;
+    h.loadMs = now;
+  }
+  k.steadyX = x + h.offX;
+  k.steadyY = y + h.offY;
+}
 }  // namespace detail
 
 // One decoded frame: its points (Matrix::points, pointCount) at nowMs.
@@ -198,9 +286,10 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
       if (k.state == TrackState::pending && !pts[j].strong) continue;
       const int64_t dx = pts[j].x - px, dy = pts[j].y - py, d2 = dx * dx + dy * dy;
       if (d2 > gate * gate) continue;
+      const uint32_t near = d2 < UINT32_MAX ? uint32_t(d2) : UINT32_MAX;
       unsigned at = np++;
-      while (at > 0 && pairs[at - 1].d2 > d2) { pairs[at] = pairs[at - 1]; --at; }
-      pairs[at] = Tracker::Pair{d2, uint8_t(s), uint8_t(j)};
+      while (at > 0 && pairs[at - 1].d2 > near) { pairs[at] = pairs[at - 1]; --at; }
+      pairs[at] = Tracker::Pair{near, uint8_t(s), uint8_t(j)};
     }
   }
   for (unsigned q = 0; q < np; ++q) {
@@ -214,9 +303,10 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
     k.vy = (p.y - k.rawY) / steps;
     k.rawX = p.x;
     k.rawY = p.y;
-    if (absolute(p.x - k.x) > tr.cfg.jitterPx || absolute(p.y - k.y) > tr.cfg.jitterPx) {
-      k.x = p.x;
-      k.y = p.y;
+    steady(k, tr.hold[pairs[q].slot], tr.cfg, p.x, p.y, p.load, now);
+    if (absolute(k.steadyX - k.x) > tr.cfg.jitterPx || absolute(k.steadyY - k.y) > tr.cfg.jitterPx) {
+      k.x = k.steadyX;
+      k.y = k.steadyY;
     }
     k.peak = p.peak;
     if (p.peak > k.maxPeak) k.maxPeak = p.peak;
@@ -262,8 +352,7 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
     k.palm = inPalmZone(tr, pts[j]);
     if (k.palm) ++tr.palms;
     k.seen = 1;
-    k.x = k.rawX = pts[j].x;
-    k.y = k.rawY = pts[j].y;
+    settle(k, tr.hold[s], pts[j].x, pts[j].y, now);
     k.peak = k.maxPeak = pts[j].peak;
     k.area = k.maxArea = pts[j].area;
     k.blobPeaks = pts[j].blobPeaks;

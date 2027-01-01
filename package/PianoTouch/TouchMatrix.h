@@ -339,7 +339,7 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
   }
   if (rows != m.rows || cols != m.cols) { ++m.skipped; return Feed::skipped; }
   for (uint32_t n = 0; n < nodes; ++n) m.delta[n] = int16_t(le16(p + 64 + n * 2)) - m.reference[n];
-  int32_t line[256];
+  int32_t *const line = m.rowWeight;   // free until contactNodes, and 1 KiB less on the stack
   for (uint32_t c = 0; c < cols; ++c) {
     for (uint32_t r = 0; r < rows; ++r) line[r] = m.delta[r * cols + c];
     sort(line, rows);
