@@ -106,7 +106,7 @@ bool mapRegion(int &, uint64_t, uint64_t) { return mapped; }
 void stage(int, const char *) {}
 pianopower::Arbiter gArbiter;
 pianopower::Apid gApid;
-Survey gSurvey;
+Survey gSurvey, gWhileOn;
 struct { int *io, *chnl, apid; unsigned reads, readFailures; } gPort;
 bool readBus(void *, uint8_t, uint8_t *, unsigned);
 bool writeBus(void *, uint8_t, uint8_t);
