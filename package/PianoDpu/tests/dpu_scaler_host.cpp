@@ -2,6 +2,7 @@
 // The scaler's program (DpuScaler.h, DpuScaleFilter.h): the filter's words against the formula in floating point, and a line of pixels
 // drawn from nothing but the registers of both pipes, which has to be one picture without a seam, and sharper than the bilinear mode.
 // How the hardware reads the registers is a model here: the preload says how many pixels are in the filter before the first output.
+// The program of v1.3.7 is kept as a second case: the same look has to find the seam a user reported (W-572).
 #include "DpuScaler.h"
 #include <algorithm>
 #include <cmath>
@@ -168,6 +169,103 @@ static void onePicture()
   CHECK(!scaler::axis(0, 3200, 0, 1600, 5).ok && !scaler::axis(3600, 3200, 1700, 1600, 5).ok && !scaler::axis(3600, 3200, 0, 0, 5).ok);
 }
 
+// ------------------------------------------------------------------------------------------------------------- the middle (W-572)
+// Where the panel's pixel o reads the desktop, in 1/2^21 of a desktop pixel, from the registers of the pipe that shows it, and which
+// desktop pixels that pipe has. A place outside them repeats the last one it has.
+struct Reading {
+  int64_t place;
+  int64_t first, last;
+};
+static Reading reading(const scaler::Registers (&pipe)[2], unsigned o)
+{
+  const auto &r = pipe[o / 1600];
+  const Stage s = across(r);
+  const int64_t first = int64_t(scaler::value(r, kSrcXy) & 0xffff) - (scaler::value(r, 0x100) >> 8 & 0xff);
+  const int64_t middle = first + int64_t(s.preload) - s.support - 2;
+  return {middle * (int64_t(1) << 21) + s.phase + int64_t(o % 1600) * s.step, first, first + int64_t(s.fetched) - 1};
+}
+// The program of v1.3.7 and before: Linux's, with one column of the right half added to the left pipe for the bilinear filter.
+static scaler::Registers asInV137(unsigned side, overlay::BaseSize size)
+{
+  const uint32_t half = size.width / 2, x = scaler::phaseStep(side ? size.width - half : half, 1600);
+  const uint64_t end = uint64_t(1599) * x;
+  const uint32_t more = !side && (end >> 21) + 1 >= half && (end & ((1u << 21) - 1)) ? 1 : 0;
+  const uint32_t src = size.height << 16 | ((side ? size.width - half : half) + more), out = kPanelHeight << 16 | 1600;
+  const uint32_t y = scaler::phaseStep(size.height, kPanelHeight);
+  return {{src, side ? half : 0, out, side ? 1600u : 0u, 0, 0, src, 0, 0, src, 0, 0, src, 1u << 31,
+           0, 0, 0, 0, x, y, x, y, 0x02040204, src, src, out, scaler::kRgbBilinear8}};
+}
+// The panel's pixel o of a desktop that is black but for its column `lit`, which is 1.
+static double light(const Reading &r, int64_t lit, bool bilinear)
+{
+  const int64_t left = r.place >> 21;
+  const unsigned part = unsigned(r.place >> 15 & 63);
+  int w[4] = {0, 256 - int(part) * 4, int(part) * 4, 0};
+  if (!bilinear) weights(part, w);
+  int sum = 0;
+  for (int i = 0; i < 4; ++i)
+    if (std::clamp(left - 1 + i, r.first, r.last) == lit) sum += w[i];
+  return sum / 256.0;
+}
+struct Seam {
+  unsigned gone = 0;      // desktop columns beside the middle that reach no pixel of the panel with half their light
+  double widest = 0;      // the most light one of them gives the panel; an ordinary column gives panel / desktop
+  unsigned moved = 0;     // panel pixels that read another place than one pipe for the whole panel would
+};
+static Seam seam(const scaler::Registers (&pipe)[2], overlay::BaseSize size, bool bilinear)
+{
+  Seam s;
+  const int64_t start = reading(pipe, 0).place, step = across(pipe[0]).step;
+  const auto at = [&](unsigned o) {
+    Reading r = reading(pipe, o);
+    // What the filter really gets: the repeated last pixel counts as the place.
+    r.place = std::clamp(r.place, r.first ? r.first << 21 : INT64_MIN, (r.last + 1 < int64_t(size.width) ? r.last + 1 : INT64_MAX >> 21) << 21);
+    return r.place;
+  };
+  for (unsigned o = 0; o < kPanelWidth; ++o) s.moved += std::abs(at(o) - (start + int64_t(o) * step)) > (1 << 15);
+  for (int64_t lit = size.width / 2 - 12; lit < int64_t(size.width) / 2 + 12; ++lit) {
+    double sum = 0, peak = 0;
+    for (unsigned o = 1600 - 40; o < 1600 + 40; ++o) {
+      const double v = light(reading(pipe, o), lit, bilinear);
+      sum += v;
+      peak = std::max(peak, v);
+    }
+    s.gone += peak < 0.25;
+    s.widest = std::max(s.widest, sum);
+  }
+  return s;
+}
+static void middle()
+{
+  for (const auto size : kDesktops) {
+    const scaler::Registers now[2] = {scaler::rgb(0, size, 0), scaler::rgb(1, size, 0)}, old[2] = {asInV137(0, size), asInV137(1, size)};
+    const double each = double(kPanelWidth) / size.width;
+    const Seam a = seam(now, size, false), b = seam(old, size, true);
+    std::printf("  %ux%u at the middle: %u columns gone, one at most %.1f pixels wide; v1.3.7 %u gone, %.1f wide (even: %.1f)\n",
+                size.width / 2, (size.height + 1) / 2, a.gone, a.widest, b.gone, b.widest, each);
+    CHECK(!a.gone && !a.moved && a.widest < each + 0.2);
+    // The old program fails the same look: two or three columns gone, the one after them drawn for them too.
+    CHECK(b.gone >= 2 && b.moved >= 2 && b.widest > each + 2);
+  }
+  // Every width the scaler takes: the two pipes read the very places one pipe for the whole panel reads, step for step across the
+  // middle, and each has all the pixels its filter wants there. What a window shows at any place on the desktop follows from that.
+  for (uint32_t w = 800; w <= 12800; ++w) {
+    const overlay::BaseSize size{w, w * 2 / 3};
+    if (!overlay::validBaseSize(size)) continue;
+    const scaler::Registers pipe[2] = {scaler::rgb(0, size, 0), scaler::rgb(1, size, 0)};
+    const auto whole = scaler::axis(w, kPanelWidth, 0, kPanelWidth, scaler::kSupportX);
+    const int64_t start = (int64_t(whole.first) - whole.before + whole.preload - scaler::kSupportX - 2) * (int64_t(1) << 21) + whole.phase;
+    bool same = whole.ok, has = true;
+    for (unsigned o = 0; o < kPanelWidth; o += o < 1560 || o > 1640 ? 13 : 1) {
+      const Reading r = reading(pipe, o);
+      same &= r.place == start + int64_t(o) * whole.step;
+      const int64_t left = r.place >> 21;
+      has &= (left - 1 >= r.first || !r.first) && (left + 2 <= r.last || r.last == int64_t(w) - 1);
+    }
+    CHECK(same && has);
+  }
+}
+
 static void sharper()
 {
   const auto triangle = [](double x) { return std::max(0.0, 1 - std::fabs(x)); };
@@ -183,6 +281,7 @@ int main()
 {
   filterWords();
   onePicture();
+  middle();
   sharper();
   std::printf("PianoDpu scaler: %u checks, %u failures\n", checks, failures);
   return failures != 0;
