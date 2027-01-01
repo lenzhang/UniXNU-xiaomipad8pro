@@ -31,6 +31,27 @@ macOS alone needs no move: run `install.cmd --fix-slot-a` or `./install.sh --fix
 
 **What if the screen goes dark?** The [pre-XNU guard](../firmware/selector/bootguard_sdam.h) can select a valid rollback entry after a failed primary, then stop the loop in fastboot or power off. The [installed XNU guard](boot-guard.md) can also retry an early failed health decision. A panic or watchdog bite may go directly to ABL. Neither mechanism restores personal data. Keep the last observed stage and use [recovery](INSTALL.en.md#recover) instead of assuming a fixed wait or automatic recovery.
 
+## Touch does nothing in the installer
+
+The installation can be finished without it:
+
+- The **volume keys** move to a button and the **power key** selects it; "Start installation" wants the power key held for 2 seconds. A short press does not switch the tablet off; do not hold it much longer.
+- Or connect a USB mouse. If that needs the port the computer is on, unplug the computer only after the files have been copied.
+
+When the installer finds that touch does not work, every page says so in one line at the top right. The number at its end is the reason:
+
+| Number | Reason |
+| --- | --- |
+| T1 | No touch controller was found |
+| T2 | HyperOS's `odm` partition has no touch firmware for this panel, in either slot |
+| T3 | The touch program ends as soon as it starts, three times in a row |
+| T4 | The controller sends nothing, also after its firmware was loaded again twice |
+| T5 | There is data but no finger in it; water, a film or an object on the glass does this too, so dry it first |
+| T6 | There has been no touch device for 15 seconds |
+| T7 | Not one touch since the start, while the keys are being used or a page has waited for a minute |
+
+**To give us the log**: leave the tablet on the installer's page with the computer connected and run `install.cmd` (or `./install.sh`) again; `install.cmd --log` does nothing else. The script changes nothing on the tablet and saves the log beside itself as `installer-log-DATE-TIME.txt`. It has no serial number, network name, address, account or password. It works with the installers of `v1.3.6` and `v1.3.7` too, with less in it. After an ordinary start of the installer the script saves one by itself once the files are copied.
+
 ## Backups
 
 | Keep off the tablet | What it can recover |
