@@ -22,3 +22,9 @@ It prints, and changes nothing (no window, no setting, no user client):
 The AppleDisplay cursor mode itself is WindowServer's own memory and is not reachable from another process. Its evidence is the
 driver's log: `sudo dmesg | grep -E 'layer policy|swap layers 0x2|layer 1:|cursor: surface'`, then `plane_moves` rising in the
 `flip mode:` lines while the pointer moves.
+
+## dragprobe
+
+`build.sh --drag /tmp/dragprobe` builds the second tool. `dragprobe [SECONDS]` prints the left button and the pointer's place, one line per
+change, with the time; it makes no event and needs no permission, but has to run in the desktop's session. It is the read-back of the
+three-finger drag's end (docs/drivers/keyboard.md §6a, "After a three-finger drag").
