@@ -62,12 +62,12 @@ test_arm_take(void)
 	CHECK(n.arms == 1 && n.taken == 1, "counters: arms %llu taken %llu", (unsigned long long)n.arms, (unsigned long long)n.taken);
 }
 
-/* The bounds: 0 clears, 10..600 arm, anything else is refused and changes nothing. */
+/* The bounds: 0 clears, 10..3600 arm, anything else is refused and changes nothing. */
 static void
 test_bounds(void)
 {
-	static const int64_t ok[] = { 10, 11, 90, 300, 599, 600 };
-	static const int64_t bad[] = { -1, -600, 1, 9, 601, 1000, 86400, 4294967296LL, -4294967296LL, INT64_MAX, INT64_MIN };
+	static const int64_t ok[] = { 10, 11, 90, 300, 600, 601, 3599, 3600 };
+	static const int64_t bad[] = { -1, -600, 1, 9, 3601, 7200, 86400, 4294967296LL, -4294967296LL, INT64_MAX, INT64_MIN };
 	for (unsigned i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
 		struct piano_sleep_next n = fresh();
 		CHECK(piano_sleep_next_set(&n, true, ok[i], 0, TTL) == PIANO_NEXT_ARMED, "%lld refused", (long long)ok[i]);

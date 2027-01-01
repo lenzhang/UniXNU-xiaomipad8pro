@@ -3,7 +3,7 @@
  * host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for byte, and test_piano_sleep_next_policy.c). No kernel headers.
  *
  * piano-sleep-max is a boot argument read once, so a boot without it (the installed profile: piano-sleep-max=0) wakes only on
- * the power key, the cover or a cover key, and no unattended sleep test can run on it. Root writes S seconds (10..600) to
+ * the power key, the cover or a cover key, and no unattended sleep test can run on it. Root writes S seconds (10..3600) to
  * machdep.piano_sleep_max_next: the next suspend wakes after S s by the timer (0062's own timer: the poll loop's limit), in place
  * of the boot argument's value for that suspend. The next suspend attempt takes the value whatever its outcome (woken, aborted,
  * cancelled), so it never reaches a later sleep; writing 0 clears it; an arm that no suspend has taken within
@@ -18,7 +18,7 @@
 #include <stdint.h>
 
 #define PIANO_SLEEP_NEXT_MIN_S  10u
-#define PIANO_SLEEP_NEXT_MAX_S  600u
+#define PIANO_SLEEP_NEXT_MAX_S  3600u    /* k27 0230: 600 before; long enough for the battery gauge to say something */
 #define PIANO_SLEEP_NEXT_TTL_S  600u     /* an arm no suspend has taken within this is dropped */
 
 /* piano_sleep_next_set's answers (the sysctl: 0, 0, EINVAL, ENOTSUP) */

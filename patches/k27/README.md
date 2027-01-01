@@ -740,10 +740,11 @@ every process from launchd on. Sources: [NOTICE-16k-pages-1228.md](NOTICE-16k-pa
 Use it with the matching PianoA830 driver. Both writers retain the underlying vote across late completions so a release
 restores the latest level. `tooling/k27/test-piano-suspend.py` exercises both writers under each idle policy.
 
-### Every CPU down in a system sleep (0227, 0228, 0229): RAM boot first
+### Every CPU down in a system sleep (0227 to 0230): RAM boot first
 
 With 0214 no sleep ever asked for the CPU subsystem's system state, and the APPS RSC replays its sleep set nowhere else: CX, the AOSS and
-DDR stayed up all night, whatever the drivers had given back. Not run on a tablet.
+DDR stayed up all night, whatever the drivers had given back. 0227 to 0229 ran on tablet 1 (2027-01-01): `ss3` is entered and left, CX still
+stays up, and one sleep of 600 s did not end. 0230 has not run on a tablet.
 
 - [0227](0227-k27-cpus-start-one-at-a-time.patch): XNU waits for each CPU it starts before it starts the next. Two at once can leave one
   without its wake from CPU_SUSPEND (found by onepluspad-2pro-macos on this SoC; it fits cpu3 and cpu5 here, not proven).
@@ -755,3 +756,6 @@ DDR stayed up all night, whatever the drivers had given back. Not run on a table
 - [0229](0229-k27-an-unattended-trial-returns-to-the-installed-system.patch): two words for the image of a trial with nobody at the tablet, nothing without them.
   `piano-reset-to=system` (with `piano-reset-after=N`) makes every reset start the installed system; `piano-sleep-shallow=N` keeps the
   first N sleeps at `cl5`.
+- [0230](0230-k27-what-of-ours-stays-voted-in-a-system-sleep.patch): the line `own:` of `machdep.piano_rpmh_tcs` (our clock votes, whether the
+  RSC sent the sets, which votes stand asleep); the CPU's timer no longer wakes `ss3` just before the RTC's alarm; an alarm whose second
+  went by is set again; `machdep.piano_sleep_max_next` up to 3600 s. `tooling/k27/test-piano-suspend.py`.

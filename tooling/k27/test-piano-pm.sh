@@ -35,7 +35,7 @@ for t in test_piano_pm_policy test_piano_s2idle_policy test_piano_sleep_next_pol
   "$T/${t}_san"
 done
 # (0062 adds the stray-SPI mask to 0061's header, 0205 the cluster wakers; 0206 and 0207 change 0064's: applied in order)
-for pair in 0061,0062:piano_pm_policy.h 0064,0206,0207:piano_s2idle_policy.h 0082:piano_sleep_next_policy.h \
+for pair in 0061,0062:piano_pm_policy.h 0064,0206,0207:piano_s2idle_policy.h 0082,0230:piano_sleep_next_policy.h \
     0088:piano_sleep_sched_policy.h 0140:piano_cpuidle_gate_policy.h 0150,0162:piano_cpuidle_wake_policy.h \
     0182,0183:piano_cpuidle_prime_policy.h 0204:piano_llcc_slices.h; do
   patches=()

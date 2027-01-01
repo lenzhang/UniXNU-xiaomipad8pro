@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""k27 0205-0209, 0228 and 0229 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
+"""k27 0205-0209 and 0228-0230 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
 piano_s2idle_enter() (tooling/k27/piano-suspend/suspend_host.c has the model and the scenarios).
 
   1. every scenario passes on the whole series (0228: cpu0-5 use CPU_SUSPEND in a system sleep, so every source wakes and CX goes
@@ -143,6 +143,10 @@ MUTANTS = [         # what is taken out, file, the text, its replacement, the sc
     ('a timed wake named before the key that came with it', PM, 'reason = piano_wake_poll(b, supply, frq, &now);   /* a source', 'reason = 0;   /* a source',
      'concurrent-plug'),
     ('the supply not looked at when the DSP rings', PM, 'bool usb_ok = supply && (b->src & PIANO_SRC_USB) &&', 'bool usb_ok = supply && false &&', 'plug-dsp'),
+    ('0230\'s second look at the clock after the alarm is set', PM, 'if (now_s < t) {', 'if (true) {', 'alarm-late'),
+    ('the CPU\'s timer behind the alarm', PM, 'piano_wake_rtc.armed ? 2 * frq : 0;', '0;', 'feed-apart'),
+    ('a trial that goes on to the system state after a lost sleep', PM, 'if (piano_sleep_lost_ss3 && piano_sleep_shallow == 0) {', 'if (piano_sleep_lost_ss3) {', 'shallow'),
+    ('the sets read after the loop', PM, 'piano_sleep_sent_read(1);', ';', 'own-side'),
 ]
 
 

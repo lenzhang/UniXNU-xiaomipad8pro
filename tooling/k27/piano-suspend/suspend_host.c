@@ -32,6 +32,7 @@ void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
 void piano_sleep_system_up(void (*request)(void));
 bool piano_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs);
 int piano_sleep_sched_set(uint32_t kind, uint64_t value);
+int piano_sleep_max_next_set(int seconds);
 uint32_t piano_sleep_sched_last_kind(void);
 size_t piano_rpmh_tcs_format(char *buf, size_t len);
 size_t piano_sleep_format(char *buf, size_t len);
@@ -152,6 +153,8 @@ next_event(void)
 	return t;
 }
 
+static unsigned patience = 600;         /* seconds of one suspend after which a test calls it lost */
+
 static void
 go_to(uint64_t t)
 {
@@ -169,7 +172,7 @@ go_to(uint64_t t)
 		if (suspended && wdt_held && now - wdt_pinged > SEC(32)) {
 			broken("the watchdog bit: no feed for 32 s of the suspend, seconds in", (now - suspend_began) / FRQ);
 		}
-		if (suspended && now - suspend_began > SEC(600)) {
+		if (suspended && now - suspend_began > SEC(patience)) {
 			broken("nothing woke it, seconds in", (now - suspend_began) / FRQ);
 		}
 		for (unsigned i = 0; i < nevents; i++) {
@@ -250,10 +253,12 @@ static struct periph per[P_N] = {
 	[P_USBIN_DSP] = { .ppid = 0x729, .apid = 0, .owner = 3 },    /* a scenario gives it an APID */
 };
 #define APIDS           760
+static uint64_t rtc_second = FRQ;       /* the counter's ticks in one second of the RTC, whose 32 kHz clock is not the counter's */
 static uint64_t rtc_phase;              /* the counter's ticks into the RTC's current second at time 0 */
 static uint32_t rtc_base = 0x00012000;
 static unsigned rtc_tear_in;            /* the read of the count that is torn, 1 the next one; 0 none */
 static unsigned rtc_torn_reads, alarms_fired;
+static unsigned alarm_late_in;          /* the alarm whose second goes by while it is written, 1 the next one; 0 none */
 static uint32_t alarm_done_at;
 static bool dsp_rings;                  /* the DSP rings the APPS when its USBIN interrupt fires */
 static unsigned ipcc_pending;
@@ -263,7 +268,7 @@ static unsigned noise_seen;
 static uint32_t
 rtc_count(void)
 {
-	return rtc_base + (uint32_t)((now + rtc_phase) / FRQ);
+	return rtc_base + (uint32_t)((now + rtc_phase) / rtc_second);
 }
 
 static bool
@@ -285,7 +290,7 @@ rtc_next(void)
 	if (!alarm_on() || (int32_t)(alarm_at() - rtc_count()) <= 0) {
 		return UINT64_MAX;
 	}
-	return (uint64_t)(alarm_at() - rtc_base) * FRQ - rtc_phase;
+	return (uint64_t)(alarm_at() - rtc_base) * rtc_second - rtc_phase;
 }
 
 static void
@@ -361,6 +366,9 @@ periph_write(struct periph *p, uint8_t reg, uint8_t v)
 	case 0x10: broken("a write to INT_RT_STS", p->ppid);
 	default: p->reg[reg] = v; break;
 	}
+	if (p == &per[P_ALARM] && reg == 0x43 && alarm_late_in != 0 && --alarm_late_in == 0) {
+		go_to((uint64_t)(alarm_at() + 1 - rtc_base) * rtc_second - rtc_phase);
+	}
 }
 
 static void
@@ -379,7 +387,7 @@ spmi_read_cmd(uint32_t apid, uint32_t cmd, uint32_t out[2])
 		if ((c & 0xff) == 0xff) {
 			rtc_torn_reads++;
 			b[1] = (uint8_t)((c + 1) >> 8);
-			go_to((uint64_t)(c + 1 - rtc_base) * FRQ - rtc_phase);
+			go_to((uint64_t)(c + 1 - rtc_base) * rtc_second - rtc_phase);
 		}
 	}
 	memcpy(out, b, 8);
@@ -567,6 +575,19 @@ rsc_store(uint32_t off, uint32_t v)
 	}
 	if (off == 0xd00 + 8) {
 		rsc[(0xd00 + 4) / 4] &= ~v;
+	}
+}
+
+/* The RSC sends its SLEEP or WAKE set and the AOP answers: CMD_STATUS bits 8 (issued) and 16 (completed) of each command. */
+static void
+rsc_send_set(bool wake)
+{
+	for (uint32_t t = wake ? 5 : 3; t < (wake ? 7u : 5u); t++) {
+		for (uint32_t c = 0; c < 16; c++) {
+			if (rsc[TCS(t, 0x2c)] >> c & 1) {
+				rsc[CMD(t, c, 0x40)] = 1u << 8 | 1u << 16;
+			}
+		}
 	}
 }
 
@@ -964,6 +985,8 @@ others_allow_system(void)
 static unsigned ss3_entries, denials, idles, cl5_entries, boot_cpu_suspends;
 static uint32_t mmcx_wake;
 static bool deny_ss3;
+static bool cx_held;                    /* something that is not ours keeps CX up: the CPUs' timers still wake */
+static unsigned ss3_met;                /* entries of the system state with the RTC's alarm due within 5 ms */
 
 /* Until an interrupt this state can be woken by; the SoC collapses in ss3 when the sleep set takes our CX vote away. */
 static void
@@ -972,12 +995,14 @@ idle(bool system)
 	if (active_intid != 0) {
 		broken("idle with an interrupt acknowledged and not ended: nothing can wake this CPU", active_intid);
 	}
-	if (suspended && ++idles > 2000) {
-		broken("a storm: idle returned 2000 times, seconds in", (now - suspend_began) / FRQ);
+	if (suspended && ++idles > 2000 * (patience / 600)) {
+		broken("a storm: idle returned 2000 times in 600 s, seconds in", (now - suspend_began) / FRQ);
 	}
 	if (system) {
 		ss3_entries++;
-		collapsed = set_value(false, ARC_CX) == 0 && gic_pending() == 1023;
+		rsc_send_set(false);
+		collapsed = !cx_held && set_value(false, ARC_CX) == 0 && gic_pending() == 1023;
+		ss3_met += rtc_next() != UINT64_MAX && rtc_next() - now < MS(5);
 		if (collapsed) {
 			aop_cx_active = 0;
 			trace('C');
@@ -1004,6 +1029,7 @@ idle(bool system)
 	}
 	if (system) {
 		ss3_ticks += now - from;
+		rsc_send_set(true);
 	}
 	if (collapsed) {
 		trace('c');
@@ -2833,11 +2859,12 @@ s_no_record(void)
 	says("record cannot be written");
 }
 
-/* k27 0229, a trial's first sleeps: the cluster state, then the system state as always. */
+/* k27 0229, a trial's first sleeps: the cluster state, then the system state as always, after a lost sleep too (0230). */
 static void
 s_shallow(void)
 {
 	eight();
+	per[P_SDAM].reg[0x6f] = 0x71;
 	arg("piano-sleep-shallow", 2);
 	boot();
 	votes();
@@ -2847,6 +2874,80 @@ s_shallow(void)
 	check(strstr(readout(), "!") == NULL, "and nothing is named as a bar");
 	sleep_for(60);
 	check(ss3_entries != 0, "the third has the system state");
+}
+
+/* k27 0230: the timed wake is one second after a feed, and that second goes by while its alarm is written: set again, not waited for. */
+static void
+s_alarm_late(void)
+{
+	eight();
+	boot();
+	votes();
+	check(piano_sleep_max_next_set(21) == 0, "a timed sleep");
+	at(now + SEC(300), e_power, 1);
+	at(now + SEC(300) + MS(100), e_power, 0);
+	alarm_late_in = 3;                              /* feeds at 10 s and 20 s, the end at 21 s */
+	go_to(now + rtc_second - (now + rtc_phase) % rtc_second + MS(700));   /* the RTC's 21st second begins 0.7 s before the 21 s are over */
+	sleep_now();
+	check(alarm_late_in == 0, "the third alarm was the last one's");
+	woke("timer", SEC(20), SEC(25));
+}
+
+/* Long timed sleeps from every part of the RTC's second: each ends on time, and the watchdog is fed all along. */
+static void
+s_long_timer(void)
+{
+	static const int seconds[] = { 600, 900, 3600 };
+	patience = 3700;
+	eight();
+	boot();
+	votes();
+	for (unsigned i = 0; i < 24; i++) {
+		const int s = seconds[i % 3];
+		go_to(now + SEC(1) + MS(83));
+		check(piano_sleep_max_next_set(s) == 0, "a timed sleep");
+		sleep_now();
+		woke("timer", SEC(s) - SEC(1), SEC(s) + SEC(1));
+		awake(SEC(1));
+	}
+	check(wdt_longest <= SEC(12), "the watchdog was fed every 10 s");
+	check(piano_sleep_max_next_set(3601) != 0, "an hour at most");
+}
+
+/* k27 0230: CX stays up, so that the CPU's timer wakes too: it must not end ss3 just before the alarm, which would meet the next one. */
+static void
+s_feed_apart(void)
+{
+	eight();
+	boot();
+	votes();
+	cx_held = true;
+	rtc_second = FRQ * 32768 / 32764;               /* the PMIC's 32.764 kHz, counted as 32.768 */
+	check(piano_sleep_max_next_set(300) == 0, "a timed sleep");
+	sleep_now();
+	woke("timer", SEC(299), SEC(301));
+	check(alarms_fired >= 29, "the alarm fed the watchdog");
+	check(ss3_met == 0, "no system state was asked for with the alarm about to fire");
+	check(ss3_entries <= 31, "one entry a feed");
+}
+
+/* k27 0230: what of ours stays voted, and whether the sets went out, in one line of machdep.piano_rpmh_tcs. */
+static void
+s_own_side(void)
+{
+	static char text[32768];
+	eight();
+	boot();
+	votes();
+	sleep_for(60);
+	(void)piano_rpmh_tcs_format(text, sizeof(text));
+	const char *const own = strstr(text, "own: GCC votes ");
+	check(own != NULL, "the line is there");
+	if (own != NULL) {
+		printf("%.*s", (int)(strchr(own, '\n') + 1 - own), own);
+		check(strstr(own, "issued 0 -> 0") == NULL, "the RSC issued the sets");
+		check(strstr(own, " votes of ours stay up asleep:") != NULL, "and the votes that stand are counted");
+	}
 }
 
 /* The boot before never came back from a sleep with the system state: cl5 for this one, and the next may again. */
@@ -2942,7 +3043,8 @@ static const struct { const char *name; void (*fn)(void); } scenarios_0228[] = {
 	{ "driver-hold", s_driver_hold }, { "secure-call", s_secure_call }, { "secure-call-stays", s_secure_call_stays },
 	{ "secure-call-begins", s_secure_call_begins }, { "secure-call-asleep", s_secure_call_asleep },
 	{ "busy-cpu", s_busy_cpu }, { "busy-cpu-always", s_busy_cpu_always },
-	{ "first-again", s_first_again }, { "no-record", s_no_record }, { "lost-sleep", s_lost_sleep }, { "shallow", s_shallow }, { "display", s_display },
+	{ "first-again", s_first_again }, { "no-record", s_no_record }, { "lost-sleep", s_lost_sleep }, { "shallow", s_shallow }, { "alarm-late", s_alarm_late },
+	{ "long-timer", s_long_timer }, { "feed-apart", s_feed_apart }, { "own-side", s_own_side }, { "display", s_display },
 	{ "display-unread", s_display_unread }, { "devices", s_devices }, { "awake-wfi", s_awake_wfi },
 };
 
