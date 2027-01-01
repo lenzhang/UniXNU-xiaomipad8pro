@@ -56,6 +56,24 @@ before it), `piano-update boot` restarts once more, at most once per kit. A plai
 the next restart. `install-pack.sh` (a DirectMetal pack) works the same way. A bundle in `/Library/GPUBundles`, which has no view, is
 still replaced in place.
 
+Other files `install.sh` may change under running programs (read in the code, not tried on a tablet). None needs the same:
+
+- Single programs and scripts in `/usr/local`: harmless. Each is replaced by one rename; a running process keeps its old file.
+- Tasks of PianoHelper: harmless. Exactly the tasks whose program changed are restarted.
+- PianoHelper and the view's plists: harmless. Both wait for the next start.
+- `PianoMonitor.app`, `PianoTouchKeyboard.app`: harmless. The running app keeps its program; a text or picture may be the new one until it
+  is opened again.
+- `PianoCamera.app` with its extension: harmless. macOS runs its own copy of the extension until `piano-camera-activate` hands over the new.
+- `PianoUnlock.bundle`: harmless. A login window that opens between two of its files may refuse it; `piano-unlockd` then gives Apple's
+  login back. Its seal is checked at the end of every run.
+- Neural engine and DSP libraries (`piano-ane-helper`, `piano-fastrpc-tools`): harmless. Opened by the helper, which is restarted when its
+  own program changed; a helper that opens the DSP library between the two replacements gets the new one early, until its restart.
+- Bluetooth, display scale and disk arbitration settings: harmless. Read at a start.
+- `piano-update`: harmless. Its parts are replaced one by one; the boot step waits for the installer. An update started by hand in those
+  seconds may stop with an error before it changes anything, and can be started again.
+- `piano-iconcache-sync`: harmless. It does nothing in a start in which a driver file was written, so it records the new driver only
+  when the desktop has it.
+
 Host test: `tooling/userland/tests/test-driver-exchange.py` (`INSTALLER=FILE` runs it on another `install.sh`). Tablet row:
 `tooling/regress/gpu-driver-whole.sh`.
 
