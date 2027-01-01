@@ -377,15 +377,17 @@ class Case(unittest.TestCase):
         fixture = self.fixture()
         script = 'tooling/k27/check-mipps-packaging.sh'
         executable(fixture.tools / 'mdir', '#!/bin/sh\nexit ${MDIR_STATUS:-0}\n')
-        without = 'built without a key file (mipps-keys.bin)'
+        without = "(self-checked, this tablet's own): MiPPS ready"   # the public kext, which carries no key
         pinned = '(private pin matched): MiPPS ready'
+        source = (REPO / 'package/PianoPower/PianoPower.cpp').read_text()
+        self.assertTrue(without in source and pinned in source)   # what the two kexts do say
         run = lambda *text, **env: fixture.run(
             script, fixture.write('in/kc', '\0'.join(('kc', *text))), 'esp', **env)
         self.passed(run(pinned))
         for result in (run(), run(without), run(pinned, without), run(pinned, MDIR_STATUS='1')):
             self.assertEqual(result[0], 1)
             self.assertIn('MiPPS is not packaged', result[1])
-        self.broken_tool(fixture, 'grep', 'built without', lambda: run(pinned, without))
+        self.broken_tool(fixture, 'grep', 'self-checked', lambda: run(pinned, without))
         self.broken_tool(fixture, 'grep', 'pin matched', lambda: run(pinned))
 
     def test_pm_image_kernel_support(self):
