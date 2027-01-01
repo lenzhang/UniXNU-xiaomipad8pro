@@ -9,7 +9,8 @@ The UART's receive watermark and last-byte interrupt wake the worker for peer-in
 reconnects. Host writes, tty opens and the pre-lit callback wake it directly. The first
 real RX interrupt in each power cycle proves delivery. Until then the wait has a 50 ms
 timeout. A refused interrupt attachment keeps the existing timed poll. A live BR/EDR,
-SCO or LE link uses the 1 ms cadence. In `machdep.piano_bt_poll_state`, `idle=uart`
+SCO or LE link uses the 1 ms cadence while it carries something; after 500 ms without a byte either way
+the worker waits for the same interrupt, with a look every 50 ms (host tests only; not run on a tablet). In `machdep.piano_bt_poll_state`, `idle=uart`
 and `idle=host` indicate a wait without a timer, except one wake at most 5 s after the last
 traffic, which publishes its counters, a look every 50 ms while several advertising instances take turns, and one every 500 ms
 while a change of the channel-6 coexistence word could need the scan parameters again. Compare `turns` across samples to

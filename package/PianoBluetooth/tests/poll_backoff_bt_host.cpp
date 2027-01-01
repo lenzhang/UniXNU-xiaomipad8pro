@@ -171,6 +171,40 @@ void idleLooks()
   CHECK(idleLimitMs(0, false, true) == 500 && idleLimitMs(4000, false, true) == 500 && idleLimitMs(20, false, true) == 20);
 }
 
+// The worker's own rule (run()): a link that carried something in the last 500 ms is polled every ms; a quiet one waits for the UART's
+// interrupt, if that has shown that it comes, with a look every 50 ms.
+void quietLink()
+{
+  CHECK(!linkBusy(false, 1000, 1000) && linkBusy(true, 1000, 1000) && linkBusy(true, 1499, 1000) && !linkBusy(true, 1500, 1000));
+  CHECK(idleLimitMs(0, false, false, true) == 50 && idleLimitMs(4000, false, true, true) == 50 && idleLimitMs(1, false, false, true) == 1);
+  for (const auto &up : {Worker::aclConnected(0x32), Worker::syncConnected(0x32), Worker::leConnected(0x32)}) {
+    Worker w;
+    w.event(up);
+    uint64_t moved = w.now;
+    unsigned turns = 0, waits = 0;
+    const uint64_t from = w.now;
+    const auto second = [&](bool proved, auto carries) {
+      turns = waits = 0;
+      for (const uint64_t end = w.now + 1000; w.now < end; ++turns) {
+        const bool work = carries(w.now - from);
+        if (work) moved = w.now;
+        const IdleWait idle = idleWait(true, work || linkBusy(w.linksLive(), w.now, moved), true, true, proved);
+        const uint32_t ms = w.poll.step(w.max, work, w.linksLive(), w.now);
+        waits += idle == IdleWait::uart;
+        w.now += idle == IdleWait::uart ? idleLimitMs(0, false, false, w.linksLive()) : ms;
+      }
+    };
+    second(true, [](uint64_t at) { return at % 20 < 1; });    // a stream: a packet every 20 ms
+    CHECK(turns == 1000 && !waits);
+    second(true, [](uint64_t) { return false; });             // its last packet, then nothing: polled for half a second
+    CHECK(waits >= 10 && waits <= 11 && turns < 500);
+    second(true, [](uint64_t) { return false; });
+    CHECK(turns == 20 && waits == 20);
+    second(false, [](uint64_t) { return false; });            // no interrupt has come yet in this power cycle: as before
+    CHECK(turns == 1000 && !waits);
+  }
+}
+
 void idleWake()
 {
   Worker w;
@@ -202,6 +236,7 @@ int main()
 {
   idleLadder();
   idleLooks();
+  quietLink();
   linkKeepsItFast("br/edr acl", Worker::aclConnected(0x10), Worker::disconnected(0x10));
   linkKeepsItFast("sync", Worker::syncConnected(0x11), Worker::disconnected(0x11));
   linkKeepsItFast("le", Worker::leConnected(0x22), Worker::disconnected(0x22));

@@ -1070,7 +1070,7 @@ class PianoBluetooth : public IOService {
   uint32_t fSavedRxMask = 0;
   uint32_t fRxIrqs = 0, fRxProofAt = 0;
   IdleWait fIdleWait = IdleWait::poll;
-  // Bit 3 permits parking while dark. While actively polling, a live link keeps 1 ms.
+  // Bit 3 permits parking while dark. While actively polling, a live link keeps 1 ms; a quiet one waits for the UART (BtIdleWait.h).
   pianopower::DarkIdle fDarkIdle;
   uint32_t fDark = 0;
   static void darkChanged(void *self);
@@ -1079,6 +1079,7 @@ class PianoBluetooth : public IOService {
     return pianodark::backoffMs(qbt_bt_poll_backoff, __atomic_load_n(&fDark, __ATOMIC_ACQUIRE) != 0, pianodark::kBtBackoffMs);
   }
   uint64_t fPollPublishedAt = 0;
+  uint64_t fMovedMs = 0;       // the last turn that had something to do (BtIdleWait.h linkBusy)
   H4Decoder fTxDecoder, fRxDecoder;
   // FIXLIST 56: the host's configuration commands as last sent (BtHostConfig.h), replayed on a wake climb before the held
   // writes are released; emptied by a host HCI_Reset and when the client closes.
@@ -1930,7 +1931,7 @@ void PianoBluetooth::levels(int firmwareStatus)
 }
 
 // Any link the controller holds: a BR/EDR ACL link, a synchronous (SCO/eSCO) one or an LE one. A keyboard, a mouse, a headset
-// and an A2DP stream are all one of these, so the worker never backs off while one exists.
+// and an A2DP stream are all one of these, so the worker's poll never backs off while one exists. A quiet one needs no poll (run()).
 bool PianoBluetooth::linksLive() const
 {
   return fAudio.bredrLinks() || fAudio.syncLinks() || gStock.leLinks();
@@ -2101,7 +2102,7 @@ void PianoBluetooth::run()
       if (error && error != kBtCancelled) transportFault(error);
     }
     // Work: bytes moved on the wire this turn (a packet either way) or still queued above. Hold: a link exists (a keyboard, a
-    // mouse, a headset, an A2DP stream) or the turn did a bring-up: the worker never backs off then.
+    // mouse, a headset, an A2DP stream) or the turn did a bring-up: the poll never backs off then.
     const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
     const bool txWork = attached &&
                         (gStock.wireWork(fLeScanClamp, qbt_transport_tx_pending() != 0) ||
@@ -2117,7 +2118,8 @@ void PianoBluetooth::run()
     // AWDL publishes coexistence as a shared word. While a change in
     // either direction could require replay, look at that word at times.
     const bool coex = attached && !gStock.ownsTx() && fLeScanClamp.needsReplay(!ch6);
-    const bool busy = work || hold || live || gB.port.rawHave;
+    if (work || hold) fMovedMs = nowMs;
+    const bool busy = work || hold || linkBusy(live, nowMs, fMovedMs) || gB.port.rawHave;
     if (ready && !busy && attached) rxWakeAvailable();
     const IdleWait idle = idleWait(ready, busy, attached, fRxLine.live(),
                                    __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE) != fRxProofAt);
@@ -2126,7 +2128,7 @@ void PianoBluetooth::run()
         pollPublish(nowMs, ms != wasMs, idle);
         waitForWork(seen, idle == IdleWait::probe ? rxWakeProbeMs(ms)
                                                   : idleLimitMs(idleStatsMs(traffic() != fPublishedTraffic, nowUs(), fNextStats),
-                                                                gStock.madvBusy(), coex));
+                                                                gStock.madvBusy(), coex, live));
       }
       disarmRxWake();
     } else {

@@ -6,6 +6,33 @@ Tablet 1, v1.3.8 test build, battery 85 %, brightness 0.5, nothing running, 40 s
 120 Hz, 3659 +-165 mW with a still picture at 30 Hz. The 30 Hz are on for every start now. How they begin and end, and what the first
 picture after a pause can cost: [dpu.md 4.9](drivers/dpu.md).
 
+### What wakes the processors on a still desktop
+
+Measured in the same runs: 480 to 570 wakeups/s, 330 of them in kernel_task, WindowServer 41, WebKit.GPU 23, PianoMonitor 16; 420 to 490 timer
+interrupts/s and 610 to 860 between CPUs. The table is from the code at 2027-01-01, with one Wi-Fi link, no charger, no USB host and the cover
+open; the rates are the code's unless "measured" stands there. It replaces §1.1's for this state.
+
+| Source | Rate | What it does there | Now |
+|---|---|---|---|
+| PianoBluetooth, nothing connected | 259/s (measured) | asked the UART for bytes | 0: it waits for the UART's interrupt (W-534, `51bb6c0c73`). Whether the measured build had that is not known: `turns` in `machdep.piano_bt_poll_state` says it |
+| PianoBluetooth, a mouse at rest or headphones without sound | 1000/s | the same, every ms while any link exists | about 20/s: after 500 ms without a byte it waits for the interrupt, with a look every 50 ms in case one is lost |
+| PianoWifi | about 11/s | data and beacons, by interrupt | as it is |
+| PianoPower, charge policy | 5/s | its shortest period, 200 ms; part of the handover to sleep and shutdown | as it is: 5 wakeups are not worth a change there |
+| PianoPower, charger | 0.7/s | charger cycle every 5 s, charger watch every 2 s | as it is |
+| PianoThermal with the battery reading | 1/s | 10/s while a core or the GPU works or the battery charges | as it is |
+| PianoAdsp, PianoBacklight, PianoA830 (mailbox, status) | 1/s each | a look in case an interrupt is lost | as it is |
+| PianoA830, clock of the GPU | 60/s for 64 ms after each job | 16 ms windows; none when the GPU has had nothing for 64 ms | as it is |
+| PianoUsb | 1/min; 1/s with a computer connected | | as it is |
+| PianoDpu, NativeGopDisplay | 0 | the vsync interrupt is off while the picture stands | as it is |
+| PianoInput, PianoTouch, PianoKeyboard, PianoSensors | by interrupt | touch about 4/s in the recorded idle minutes | as it is |
+| PianoMonitor | one sample every 5 s, 1 s with its panel open | | open: nothing found in its code that makes 16/s |
+
+kernel_task without Bluetooth is then about 70/s; the rows above explain some 30 to 40 of them (inferred), the rest is not attributed. A timer
+or device that wakes a thread on another idle CPU costs one interrupt between CPUs as well, so those fall with the wakeups.
+
+Gain (inferred, at 0.1 to 0.2 mJ a wakeup with the gating that WFI gives): 25 to 50 mW where the 259/s were still there, 100 to 200 mW with a
+quiet Bluetooth mouse or headset, nothing for a tablet that has neither.
+
 ## Status as of 2026-11-27
 
 **System sleep is partial.** Installed v13.1y12q arms the cover and power-key policy. The November 26 v13.1y12m checks
@@ -72,6 +99,8 @@ Battery life follows from the average power: at 3 W about 13 h, at 1 W 38 h; sus
 at 30 mW (Ubuntu's CX-off) over a month. §6.4 is the measurement that replaces these estimates.
 
 #### 1.1 Idle wakeups by driver (2026-11-12)
+
+The list of 2027-01-01 is [above](#what-wakes-the-processors-on-a-still-desktop); this is the one of the first bring-up.
 
 A CPU that wakes for nothing pays twice: the work, and on this platform each wake out of `ret` (P cores 172/130 µs entry/exit,
 §2.1) through Gunyah's virtual interrupt. **Measured** (`ram-pm-idle1`, `piano-cpuidle=1`, idle login window on USB, last four

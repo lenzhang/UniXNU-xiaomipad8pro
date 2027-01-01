@@ -225,6 +225,7 @@ struct Bt {{
     uint64_t fPublishedTraffic = 0, fNextStats = 0;
     struct {{ bool madvBusy() const {{ return false; }} }} gStock;   // one advertising instance at most
     const bool coex = false;
+    bool live = false;
     uint64_t traffic() const {{ return 0; }}
     bool armRxWake() {{ return true; }}
     void disarmRxWake() {{}}
@@ -517,6 +518,17 @@ int main() {
     Bt bt;
     minute("Bluetooth attached and IRQ proved", 10, [&] { bt.wait(bt.wake.now(), true, false); });
     event("Bluetooth UART RX", [&] { bt.wait(bt.wake.now(), true, false); }, [&] { bt.wake.kick(); });
+    bt.live = true;   // a link without traffic: the next byte ends the wait, and a look after 50 ms
+    fakeClock = Clock{};
+    bt.wait(bt.wake.now(), true, false);
+    assert(fakeClock.timeouts == 1 && fakeClock.now == 51);
+    fakeClock = Clock{};
+    fakeClock.eventAt = 20;
+    fakeClock.event = [&] { bt.wake.kick(); };
+    bt.wait(bt.wake.now(), true, false);
+    assert(fakeClock.timeouts == 0 && fakeClock.events == 1 && fakeClock.now == 20);
+    ++tests;
+    bt.live = false;
     minute("Bluetooth detached", 10, [&] { bt.wait(bt.wake.now(), false, false); });
     event("Bluetooth tty open", [&] { bt.wait(bt.wake.now(), false, false); }, [&] { bt.wake.kick(); });
     fakeClock = Clock{};
