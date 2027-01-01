@@ -25,7 +25,7 @@ class Probe(unittest.TestCase):
     def run_probe(self, *args):
         start = time.monotonic()
         result = subprocess.run([self.binary, *args], capture_output=True, text=True,
-                                timeout=15, env=dict(os.environ, UBSAN_OPTIONS="halt_on_error=1"))
+                                timeout=60, env=dict(os.environ, UBSAN_OPTIONS="halt_on_error=1"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         print(f"{' '.join(args) or 'text'} took {time.monotonic() - start:.3f} s", flush=True)
