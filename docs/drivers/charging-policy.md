@@ -181,6 +181,13 @@ a value already in force is not sent; one that reads otherwise twice in a row is
 then left alone (event). The option turned off after use writes 4400 once. 4540 belongs to a direct-charging FFC session only.
 In the strict buck profile with `piano-power-hv-caps=1` the same 4480 mV is the float at PD 9 V and, since 2026-12-07, on a
 USB 5 V session without PD as well (`plan_fv`, §21 and §29); a PD source at 5 V and a QC session keep the firmware's 4400.
+**Beside the pump (`W-525`, 2027-01-01).** When the charge-pump session charges the buck alongside it in the fast (FFC) rows, the
+buck's float is 4650 mV (`PIANO_CHG_FV_PUMP`, stock's `single_cp_pmic`), set only while the session plans that share (`fv_why`
+= PUMP). The charger chip senses its float at its own terminals — the cells' voltage plus 14–17 mΩ × the whole battery current —
+so at 4480 mV and 7–8 A it tapered and then ended its share with the cells near 4.35 V (0x2001 = 4, then 5; tablet 1 took 6.7 A
+where the row allows 9 A). The raised float reads back as the firmware rounds it (4690 → 4590 on the Ubuntu port), which the
+policy accepts. It returns to 4480 with the end of the share (cells at 4480 mV, `parallel_done`), of the session, of the fast row,
+and in a pause. The cells' own per-row ceilings are unchanged.
 
 ### 5. Preserve Battery Health (opt-in)
 
@@ -741,6 +748,12 @@ every native boot of 11-11 and 11-12 with PianoPower (46 at level 1, 17 at level
    `CHARGING again`, else `no change`. At most three per attach, wake or charger generation, two minutes apart; then
    `none more until the next attach`. 0x2003 is the charging enable the stock AP driver writes (one byte, as xiaomi_mca records), the
    one Ubuntu's battery protection stops and resumes with.
+   **The chip-idle restart (`W-525`, 2027-01-01).** A second restart trigger exists for the strict-contract path: the charger chip
+   reads idle (0x2001 = 6 or 7) with charging on. It now fires only after the chip has read idle for a full 10 s
+   (`PIANO_CHG_PMIC_IDLE_MS`, `s->pmic_idle_ms`, reset when not idle or older than the attach). Before this it acted on the status
+   read from *before* the plug: 0.3 s after a plug it raised a false "charging restart 1 of 3", turned charging off for ~6 s, and that
+   kept the pump's start gate at "safety" so 9 V was asked and taken back before the pump started from 5 V (tablet 1, 11:32:43–49). Its
+   log line names the chip state and how long it has been idle, not the packs' current.
 2. **The charge current of a trusted Rp.** While the steps follow a 1.5 / 3.0 A Rp above the class row, the charge current is the DCP
    row's (2000 mA) within the ceiling: **1500 mA** at stage A (CDP 900 before), derated −300 mA/°C from 39 °C as before. 1.5 A is
    0.17 C for the 8.6 Ah of the two packs (Ubuntu measured 1.2-1.34 A per cell at 9 V); the input limit still governs the input, the
@@ -1638,12 +1651,24 @@ Reading it without a meter: `machdep.piano_power_charge` and the `Pump` string o
 `pump state= gate= adapter= auth= rung= ask= bus= buck= batt= cell= tbat= tconn= tskin= tdie= sessions= carried= errors= last= exits=`.
 Temperatures are in tenths of a degree. `carried` counts the sessions that really carried current; `exits` counts the ends by reason. After a failure
 `fail=` is the bus and current the pump measured and the voltage asked, `tries=` the retries taken and `next=` the seconds to the next one.
+While the pump holds the source (`W-525`, 2027-01-01) the line adds `want=<battery>mA/<pump>mA by=<limit> chgr=<0x2001>`: the battery
+current the session targets and the pump's share of it, what sets that target (`row` the cells' voltage/temperature row, `source` the
+charger's power, `skin` the skin level, `pack-temp` a pack's own row, `pack` one pack's 7 A, `third` another maker's ceiling), and the
+charger chip's state (3 full-on, 4 taper, 5 ended). This is how `W-525` named why tablet 1 took 6.7 A where the row allowed 9: `by=row`
+with the buck's share gone (see §4).
 
 Packaging: without the MiPPS key file no authentication runs. The policy then counts it as not available (`pd_auth_unavailable`), which
 opens the adapter gate like a failed one: a charger whose own list has a usable PPS object is pumped, up to 4.1 A at the input and 8 A at the
 battery (`cp_session_host`, `unverifiedLadder`; seen on tablet 2 for a few seconds, 2026-12-31, §33.5). A Xiaomi charger that lists PPS only after MiPPS stays at the
-`source` gate and on the 9 V buck, 1.6 A. For a build with the key, use `PIANO_POWER_MIPPS=require`, stage the
+`source` gate and on the 9 V buck, 1.6 A. For a private, single-unit build with the key, use `PIANO_POWER_MIPPS=require`, stage the
 file on the ESP, and check with `tooling/k27/check-mipps-packaging.sh KC ESP_IMG`.
+**The public build (`W-525`, 2027-01-01)** carries no key and no hash of one. The installer reads the authentication table from the
+tablet's own HyperOS — `/bin/batterysecret` in the `vendor` partition, mounted read only by `stock_firmware`; its `.data` holds the
+`{seed[16], key[32]}` entries before a plaintext gear table at VA 0x10258 — and writes `mipps-keys.bin` in the driver's `PMIPKEY1`
+form to the ESP (`tooling/installer/mipps_keys.py`, at each install alongside the panel numbers). The public kext reads that file
+unpinned (`piano_fw_read_esp`) and accepts it only by its own format and trailing SHA-256 (`piano_mipps_keys_parse`); the private
+build stays pinned. No file, or an unknown HyperOS layout: charging as today. No byte or hash of the material is ever printed, logged
+or committed; the data comes only from the user's own tablet and never ships with a release (the `mipps-keys` leak guard).
 
 Tablet evidence: three attended sessions on 2026-11-28 (40 s, then two ended by faults of ours that are fixed). Not yet run on a
 tablet with this policy. Host tests: `cp_session_host`, `cp_sim_host`, `cp_mca_host`, `cp_safety_invariants_host`, `cp_driver_host`,
