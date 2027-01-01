@@ -654,16 +654,21 @@ void critRegister()
 struct sysctl_oid gChargeOid;
 IOLock *gChargeLogLock;
 char gBuckText[2][4096], gPsText[512];
+char gMcaIdsText[128] = "not asked yet";   // mcaIdsText at the last link-up (logMcaEvents)
+uint32_t gMcaIdsLink;
 unsigned gBuckPublished;
 int chargeStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-  constexpr size_t capacity = 128 + sizeof gBuckText[0] + sizeof gPsText;
+  constexpr size_t capacity = 128 + 16 + sizeof gMcaIdsText + sizeof gBuckText[0] + sizeof gPsText;
   if (!req->oldptr) return SYSCTL_OUT(req, nullptr, capacity);
   char *buf = static_cast<char *>(IOMallocData(capacity));
   if (!buf) return ENOMEM;
   piano_charge_state_text(buf, 128, int(gArgs.healthGiven), gArgs.health);
   if (gChargeLogLock) {
     IOLockLock(gChargeLogLock);
+    strlcat(buf, "usb-c-ids: ", capacity);
+    strlcat(buf, gMcaIdsText, capacity);
+    strlcat(buf, "\n", capacity);
     strlcat(buf, gBuckText[gBuckPublished], capacity);
     strlcat(buf, gPsText, capacity);
     IOLockUnlock(gChargeLogLock);
@@ -3838,11 +3843,17 @@ void PianoPower::logMcaEvents()
   if (e & McaEvPanEnabled) note("mca: unsequenced 0x800c answer during enable");
   if (e & McaEvPanSilent) note("mca: no answer from owner 0x800c to the port enable in 1 s: asking again every second");
   if (e & McaEvUcsiSilent) note("ucsi: no answer from owner 0x800b in 5 s");
-  if (e & McaEvIdsMoved)
-    note("mca: a PD source and no list at 0x21011, but %u objects at 0x21012: this charger firmware has its USB-C properties "
-         "one id higher from 0x2100b on, as HyperOS 4.0.6 has, and they are asked so from here on", m.pdos);
+  if (e & McaEvIds) {
+    char text[sizeof gMcaIdsText];
+    mcaIdsText(text, sizeof text, m);
+    if (gMcaIdsLink != m.links || strcmp(text, gMcaIdsText)) note("mca: USB-C properties: %s", text);   // once a link, and a change
+    gMcaIdsLink = m.links;
+    if (gChargeLogLock) IOLockLock(gChargeLogLock);
+    strlcpy(gMcaIdsText, text, sizeof gMcaIdsText);
+    if (gChargeLogLock) IOLockUnlock(gChargeLogLock);
+  }
   if (e & McaEvNoList)
-    note("mca: a PD source and no list at 0x21011 nor at 0x21012 in %u cycles: only UCSI can give it", unsigned(PIANO_MCA_NO_LIST));
+    note("mca: a PD source and no list with the firmware in %u cycles: only UCSI can give it", unsigned(PIANO_MCA_NO_LIST));
   if (e & McaEvBoardDone) note("mca: board configuration taken (CP state, OTG configuration, CID): the policy follows");
   if (e & McaEvBoardGaveUp) note("mca: board configuration not taken after 5 cycles (sent %#x): the policy goes on without it", m.board_done);
   if (e & McaEvWrite) {

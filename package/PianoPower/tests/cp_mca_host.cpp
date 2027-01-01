@@ -110,6 +110,7 @@ struct Replay {
       case PIANO_MCA_BUS_VOLTAGE: value = busMv * 1000; busReadMs = now; break;
       case PIANO_MCA_USB_TYPE: value = 1; break;
       case PIANO_MCA_PD_STATE: value = pdState; break;
+      case PIANO_MCA_DATA_ROLE: value = 1; break;
       case PIANO_MCA_REAL_TYPE: value = after ? PIANO_MCA_TYPE_PD_PPS : PIANO_MCA_TYPE_PD; break;
       case PIANO_MCA_PD_VERIFIED: value = auth.verified; break;
       case PIANO_MCA_CHARGE_ENABLE: value = enable; break;
@@ -127,7 +128,7 @@ struct Replay {
   void cycle() {
     ++now;
     bool done = false;
-    for (unsigned i = 0; i < McaFields; ++i) {
+    for (unsigned i = 0; i < McaFields + 4; ++i) {   // + the link-up's four (W-525)
       uint8_t req[PIANO_MCA_REQUEST_BYTES]{};
       if (!piano_mca_next(&m, req)) {
         CHECK(i == 0);

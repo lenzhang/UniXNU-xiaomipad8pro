@@ -6,6 +6,15 @@
 #include "GaugeAlerts.h"
 
 namespace pianopower {
+// W-525: how the charger firmware that runs numbers its USB-C properties, for the log and machdep.piano_power_charge.
+inline void mcaIdsText(char *out, size_t size, const PianoMca &m) {
+  char read[64] = "";
+  if (m.ids != McaIdsSilent)
+    snprintf(read, sizeof read, " (0x2100c, 0x2100d, 0x2100e, 0x21011 read %u, %u, %u, %u)", m.seen[0], m.seen[1], m.seen[2], m.seen[3]);
+  snprintf(out, size, "%s%s%s", piano_mca_ids_moved() ? "OS4 numbering, one id higher from 0x2100b on" : "OS3 numbering",
+           m.ids == McaIdsSilent ? ", no answer yet" : m.ids == McaIdsUnsure ? ", not certain yet" : "", read);
+}
+
 struct ChargeLog {
   pianolog::Changes<7> fast, safety, reobserve, ps;
   pianolog::Changes<8> link, health;

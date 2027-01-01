@@ -573,8 +573,20 @@ void pumpOnUcsiOnly()
   }
 }
 
-// W-525: OS4.0.6.0's charger firmware under the ids of OS3.0.303, as five reports show it: 0x2100d = 1 is its data role, the empty
-// 0x21011 its pd_verified. The list is found one id higher in the first cycle with a PD source, and nothing was asked before.
+// W-525: OS4.0.6.0's charger firmware. Asked with the ids of OS3.0.303 it shows what five reports have: 0x2100d = 1 is its data role, the
+// empty 0x21011 its pd_verified. The first four reads of the link tell, before any other request, also after a wake in mid-charge.
+bool numbered(Bench &b, bool os4, bool first = true)
+{
+  static const uint32_t ask[8] = {0x2100c, 0x2100d, 0x2100e, 0x21011, 0x2100c, 0x2100d, 0x2100e, 0x21011};
+  const size_t n = first && os4 ? 8 : 4;   // twice, where that changes the numbering in use
+  char text[128];
+  mcaIdsText(text, sizeof text, b.p.fMca);   // the log's line, and the tablet's (machdep.piano_power_charge)
+  std::printf("  %s: %s\n", gCase.c_str(), text);
+  CHECK(std::strstr(text, os4 ? "OS4 numbering, one id higher from 0x2100b on (" : "OS3 numbering (") == text);
+  return gFw.asked.size() > n && !std::memcmp(gFw.asked.data(), ask, 4 * n) && gFw.asked[n] == PIANO_MCA_BUS_VOLTAGE &&
+         (b.p.events & McaEvIds) && b.p.fMca.ids == (os4 ? McaIdsMoved : McaIdsOs3) && piano_mca_ids_moved() == os4;
+}
+
 void hyperOs4()
 {
   for (const bool pump : {false, true}) {
@@ -591,17 +603,22 @@ void hyperOs4()
       }
       std::printf("  %s: the list after %llu ms, then %.0f mV x %.0f mA (pump %.0f), %.1f W\n", gCase.c_str(), (unsigned long long)found, b.busMv(),
                   (b.amps() + b.pumpAmps()) * 1000, b.pumpAmps() * 1000, b.watts());
-      CHECK(!(b.p.events & McaEvIdsMoved) == !os4 && !(b.p.events & McaEvNoList) && found && found <= 1000);
+      CHECK(numbered(b, os4) && !(b.p.events & McaEvNoList) && found && found <= 1000);
       CHECK(!b.p.fContract.pdo_asks && b.watts() > 20 && !b.ended);
       CHECK(pump ? gSession.st.state == PIANO_CPS_CC && b.pumpAmps() > 2 : b.source == 9000 && b.p.fLink.st.hv == PIANO_CHG_HV_ON);
       raises[os4] = b.raises;
-      // the table stays found: the next charger is read right from its first cycle on
+      // a wake: the link starts again, with the charger and its contract in place
+      gFw.asked.clear(); b.p.events = 0;
+      b.p.relinkMca(gNow, "test");
+      b.live(200000);
+      CHECK(numbered(b, os4, false) && b.p.fMca.pdos == 4 && b.watts() > 20);
+      // the next charger: a change of the cable links the codec again, too
       b.unplug();
       b.live(3000);
-      b.source = 5000; gFw.pd = true; gFw.rdo = PpsPlug::kOwnRdo; b.p.events = 0;
+      b.source = 5000; gFw.pd = true; gFw.rdo = PpsPlug::kOwnRdo; gFw.asked.clear();
       b.plugIn(); gFw.type = PIANO_CHG_T_PPS;
       b.live(30000);
-      CHECK(!(b.p.events & McaEvIdsMoved) && b.p.fMca.pdos == 4 && b.watts() > 20);
+      CHECK(piano_mca_ids_moved() == os4 && b.p.fMca.pdos == 4 && b.watts() > 20);
     }
     CHECK(raises[0] == raises[1]);
   }
@@ -614,17 +631,33 @@ void hyperOs4()
     Plug b(a);
     b.plugIn();
     b.go(40000);
-    CHECK(!(b.p.events & McaEvIdsMoved) == !os4 && gA.exchanges == 1 && gA.verified == 1 && !b.nineInExchange && gFw.busUv == 9000000);
+    CHECK(numbered(b, os4) && gA.exchanges == 1 && gA.verified == 1 && !b.nineInExchange && gFw.busUv == 9000000);
     last[os4] = b.icl();
+    // a wake behind it: the adapter's id is still there
+    gFw.asked.clear();
+    b.p.relinkMca(gNow, "test");
+    b.go(20000);
+    CHECK(numbered(b, os4, false));
   }
   CHECK(last[0] && last[0] == last[1]);
-  // Neither id has a list: one more read in a cycle, a line in the log, and all as before (ppsOfUcsiOnly)
+  // Nothing on the port at the start, and a charger later
+  for (const bool os4 : {false, true}) {
+    gCase = os4 ? "HyperOS 4, nothing at the start" : "HyperOS 3, nothing at the start";
+    PpsPlug b;
+    b.listed(os4);
+    b.live(20000);
+    CHECK(numbered(b, os4));
+    b.start();
+    b.live(60000);
+    CHECK(piano_mca_ids_moved() == os4 && b.p.fMca.pdos == 4 && b.watts() > 20);
+  }
+  // No list with the firmware: a line in the log, and all as before (ppsOfUcsiOnly)
   {
-    gCase = "no list at either id";
+    gCase = "no list";
     PpsPlug b;
     b.start();
     b.live(60000);
-    CHECK(!(b.p.events & McaEvIdsMoved) && (b.p.events & McaEvNoList) && !b.p.fMca.pdos && piano_mca_has(&b.p.fMca, McaPdos));
+    CHECK(numbered(b, false) && (b.p.events & McaEvNoList) && !b.p.fMca.pdos && piano_mca_has(&b.p.fMca, McaPdos));
     CHECK(b.p.fContract.pdo_origin == PIANO_CONTRACT_PDO_UCSI && b.p.fLink.st.hv == PIANO_CHG_HV_ON);
   }
 }

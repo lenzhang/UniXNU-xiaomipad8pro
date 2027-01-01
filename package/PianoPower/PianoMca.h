@@ -53,8 +53,8 @@ extern "C" {
  * os3) at send, and every answer back. A set whose table lacks a key has the codec skip the read or refuse the write, and
  * piano_fwset_mipps false refuses MiPPS (plain PD only). OS4.0.6.0's charger firmware has each USB-C property from 0x2100b on one id
  * higher (W-525: its code against OS3.0.303's; the match of adsp.b10 this comment once named says nothing about the ids). The
- * set does not decide that, since the files on disk and the charger firmware need not be of one version: the first PD source shows it
- * (PianoMca.c list_above). */
+ * set does not decide that, since the files on disk and the charger firmware need not be of one version: four reads at every link-up do,
+ * before any other request (PianoMca.c, judge). */
 #define PIANO_MCA_STATUS 0x2001u
 /* The input path, read only here (§5c): the charger firmware can suspend the USB input independently of the input current limit and
  * the charger's enable bit, and its automatic input-current limiting (AICL) walks the limit down when the source sags. Ids from the
@@ -149,10 +149,13 @@ enum {
     McaEvAttach = 1u << 0, McaEvDetach = 1u << 1, McaEvWrite = 1u << 2, McaEvHvOn = 1u << 3, McaEvHvBlocked = 1u << 4,
     McaEvRefused = 1u << 5, McaEvHvAsked = 1u << 6, McaEvBoardDone = 1u << 7, McaEvBoardGaveUp = 1u << 8,
     McaEvPanEnabled = 1u << 9, McaEvPanSilent = 1u << 10, McaEvUcsiSilent = 1u << 11,
-    McaEvIdsMoved = 1u << 12, McaEvNoList = 1u << 13,   /* W-525: the PD source's list is one id higher / at neither id */
+    McaEvIds = 1u << 12, McaEvNoList = 1u << 13,   /* W-525: the numbering was asked (ids, seen) / a PD source without a list */
 };
 #define PIANO_MCA_NO_LIST 8   /* cycles in a row without a PD source's list, for the log */
 enum {McaHvOff = 0, McaHvAsked = 1, McaHvOn = 2, McaHvBlocked = 3};
+/* PianoMca.ids: McaIdsAsk and the three after it are the four reads. Unsure, Silent (no answer, or an error): the ids stay as they were
+ * and the next cycle asks again. */
+enum {McaIdsUnasked = 0, McaIdsAsk = 1, McaIdsOs3 = 5, McaIdsMoved = 6, McaIdsUnsure = 7, McaIdsSilent = 8};
 
 typedef struct {
     int32_t value[McaFields];
@@ -166,7 +169,8 @@ typedef struct {
     uint8_t refresh_restarts;   /* chg-events: answer-boundary restarts since the last completed pass-through; capped so a
                                  * notification storm cannot pin the cycle at field 0 forever (the finish()-time restart is the fallback) */
     uint8_t source_reads, source_blocks_writes, source_uncertain;
-    uint8_t above, no_list;     /* W-525: McaPdos is read at the id above its own; cycles in a row in which neither had a PD source's list */
+    uint8_t ids, seen[4];       /* W-525: the numbering of the USB-C properties (McaIds*), and what its four reads gave (255: or more) */
+    uint8_t ids_again;          /* they gave another numbering than the one in use: asked once more before it is taken */
     uint32_t seq, sent_property, sent_opcode;
     /* the writes the policy queued, sent between cycles; sent_write: one of them is in flight (the built-in policy uses 4 entries,
      * an external one all 6) */
@@ -184,6 +188,7 @@ typedef struct {
     uint8_t late_pending;
     uint8_t settled;                 /* the last cycle of this link ended with nothing left to write (piano_mca_configured) */
     uint8_t source_aicl;             /* the external 5 V source policy owns AICL enable and rerun */
+    uint8_t no_list;                 /* W-525: cycles in a row without a PD source's list */
     uint32_t late_seq, late_property, late_value, late_answers;
     /* the last 0x800a answer that matched nothing (McaIgnored): opcode, property, sequence, and the sequence then in flight */
     uint32_t ignored_answers, ignored_opcode, ignored_property, ignored_seq, ignored_retcode, ignored_in_flight;
@@ -238,6 +243,8 @@ int piano_mca_watch_receive(PianoMcaOfferWatch *w, const uint8_t *data, uint32_t
 void piano_mca_init(PianoMca *m, unsigned policy, int hv_allowed);
 /* The channel came up (a started firmware is on its own defaults: everything is set again) or went down. */
 void piano_mca_link(PianoMca *m, int up);
+/* The USB-C properties from 0x2100b on are asked one id higher (PianoMca.c, judge). */
+int piano_mca_ids_moved(void);
 /* Starts a cycle (remembered when one runs). */
 void piano_mca_refresh(PianoMca *m);
 /* The next charger request (a due write between cycles, else the cycle's next read); 0 when nothing is to be sent now. */

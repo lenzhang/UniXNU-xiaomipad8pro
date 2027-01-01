@@ -1461,7 +1461,7 @@ static uint32_t le32(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) 
 static void put32(uint8_t *p, uint32_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); p[3] = uint8_t(v >> 24); }
 
 struct Dsp {
-  std::map<uint32_t, uint32_t> props;
+  std::map<uint32_t, uint32_t> props{{PIANO_MCA_PD_STATE, 3}};   // 3: no PD source, as from the firmware's start
   std::vector<uint32_t> pdo;   // flat {min, max, ma} triples
   std::map<uint32_t, uint32_t> retcodeFor;   // the firmware's answer to writes of a property
   struct Write {uint32_t property, value;};
@@ -1612,16 +1612,22 @@ static void testMcaCodec()
   PianoMca m;
   piano_mca_init(&m, 0, 0);
   piano_mca_link(&m, 1);
-  uint8_t out[PIANO_MCA_REQUEST_BYTES];
+  uint8_t out[PIANO_MCA_REQUEST_BYTES], resp[PIANO_MCA_RESPONSE_BYTES] = {};
+  put32(resp, PIANO_MCA_OWNER); put32(resp + 4, 1); put32(resp + 8, 1);
+  // A link starts with the four reads that show how the firmware numbers its USB-C properties (W-525; fwset_mca_host.cpp).
+  for (const uint32_t id : {PIANO_MCA_DATA_ROLE, PIANO_MCA_PD_STATE, 0x2100eu, PIANO_MCA_PDOS}) {
+    CHECK(piano_mca_next(&m, out) && le32(out + 8) == PIANO_MCA_OP_READ && le32(out + 12) == id);
+    put32(resp + 12, id); put32(resp + 20, le32(out + 16)); put32(resp + 24, id == PIANO_MCA_PD_STATE ? 3 : 0);
+    CHECK(piano_mca_receive(&m, resp, sizeof resp) == McaAnswer);
+  }
   const uint32_t n = piano_mca_next(&m, out);
-  CHECK(n == PIANO_MCA_REQUEST_BYTES && le32(out + 8) == PIANO_MCA_OP_READ && le32(out + 12) == PIANO_MCA_BUS_VOLTAGE && le32(out + 16) == 1);
+  CHECK(n == PIANO_MCA_REQUEST_BYTES && le32(out + 8) == PIANO_MCA_OP_READ && le32(out + 12) == PIANO_MCA_BUS_VOLTAGE && le32(out + 16) == 5);
   CHECK(piano_mca_next(&m, out) == 0);   // one in flight
   // A stale answer (wrong seq) is ignored; the right one advances.
-  uint8_t resp[PIANO_MCA_RESPONSE_BYTES] = {};
-  put32(resp, PIANO_MCA_OWNER); put32(resp + 4, 1); put32(resp + 8, 1); put32(resp + 12, PIANO_MCA_BUS_VOLTAGE); put32(resp + 20, 7);
+  put32(resp + 12, PIANO_MCA_BUS_VOLTAGE); put32(resp + 20, 7);
   put32(resp + 24, 5000000);
   CHECK(piano_mca_receive(&m, resp, sizeof resp) == McaIgnored);
-  put32(resp + 20, 1);
+  put32(resp + 20, 5);
   CHECK(piano_mca_receive(&m, resp, sizeof resp) == McaAnswer);
   CHECK(piano_mca_has(&m, McaBusVoltage) && m.value[McaBusVoltage] == 5000000);
   // Only the worker schedules a notification refresh.
@@ -1878,7 +1884,7 @@ static void testMcaPolicy()
   CHECK(piano_mca_take_events(&m) & McaEvAttach);
   CHECK(d.last(PIANO_MCA_ICL) == 1500 && d.last(PIANO_MCA_FCC) == 1000 && d.last(PIANO_MCA_CHARGE_ENABLE) == 1);
   CHECK(m.icl_set == 1500 && m.fcc_set == 1000 && m.writes_ok == 3);
-  CHECK(!d.readsOf.count(PIANO_MCA_PDOS) && !d.readsOf.count(PIANO_MCA_FCC) && d.reads >= 9);
+  CHECK(d.readsOf[PIANO_MCA_PDOS] == 1 && !d.readsOf.count(PIANO_MCA_FCC) && d.reads >= 9);   // the list: at the link-up only
   const size_t settled = d.writes.size();
   cycle(m, d);
   cycle(m, d);
@@ -2086,7 +2092,7 @@ static void testPortOwners()
   piano_mca_init(&c, 0, 0);
   piano_mca_link(&c, 1);
   d.run(c);
-  CHECK(d.readsOf[PIANO_MCA_PD_STATE] == 1 && d.readsOf[PIANO_MCA_DATA_ROLE] == 1 && d.readsOf[PIANO_MCA_OTG_PLUGIN] == 1);
+  CHECK(d.readsOf[PIANO_MCA_PD_STATE] == 2 && d.readsOf[PIANO_MCA_DATA_ROLE] == 2 && d.readsOf[PIANO_MCA_OTG_PLUGIN] == 1);   // + the link-up's
   CHECK(d.readsOf[PIANO_MCA_CC_TOGGLE] == 1 && d.writes.empty());
 }
 

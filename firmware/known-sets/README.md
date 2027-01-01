@@ -36,10 +36,10 @@ An earlier version of this section said the opposite, from four records in `adsp
 OS4.0.6.0 has those records too, with the moved table: they are not the ids.
 
 The tablet's charger firmware (the `modem` partition) and the files a set is chosen by need not be of one version, so the
-set does not decide this. Both sets carry the OS3 ids, and the codec moves them when the firmware shows the other table:
-where a PD source has no list at 0x21011 it reads 0x21012 in the same cycle, and only the moved table has a list there
-(`PianoMca.c`, `list_above`). OS4.0.5.0 is open: its `adsp.b19` has the size of OS4.0.6.0's, but pad2 read sensible USB-C
-values under the OS3 ids on 2026-12-06, and which firmware it ran then is not recorded.
+set does not decide this. Both sets carry the OS3 ids, and the codec asks the firmware at every link-up, before anything else,
+and moves them when it has the other table (`PianoMca.c`, `judge`; `docs/drivers/charging-buck-session.md`). OS4.0.5.0 is
+open: its `adsp.b19` has the size of OS4.0.6.0's, but pad2 had the OS3 ids on 2026-12-06 (a drive) and 2026-12-16/17 (a charger),
+and which firmware it ran then is not recorded. `sysctl -n machdep.piano_power_charge | grep usb-c-ids` on that tablet answers it.
 
 A set whose ids are not derivable sets `mca.mipps = "refuse"` and the driver falls back to plain PD.
 

@@ -166,22 +166,72 @@ several replugs. So a new attach does not bring the list, and a reset of the con
 (UCSI has one) could not either: it was there all the time. The reports do not name their
 HyperOS version; that these tablets run such a firmware is inferred from the two values.
 
-So where a PD source has no list at 0x21011, the codec reads the next id in the same cycle
-(`PianoMca.c`, `ask_above`). OS3.0.303 has one small number there, the last vendor command
-answered. A list with a 5 V object there can only be the moved table's: from then on every id
-from 0x2100b on is asked one higher, until the next start, and the cycle starts again
-before anything is decided on the neighbours' values (`list_above`). It is a read like any
-other; nothing is reset and no authentication is asked for. The log has one line, with both
-counts:
+So the firmware is asked. At every link-up, before any other request, the codec reads four ids
+as they stand on the wire (`PianoMca.c`, `judge`). A link-up is the start, a restart of the
+DSP's charger service, a wake, and every change of the cable.
+
+| Read | OS3.0.303 | OS4.0.6.0 |
+| --- | --- | --- |
+| 0x2100c | data role (0, 1, 2) | nothing, always 0 |
+| 0x2100d | PD state | data role (0, 1, 2) |
+| 0x2100e | vendor id of a MiPPS adapter, 0 until one answered | PD state |
+| 0x21011 | the source's list | pd_verified (0, 1) |
+
+It is the PD state that tells, with nothing plugged in as well: the getter gives 0 to 3 and
+nothing else, and 3 from the firmware's start on (measured on a tablet with OS3's table: 3 and
+role 0 in the first seconds). With a charger it is 1 or 2. It is 0 in one state of the policy
+engine, by its place among the others the one in which the tablet feeds a partner that speaks
+PD (a dock without power of its own, not measured), and the data role is 2 then. So:
+
+- 0x2100c not 0, 0x2100d above 2, 0x2100e above 3, or a list at 0x21011: OS3's numbers.
+- else 0x2100e not 0, or 0x2100d = 2: every id from 0x2100b on is asked one higher.
+- else, or with an error or no answer: nothing changes, at first OS3's numbers, and the next
+  cycle asks again. The only known case is a dock that took the host's role from the tablet
+  that feeds it.
+
+A result that changes the numbers in use has to come twice in a row, because a cable may just
+be on its way out. That is 4 reads (about 80 ms) at a link-up, 8 where the numbers change.
+
+The highest id does not tell. Both getters are a jump table with a bound check (0x21001 to
+0x21027, and to 0x21028), and past the end they return success and zeroes. The last property
+of the moved table reads 0 as well, unless a cable of one family is in.
+
+The log has one line for each link-up, and `machdep.piano_power_charge` the same text, so a
+feedback bundle has it too. A PD source whose list the firmware does not have gets a line
+after 8 cycles:
 
 ```
-mca: a PD source and no list at 0x21011, but 4 objects at 0x21012: this charger firmware has its USB-C properties one id higher from 0x2100b on, as HyperOS 4.0.6 has, and they are asked so from here on
-mca: a PD source and no list at 0x21011 nor at 0x21012 in 8 cycles: only UCSI can give it
+mca: USB-C properties: OS3 numbering (0x2100c, 0x2100d, 0x2100e, 0x21011 read 1, 1, 0, 0)
+mca: USB-C properties: OS4 numbering, one id higher from 0x2100b on (0x2100c, 0x2100d, 0x2100e, 0x21011 read 0, 0, 3, 0)
+mca: a PD source and no list with the firmware in 8 cycles: only UCSI can give it
 ```
 
-Until the first PD source since the start the old ids are asked; what the firmware says of
-the port by then (plug-in, sink/source, Type-C mode, CC toggle) is the neighbour's value
-on such a firmware, as before. In the second case everything stays as described above and below.
+**What the wrong numbers did before the answer, and without it.** macOS writes three of the
+moved ids, each only with a PD source, and none does harm on the other table (setters of both
+`adsp.b19`). No write sets a role, VBUS or the boost there.
+
+| Write | Meant | At that id on OS4.0.6.0 |
+| --- | --- | --- |
+| 0x21010 = 0 or 1 | pd_verified | no setter: acknowledged, nothing |
+| 0x21017 = PPS word | PPS request | no setter: acknowledged, nothing |
+| 0x21018 = 5000, 9000 | fixed request | the PPS setter: no voltage in the word's upper half, it returns at once (`0x60033338`) |
+
+A drive or a dock was not affected: the DSP gives the port its power by itself, USB host mode
+goes by UCSI, and the readings of plug-in, sink/source and Type-C mode only serve a permit
+(`FirmwareSource.h`) that nothing asks for today, and the `diag port` line. That permit would
+have been refused on such a firmware.
+
+Tablet 2 had OS3's table on 2026-12-16 and 2026-12-17: role 1 at 0x2100c with a charger, which
+the moved table cannot give. Which HyperOS its charger firmware was from is not in those logs.
+
+Tablet row (no charger needed):
+
+```
+sysctl -n machdep.piano_power_charge | grep usb-c-ids
+```
+
+Tablet 1 (older charger firmware): `OS3 numbering`. Tablet 2 (OS4.0.5.0): its line answers what
+that version has. Both are still to be read.
 
 A firmware without a list answers 0x21018 (fixed) with an error (0x202, `0x60028170`), the
 5 V request of a withdrawal too, and acknowledges 0x21017 (PPS) without doing anything
@@ -209,9 +259,9 @@ a PPS voltage. On the bench, if the firmware passes it on: the pump 21 W, the bu
 9 V 23 W at the input (3 A is all the charger declares, so the pump gains nothing
 there); if it ignores it: 5 V as before. Its `icl=1400` is not what limited it: the input gave 1200 mA under any
 limit at that bus voltage. Host replay: `tests/mipps_attach_host.cpp`, cases `pps` and
-`pump`. That tablet most likely has the moved table: with it the same replay finds the
-list 0.3 s after the plug and then behaves as with the other, pump 21 W, buck 23 W (case
-`os4`). Not measured on a tablet.
+`pump`. That tablet most likely has the moved table: with it the same replay has the
+list 0.3 s after the start and then behaves as with the other, pump 21 W, buck 23 W (case
+`os4`, also over a wake). Not measured on a tablet.
 
 `left=why/status/enable/ms` is the last raised voltage that was given up: the reason
 (`PIANO_CHG_FALLBACK_*`), the charger status (`0x2001`) and the enable bit (`0x2003`)

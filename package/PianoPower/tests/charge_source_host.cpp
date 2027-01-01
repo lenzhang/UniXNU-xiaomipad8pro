@@ -195,6 +195,7 @@ struct Firmware {
   // OS4.0.6.0's charger firmware: one more property at 0x2100b and each behind it one id higher. What is asked with the ids of HyperOS 3
   // meets the neighbour; the model below goes on with those.
   bool os4 = false;
+  std::vector<uint32_t> asked;               // the charger requests' ids on the wire
   uint32_t busUv = 4950000, rdo = 0, changed = 0;   // changed: more UCSI status change bits (6: a new PD contract)
   std::function<bool(bool write, uint32_t property, const uint8_t *in, uint8_t *out, uint32_t *error)> hook;   // true: answered here
 
@@ -212,7 +213,8 @@ struct Firmware {
     case PIANO_MCA_BUS_VOLTAGE: return plugged ? busUv : 0;
     case PIANO_MCA_BUS_CURRENT: return plugged ? limit() * 1000 : 0;
     case PIANO_MCA_AICL_STATUS: return limit();
-    case PIANO_MCA_PD_STATE: return pdState >= 0 ? uint32_t(pdState) : pd ? 2 : 1;
+    case PIANO_MCA_PD_STATE: return !plugged ? 3 : pdState >= 0 ? uint32_t(pdState) : pd ? 2 : 1;   // 3: nothing there (measured)
+    case PIANO_MCA_DATA_ROLE: return plugged;
     case PIANO_MCA_TERM_VOLT: {const auto it = value.find(property); return it == value.end() ? 5200 : 2 * it->second - 3600;}
     case PIANO_MCA_CHARGE_ENABLE: {const auto it = value.find(property); return it == value.end() ? 1 : it->second;}
     case PIANO_MCA_ICL: {const auto it = value.find(property); return it == value.end() ? 100 : it->second;}
@@ -260,6 +262,7 @@ struct Firmware {
       std::memcpy(r.data(), p, 16);
       std::memcpy(&r[20], p + 16, 4);
       const uint32_t id = get32(p + 12), word = get32(p + 20);
+      if (asked.size() < 64) asked.push_back(id);
       const uint32_t property = !os4 || id < 0x2100b || id > 0x21028 ? id : id == 0x2100b ? 0x2ffff : id - 1;
       uint32_t error = 0;
       if (hook && hook(op == PIANO_MCA_OP_WRITE, property, p + 20, &r[24], &error)) {
