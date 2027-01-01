@@ -10,7 +10,7 @@ XNU window (13310 MiB measured on v13.1y12l). [Installed profile](USING.md#2-the
 
 - **Kernel.** The k273 build uses the pinned k27 tree (xnu-12377 with its baseline patch series), the native patch series
   0053–0076, and `patches/k273`. `prepare-k27-tree.sh` relinks the native kernel at the 27.3 collection's segment addresses.
-  Patch 0074 provides the read-only App cryptex view used by the GPU plug-in. Patch 0075 provides the 47-bit user address
+  Patch 0074 provides the read-only cryptex views: the GPU plug-in in the OS cryptex, our startup jobs in the App cryptex. Patch 0075 provides the 47-bit user address
   space used by Chrome WebGPU. Patch 0066 appends the ADT boot-argument tail, and 0076 exports the full merged line as
   `kern.piano_bootargs` for the USB shell and other updated helpers. [Native kernel patches](../patches/k27/README.md) · [November 25 results](results-2026-11-25.md) · [November 26 results](results-2026-11-26.md)
 - **Daily profile.** Data switches to M4 concurrent mode after mount. M5 write-back and queue modes remain off. USB debug

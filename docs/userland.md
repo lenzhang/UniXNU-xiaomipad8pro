@@ -10,7 +10,7 @@ defaults. Current staging gives Aqua jobs a signed app owner.
 - **Login and debug.** `piano-lw-quiet` temporarily holds a spinning `audiomxd` until login, removing the roughly 1.3-core macOS 27.3 beta
   retry loop at the login window (restored by Owner decision on 2026-12-10, section 1). Kernel 0076 exposes the full merged arguments through `kern.piano_bootargs` for the USB shell, USB network address,
   rotation and brightness sync helpers. [Support status](STATUS.md) · [November 26 results](results-2026-11-26.md#v131y12o-installed)
-- **Chrome and Metal.** Kernel 0074's read-only App cryptex bindfs view exposes the GPU plug-in through the path used by
+- **Chrome and Metal.** Kernel 0074's read-only cryptex bindfs views (the OS cryptex from v1.3.8, the App cryptex before) expose the GPU plug-in through the path used by
   Chrome's GPU sandbox. On v13.1y12q, Chrome ran without GPU, WebGPU or sandbox flags. WebGPU opened 6/6 contexts on Adreno
   with correct compute and pixel readback. All 17 Chrome processes reported secure V8 sandbox mode with a 1152 GB reservation
   on the 47-bit user address space from patch 0075. [27.3 kernel and profile](k273-line.md#current-line-2026-11-27) ·

@@ -30,7 +30,7 @@ Management. The three plists of this layout, and the boot guard's `boot-switch c
     /private/var/ngpu/app-library/LaunchAgents/org.unixnu.piano.boot-healthy.plist
 
 The kernel (k27 patch 0074, `sheng-gpu-addon=1`) mounts that directory read-only over `/System/Cryptexes/App/System/Library` before it
-starts launchd. The Metal plugin comes through the same view. A boot without the view has no Metal plugin and none of these jobs; the
+starts launchd. The Metal plugin is in the same folder; programs see it in the OS cryptex ([below](#the-graphics-drivers-place-the-os-cryptex-w-581)). A boot without the view has no Metal plugin and none of these jobs; the
 installer therefore refuses to move a tablet whose running kernel does not have the view. A new or changed plist is seen at the next
 boot. The place is `startup_job_root` in `configs/userland.toml`; the stager's
 `VIEW_JOB_DIRS` and the installer's `VIEW` name the same one, and a host test compares them. `stage.py` refuses any kit that has a
@@ -76,6 +76,52 @@ Other files `install.sh` may change under running programs (read in the code, no
 
 Host test: `tooling/userland/tests/test-driver-exchange.py` (`INSTALLER=FILE` runs it on another `install.sh`). Tablet row:
 `tooling/regress/gpu-driver-whole.sh`.
+
+### The graphics driver's place: the OS cryptex (W-581)
+
+Some apps guard themselves against foreign code: at every image that loads they compare its path with a list of Apple's places and end
+themselves with SIGKILL, without a message or a crash report, when it is in none of them. Read in the installer of the Doubao input
+method (v1.2.2.3): `/usr/lib/`, `/System/Library/`, `/System/iOSSupport/System/Library/`, the same two below
+`/System/Volumes/Preboot/Cryptexes/OS/`, `/var/run/com.apple.security.cryptexd/`, and its own bundle. Up to v1.3.7 the driver's real
+path was in `/System/Volumes/Preboot/Cryptexes/App`, where a Mac has Safari's files only, and dyld reports the real path whatever link
+was opened. The App cryptex was chosen for the browsers' sandboxes, which map code only from a cryptex. They take the OS cryptex as
+well (read in 27.3.1, 26C91):
+
+| Profile | App cryptex | OS cryptex |
+| --- | --- | --- |
+| `dyld-support.sb`, read and map, every program in a sandbox that imports it | line 27, `.../Cryptexes/App/System` | line 29, `.../Cryptexes/OS` |
+| WebKit's `com.apple.WebKit.GPUProcess.sb`, read (Safari) | line 92 | line 93 |
+| the same, map code | line 98, `.../App/System/Library/Frameworks` | line 102, `.../OS/System/Library/Frameworks` |
+| Chrome 159's common profile, read and map (in its framework; an Electron app's has the same rule) | `.../Cryptexes/App/System` | `.../Cryptexes/OS` |
+
+Patch 0074 therefore shows the driver in `/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks`, and only there. Before
+launchd, after the view of the App cryptex, it mounts two more:
+
+1. `/private/var/ngpu/app-library/Frameworks`, the driver's files, over the OS cryptex's `System/Library/Frameworks`.
+2. `/private/var/ngpu/app-library/FrameworksInOS` over `Frameworks` in the App cryptex's view, if the first one shows the driver. It
+   holds one link, `NativeAdrenoMetal6.bundle`, to the place of the first.
+
+So the links in `/System/Library/Extensions` stay as they are, and every path ends at the same file on the same mount. That matters for
+Metal's compiler service: it aborts when the compiler beside the driver and the one in `/System/Library/Extensions` are not one file.
+The link is a file of the driver's unit (`stage.py` `gpu_app2_layer`), changes with it in the same exchange, and is the kernel's sign
+that the files know the new place. Kernel and files may be a start apart:
+
+| Kernel | Files | The driver's place |
+| --- | --- | --- |
+| new | new: an update with both in one start, a fresh installation | OS cryptex |
+| new | old, from v1.3.7 or a test build: an update whose files come only after this start | App cryptex, as before; OS from the next start |
+| old | new: back to the kernel before, or files installed by hand | App cryptex, as before; the folder with the link is not looked at |
+| old | old | App cryptex |
+| new | damaged or cut: no link, or no `Info.plist` | App cryptex, as before |
+| new | any, on an older system disk whose `Cryptexes/OS` is a link to `/` | App cryptex, as before |
+
+No start has programs that take the driver from both places. An `install.sh` that puts in or takes out the link does it in the copy, so the running system keeps
+the place it started with. The `install.sh` of a test build between W-563 and W-581 does not know that a view can have a root of its
+own: run under the new kernel to go back to that build, it may remove the copy the running system shows. New programs
+then have no driver until the restart such an update makes anyway; the next start is whole.
+
+Host test: `tooling/k27/test-gpu-os-view.py` (the patch's lines and the stager's files, each pair). Tablet row:
+`tooling/regress/gpu-view-os.sh`.
 
 Measured on pad2 on 2026-12-25 with 34 plists in this view: no record in `sfltool dumpbtm`, no banner from them. The seven banners of
 that night came from seven other plists the installer of that layout put into `/Library/LaunchAgents` for a few seconds. This
