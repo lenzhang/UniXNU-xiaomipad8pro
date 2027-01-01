@@ -23,7 +23,7 @@ com.apple.fairplayd com_apple_driver_FairPlayIOKit  # exits without the FairPlay
 com.apple.lskdd com_apple_driver_FairPlayIOKit  # same driver: exit 92 every 10 s
 com.apple.AppSSODaemon  # aborts at every start (PlatformSSOCore takes a NULL string); the login window waits for it behind the boot logo
 com.apple.security.cryptexd  # aborts at every start in its own set-up (_codex_init)
-com.apple.filesystems.fskitd  # exits 1 at every start; started again every 10 s
+com.apple.filesystems.fskitd com_apple_filesystems_lifs  # mounts exFAT and FAT through the lifs kernel driver; without it: exit 1 every 10 s
 
 # No harm of the kind above: telemetry, ads and search feedback that this tablet has had off since 2026-11-28. A privacy choice, the
 # owner's: taking a line out turns the job on again.

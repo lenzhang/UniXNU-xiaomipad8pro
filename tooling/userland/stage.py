@@ -141,7 +141,6 @@ DIRS = {'/Library/LaunchDaemons': 'daemon', '/Library/LaunchAgents': 'agent', '/
         '/private/etc/bluetool': 'file',   # what BlueTool looks for before it updates a controller's serial flash
         '/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610': 'file',   # the built-in panel's desktop sizes
         '/Library/Preferences/SystemConfiguration': 'file',   # DiskArbitration system configuration plist (unit piano-diskarbitration)
-        '/Library/Preferences/FeatureFlags/Domain': 'file',   # boot feature-flag overrides for FSKit/DiskArbitration
         '/usr/local/share/piano/wallpaper': 'file',   # the still wallpaper's data files (unit piano-still-wallpaper)
         **{directory: 'file' for directory in VIEW_JOB_DIRS}}
 # A Metal plugin bundle's files (IOGPU looks for <MetalPluginName>.bundle in /Library/GPUBundles first; docs/data-store.md section 5):

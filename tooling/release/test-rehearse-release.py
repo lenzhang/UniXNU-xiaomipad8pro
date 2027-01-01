@@ -117,6 +117,7 @@ def make_userland_package(
     omit_esp_fat=False,
     broken_fd9_lock=False,
     omit_v130_units=False,
+    feature_flags=False,
 ):
     """Build a synthetic userland-update.tar with camera sysext pre-trust, static wallpaper, piano-update, and v1.3.0 units."""
     import shlex
@@ -152,12 +153,6 @@ def make_userland_package(
         ('piano-diskarbitration', 'files/piano-diskarbitration/com.apple.DiskArbitration.diskarbitrationd.plist',
          '/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist', '0644',
          plistlib.dumps({'DADisableUnreadableNotification': True})),
-        ('piano-diskarbitration', 'files/piano-diskarbitration/DiskArbitration.plist',
-         '/Library/Preferences/FeatureFlags/Domain/DiskArbitration.plist', '0644',
-         plistlib.dumps({'FSKitModulesProbe': {'Enabled': False}, 'enableFSKitModules': {'Enabled': False}})),
-        ('piano-diskarbitration', 'files/piano-diskarbitration/FSKit.plist',
-         '/Library/Preferences/FeatureFlags/Domain/FSKit.plist', '0644',
-         plistlib.dumps({'msdosUseFSKitModule': {'Enabled': False}})),
         ('piano-update', 'files/piano-update/piano-update',
          '/usr/local/bin/piano-update', '0755',
          (REPO / 'tooling/update/piano-update.sh').read_bytes()),
@@ -180,6 +175,11 @@ def make_userland_package(
              '/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-sleepd.plist', '0644',
              plistlib.dumps({'Label': 'com.unixnu.piano-sleepd', 'ProgramArguments': ['/usr/local/libexec/piano-sleepd']})),
         ])
+    if feature_flags:       # what v1.2.1 to v1.3.7 installed
+        staged_entries.append((
+            'piano-diskarbitration', 'files/piano-diskarbitration/FSKit.plist', '/Library/Preferences/FeatureFlags/Domain/FSKit.plist',
+            '0644', plistlib.dumps({'msdosUseFSKitModule': {'Enabled': False}}),
+        ))
     if not omit_esp_fat:
         staged_entries.append((
             'piano-update', 'files/piano-update/piano-esp-fat',
@@ -309,6 +309,7 @@ class SyntheticReleaseFactory:
         omit_esp_fat=False,
         broken_fd9_lock=False,
         omit_v130_units=False,
+        feature_flags=False,
     ):
         dist = Path(dest_dir)
         shutil.rmtree(dist, ignore_errors=True)
@@ -358,6 +359,7 @@ class SyntheticReleaseFactory:
                 omit_esp_fat=omit_esp_fat,
                 broken_fd9_lock=broken_fd9_lock,
                 omit_v130_units=omit_v130_units,
+                feature_flags=feature_flags,
             )
             (live_dir / userland_seed.APPLY).write_bytes(apply_bytes)
 
@@ -589,6 +591,7 @@ class RehearseReleaseTest(unittest.TestCase):
             include_retired_app=True,
             omit_esp_fat=True,
             broken_fd9_lock=True,
+            feature_flags=True,
         )
         kc_v5 = self.base / 'kc-v5.bin'
         kc_v5.write_bytes(gpu_abi_mod.named_kc_bytes(5, b'native-adreno-scanout\0'))
@@ -603,6 +606,7 @@ class RehearseReleaseTest(unittest.TestCase):
         self.assertTrue(any('PianoTablet.prefPane' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('piano-esp-fat' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('exec 9>&-' in p for p in g5_problems), g5_problems)
+        self.assertTrue(any('FeatureFlags/Domain/FSKit.plist is staged' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('UFS 4.0 EFI' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('lp-sip0' in p for p in g5_problems), g5_problems)
 

@@ -32,6 +32,8 @@ BACK_SYSTEM, BACK_ACCOUNT = seed.labels(RESTORED)
 # fairplayd and lskdd (2026-12-27): the collection keeps FairPlayIOKit, which they open.
 FAIRPLAY = ("com.apple.fairplayd", "com.apple.lskdd")
 FAIRPLAY_CLASS = 'com_apple_driver_FairPlayIOKit'
+# fskitd mounts exFAT and FAT through lifs (W-548): off on a kernel without it.
+FSKITD, LIFS_CLASS = 'com.apple.filesystems.fskitd', 'com_apple_filesystems_lifs'
 A = 'com.apple.'
 
 # The Data seeds: what an installed system's disabled.plist holds from each.
@@ -467,6 +469,19 @@ class Drivers(unittest.TestCase):
         self.assertLessEqual(self.JOBS, pad.off())
         self.assertFalse(any(pad.loaded(job) for job in self.JOBS))
 
+    def test_fskitd_runs_on_a_kernel_with_lifs_only(self):
+        pad = Tablet(self, TABLET, receipt=OLD_RECEIPT)
+        self.assertEqual(pad.boot().returncode, 0)
+        self.assertIn(FSKITD, pad.off())
+        self.assertEqual(pad.client(FSKITD, works=False), 'fails at once')
+        pad.classes(LIFS_CLASS)
+        self.assertEqual(pad.boot().returncode, 0)
+        self.assertNotIn(FSKITD, pad.off())
+        self.assertEqual(pad.client(FSKITD), 'is answered')
+        pad.classes()
+        self.assertEqual(pad.boot().returncode, 0)
+        self.assertIn(FSKITD, pad.off())
+
     def test_both_at_once_and_then_the_users_choice(self):
         pad = Tablet(self, TABLET, receipt=OLD_RECEIPT)
         pad.classes(FAIRPLAY_CLASS, 'EndpointSecurityDriver')
@@ -580,6 +595,7 @@ class Lists(unittest.TestCase):
                  for line in LISTED.splitlines() if line and not line.startswith('#')}
         for job in FAIRPLAY:
             self.assertEqual(lines.get(job), [FAIRPLAY_CLASS], job)
+        self.assertEqual(lines.get(FSKITD), [LIFS_CLASS])
 
 
 class Unit(unittest.TestCase):
