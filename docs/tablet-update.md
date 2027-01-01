@@ -23,8 +23,8 @@ piano-update status                      # what runs, how the last update ended
 sudo piano-update island off             # macOS's Dynamic Island from the next restart on (island.md); on, or no word: how it is
 ```
 
-A package file (`publish --tar piano-update-NAME.tar`) also works from a USB stick: start "Maintenance Linux" in the boot menu
-(Options > Tools) and choose "Install the newest version". The stick is used before the network. With `--from`, macOS does the
+A package file (`publish --tar piano-update-NAME.tar`) also works from a USB stick: start the maintenance system in the start
+menu (选项 > 安装与修复, Options > Install or Repair) and choose "Install the newest version". The stick is used before the network. With `--from`, macOS does the
 download, so this is also the way around Wi-Fi trouble in the maintenance system.
 
 ## What happens

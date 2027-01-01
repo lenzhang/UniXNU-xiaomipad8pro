@@ -12,14 +12,16 @@ The firmware picker presents detected boot targets and 选项 across a black scr
 | Volumes | macOS, HyperOS, Ubuntu, Windows and 选项 float in a centered row against black. Each icon measures about 140 px along its longest side on the 1600×1068 grid. The row centers the detected OSes and always includes 选项. |
 | Focus | A rounded `#1C1C1E` highlight with a 1 px `#3A3A3C` rim wraps the selected icon and its `#F5F5F7` label. Unselected icons and their `#8E8E93` labels sit directly on black. In the submenu, the highlight wraps the selected option label. |
 | Countdown | The picker caps a positive config timeout at 9 seconds and displays one digit. A negative timeout waits for input when a physical input device is present. The one-pixel progress line tracks elapsed time supplied by the caller. Expiration dispatches the selected OS once. A mapped key or button event cancels the timer for the rest of the session. |
-| Input | The bottom line reads “方向键 / 音量键 选择 · 回车 / 电源键 确认”. Left, Up and Volume Up choose the previous item. Right, Down and Volume Down choose the next item. Enter, Space and Power confirm. The submenu offers Fastboot, Tools, 关机, 重启 and 返回. Its hint adds “Esc 返回”. Escape and Backspace return to the main picker from Options. From the main picker they open the full UniXNU menu with its countdown stopped. The first of these keys stops the countdown. |
-| Touch | One finger, lifted on the card it came down on after 50 to 750 ms. On the main page a tap starts that system at once or opens Options; in Options a tap runs the entry. A tap beside the cards, a drag or a second finger does nothing, and does not stop the countdown. On a confirmation opened from the picker the middle third of the screen confirms and the outer thirds change the choice or cancel. The Tools page and the full text menu take keys only. |
+| Input | The bottom line reads “方向键 / 音量键 选择 · 回车 / 电源键 确认”. Left, Up and Volume Up choose the previous item. Right, Down and Volume Down choose the next item. Enter, Space and Power confirm. The submenu offers 安装与修复 (Install or Repair), 关机, 重启 and 返回; an ESP made on a computer adds Fastboot. An action whose entry the ESP lacks is not shown. The hint there adds “Esc 返回”. Escape and Backspace return to the main picker from Options; on the main picker they only stop the countdown, like the first of every other key. L changes between Chinese, the menu's language at each start, and English. |
+| No input | After 15 seconds without a key or a touch the menu goes back to how it opened and counts down to the system that starts by itself (3 seconds, or the ESP's own timeout). With nothing to start it ends after 30 seconds: fastboot with a cable, otherwise off. |
+| Notices | One line under the countdown says why the menu is there: a system that failed twice, one that is not installed or did not start, or settings (`unixnu.toml`) that do not parse. After two failed starts of macOS with no previous version, the menu opens in Options with 安装与修复 selected. |
+| Touch | One finger, lifted on the card it came down on after 50 to 750 ms. On the main page a tap starts that system at once or opens Options; in Options a tap runs the entry. A tap beside the cards, a drag or a second finger does nothing, and does not stop the countdown. On a confirmation opened from the picker (only an entry with a hand-written `confirm` text has one) the middle third of the screen confirms and the outer thirds change the choice or cancel. |
 
 ### Firmware interface
 
 [The UEFI adapter](../firmware/bootmenu/uefi_picker_glue.c) accepts the active linear BGRX GOP mode, checks the framebuffer bounds and uses `PixelsPerScanLine * 4` for the stride. It writes B, G, R and FF directly to the framebuffer. The initial frame and Options transitions repaint the whole surface. Focus changes repaint the affected cards, and countdown updates repaint the countdown strip. The adapter and renderer allocate no memory.
 
-Piano's AArch64 CLANGPDB build uses `-mno-implicit-float`. The renderer uses 64-bit fixed-point geometry and integer bilinear sampling. The asset baker records the original v5 host renderer's rounding at exact half-way sprite samples on the 3200×2136 mode. The default preview check compares all twelve decoded frames with the bundled v5 renders. Other GOP sizes use integer sampling with black letterboxing. [Renderer](../firmware/bootmenu/apple_picker.c) · [Preview checks](../firmware/bootmenu/verify_previews.py)
+Piano's AArch64 CLANGPDB build uses `-mno-implicit-float`. The renderer uses 64-bit fixed-point geometry and integer bilinear sampling. The asset baker records the original v5 host renderer's rounding at exact half-way sprite samples on the 3200×2136 mode. The default preview check compares all twelve decoded frames with the bundled v6 reference. Other GOP sizes use integer sampling with black letterboxing. [Renderer](../firmware/bootmenu/apple_picker.c) · [Preview checks](../firmware/bootmenu/verify_previews.py)
 
 The adapter polls `gST->ConIn->ReadKeyStroke` every 10 ms with `gBS->Stall` and uses the ARM performance counter to include paint time in the countdown. A USB HID keyboard routed to `ConIn` shares `picker_event_from_uefi_key` with Piano's `KeypadDxe` Left and Right volume mapping. Keypad power generates Enter. The adapter filters repeated console confirmation across entry into Options.
 
@@ -27,15 +29,16 @@ The menu is drawn before the touch panel or the cover's controller is started. I
 
 The combined picker entry point accepts a begun or ready WN8030 I2C backend and alternates ready Pogo and `ConIn` events. The freestanding core validates packed frames, tracks held keys and modifiers, and repeats only the arrows. Picker exit clears pending input and runs the board callbacks for IRQ masking, sleep/reset and bus release before returning an action. What a stop cannot verify is logged and the start goes on; only a transport that still runs, clocked and on its pads, clears the action and blocks handoff. The controller's image is the tablet's own: the installer and every update copy `MCU_Upgrade.bin` from its Android to the ESP. Without it, or when the controller does not answer, the menu runs without the cover. USB role and console routing remain to be qualified. [Keyboard architecture and handoff](uefi-keyboard-input-analysis.md) · [Pogo core](../firmware/bootmenu/pogo_uefi_kb.c)
 
-UniXNULib maps each picker selection back to its configured entry index and uses the existing confirmation, launch and Tools paths. If the configured default is unavailable, the picker selects the first detected OS in macOS, HyperOS, Ubuntu, Windows order. With no detected OS it opens on 选项 and waits for input. A zero timeout boots the verified target immediately when it needs no confirmation, except for a persistent HyperOS default, which always gets 3 seconds. The full UniXNU menu handles unavailable graphics or console input and boot errors. Escape gives access to diagnostic entries and other actions in the full configuration. The selector still chooses its Android or UEFI leg before UniXNULib starts: a one-shot HyperOS start skips the picker, a persistent HyperOS default opens it with HyperOS preselected ([boot flag](boot-flag.md#default-android-w-425)). [Disk probe](../firmware/bootmenu/uefi_picker_disk_detect.c) · [Menu integration patch](../firmware/patches/unixnu/0004-UniXNULib-graphical-picker.patch) · [UEFI switcher notes](uefi-switch-y12t-rebase.md)
+UniXNULib maps each picker selection back to its configured entry index and uses the existing confirmation and launch paths ([PianoMenu.inc](../firmware/bootmenu/guard/PianoMenu.inc)). If the configured default is unavailable, the picker selects the first detected OS in macOS, HyperOS, Ubuntu, Windows order. With no detected OS it opens on 选项. A zero timeout boots the verified target immediately when it needs no confirmation, except for a persistent HyperOS default, which always gets 3 seconds. It is the only menu of this firmware (W-527): UniXNULib's text list and its Tools page are not compiled in. Without a console input the menu still runs by touch and countdown; without a picture to draw on, the system that starts by itself starts after the same time. Other entries of the configuration, such as diagnostics, have no place in the menu; a computer selects them as `[boot].default`. The selector still chooses its Android or UEFI leg before UniXNULib starts: a one-shot HyperOS start skips the picker, a persistent HyperOS default opens it with HyperOS preselected ([boot flag](boot-flag.md#default-android-w-425)). [Disk probe](../firmware/bootmenu/uefi_picker_disk_detect.c) · [Menu integration patch](../firmware/patches/unixnu/0004-UniXNULib-graphical-picker.patch) · [UEFI switcher notes](uefi-switch-y12t-rebase.md)
 
 | Picker action | UniXNULib entry |
 | --- | --- |
 | macOS | An XNU entry with ID `macos` or `macos-*` with a nonempty kernel and its adjacent `.adt` file on the entry volume. |
 | HyperOS | An entry with `type = "action"` and `action = "android"`. It verifies the one-shot flag and cold-resets into the selector. This requires the matching selector. |
 | Ubuntu | A Linux or EFI entry with ID `ubuntu` and a nonempty path on the entry volume. UniXNU can also register `EFI/ubuntu/grubaa64.efi` or `EFI/ubuntu/shimaa64.efi` from a GPT EFI system partition. A generic EFI loader needs a configured Ubuntu entry to identify the OS. |
+| Install or Repair | The Linux entry with ID `maint-linux` (the installer) or `installer`. It starts at once: the installer asks before it changes anything. |
 | Fastboot | A bootable entry with ID `fastboot`. The k27 ESP entry reaches ABL fastboot through its minimal reset payload. |
-| Tools, shutdown, restart | Action entries with `action = "tools"`, `"shutdown"`, and `"reset"`, respectively. |
+| Shutdown, restart | Action entries with `action = "shutdown"` and `"reset"`. An `action = "tools"` entry of an older ESP is ignored, and the next installation or update removes it. |
 
 The picker delegates Android switching to the existing bootflag action, which checks ownership before writing and verifies the result by reading the flag back. The installed k27 ESP needs an `android` action entry for the HyperOS tile to appear. [UniXNULib bootflag patch](../firmware/patches/unixnu/0003-UniXNULib-piano-boot-flag-menu-actions.patch) · [k27 ESP builder](../tooling/k273/build-k273-esp.py)
 
@@ -75,18 +78,21 @@ Local builds can still select a complete set of five matching filenames with `--
 
 | File | State |
 | --- | --- |
-| `v5-rendered/uefi-v5-macos.png` | macOS selected with six seconds showing on the timer |
-| `v5-rendered/uefi-v5-hyperos.png` | HyperOS selected after key input stops auto-boot |
-| `v5-rendered/uefi-v5-ubuntu.png` | Ubuntu selected after key input stops auto-boot |
-| `v5-rendered/uefi-v5-windows.png` | Windows selected: the tile exists only when a Windows Boot Manager was found ([windows-picker](windows-picker.md)) |
-| `v5-rendered/uefi-v5-options.png` | Options selected before opening its submenu |
-| `v5-rendered/uefi-v5-options-sub.png` | Options submenu with Fastboot selected |
+| `uefi-v6-macos.png` | macOS selected with six seconds showing on the timer |
+| `uefi-v6-hyperos.png` | HyperOS selected after key input stops auto-boot |
+| `uefi-v6-ubuntu.png` | Ubuntu selected after key input stops auto-boot |
+| `uefi-v6-windows.png` | Windows selected: the tile exists only when a Windows Boot Manager was found ([windows-picker](windows-picker.md)) |
+| `uefi-v6-options.png` | Options selected before opening its submenu |
+| `uefi-v6-options-sub.png` | Options with 安装与修复 selected |
+| `uefi-v6-options-{zh,en}.png`, `…-portrait.png` | Options of a tablet the installer set up, in both languages and orientations |
+| `uefi-v6-options-all-en.png` | Options with every action of an ESP made on a computer |
+| `uefi-v6-failed-{zh,en}.png`, `uefi-v6-settings-en-portrait.png` | The menu with a notice: macOS did not start twice; settings that do not parse |
 | `macos-startup-disk.png` | Startup Disk with HyperOS selected and next-restart mode active |
 
 ```sh
 DEST="$PWD/out/picker-previews"
 make -C firmware/bootmenu clean all test
-firmware/bootmenu/host_preview "$DEST/v5-rendered"
+firmware/bootmenu/host_preview "$DEST"
 make -C userland/piano-startup-disk test preview DEST="$DEST"
 bash tooling/switch/test-bootflag-sh.sh
 python3 scripts/ci/privacy-scan.py

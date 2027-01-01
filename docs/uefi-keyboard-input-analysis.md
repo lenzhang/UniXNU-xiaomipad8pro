@@ -40,12 +40,12 @@ calls `UniXNUConnectAll()`, then injects configured EFI drivers before opening
 the UI. [`Inject.c`](https://github.com/UniXNU/UniXNU/blob/d830d23b0d19c9322d906c21afeca1d6c54aeffe/package/UniXNUPkg/Library/UniXNULib/Inject.c#L27-L48)
 recursively connects existing handles; this does not select USB host mode.
 
-Pinned UniXNU's full menu waits on a 100 ms timer and `gST->ConIn->WaitForKey`, then reads
+Pinned UniXNU's text menu, which this firmware no longer contains (W-527), waits on a 100 ms timer and `gST->ConIn->WaitForKey`, then reads
 `EFI_INPUT_KEY` with `ReadKeyStroke()`. It selects with Up/Down, `k/j`, Home/End;
 Enter/LF/Space **or Right** launches the selection. Left does not move it.
 Esc only has the generic first-key effect of stopping countdown/rotation; it
 does not implement picker Back. Confirmation choices separately accept only
-Up/Down and Enter/LF. This remains the behavior of the full-menu fallback.
+Up/Down and Enter/LF.
 [Pinned UniXNU Menu.c](https://github.com/UniXNU/UniXNU/blob/d830d23b0d19c9322d906c21afeca1d6c54aeffe/package/UniXNUPkg/Library/UniXNULib/Menu.c)
 
 `CountInputDevices()` counts SimpleTextIn handles with a DevicePath, excluding
@@ -71,8 +71,8 @@ usages and EFI tuples follow the reference translation.
 | Esc | `0x29` | `{SCAN_ESC=0x17, 0}` | `PICKER_BACK` |
 | Backspace | `0x2a` | `{SCAN_NULL, 0x08}` | `PICKER_BACK` |
 
-Mapped input cancels the picker timer. Esc or Backspace leaves Options or
-requests the full menu with countdown disabled when pressed on the main screen.
+Mapped input cancels the picker timer. Esc or Backspace leaves Options;
+on the main screen it only stops the countdown. L changes the menu's language.
 Left/Up and Right/Down wrap through both lists. Unmapped input leaves the timer
 running. The picker consumes each event once and preserves the tablet's
 Left/Right/CR mapping for volume-up/volume-down/power.
@@ -132,9 +132,9 @@ supplies -> exclusive TLMM/I2C ownership -> reset + ROM RAM firmware load
 | Board description and MMIO windows | **ours-OK** | [Keyboard hardware facts](drivers/keyboard.md#2-hardware-facts), PianoKeyboard and SunUEFI agree on the board. Pinned `MemoryMapLib.c` maps QUP and TLMM as `NS_DEVICE`; mappings alone do not confer hardware ownership. |
 | Clock references and rail votes | **ours-OK (host)** | Native UEFI owner ([`pogo_uefi_platform.c`](../firmware/bootmenu/pogo_uefi_platform.c)) dynamically locates `EFI_CLOCK_PROTOCOL` (`0x1000b`), `RpmhDxe` (`0x10001`), and `CmdDbDxe` (`0x10000`), initializes/holds the five QUP1/SE6 clocks, votes L11B 1.8 V then L14B 3.296 V preserving prior DRV-2 votes, and restores in reverse order. On one tablet the controller came up both with a cover and without one (`pogo: ready`, 2026-12-01). |
 | Pin and transport configuration | **ours-OK (host)** | TLMM and GENI PIO use ordered MMIO (`MmioRead32`/`MmioWrite32` + `MemoryFence()`). The backend checks for idle I2C firmware, FIFO capability and clean IRQ/FIFO state before programming SE6. The tablet state is **unknown**. |
-| ROM bring-up and MCU image delivery | **ours-OK (host)** | Staged reset, wake, ROM ID/state, checksummed header, chunk upload, verification and boot pass against a synthetic MCU. Runtime ESP loader reads `\EFI\UniXNU\firmware\PianoKeyboard\MCU_Upgrade.bin` from `Config->Volume` (or GPT ESP fallback) with graceful `ConIn`-only fallback if absent. The installer and every update write that file from the tablet's own Android (`put_menu_keyboard`, [`tablet.py`](../tooling/installer/tablet.py)). An image of the stock size (83,436 bytes, 50,668 of code) takes 1.43 s, a controller that does not answer 0.57 s (host mock at 1 MHz, without the MMIO reads' real cost). The controller sits in the tablet, so the time is the same with no cover attached, and only the controller knows whether there is one. The graphical menu therefore draws first and takes these steps in its loop: ready 1.6 s into the 3 s countdown, which ends on time (same mock). Tools and the full menu still wait for it. |
+| ROM bring-up and MCU image delivery | **ours-OK (host)** | Staged reset, wake, ROM ID/state, checksummed header, chunk upload, verification and boot pass against a synthetic MCU. Runtime ESP loader reads `\EFI\UniXNU\firmware\PianoKeyboard\MCU_Upgrade.bin` from `Config->Volume` (or GPT ESP fallback) with graceful `ConIn`-only fallback if absent. The installer and every update write that file from the tablet's own Android (`put_menu_keyboard`, [`tablet.py`](../tooling/installer/tablet.py)). An image of the stock size (83,436 bytes, 50,668 of code) takes 1.43 s, a controller that does not answer 0.57 s (host mock at 1 MHz, without the MMIO reads' real cost). The controller sits in the tablet, so the time is the same with no cover attached, and only the controller knows whether there is one. The graphical menu therefore draws first and takes these steps in its loop: ready 1.6 s into the 3 s countdown, which ends on time (same mock). |
 | Packed-frame codec | **ours-OK** | Host tests validate exact lengths and report boundaries, the inferred trailer sum, attachment and rollover. [UEFI decoder](../firmware/bootmenu/pogo_uefi_kb.c) · [macOS codec](../package/PianoKeyboard/Wn8030Piano.h) |
-| EFI key queue / menu polling | **ours-OK (host)** | Fake GENI FIFO bytes reach `picker_handle()` through the platform owner, backend, decoder and picker glue. Wired into `UniXNULib/Menu.c` via [`0007-UniXNULib-wire-sm8750-pogo-platform.patch`](../firmware/patches/unixnu/0007-UniXNULib-wire-sm8750-pogo-platform.patch) with graceful `ConIn` fallback. [0016](../firmware/patches/unixnu/0016-UniXNULib-the-picker-prepares-the-keyboard.patch) moves the preparation into the picker's loop; where a menu waits for it (Tools, the full menu) it ends after 4 s. |
+| EFI key queue / menu polling | **ours-OK (host)** | Fake GENI FIFO bytes reach `picker_handle()` through the platform owner, backend, decoder and picker glue. Wired into `UniXNULib/Menu.c` via [`0007-UniXNULib-wire-sm8750-pogo-platform.patch`](../firmware/patches/unixnu/0007-UniXNULib-wire-sm8750-pogo-platform.patch) with graceful `ConIn` fallback. [0016](../firmware/patches/unixnu/0016-UniXNULib-the-picker-prepares-the-keyboard.patch) moves the preparation into the picker's loop; where a question waits for it (a `confirm` entry) it ends after 4 s. |
 | Pre-handoff stop/reset and OS reacquisition | **ours-OK (host)** | `STOP_FAILED` clears the action and blocks auto-boot, and is left for one case: SE6 still runs a command, its clocks stayed on and its pads were not given back. Any other term the stop cannot verify is logged (`pogo: stop terms ..., goes on`), the start goes on, and a later menu of the same boot runs without the cover. Host tests verify register and pin restoration, IRQ quiet, reverse-order rail/clock release, and `ExitBootServices` sealing via a module-lifetime notification. Physical release and reacquisition remain **unknown**. |
 
 ### Board and transport contract

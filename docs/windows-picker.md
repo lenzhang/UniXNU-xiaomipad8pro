@@ -59,7 +59,7 @@ The tile is the only Windows road: the boot-flag protocol v2's Windows codes
 reserved and REFUSED — no flag writer emits them ([boot-flag.md](boot-flag.md)).
 The picker tile needs no flag: its detection already knows Windows is present,
 and a once-windows byte would dead-end a fastboot-booted FD whose selector
-cannot chainload bootmgfw. The tools' Default Boot OS cycler offers
+cannot chainload bootmgfw. Piano Monitor and Startup Disk offer
 macOS/Android/Ubuntu only.
 
 ## Host tests
@@ -68,7 +68,7 @@ macOS/Android/Ubuntu only.
 directory/empty loaders (no tile), explicit-volume matching (partguid byte
 order, label case, conjunctive), the 4/5-tile layouts, Windows selection from
 keys and volume keys, and the four-tile behavior staying intact without
-detection. The default preview check includes `uefi-v5-windows*.png` in the
+detection. The default preview check includes `uefi-v6-windows*.png` in the
 `BUNDLED_V5` reference digest.
 
 ## Zero-write RAM test plan (no tablet writes; `fastboot boot` only)

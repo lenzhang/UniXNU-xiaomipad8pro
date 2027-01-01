@@ -238,7 +238,7 @@ power-on -> XBL -> ABL (slot A, orange-state notice) -> boot_a: BootShim + FD (M
   (`Config.c`), FD A mounts FAT on UFS (FatPkg works through DiskIo, so 4096-byte sectors are fine; `logfs` is FS0 already).
 - Menu entries (`tooling/persist/build-esp.py`): `macos` (the arguments), `macos-diag` (the same + `piano-reset-after=240
   piano-reset-to=bootloader`: a run of 240 s, then ABL fastboot), `fastboot` (reset into ABL fastboot after 1 s, no UFS root, no
-  store, no console mirror, so the last run's log survives), `reset`, `shutdown`, `tools`. Test phase: default `macos-diag`;
+  store, no console mirror, so the last run's log survives), `reset`, `shutdown`. Test phase: default `macos-diag`;
   daily use: default `macos`. Menu keys may not move the selection yet (build-ram-images.py note of 2026-11-10 22:37), so only the
   default is reliably reachable.
 
@@ -901,7 +901,7 @@ bytes on every build from the same base), record `esp-k273-only.json` beside it:
 | firmware | what the 27.3 collection pins, the base's files: `PianoAudio/fs19xx.fsm` `ab060b84…`, `PianoVideo/vpu35_4v.mbn` `95c5882f…` |
 | `macos-27.3` (default, timeout 3 s) | the base's entry, every key byte for byte; the step-1/rollback line 989 bytes with `native-ufs-root-part=linux_data data-store-lba=117998394 data-persist=2` (whole-disk layout: root `linux_rootfs`, store LBA 71859642) |
 | `fastboot` | the 27.3 payload with the line minus the UFS root, the store, the console mirror and every `piano-*` driver, plus `data-persist=0 piano-reset-after=1 piano-reset-to=bootloader` (490 bytes) |
-| `reset`, `shutdown`, `tools` | the standard actions |
+| `reset`, `shutdown` | the standard actions |
 | not there | the 27.0.1 payload (`Payloads/kernel.macho` and its three files), the `macos`, `macos-diag` entries; `macos-27.3-diag` (1037 bytes with the reset: over DarwinBoot's 1000) |
 
 The builder takes the store facts from its inputs, nothing fixed: the partition and the LBA from the entry's line, the window's size

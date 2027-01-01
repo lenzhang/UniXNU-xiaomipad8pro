@@ -45,8 +45,7 @@ families, so a byte written before a firmware update still works.
 
 With the Windows tile merged ([windows-picker.md](windows-picker.md)), requests 9/10 and the v2 DEFAULT
 code 3 stay reserved and REFUSED: `piano_bootflag_apply` rejects them, every writer (FD menu actions,
-macOS sysctl requests 1..8 and 11, `bootflag.sh`, both `piano-boot` wrappers, the tools' Default Boot OS
-cycler) refuses to emit them, and no flag writer may emit them until a lane explicitly re-opens this.
+macOS sysctl requests 1..8 and 11, `bootflag.sh`, both `piano-boot` wrappers) refuses to emit them, and no flag writer may emit them until a lane explicitly re-opens this.
 Windows is launched only from the picker tile — the tile's own detection already answers "is Windows
 there?", a flag would add a second source of truth the selector cannot act on (it boots the FD, not
 bootmgfw), and a stale once-windows byte would dead-end a fastboot-booted FD. The selector still
