@@ -2115,9 +2115,9 @@ void PianoBluetooth::run()
     const uint32_t ms = fPoll.step(cap, work, hold || live, nowMs);
     const bool ready = fTransport && !fBootError && gB.up && !hwCancelled(nullptr);
     // AWDL publishes coexistence as a shared word. While a change in
-    // either direction could require replay, keep looking at that word.
-    const bool busy = work || hold || live || gStock.madvBusy() || gB.port.rawHave ||
-                      (attached && !gStock.ownsTx() && fLeScanClamp.needsReplay(!ch6));
+    // either direction could require replay, look at that word at times.
+    const bool coex = attached && !gStock.ownsTx() && fLeScanClamp.needsReplay(!ch6);
+    const bool busy = work || hold || live || gB.port.rawHave;
     if (ready && !busy && attached) rxWakeAvailable();
     const IdleWait idle = idleWait(ready, busy, attached, fRxLine.live(),
                                    __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE) != fRxProofAt);
@@ -2125,7 +2125,8 @@ void PianoBluetooth::run()
       if (armRxWake()) {
         pollPublish(nowMs, ms != wasMs, idle);
         waitForWork(seen, idle == IdleWait::probe ? rxWakeProbeMs(ms)
-                                                  : idleStatsMs(traffic() != fPublishedTraffic, nowUs(), fNextStats));
+                                                  : idleLimitMs(idleStatsMs(traffic() != fPublishedTraffic, nowUs(), fNextStats),
+                                                                gStock.madvBusy(), coex));
       }
       disarmRxWake();
     } else {

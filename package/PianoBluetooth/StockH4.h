@@ -62,8 +62,17 @@ class StockH4 {
   // Time for the multi-advertising rotation: the worker's monotonic milliseconds.
   void setNowMs(uint64_t ms) { nowMs_ = ms; }
   void setMadvEnabled(bool on) { madvEnabled_ = on; }
-  // The rotation needs the worker to keep calling poll() while it is active.
-  bool madvBusy() const { return madvEnabled_ && (madvStep() || madvCountEnabled() > 0u); }
+  // True while poll() has something to do: a step of ours, several instances that take turns, or one to put on or off the air.
+  // One instance that is on air needs nothing until the host changes it, and a host command wakes the worker.
+  bool madvBusy() const
+  {
+    if (!madvEnabled_) return false;
+    if (madvStep()) return true;
+    if (madvHostAdv_) return false;
+    const uint32_t enabled = madvCountEnabled();
+    const MadvInst &cur = madv_[madvCur_];
+    return madvOnAir_ ? enabled > 1u || !cur.used || !cur.enabled || cur.dirty : enabled > 0u;
+  }
   // Advances time: times out a step the controller did not answer, then rotates. Returns the ms until it wants to be called
   // again (0 = nothing to do).
   uint32_t poll(uint64_t ms)

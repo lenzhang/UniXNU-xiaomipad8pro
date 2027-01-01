@@ -11,7 +11,8 @@ real RX interrupt in each power cycle proves delivery. Until then the wait has a
 timeout. A refused interrupt attachment keeps the existing timed poll. A live BR/EDR,
 SCO or LE link uses the 1 ms cadence. In `machdep.piano_bt_poll_state`, `idle=uart`
 and `idle=host` indicate a wait without a timer, except one wake at most 5 s after the last
-traffic, which publishes its counters. Compare `turns` across samples to
+traffic, which publishes its counters, a look every 50 ms while several advertising instances take turns, and one every 500 ms
+while a change of the channel-6 coexistence word could need the scan parameters again. Compare `turns` across samples to
 measure idle wakeups, since `wakeups/s` reflects the last completed counting window.
 
 - `piano-bt=1`: a read-only survey: the QUP2 vote word and the five branch clocks of the wrapper and SE6, the SE6 clock source

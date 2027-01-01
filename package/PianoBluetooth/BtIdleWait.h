@@ -28,5 +28,17 @@ inline uint32_t idleStatsMs(bool unpublished, uint64_t nowUs, uint64_t dueUs)
   return dueUs > nowUs ? uint32_t((dueUs - nowUs + 999) / 1000) : 1;
 }
 
+// An idle worker with something to look at from time to time: the turns of several advertising instances (a turn lasts 200 ms), or
+// the coexistence word that AWDL writes without a wake. The scan parameters are also sent again before any host command that
+// follows, so that look may be slow. 0 without a time limit.
+constexpr uint32_t kMadvLookMs = 50, kCoexLookMs = 500;
+inline uint32_t idleLimitMs(uint32_t statsMs, bool rotating, bool coex)
+{
+  uint32_t ms = statsMs;
+  if (rotating && (!ms || ms > kMadvLookMs)) ms = kMadvLookMs;
+  if (coex && (!ms || ms > kCoexLookMs)) ms = kCoexLookMs;
+  return ms;
+}
+
 } // namespace pianobt
 #endif

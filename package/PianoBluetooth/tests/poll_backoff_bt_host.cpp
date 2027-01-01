@@ -163,6 +163,14 @@ void countersOnce()
   CHECK(idleStatsMs(true, 6000000, 6000000) == 1);
 }
 
+// Advertising instances that take turns and the coexistence word limit the wait; they no longer keep the worker on its poll.
+void idleLooks()
+{
+  CHECK(idleLimitMs(0, false, false) == 0 && idleLimitMs(4000, false, false) == 4000);
+  CHECK(idleLimitMs(0, true, false) == 50 && idleLimitMs(4000, true, true) == 50 && idleLimitMs(1, true, true) == 1);
+  CHECK(idleLimitMs(0, false, true) == 500 && idleLimitMs(4000, false, true) == 500 && idleLimitMs(20, false, true) == 20);
+}
+
 void idleWake()
 {
   Worker w;
@@ -193,6 +201,7 @@ void idleWake()
 int main()
 {
   idleLadder();
+  idleLooks();
   linkKeepsItFast("br/edr acl", Worker::aclConnected(0x10), Worker::disconnected(0x10));
   linkKeepsItFast("sync", Worker::syncConnected(0x11), Worker::disconnected(0x11));
   linkKeepsItFast("le", Worker::leConnected(0x22), Worker::disconnected(0x22));

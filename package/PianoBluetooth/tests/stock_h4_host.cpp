@@ -818,7 +818,9 @@ static void madv()
   CHECK(enable(b, 1u) == 0u);
   serve();
   CHECK(c.on && c.air[0] == 24u && c.air[5] == 5u && c.airType == 3u && c.airInt == 0x30u);
-  CHECK(c.haveAddr && c.vsc == 0u && p.endpoint.stats().madvStarts >= 1u && p.endpoint.madvBusy());
+  CHECK(c.haveAddr && c.vsc == 0u && p.endpoint.stats().madvStarts >= 1u);
+  // One instance on air needs no turn of the worker: poll() has nothing to do and the worker may wait for an interrupt.
+  CHECK(p.endpoint.poll(t) == 0u && !p.endpoint.madvBusy());
   tick(3000u);
   CHECK(c.on && c.starts == 1u);
   // New data while on air is picked up, the same data again is not a restart.
@@ -849,6 +851,7 @@ static void madv()
     else { ++seenB; CHECK(c.air[5] == 6u && c.airType == 3u); }
   }
   CHECK(seenA >= 12u && seenB >= 12u);
+  CHECK(p.endpoint.poll(t) == 50u && p.endpoint.madvBusy());   // the rotation does
   // A host standard command between the rotation's own commands goes out and is answered once, in order.
   p.host.clear();
   const Bytes scanOn = command(0x200c, {1u, 0u});
