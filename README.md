@@ -220,6 +220,9 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 - **在平板上（推荐）**：菜单栏点 **`Piano Monitor → 所有设置 → 更新与帮助 → 反馈问题`**，选一类、写一句话，再点「提交反馈」。会附上有用的日志，发送前可以先看；序列号、网络名称、地址和用户名会先去掉，不点提交就不会上传，诊断包 30 天后删除。能重现的问题，先点「开始复现录制」，更容易找到原因。
 - **安装或更新出错时**：在平板的报错页点「提交反馈」。
 - **进不了系统，或想公开讨论**：到 [GitHub Issues](https://github.com/lenzhang/UniXNU-xiaomipad8pro/issues) 写明版本号和操作步骤，附上照片。
+- **QQ 交流群**：群号 **1137270852**，用手机 QQ 扫下面的二维码加入。群满后，这里会换成新群。要附日志的问题，请仍用上面的「反馈问题」，不容易漏掉。
+
+<p align="center"><img src="docs/media/qq-group.png" width="260" alt="QQ 群 MacOSonArm 的二维码，群号 1137270852"></p>
 
 ## 致谢
 

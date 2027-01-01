@@ -220,6 +220,9 @@ If you chose a dual-boot or multi-OS layout containing Android, tap **HyperOS** 
 - **On the tablet (recommended)**: in the menu bar choose **`Piano Monitor → All Settings → Updates & Help → Report a problem`**, pick a kind, write one sentence and press Send Feedback. The logs that help are added and you can look at them first. Serial number, network names, addresses and user name are taken out. Nothing is sent until you press the button, and a report is deleted after 30 days. If the problem can be repeated, record it with the button in the same window.
 - **When an installation or update fails**: press the feedback button on the tablet's error page.
 - **When the system does not start, or to discuss it in public**: open a [GitHub issue](https://github.com/lenzhang/UniXNU-xiaomipad8pro/issues) with the version, the steps and a photo.
+- **QQ group (mostly in Chinese)**: group number **1137270852**, or scan the code below with QQ. When the group is full, a new one is shown here. For a problem that needs logs, please still use the report button above, so that it is not missed.
+
+<p align="center"><img src="docs/media/qq-group.png" width="260" alt="QR code of the QQ group MacOSonArm, number 1137270852"></p>
 
 ## Acknowledgements
 
