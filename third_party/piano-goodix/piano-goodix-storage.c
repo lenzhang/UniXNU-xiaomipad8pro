@@ -809,7 +809,7 @@ static int storage_open(const char *directory, enum storage_mode mode,
 			goto done;
 		}
 		listener->registration = open[1].o;
-		if (goodix_tee_memory(root, alloc_bytes, &listener->memory) ||
+		if (goodix_tee_memory_direct(root, alloc_bytes, &listener->memory) ||
 		    goodix_tee_memory_info(listener->memory, &listener->shared,
 					&listener->size) || listener->size < bytes) {
 			result = -ENOMEM;

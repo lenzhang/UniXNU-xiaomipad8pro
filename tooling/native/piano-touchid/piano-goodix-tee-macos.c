@@ -615,7 +615,7 @@ int goodix_tee_client(Object root, Object *environment)
     return Object_isNull(*environment) ? -EIO : 0;
 }
 
-int goodix_tee_memory(Object root, size_t bytes, Object *output)
+static int tee_memory(Object root, size_t bytes, uint64_t flags, Object *output)
 {
     *output = Object_NULL;
     if (root.invoke != object_invoke || !bytes)
@@ -625,11 +625,11 @@ int goodix_tee_memory(Object root, size_t bytes, Object *output)
     if (owner->kind != OBJ_ROOT || atomic_load(&ctx->failed))
         return -ENODEV;
 
-    uint64_t in_bytes = (uint64_t)bytes;
+    uint64_t in[2] = {(uint64_t)bytes, flags};
     uint64_t out[3] = {0, 0, 0};
     uint32_t out_cnt = 3;
     kern_return_t kr = IOConnectCallScalarMethod(ctx->conn, kPianoFpSelTeeAllocShm,
-                                                 &in_bytes, 1, out, &out_cnt);
+                                                 in, 2, out, &out_cnt);
     if (kr != KERN_SUCCESS || out_cnt < 3)
         return -ENOMEM;
 
@@ -665,6 +665,19 @@ int goodix_tee_memory(Object root, size_t bytes, Object *output)
 
     *output = obj;
     return 0;
+}
+
+/* A command buffer: this process sees a copy, which the driver moves in and out with each command, so that what the trusted application
+ * says cannot be changed here before the kernel reads it. */
+int goodix_tee_memory(Object root, size_t bytes, Object *output)
+{
+    return tee_memory(root, bytes, 0, output);
+}
+
+/* The application's image, and the buffers QTEE's listeners use in the middle of a command. */
+int goodix_tee_memory_direct(Object root, size_t bytes, Object *output)
+{
+    return tee_memory(root, bytes, kPianoFpShmDirect, output);
 }
 
 int goodix_tee_memory_info(Object object, void **address, size_t *bytes)

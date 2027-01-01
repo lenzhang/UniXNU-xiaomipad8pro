@@ -187,6 +187,7 @@ static int open_firmware_at(const char *directory, const char *name)
 	return fd < 0 ? -errno : fd;
 }
 
+#ifndef __APPLE__
 static int firmware_path_parameter(char directory[257])
 {
 	const char *parameter = "/sys/module/firmware_class/parameters/path";
@@ -213,6 +214,7 @@ static int firmware_path_parameter(char directory[257])
 		return 0;
 	return directory[0] == '/' ? 1 : -EINVAL;
 }
+#endif
 
 #ifdef __APPLE__
 static int open_firmware(const char *name)
@@ -270,6 +272,22 @@ static int open_firmware(const char *name)
 }
 #endif
 
+#ifdef __APPLE__
+int piano_goodix_firmware_present(void)
+{
+	const char *names[] = { FIRMWARE, "piano-goodix-cap-s.bin", "piano-goodix-dubai-u4.bin" };
+
+	for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+		int fd = open_firmware(names[i]);
+
+		if (fd < 0)
+			return 0;
+		close(fd);
+	}
+	return 1;
+}
+#endif
+
 static int load_application(struct client *client)
 {
 	struct stat st;
@@ -285,7 +303,7 @@ static int load_application(struct client *client)
 	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 64 ||
 	    st.st_size > FIRMWARE_LIMIT)
 		goto done;
-	if (goodix_tee_memory(client->root, st.st_size, &image) ||
+	if (goodix_tee_memory_direct(client->root, st.st_size, &image) ||
 	    goodix_tee_memory_info(image, &address, &capacity) ||
 	    capacity < (size_t)st.st_size) {
 		result = -ENOMEM;
@@ -1261,10 +1279,39 @@ static int session_close(struct profile_session *session, int result)
 	return result ? result : closed;
 }
 
-static int session_start(struct profile_session *session, int gatekeeper)
+/* macOS on piano creates no Gatekeeper credential: that one is written to the
+ * tablet's RPMB, next to the record of the stock system's lock screen. Until
+ * Keymaster has given Goodix its key, in a session of its own, 1007 takes a
+ * token without an HMAC: it names the challenge and the profile's identity.
+ * Who may enroll is then decided by macOS, which asks for the password first.
+ * A verification always has the key, and a token with an HMAC comes out of it.
+ */
+#ifdef __APPLE__
+enum { GATEKEEPER = 0 };
+#else
+enum { GATEKEEPER = 1 };
+#endif
+
+static int enrollment_token(const struct profile_session *session, uint64_t challenge,
+			    uint8_t hat[GOODIX_GATEKEEPER_HAT_BYTES])
+{
+	uint64_t sid = session->profile.sid;
+	uint32_t type = htobe32(1);
+
+	if (!sid && (getrandom(&sid, sizeof(sid), 0) != sizeof(sid) || !sid))
+		return -EIO;
+	memset(hat, 0, GOODIX_GATEKEEPER_HAT_BYTES);
+	memcpy(hat + 1, &challenge, sizeof(challenge));
+	memcpy(hat + 9, &sid, sizeof(sid));
+	memcpy(hat + 25, &type, sizeof(type));
+	return 0;
+}
+
+static int session_start(struct profile_session *session, int enrollment)
 {
 	struct client *client = &session->client;
-	int result = goodix_storage_open_profile(session->fpdata, gatekeeper, &session->storage);
+	int result = goodix_storage_open_profile(session->fpdata, enrollment && GATEKEEPER,
+						 &session->storage);
 
 	if (!result)
 		result = open_client(client);
@@ -1272,7 +1319,7 @@ static int session_start(struct profile_session *session, int gatekeeper)
 		result = device_info(client, &session->geometry.sensor_type);
 	if (!result)
 		result = initialize_sensor(client, &session->geometry);
-	if (!result)
+	if (!result && (!enrollment || GATEKEEPER))
 		result = prepare_authentication(client);
 	if (result)
 		return result;
@@ -1528,12 +1575,12 @@ int piano_goodix_enroll(uint32_t linux_uid, unsigned int finger,
 		stage = "checking existing enrollment";
 		result = -EEXIST;
 	}
-	if (!result) {
+	if (!result && GATEKEEPER) {
 		stage = "opening native Keymaster";
 		result = open_keymaster(&session.client, &session.keymaster);
 	}
 	struct goodix_gatekeeper gatekeeper = { .command = gatekeeper_command, .context = &session };
-	if (!result) {
+	if (!result && GATEKEEPER) {
 		stage = "provisioning Linux Gatekeeper credential";
 		gatekeeper_opcode = 0x21001;
 		result = goodix_gatekeeper_create(&gatekeeper, session.gatekeeper_directory, linux_uid,
@@ -1558,7 +1605,9 @@ int piano_goodix_enroll(uint32_t linux_uid, unsigned int finger,
 		stage = "getting Goodix enrollment challenge";
 		result = goodix_operation_challenge(&events, &challenge);
 	}
-	if (!result) {
+	if (!result && !GATEKEEPER)
+		result = enrollment_token(&session, challenge, hat);
+	if (!result && GATEKEEPER) {
 		stage = "verifying Linux Gatekeeper credential";
 		gatekeeper_opcode = 0x21002;
 		result = goodix_gatekeeper_verify(&gatekeeper, session.gatekeeper_directory, linux_uid,

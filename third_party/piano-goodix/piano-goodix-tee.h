@@ -78,6 +78,12 @@ static inline int32_t Object_release(Object object)
 int goodix_tee_open(Object *root);
 int goodix_tee_client(Object root, Object *environment);
 int goodix_tee_memory(Object root, size_t bytes, Object *memory);
+#ifdef __APPLE__
+/* Memory QTEE and this process share without a copy in between (the macOS driver copies command buffers). */
+int goodix_tee_memory_direct(Object root, size_t bytes, Object *memory);
+#else
+#define goodix_tee_memory_direct goodix_tee_memory
+#endif
 int goodix_tee_memory_info(Object memory, void **address, size_t *bytes);
 
 #endif

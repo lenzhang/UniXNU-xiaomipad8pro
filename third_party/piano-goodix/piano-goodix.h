@@ -37,6 +37,10 @@ int piano_goodix_verify(uint32_t linux_uid, unsigned int finger,
 			 const struct piano_goodix_options *options);
 int piano_goodix_list(uint32_t linux_uid, unsigned int fingers[10], size_t *count);
 int piano_goodix_delete(uint32_t linux_uid, unsigned int finger);
+#ifdef __APPLE__
+/* 1 when the application and its two models are where the calls above look. */
+int piano_goodix_firmware_present(void);
+#endif
 
 /* Existing native diagnostic commands; the CLI also uses these unchanged. */
 int piano_goodix_diagnostics(int argc, char **argv);
