@@ -42,6 +42,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tooling/linux-build'))
 import apple_aea  # noqa: E402
+import memory_check  # noqa: E402
 
 PINS = REPO / 'tooling/repro'
 CHUNK = 32 << 20
@@ -328,6 +329,7 @@ def write_state(path, state):
 
 def unreliable(member):
     """What the user is told once fetching again did not help."""
+    memory_check.suspect()
     count = member['wrong']
     return Failed(f'这台平板的内存或存储已 {count} 次返回错误的数据（{member["file"]}），重新下载出错的部分后仍然如此。正确的部分都已保留：'
                   f'点“重试”会从这里继续，不会从头下载。 / This tablet\'s memory or storage returned wrong data {count} times '
@@ -397,7 +399,8 @@ def download(source, member, directory, jobs, progress=None, stop=None):
                 data = get_range(source['url'], start + first, start + first + length - 1, source['bytes'],
                                  advance if progress else None, stop, check if digests else None)
                 if arrivals:
-                    print(f'PIECE {name} {index}: right now; on arrival {difference(arrivals[0], data)}', flush=True)
+                    print(f'PIECE {name} {index}: right now; on arrival {difference(arrivals.pop(), data)}', flush=True)
+                    memory_check.suspect()   # only now: the memory the wrong ones were in is free again
                 if index in stale:
                     print(f'PIECE {name} {index}: right now; on the storage {difference(os.pread(fd, length, first), data)}', flush=True)
                 written = os.pwrite(fd, data, first)
@@ -499,6 +502,7 @@ def obtain(source, member, directory, final, jobs, progress=None, stop=None, aga
             print(error, flush=True)
         blocks = stored_blocks
         wrong = read_back(member, part, stop)
+        memory_check.suspect()
         member['wrong'] = member.get('wrong', 0) + max(1, len(wrong))
         if not wrong:
             print(f'PIECE {member["file"]}: all right on the storage, the wrong bytes were in memory only', flush=True)
@@ -534,6 +538,7 @@ def reread(source, member, directory, at, wrong):
         with open(final, 'rb') as stream:   # fetching again renames the file, and it stays the same one
             fd = stream.fileno()
             apple_aea.forget_pages(fd)
+            memory_check.suspect()
             if tries[at] > 1 and member.get('pieces'):
                 bad = [index for index in range(at // CHUNK, (at + len(wrong) - 1) // CHUNK + 1)
                        if digest128(os.pread(fd, CHUNK, index * CHUNK)) != member['pieces'][index]]

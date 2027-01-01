@@ -28,6 +28,7 @@ from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, log_lin
 
 sys.path.insert(0, str(REPO / 'tooling/userland/account-setup'))
 import account_seed  # noqa: E402
+import memory_check  # noqa: E402 - beside apple_aea, where transfer.py has put the path
 
 RELEASE = tablet.RELEASE
 UI = '/bin/piano-installer-ui'
@@ -582,6 +583,18 @@ class Server(tablet.Events, Network):
             self.recorded.add(key)
             self.record()
 
+    def testing_memory(self, test):
+        """memory_check's TEST under its own line on the page; then the line of before, unless the work has gone on to another."""
+        progress = self.progress
+        before = progress.status_key, progress.stage, progress.detail
+        self.status('memory')
+        try:
+            test()
+        finally:
+            if progress.status_key == 'memory':
+                progress.status_key, progress.stage, progress.detail = before
+                self.refresh(True)
+
     def refresh(self, force=False):
         now = time.monotonic()
         if force or now - self.last_sent >= 0.25:
@@ -680,6 +693,7 @@ class Server(tablet.Events, Network):
                         options['auto_continue'] = handoff
                 self.installer = self.make(self.mode, **options)
                 self.over, self.recorded = threading.Event(), set()
+                memory_check.begin(self.testing_memory)
                 threading.Thread(target=self.keep_record, args=(self.over,), daemon=True).start()
                 try:
                     self.installer.run()

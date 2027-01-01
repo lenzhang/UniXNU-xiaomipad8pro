@@ -13,6 +13,7 @@ from .apfs_vm import HERE, Failed, Local, job, q, volume_job
 
 sys.path.append(str(HERE.parents[1] / 'linux-build'))
 from apple_aea import forget_pages  # noqa: E402
+import memory_check  # noqa: E402
 
 UUID = {'Data': '8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6', 'Preboot': '0BAB6062-B9B4-4F63-BA6D-B774C1509568',
         'VM': '94D9A681-30FD-4E05-A25B-CCC880E223F4', 'xART': 'BEAD0774-B5B1-4340-AA3E-281CFF2E0EF1',
@@ -75,6 +76,7 @@ ls -ld Library/Apple Users Volumes private/var
 
 def unreliable(name):
     """What the user is told when NAME, written from a download that was right, does not come back as it was."""
+    memory_check.suspect()
     return (f'这台平板的内存或存储返回了错误的数据（{name}）：写入后读出来不一样。已下载的都保留：点“重试”会重新写入，不会重新下载。 / '
             f"This tablet's memory or storage returned wrong data ({name}): it reads back differently from what was written. "
             'The downloads are kept: Try again writes it again and does not download it again')

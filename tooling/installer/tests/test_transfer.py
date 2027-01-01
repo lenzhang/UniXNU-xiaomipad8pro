@@ -33,6 +33,7 @@ import assembly  # noqa: E402
 import macos_release  # noqa: E402
 import progress as shown_progress  # noqa: E402
 import transfer  # noqa: E402
+import memory_check  # noqa: E402 - where transfer.py puts the path
 from transfer import apple_aea  # noqa: E402
 
 FETCH = transfer._fetch_inputs()
@@ -630,6 +631,10 @@ class MemberPieces(MemberDownload):
     def setUp(self):
         super().setUp()
         self.member['pieces'] = self.digests(self.content)
+        self.asked = []   # for the test of the memory (W-523): how many pieces had been fetched
+        suspect = mock.patch.object(memory_check, 'suspect', lambda: self.asked.append(len(self.requested)))
+        suspect.start()
+        self.addCleanup(suspect.stop)
 
     def digests(self, stored):
         return [hashlib.sha256(stored[at:at + self.CHUNK]).hexdigest()[:32] for at in range(0, len(stored), self.CHUNK)]
@@ -706,6 +711,7 @@ class MemberPieces(MemberDownload):
         self.assertIn('PIECE m.bin 3: right now; on arrival 1 bytes (1 bits) from 100 to 100 of 4096, in 1 pages of 4 KiB: '
                       '0 wrong as a whole, 0 blank', log)
         self.assertEqual(self.said, [])
+        self.assertEqual(len(self.asked), 1)   # once the wrong ones are let go
 
     def test_a_piece_that_never_arrives_right_ends_with_plain_words(self):
         self.member['pieces'][3] = '0' * 32
@@ -713,17 +719,19 @@ class MemberPieces(MemberDownload):
             self.download()
         self.assertEqual(self.requested.count(3), self.RETRIES)
         self.assertNotIn(3, self.state()['done'])
+        self.assertEqual(len(self.asked), 1)
 
     def test_a_page_the_storage_changes_costs_its_piece_and_no_more(self):
         for changed in ((4,), (4, 8), (4, 4), (2, 9, 5, 0)):
             with self.subTest(changed=changed):
                 (self.directory / 'm.bin').unlink(missing_ok=True)
-                self.requested, self.said = [], []
+                self.requested, self.said, self.asked = [], [], []
                 self.storage(*changed)
                 sizes = [len(self.content[chunk * self.CHUNK:(chunk + 1) * self.CHUNK]) for chunk in changed]
                 self.repeated = sum(sizes)
                 self.assertEqual(self.download().read_bytes(), self.content)
                 self.assertEqual(self.requested[self.CHUNKS:], list(changed))
+                self.assertEqual(self.asked, list(range(self.CHUNKS, self.CHUNKS + len(changed))))   # each time before fetching again
                 done = [sample[1] for sample in self.shown]
                 self.assertEqual(done, sorted(done))   # what the screen shows never goes back
                 self.assertEqual(self.said[-1], ('again', self.repeated, self.repeated, 'bytes'))
@@ -763,7 +771,7 @@ class MemberPieces(MemberDownload):
         final = self.directory / 'm.bin'
         final.write_bytes(self.content)
         self.download()
-        self.assertEqual(self.requested, [])
+        self.assertEqual((self.requested, self.asked), ([], []))
         final.write_bytes(b'\xff' + self.content[1:])   # it was whole, and the storage changed it later
         self.repeated = self.CHUNK
         self.assertEqual(self.download().read_bytes(), self.content)
@@ -842,12 +850,13 @@ class MemberPieces(MemberDownload):
     def test_a_right_archive_is_read_once(self):
         with mock.patch.dict(FETCH['reread'].__globals__, {'difference': None}):
             self.decrypt()
-        self.assertEqual((self.dropped, self.requested, self.log.getvalue()), ([], [], ''))
+        self.assertEqual((self.dropped, self.requested, self.asked, self.log.getvalue()), ([], [], [], ''))
 
     def test_a_segment_that_was_wrong_in_memory_only_is_read_again(self):
         bad = [9000, 21000, 21001]
         self.decrypt(bad, lambda archive: archive.read_bytes() == self.content or self.spoil(archive, bad))
         self.assertEqual(self.requested, [])
+        self.assertEqual(self.asked, [0, 0])   # two segments
         self.assertRegex(self.log.getvalue(), r'READ m\.aea \d+: wrong; from the storage now, try 1: 1 bytes \(1 bits\)')
 
     def test_a_segment_that_is_wrong_on_the_storage_costs_its_piece_and_no_more(self):
@@ -914,8 +923,10 @@ class WrittenImages(unittest.TestCase):
                 with mock.patch.multiple(assembly, archives=mock.DEFAULT, prefetch_uefi=mock.DEFAULT, unpacked=mock.DEFAULT, apple_trust=mock.DEFAULT), \
                         mock.patch.multiple(apple_aea, metadata=lambda path: (0, b'', path), archive_key=lambda values, pem: pem, decrypt=decrypt), \
                         contextlib.redirect_stdout(said):
-                    with self.assertRaisesRegex(ValueError, '内存或存储.*重试.* / .*memory or storage.*Try again') as caught:
+                    with self.assertRaisesRegex(ValueError, '内存或存储.*重试.* / .*memory or storage.*Try again') as caught, \
+                            mock.patch.object(memory_check, 'suspect') as suspect:
                         making.members(scratch, disk, 512, 1 << 20)
+                    suspect.assert_called_once_with()
                     for member in members.values():
                         (mirror / member['file']).unlink()   # nothing can be fetched any more
                     with mock.patch.object(transfer, '_fetch_inputs', lambda: {'reread': print}):   # and is not asked to

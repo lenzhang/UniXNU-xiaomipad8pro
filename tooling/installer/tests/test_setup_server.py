@@ -17,6 +17,7 @@ import disks
 import feedback
 from layout import LAYOUT_SYSTEMS, LEAST_GIB, shares
 import setup_server as setup
+import memory_check
 
 SAMPLES = tablet.REPO / 'tooling/installer/ui/samples.jsonl'
 NONE = type(None)
@@ -518,6 +519,27 @@ class Protocol(Case):
         server.watch_host()
         server.handle(dict(action='reboot'))
         self.assertEqual((len(sent), reboots), (2, ['reboot']))
+
+    def test_the_page_says_that_the_memory_is_tested_and_then_shows_the_work_again(self):
+        t = self.tablet()
+        release, seen = Release(t), []
+        assemble = release.assemble
+
+        def suspects(**options):
+            options['release'].status('apple', 2, 4)
+            memory_check.suspect()
+            seen.append(json.loads(sent[-1])['detail']['en'])
+            memory_check.suspect()
+            return assemble(**options)
+        release.assemble = suspects
+        server, sent = self.server(t, release=release)
+        server.online = lambda: True
+        with mock.patch.object(memory_check, 'test', lambda: seen.append(json.loads(sent[-1])['detail']['en'])):
+            self.act(server, dict(action='mode', value='install'), dict(action='layout', id='macos', region='en_GB'),
+                     dict(action='default_account'), dict(action='confirm'))
+        self.assertEqual([self.check(line)['screen'] for line in sent][-1], 'done')
+        self.assertEqual(seen, ['This tablet returned wrong data; testing its free memory, about half a minute',
+                                'Fetching and verifying system files · 2 / 4'])
 
     def interrupt_download(self, cleanup_error=False):
         t = self.tablet()
