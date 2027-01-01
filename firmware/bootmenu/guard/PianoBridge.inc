@@ -115,40 +115,10 @@ EFI_STATUS PianoLinuxTree(VOID *Tree)
     return linux_fdt_set_temporary(Tree, mMenu.inventory.temporary) ? EFI_VOLUME_CORRUPTED : EFI_SUCCESS;
 }
 
-BOOLEAN PianoInstalled(unsigned Id)
-{
-    return !mMenu.session.temporary && stage0_os_installed(mMenu.inventory.installed, Id);
-}
-
-BOOLEAN PianoTemporary(VOID)
-{
-    return mMenu.session.temporary;
-}
-
 BOOLEAN PianoLegacyGuard(VOID)
 {
     // Existing Piano layouts predate macos_nvram. Never arm both guards.
     return !mMenu.session.temporary && !mMenu.session.io;
-}
-
-VOID PianoGuardSummary(CHAR16 *Line, UINTN Size)
-{
-    if (PianoTemporary()) {
-        UnicodeSPrint(Line, Size, L"Temporary boot");
-        return;
-    }
-    struct boot_guard_state st;
-    boot_guard_load(mMenu.session.io, &st);
-    UnicodeSPrint(Line, Size, L"macOS %u   Ubuntu %u   Previous stage %a",
-        (UINT32)st.g.macos, (UINT32)st.g.linux_os, stage0_boot_stage_name(st.previous));
-}
-
-EFI_STATUS PianoClearAttempts(VOID)
-{
-    if (!mMenu.session.io) return EFI_UNSUPPORTED;
-    if (boot_guard_clear(mMenu.session.io)) return EFI_DEVICE_ERROR;
-    boot_guard_zero(&mMenu.session.guard);
-    return EFI_SUCCESS;
 }
 
 UINTN PianoIdleSeconds(VOID)
@@ -173,7 +143,7 @@ STATIC EFI_STATUS PianoTerminal(BOOLEAN ForceFastboot)
     return EFI_DEVICE_ERROR;
 }
 
-STATIC EFI_STATUS PianoMenuBegin(UNIXNU_CONFIG *Config, UNIXNU_UI *Ui)
+STATIC EFI_STATUS PianoMenuBegin(UNIXNU_CONFIG *Config)
 {
     BOOLEAN Ram = PianoRamSession() || (Config->Volume && IsRamPayloadVolume(Config->Volume));
     struct boot_guard_io *Io = !Ram && !EFI_ERROR(PianoGuardInit(&mGuardIo)) ? &mGuardIo : NULL;
@@ -198,12 +168,17 @@ STATIC EFI_STATUS PianoMenuBegin(UNIXNU_CONFIG *Config, UNIXNU_UI *Ui)
     if (!Ids) return EFI_OUT_OF_RESOURCES;
     PianoChoose(&mMenu, Config, Ids);
     FreePool(Ids);
-    if (mMenu.notice && !Ui->Notice[0])
-        UnicodeSPrint(Ui->Notice, sizeof(Ui->Notice), L"%a", mMenu.notice);
+    if (mMenu.notice) UniXNULog("guard: %a", mMenu.notice);
     return EFI_SUCCESS;
 }
 
 #include "PianoLaunch.inc"
+
+unsigned PianoMenuNotice(CONST UNIXNU_CONFIG *Config)
+{
+    enum picker_notice Notice = PianoNotice(mMenu.notice);
+    return Notice == PICKER_NOTICE_NONE && Config->Error[0] ? PICKER_NOTICE_SETTINGS : Notice;
+}
 
 UINTN PianoResumeSeconds(VOID)
 {

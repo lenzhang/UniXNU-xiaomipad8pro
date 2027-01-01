@@ -12,9 +12,27 @@
 #include "guard/PianoTick.h"
 
 static uint64_t idle_ns = 15000000000ULL; /* menu/config.py DEFAULT_FALLBACK_TIMEOUT */
-void uefi_picker_set_idle(unsigned seconds)
+static uint32_t idle_resume_ms;
+static enum picker_notice shown_notice;
+static enum picker_language shown_language;
+
+void uefi_picker_set_idle(unsigned seconds, uint32_t resume_ms)
 {
     idle_ns = (uint64_t)seconds * 1000000000ULL;
+    idle_resume_ms = resume_ms;
+}
+
+void uefi_picker_set_notice(enum picker_notice notice)
+{
+    shown_notice = notice;
+}
+
+static void open_menu(struct picker_state *state, enum picker_item preferred, unsigned available_mask,
+                      unsigned option_actions, uint32_t countdown_ms)
+{
+    picker_init(state, preferred, available_mask, option_actions, countdown_ms);
+    state->notice = shown_notice;
+    state->language = shown_language;
 }
 
 enum {
@@ -51,26 +69,24 @@ static int surface_from_gop(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, struct pick
     return 1;
 }
 
-static EFI_STATUS read_picker_event(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input, struct pogo_uefi_kb *pogo,
-                                    bool *pogo_first, bool *from_pogo, enum picker_event *event)
+/* A console that fails reads as one without a key: the cover, the panel and the countdown go on. */
+static void read_picker_event(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input, struct pogo_uefi_kb *pogo,
+                              bool *pogo_first, bool *from_pogo, enum picker_event *event)
 {
     struct pogo_uefi_key cover_key;
     if (pogo && *pogo_first && pogo_uefi_kb_read_key(pogo, &cover_key) == EFI_SUCCESS) {
         *from_pogo = true;
         *event = cover_key.event;
         *pogo_first = false;
-        return EFI_SUCCESS;
+        return;
     }
     if (input && input->ReadKeyStroke) {
         EFI_INPUT_KEY key;
-        EFI_STATUS status = input->ReadKeyStroke(input, &key);
-        if (status != EFI_SUCCESS && status != EFI_NOT_READY)
-            return status;
-        if (status == EFI_SUCCESS) {
+        if (input->ReadKeyStroke(input, &key) == EFI_SUCCESS) {
             *event = picker_event_from_uefi_key(key.ScanCode, key.UnicodeChar);
             if (*event != PICKER_IGNORE) {
                 *pogo_first = true;
-                return EFI_SUCCESS;
+                return;
             }
         }
     }
@@ -78,7 +94,6 @@ static EFI_STATUS read_picker_event(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input, struc
         *from_pogo = true;
         *event = cover_key.event;
     }
-    return EFI_SUCCESS;
 }
 
 /* A provider of the system, borrowed when the panel of our own does not open. No
@@ -292,17 +307,16 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
     EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input = gST->ConIn;
 
     *action = PICKER_NO_ACTION;
-    if ((!pogo && !cover && (!input || !input->ReadKeyStroke) && !gBS->SignalEvent) ||
-        !surface_from_gop(gop, &surface))
+    if (!surface_from_gop(gop, &surface))
         return EFI_UNSUPPORTED;
-    picker_init(&state, preferred, available_mask, option_actions, countdown_ms);
+    open_menu(&state, preferred, available_mask, option_actions, countdown_ms);
     if (!picker_render(&surface, &state, NULL))
         return EFI_UNSUPPORTED;
 
     /* Piano uses ArmArchTimerLib with an increasing 64-bit counter. Start the
      * countdown after the initial frame, then charge rendering and polling time. */
     uint64_t start = GetPerformanceCounter();
-    const uint64_t deadline = (uint64_t)state.duration_ms * NS_PER_MS;
+    uint64_t deadline = (uint64_t)state.duration_ms * NS_PER_MS;
     uint64_t last_tick = 0, last_confirm = 0, activity = 0;
     int confirm_guard = 0;
     bool pogo_first = false;
@@ -317,29 +331,15 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
         EFI_TPL tpl = gBS->RaiseTPL(TPL_CALLBACK);
         if (!pogo && cover)
             pogo = cover_keyboard(&cover);
-        if (!pogo && !cover && (!input || !input->ReadKeyStroke) && !contact.source) {
-            gBS->RestoreTPL(tpl);
-            status = EFI_UNSUPPORTED;
-            break;
-        }
-        if (pogo && pogo->state != POGO_UEFI_RUNNING) {
-            gBS->RestoreTPL(tpl);
-            status = EFI_ABORTED;
-            break;
-        }
+        if (pogo && pogo->state != POGO_UEFI_RUNNING)
+            pogo = NULL, cover = NULL; /* stopped under the menu (fastboot has its bus): the caller retires it */
         if (pogo)
             pogo_uefi_kb_poll(pogo, GetTimeInNanoSecond(GetPerformanceCounter() - start) / NS_PER_MS);
-        status = read_picker_event(input, pogo, &pogo_first, &from_pogo, &event);
+        read_picker_event(input, pogo, &pogo_first, &from_pogo, &event);
         gBS->RestoreTPL(tpl);
-        if (status != EFI_SUCCESS)
-            break;
 
         uint64_t now = GetTimeInNanoSecond(GetPerformanceCounter() - start);
         struct picker_state before = state;
-        if (event == PICKER_BACK && !state.in_options) {
-            status = EFI_ABORTED;
-            break;
-        }
 
         /* Mapped keys retain priority even at expiry. An unfinished tap
          * never changes focus or extends the deadline. Expiry beats lift. */
@@ -355,6 +355,7 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
 
         if (event != PICKER_IGNORE) {
             *action = picker_handle(&state, event, 0);
+            shown_language = state.language;
             if (!before.in_options && state.in_options && !from_pogo)
                 confirm_guard = 1;
         } else if (state.remaining_ms && now >= deadline) {
@@ -372,17 +373,28 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
             *action = picker_handle(&state, PICKER_TICK, ms);
         }
 
+        status = EFI_SUCCESS;
         if (*action != PICKER_NO_ACTION)
             break;
 
         if (event != PICKER_IGNORE || hit >= 0)
             activity = now;
-        if (!state.remaining_ms && now - activity >= idle_ns) {
-            status = EFI_ABORTED; /* resume the bounded full menu */
-            break;
+        bool reopened = false;
+        if (!state.remaining_ms && now - activity >= (idle_resume_ms ? idle_ns : 2 * idle_ns)) {
+            if (idle_resume_ms)
+                open_menu(&state, preferred, available_mask, option_actions, idle_resume_ms);
+            if (!state.remaining_ms) {
+                status = EFI_TIMEOUT;
+                break;
+            }
+            last_tick = now;
+            deadline = now + (uint64_t)state.duration_ms * NS_PER_MS;
+            contact.target = -1;
+            confirm_guard = 0;
+            reopened = true;
         }
 
-        struct picker_rect dirty = picker_dirty(&surface, &before, &state);
+        struct picker_rect dirty = picker_dirty(&surface, reopened ? NULL : &before, &state);
         if (dirty.width)
             picker_render(&surface, &state, &dirty);
 

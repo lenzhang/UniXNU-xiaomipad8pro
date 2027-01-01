@@ -295,6 +295,8 @@ static EFI_GRAPHICS_OUTPUT_PROTOCOL gop = {&mode};
 
 static void setup(const struct scheduled_key *sequence, size_t count)
 {
+    uefi_picker_set_idle(15, 0);
+    uefi_picker_set_notice(PICKER_NOTICE_NONE);
     memset(&touch, 0, sizeof touch);
     touch.mode.AbsoluteMaxX = W - 1;
     touch.mode.AbsoluteMaxY = H - 1;
@@ -546,8 +548,9 @@ static void subset_tests(void)
             assert(action == (enum picker_action)(PICKER_BOOT_MACOS + last));
         } else {
             setup(only_options, sizeof only_options / sizeof only_options[0]);
-            assert(uefi_picker_run(&gop, PICKER_MACOS, 0, 0, 9000, &action) == EFI_ABORTED);
-            assert(action == PICKER_NO_ACTION && key_index == 3);
+            uefi_picker_set_idle(1, 0); /* Esc leaves the Options page, never the menu */
+            assert(uefi_picker_run(&gop, PICKER_MACOS, 0, 0, 9000, &action) == EFI_TIMEOUT);
+            assert(action == PICKER_NO_ACTION && key_index == 3 && clock_ns == 2020ull * MS);
         }
         unsigned painted = 0;
         for (unsigned x = 0; x < W; ++x) {
@@ -578,7 +581,7 @@ static void boot_tests(void)
     verify_frame(&state);
 
     static const struct scheduled_key keypad[] = {{0, {LEFT, 0}}, {10, {RIGHT, 0}}, {20, {0, '\r'}}};
-    unsigned options_mask = 1u << PICKER_TOOLS;
+    unsigned options_mask = 1u << PICKER_INSTALL;
     setup(keypad, sizeof keypad / sizeof keypad[0]);
     assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_MACOS, options_mask, 500, &action) == EFI_SUCCESS);
     assert(action == PICKER_BOOT_MACOS);
@@ -649,7 +652,7 @@ static void options_tests(void)
     enum picker_action action;
     setup(options, sizeof options / sizeof options[0]);
     assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_SUCCESS);
-    assert(action == PICKER_FASTBOOT && key_index == 6);
+    assert(action == PICKER_INSTALL && key_index == 6);
 
     struct picker_state state;
     picker_init(&state, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0);
@@ -665,15 +668,81 @@ static void options_tests(void)
         nav[steps + 2] = nav[5];
         setup(nav, steps + 3);
         assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_SUCCESS);
-        assert(action == (enum picker_action)(PICKER_FASTBOOT + steps));
+        assert(action == (enum picker_action)(PICKER_INSTALL + steps));
     }
 
     static const struct scheduled_key back[] = {
         {0, {LEFT, 0}}, {10, {0, '\r'}}, {20, {ESC, 0}}, {30, {ESC, 0}}
     };
     setup(back, sizeof back / sizeof back[0]);
-    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 3000, &action) == EFI_ABORTED);
+    uefi_picker_set_idle(1, 0);
+    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 3000, &action) == EFI_TIMEOUT);
     assert(action == PICKER_NO_ACTION && key_index == 4);
+    picker_init(&state, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0);
+    picker_handle(&state, PICKER_PREVIOUS, 0);
+    verify_frame(&state);
+}
+
+/* Nobody at the tablet: from any page the menu goes back to how it opened, counts down and starts that, in the time the
+ * caller gave it. It never ends in anything else. */
+static void idle_tests(void)
+{
+    enum picker_action action;
+    setup(NULL, 0);
+    stall_delay_ms = 10;
+    uefi_picker_set_idle(15, 3000);
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_ANDROID && clock_ns == 18000ull * MS && pings == 900 && stalls == 900);
+
+    static const struct scheduled_key wander[] = {
+        {100, {UP, 0}}, {200, {UP, 0}}, {300, {0, '\r'}}, {900, {RIGHT, 0}}
+    }; /* the Options page, with Fastboot selected */
+    setup(wander, 4);
+    uefi_picker_set_idle(1, 3000);
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 9000, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_ANDROID && key_index == 4 && clock_ns == 4900ull * MS);
+
+    /* macOS is paused: the page opens on Install or Repair, and comes back to it. */
+    static const struct scheduled_key away[] = {{100, {ESC, 0}}};
+    for (unsigned keyed = 0; keyed <= 1; ++keyed) {
+        setup(away, keyed);
+        uefi_picker_set_idle(1, 3000);
+        uefi_picker_set_notice(PICKER_NOTICE_MACOS_INSTALL);
+        assert(uefi_picker_run(&gop, PICKER_INSTALLER, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_SUCCESS);
+        assert(action == PICKER_INSTALL && clock_ns == (4000ull + 100 * keyed) * MS);
+    }
+
+    /* A key in the second countdown stops it like the first. */
+    static const struct scheduled_key again[] = {{1500, {RIGHT, 0}}, {1900, {0, '\r'}}};
+    setup(again, 2);
+    uefi_picker_set_idle(1, 3000);
+    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_ANDROID && key_index == 2 && clock_ns == 1900ull * MS);
+
+    /* Nothing that starts by itself: twice the wait, then the caller's last resort. */
+    setup(NULL, 0);
+    uefi_picker_set_idle(5, 0);
+    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_TIMEOUT);
+    assert(action == PICKER_NO_ACTION && clock_ns == 10000ull * MS);
+}
+
+/* The notice and the language the caller and the user set are on the screen, and the language stays for the next run. */
+static void language_tests(void)
+{
+    static const struct scheduled_key english[] = {{100, {0, 'l'}}, {200, {0, '\r'}}};
+    static const struct scheduled_key confirm[] = {{100, {0, '\r'}}};
+    enum picker_action action;
+    struct picker_state state;
+    for (unsigned run = 0; run < 3; ++run) {
+        setup(run == 1 ? confirm : english, run == 1 ? 1 : 2);
+        uefi_picker_set_notice(PICKER_NOTICE_NOT_STARTED);
+        assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_SUCCESS);
+        assert(action == PICKER_BOOT_MACOS);
+        picker_init(&state, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0);
+        state.notice = PICKER_NOTICE_NOT_STARTED;
+        state.language = run == 2 ? PICKER_CHINESE : PICKER_ENGLISH;
+        verify_frame(&state);
+    }
 }
 
 static void error_tests(void)
@@ -690,13 +759,17 @@ static void error_tests(void)
     info.PixelsPerScanLine = W - 1;
     assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_UNSUPPORTED);
     info.PixelsPerScanLine = STRIDE;
-    gST->ConIn = NULL;
-    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_UNSUPPORTED);
-    gST->ConIn = &input;
     for (size_t i = 0; i < sizeof pixels; ++i)
         assert(pixels[i] == 0xa5);
+    /* No console, or one that fails: the menu is there all the same and its countdown runs. */
+    gST->ConIn = NULL;
+    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 300, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_MACOS);
+    gST->ConIn = &input;
+    setup(NULL, 0);
     input_error = EFI_DEVICE_ERROR;
-    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_DEVICE_ERROR);
+    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 300, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_MACOS);
     input_error = EFI_SUCCESS;
     stall_error = EFI_DEVICE_ERROR;
     assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_DEVICE_ERROR);
@@ -829,7 +902,7 @@ static void combined_input_tests(void)
     setup(to_options, 1);
     start_cover(&cover, confirm, 4);
     assert(uefi_picker_run_with_pogo(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 500, &action, &cover.kb) == EFI_SUCCESS);
-    assert(action == PICKER_FASTBOOT && stalls == 4 && cover.stop_steps == 3);
+    assert(action == PICKER_INSTALL && stalls == 4 && cover.stop_steps == 3);
 
     setup(NULL, 0);
     start_cover(&cover, left_enter, 1);
@@ -849,7 +922,8 @@ static void combined_input_tests(void)
     static const struct scheduled_report escape[] = {{0, {0x29}}};
     setup(NULL, 0);
     start_cover(&cover, escape, 1);
-    assert(uefi_picker_run_with_pogo(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action, &cover.kb) == EFI_ABORTED);
+    uefi_picker_set_idle(1, 0);
+    assert(uefi_picker_run_with_pogo(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action, &cover.kb) == EFI_TIMEOUT);
     assert(action == PICKER_NO_ACTION && cover.stop_steps == 3);
 
     setup(NULL, 0);
@@ -1123,7 +1197,8 @@ static void pointer_key_tests(void)
     keys = escape;
     key_count = 1;
     enum picker_action action;
-    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, 0, 300, &action) == EFI_ABORTED);
+    uefi_picker_set_idle(1, 0);
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, 0, 300, &action) == EFI_TIMEOUT);
     assert(!action && touch.next == 2 && key_index == 1);
     ++pointer_cases;
 
@@ -1138,8 +1213,8 @@ static void pointer_key_tests(void)
             stall_error = EFI_DEVICE_ERROR;
         EFI_STATUS status = uefi_picker_run_with_pogo(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL,
                                                      0, 300, &action, &cover.kb);
-        assert(status == (i ? EFI_DEVICE_ERROR : EFI_SUCCESS));
-        assert(action == (i ? PICKER_NO_ACTION : PICKER_BOOT_ANDROID));
+        assert(status == (i & 1 ? EFI_DEVICE_ERROR : EFI_SUCCESS)); /* a console that fails leaves the finger */
+        assert(action == (i & 1 ? PICKER_NO_ACTION : i ? PICKER_BOOT_MACOS : PICKER_BOOT_ANDROID));
         assert(!at_callback && cover.stop_steps == 3 && pings == stalls);
         if (i < 2)
             assert(touch.next == 2 && stalls == 10);
@@ -1210,8 +1285,8 @@ static void pointer_layout_tests(void)
         }
         assert(seen == (mask | (1u << PICKER_OPTIONS)));
     }
-    for (unsigned mask = 0; mask <= PICKER_ALL_OPTIONS >> PICKER_FASTBOOT; ++mask) {
-        picker_init(&state, PICKER_OPTIONS, 0, mask << PICKER_FASTBOOT, 0);
+    for (unsigned mask = 0; mask <= PICKER_ALL_OPTIONS >> PICKER_INSTALL; ++mask) {
+        picker_init(&state, PICKER_OPTIONS, 0, mask << PICKER_INSTALL, 0);
         assert(picker_handle(&state, PICKER_CONFIRM, 0) == PICKER_NO_ACTION && state.in_options);
         unsigned seen = 0;
         for (int x = 0; x < W; ++x) {
@@ -1234,7 +1309,7 @@ static void pointer_layout_tests(void)
     ++pointer_cases;
 
     /* Enter Options, ignore bounce on the new screen, miss the disabled
-     * Tools location, then pick the only enabled action beside Return. */
+     * location beside them, then pick the only enabled action beside Return. */
     static const struct sample options[] = {
         {20,288,109,1}, {100,288,109,0}, {110,139,118,1}, {170,139,118,0},
         {280,118,118,1}, {350,118,118,0}, {460,139,118,1}, {520,139,118,0}
@@ -1262,11 +1337,8 @@ static void pointer_layout_tests(void)
 
 int main(void)
 {
-    enum picker_action idle;
-    setup(NULL, 0);
-    stall_delay_ms = 10;
-    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &idle) == EFI_ABORTED);
-    assert(pings == 750 && stalls == 750 && idle == PICKER_NO_ACTION);
+    idle_tests();
+    language_tests();
     countdown_test();
     digit_test();
     probe_tests();
@@ -1287,7 +1359,7 @@ int main(void)
     pointer_key_tests();
     pointer_layout_tests();
     printf("PASS: %u absolute pointer loop cases with mock time, input arbitration and watchdog checks\n", pointer_cases);
-    puts("PASS: mock ESP files, Windows scan and volume specifiers, OS subsets, GOP guards, ConIn and Pogo, numeric countdown, eight actions, teardown and selector decision records");
+    puts("PASS: mock ESP files, Windows scan and volume specifiers, OS subsets, GOP guards, ConIn and Pogo, numeric countdown, idle, notices and languages, every action, teardown and selector decision records");
     return 0;
 }
 

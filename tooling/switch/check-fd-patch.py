@@ -59,6 +59,10 @@ DARWINBOOT_PANEL_LINES = frozenset((
     'DARWINBOOT: window 0x%lx requested, 0x%lx taken (largest run) at 0x%lx',
 ))
 
+# The text list of UniXNULib and its Tools page (W-527): the start menu is the only menu of this firmware.
+OLD_MENU = ('UniXNUMenuRunTools (&', 'UniXNUMenuRun (', 'PianoToolsRegister', 'PianoTools.c')
+OLD_MENU_TEXT = ('tools: registered %u built-in piano tool(s)', 'Booting %s in %u s', 'Select an entry', 'Recovery & Bootloop Guard')
+
 
 def darwinboot_panel_lines(volume):
     """The UTF-16 (ConOut) lines of DarwinBoot a firmware volume holds, each up to its newline."""
@@ -188,8 +192,11 @@ def main():
     pogo_patch = (R / 'firmware/patches/unixnu/0005-UniXNULib-include-pogo-keyboard-core.patch').read_text()
     sm8750_patch = (R / 'firmware/patches/unixnu/0006-UniXNULib-include-sm8750-pogo-backend.patch').read_text()
     pogo_wire_patch = (R / 'firmware/patches/unixnu/0007-UniXNULib-wire-sm8750-pogo-platform.patch').read_text()
-    tools_patch = (R / 'firmware/patches/unixnu/0010-UniXNULib-piano-tools-suite.patch').read_text()
+    picker_patch_added = '\n'.join(line for p in sorted((R / 'firmware/patches/unixnu').glob('*.patch'))
+                                   for line in p.read_text().splitlines() if line[:1] == '+')
+    keyboard_patch = (R / 'firmware/patches/unixnu/0010-UniXNULib-menu-keyboard-and-fastboot.patch').read_text()
     late_patch = (R / 'firmware/patches/unixnu/0016-UniXNULib-the-picker-prepares-the-keyboard.patch').read_text()
+    menu = (R / 'firmware/bootmenu/guard/PianoMenu.inc').read_text()
     report_patch = (R / 'firmware/patches/unixnu/0017-UniXNULib-the-menus-input-result.patch').read_text()
     touch_units = {p.name: p.read_text() for p in sorted((R / 'firmware/bootmenu/touch').glob('*')) if p.suffix in ('.cpp', '.c', '.h')}
     fields_patch = (R / 'firmware/patches/unixnu/0019-UniXNULib-the-first-bad-report-and-the-cover.patch').read_text()
@@ -198,24 +205,24 @@ def main():
     splash_patch = (R / 'firmware/patches/mu-silicium/0002-minimal-ring-boot-splash.patch').read_text()
     fb_banner_patch = (R / 'firmware/patches/0003-pianoPkg-silent-fastboot-banner.patch').read_text()
     fb_yield_patch = (R / 'firmware/patches/0005-pianoPkg-fastboot-usb-yield.patch').read_text()
-    inf_patches = picker_patch + pogo_patch + sm8750_patch + pogo_wire_patch + tools_patch
+    inf_patches = picker_patch + pogo_patch + sm8750_patch + pogo_wire_patch + keyboard_patch
     setup = (R / 'tooling/firmware/setup-mu.sh').read_text()
     sources = ('apple_picker.c', 'apple_picker.h', 'picker_font.h', 'picker_sprites.h',
                'uefi_picker_disk_detect.c', 'uefi_picker_disk_detect.h',
                'uefi_picker_glue.c', 'uefi_picker_glue.h', 'pogo_uefi_kb.c', 'pogo_uefi_kb.h',
                'pogo_sm8750_backend.c', 'pogo_sm8750_backend.h',
                'pogo_uefi_platform.c', 'pogo_uefi_platform.h',
-               'piano_tools_logic.c', 'piano_tools_logic.h',
                'uefi_picker_record.c', 'uefi_picker_record.h')
     checks.extend([
         (all(f'+  PianoPicker/{src}\n' in inf_patches and src in setup and
              (R / 'firmware/bootmenu' / src).is_file() for src in sources),
-         'picker, disk probe, Pogo and Tools sources staged and listed in UniXNULib.inf'),
-        ('+    Picker = UniXNUPickerMenuRun' in picker_patch and
-         '+  Status = uefi_picker_run (' in picker_patch and
-         '+  Status = uefi_picker_run_with_sm8750 (' in pogo_wire_patch,
+         'picker, disk probe and Pogo sources staged and listed in UniXNULib.inf'),
+        ('+    Index = UniXNUPickerMenuRun (' in picker_patch and
+         '  Status = uefi_picker_run_with_sm8750 (' in menu,
          'picker and SM8750 Pogo platform wired into the UniXNU entry loop'),
-        ('+  if (!BeginPickerPogo (Config->Volume)) {' in late_patch and '-  if (!UniXNUToolsPreparePogo (Config->Volume)) {' in late_patch and
+        (not any(name in text for name in OLD_MENU for text in (menu, picker_patch_added)),
+         'the start menu has no way into the text list or its Tools page'),
+        ('  if (!BeginPickerPogo (Config->Volume)) {' in menu and '+BeginPickerPogo (' in late_patch and
          'pogo_uefi_session_begin' in late_patch,
          'the picker is drawn before the keyboard controller is prepared'),
         ('+  UniXNUMenuInputPublish (TRUE);\n   Status = Loader->Boot (Loader, &Request);\n+  UniXNUMenuInputPublish (FALSE);' in report_patch and
@@ -227,14 +234,8 @@ def main():
         (touch_units and not any(word in text for text in touch_units.values()
                                  for word in ('kSe2', 'kQup1', 'kSmmu', 'GeniSpi', 'Smmu', 'dc civac')),
          'the menu\'s touch code uses the TLMM only: no serial engine, no DMA, no SMMU (it stopped a tablet)'),
-        ('+  Status = PianoToolsRegister ();' in tools_patch and
-         'Status = PianoToolsUnregister ();' in tools_patch and
-         'PIANO_FASTBOOT_YIELD_PROTOCOL' in fb_yield_patch and 'FbQuiescePogo ()' in fb_yield_patch,
-         'built-in UEFI Tools Suite and PianoFastboot USB yield wired'),
-        ('+    Preferred = uefi_picker_preferred_from_record (' in tools_patch and
-         '+    FlagRead  = (PianoBootFlagRead (&LiveFlag) == EFI_SUCCESS);' in tools_patch and
-         '+#include "PianoPicker/uefi_picker_record.h"' in tools_patch,
-         'picker preference wired to the selector decision record (uefi_picker_record)'),
+        ('+  Status = UniXNUPogoRegisterQuiesce ();' in keyboard_patch and 'FbQuiescePogo ()' in fb_yield_patch,
+         'PianoFastboot stops the menu\'s cover keyboard before it takes USB'),
         ('+DrawMinimalBootRing (' in splash_patch and
          '-  Status = DisplayBootGraphic (BG_SYSTEM_LOGO);' in splash_patch and
          '+  DEBUG ((DEBUG_INFO, "fastboot: ready as piano-uefi\\n"));' in fb_banner_patch,
@@ -246,11 +247,11 @@ def main():
     # bootloader, pings only at progress points, and disarms on every non-XNU handoff.
     guard_piano_patch = (R / 'firmware/patches/0009-pianoPkg-pre-xnu-gunyah-guard.patch').read_text()
     guard_unixnu_patch = (R / 'firmware/patches/unixnu/0013-UniXNULib-gunyah-guard-ping-and-non-xnu-disarm.patch').read_text()
-    maint_patch = (R / 'firmware/patches/unixnu/0014-UniXNULib-once-maintenance-starts-maint-linux.patch').read_text()
     checks.append((
-        '+    if (*Countdown && (Maint < Config->EntryCount) &&' in maint_patch and
-        '+        uefi_picker_record_wants_maint (' in maint_patch and
-        '+      *Selected = Maint;' in maint_patch,
+        '  if (Countdown && (Bound & (1u << PICKER_INSTALL))) {' in menu and
+        '    if (uefi_picker_record_wants_maint (' in menu and
+        '      return Targets[PICKER_INSTALL];' in menu and
+        '+#include "PianoPicker/uefi_picker_record.h"' in keyboard_patch,
         'a consumed once-maintenance request starts maint-linux, on the first pass only'))
     guard_darwinboot_patch = (R / 'firmware/patches/darwinboot/0007-DarwinBoot-gunyah-guard-stage-pings-and-args-gated-disarm.patch').read_text()
     gh_wdt = (R / 'firmware/bootmenu/piano_gh_wdt.h').read_text()
@@ -262,7 +263,6 @@ def main():
     after_console = guard_piano_patch.find('DeviceBootManagerAfterConsole')
     poll_guard = guard_piano_patch.find('if (mSuspended || mTransitioning || mBooting || !mPollEnabled)')
     poll_ping = guard_piano_patch.find('+  PianoGhWdtPing ();')
-    menu_ping = guard_unixnu_patch.find('+    PianoGhWdtPing ();')
     boot_disarm = guard_unixnu_patch.find('+  PianoGhWdtDisarm ();')
     boot_image = guard_unixnu_patch.find('Status       = gBS->StartImage')
     previous_read = guard_piano_patch.find('PianoGhWdtReadPrevious')
@@ -295,7 +295,8 @@ def main():
          % (', '.join(into_fastboot) or 'none left')),
         (0 <= boot_disarm < boot_image,
          'the picker disarms before every non-XNU StartImage (Linux/Windows/EFI app/tool)'),
-        (menu_ping >= 0 and menu_ping < guard_unixnu_patch.find('Status = gBS->WaitForEvent'),
+        ('PianoMenuWait (PIANO_MENU_POLL_US)' in menu and 'WaitForEvent' not in menu and 'Stall' not in menu and
+         0 <= tick.find('PianoGhWdtPing();') < tick.find('gBS->Stall('),
          'the menu tick loop pings at its tick, not from a timer callback of the guard'),
         ('#include "piano_gh_wdt.h"' in glue and 'PianoMenuWait(' in glue and 'PianoGhWdtPing();' in tick and
          'piano_gh_wdt.h' in setup and 'piano_gh_wdt.h' in guard_piano_patch,
@@ -355,8 +356,9 @@ def main():
                            'built FD contains picker boot target detection'))
             checks.append((b'pogo: %a (%a)\0' in volume and b'fastboot: handoff cancelled, Pogo quiesce failed\n\0' in volume,
                            'built FD contains SM8750 Pogo platform wiring'))
-            checks.append((b'tools: registered %u built-in piano tool(s)\0' in volume,
-                           'built FD contains built-in UEFI Tools Suite'))
+            left = [text for text in OLD_MENU_TEXT if text.encode() in volume or UTF16(text) in volume]
+            checks.append((not left, 'built FD holds no line of the text list or its Tools page'
+                           + (': ' + '; '.join(left) if left else '')))
             checks.append((b'fastboot: USB suspend %r\n\0' in volume and b'fastboot: USB resume %r\n\0' in volume,
                            'built FD contains PianoFastboot USB yield protocol'))
         if args.require_efi_map:

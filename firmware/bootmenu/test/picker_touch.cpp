@@ -336,8 +336,8 @@ static bool replay(Scenario which)
                sum.reads, sum.decoded, sum.bad_checksum, sum.torn, sum.contacts, sum.read_us);
         return ok;
     }
-    const bool error = which == stalled || which == keyError;
-    const bool selects = which <= invert || which == corrupt || which == slow || which == watchdog || which == noKeyboard || which == insideEdge;
+    const bool error = which == stalled;
+    const bool selects = which <= invert || which == corrupt || which == slow || which == watchdog || which == noKeyboard || which == keyError || which == insideEdge;
     const auto expected = error ? PICKER_NO_ACTION : selects ? PICKER_BOOT_MACOS :
                           which == simultaneous ? PICKER_BOOT_UBUNTU : PICKER_BOOT_ANDROID;
     bool ok = opens == 1 && closes == (which != noEvent) && !memcmp(saved, pins, sizeof pins) &&
@@ -348,7 +348,7 @@ static bool replay(Scenario which)
     if (selects) ok &= piano_panel_summary.decoded > 0 && piano_panel_summary.setup_ms > 0;
     if (which == simultaneous) ok &= nextKey && frames == 17 && signals >= 2;
     if (which == absent) ok &= chip.bootloaderResets == 15 && !windows && !signals;
-    else if (which == earlyKey || which == keyError) ok &= windows == 1 && !chip.bootChecks;
+    else if (which == earlyKey) ok &= windows == 1 && !chip.bootChecks;
     else if (which == expired) ok &= us >= 30000 && us < 40000 && windows && !chip.bootChecks;
     else if (which == noEvent || which == badImage) ok &= !chip.transfers;
     else if (which == crcFail) ok &= chip.bootFails == 3 && !signals;

@@ -3,12 +3,12 @@ index 64bb36d..b5f11a5 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
 @@ -7,6 +7,7 @@
-
+ 
  #include <Uefi.h>
  #include "piano_fw_halt.h"
 +#include "piano_gh_wdt.h"
  #include "Internal.h"
-
+ 
  #include <Guid/Fdt.h>
 @@ -30,13 +31,17 @@ RunAction (
      case UniXNUActionReset:
@@ -39,7 +39,7 @@ index 64bb36d..b5f11a5 100644
 @@ -165,6 +171,10 @@ UniXNUBootEntry (
      Entry = GuardedEntry;
    }
-
+ 
 +  if (Entry->Type == UniXNUEntryXnu) {
 +    (VOID)PianoGhWdtStage (0x12);   // entry chosen; persistent bootloop guard done
 +  }
@@ -65,76 +65,65 @@ index 8295e07..f33863d 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 @@ -9,6 +9,7 @@
-
+ 
  #include "Internal.h"
  #include "PianoPicker/uefi_picker_disk_detect.h"
 +#include "piano_gh_wdt.h"
-
+ 
  #include <Library/FdtLib.h>
-
+ 
 @@ -1777,6 +1778,7 @@ TryVolume (
    }
-
+ 
    UniXNULog ("config: loaded %s", (CONST CHAR16 *)PcdGetPtr (PcdUniXNUConfigPath));
 +  (VOID)PianoGhWdtStage (0x11);
    LogVolume (Volume);
    ApplyRoot (Config, Root);
    TomlFree (Root);
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
-index 22e1d48..46fb364 100644
+index 70f79e3..45870e4 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Main.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
-@@ -7,6 +7,7 @@
-
+@@ -6,6 +6,7 @@
+ **/
+ 
  #include "Internal.h"
- #include "PianoPicker/piano_tools_logic.h"
 +#include "piano_gh_wdt.h"
-
+ 
  #include <Protocol/SerialIo.h>
-
-@@ -76,6 +77,7 @@ UniXNURun (
+ 
+@@ -74,6 +75,7 @@ UniXNURun (
      (gST->FirmwareVendor != NULL) ? gST->FirmwareVendor : L"?",
      gST->FirmwareRevision
      );
 +  (VOID)PianoGhWdtStage (0x10);
-
+ 
    //
    // Storage may not be connected yet, whichever way UniXNU was entered. Started
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-index 5791fca..88deafd 100644
+index 4869dee..f911ab8 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
 @@ -12,6 +12,7 @@
  **/
-
+ 
  #include "Internal.h"
 +#include "piano_gh_wdt.h"
- #include "PianoPicker/piano_tools_logic.h"
  #include "PianoPicker/pogo_uefi_platform.h"
  #include "PianoPicker/uefi_picker_disk_detect.h"
-@@ -756,6 +757,10 @@ UniXNUMenuRun (
-       LastShownSecond = Second;
-     }
-
-+    // The menu tick loop is alive: progress point for the FD's pre-XNU
-+    // guard (the tick timer belongs to this loop, not to the guard).
-+    PianoGhWdtPing ();
-+
-     Status = gBS->WaitForEvent (EventCount, Events, &Signaled);
-     if (EFI_ERROR (Status)) {
-       break;
+ #include "PianoPicker/uefi_picker_glue.h"
 diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
 index 71082e4..ede26b4 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
 @@ -10,6 +10,7 @@
-
+ 
  #include <Uefi.h>
  #include "piano_fw_halt.h"
 +#include "piano_gh_wdt.h"
  #include "Internal.h"
  #include "PianoBootFlag.h"
-
+ 
 @@ -216,7 +217,11 @@ PianoBootFlagAction (
    }
    UniXNULog ("android: cell 0x7149 0x%02x -> 0x%02x, read back 0x%02x; restarting", Old, New, New);
@@ -148,18 +137,18 @@ index 71082e4..ede26b4 100644
    return EFI_SUCCESS;
  }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
-index 57fb8bb..9ab47ed 100644
+index 9ba90b2..46482c1 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
 @@ -19,6 +19,7 @@
-
+ 
  #include <Uefi.h>
  #include "piano_fw_halt.h"
 +#include "piano_gh_wdt.h"
  #include "Internal.h"
  #include "PianoBootGuardSdam.h"
- #include "PianoPicker/piano_tools_logic.h"
-@@ -464,7 +465,9 @@ PianoBootGuardPrepare (
+ 
+@@ -463,7 +464,9 @@ PianoBootGuardPrepare (
          5
          );
        PianoFwHaltSite (PF_GUARD_OFF);
@@ -169,17 +158,3 @@ index 57fb8bb..9ab47ed 100644
        PianoFwHaltSite (0); // firmware refused the request
        return EFI_ABORTED;
    }
-diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoTools.c b/package/UniXNUPkg/Library/UniXNULib/PianoTools.c
-index 653a3d5..bb1aeb9 100644
---- a/package/UniXNUPkg/Library/UniXNULib/PianoTools.c
-+++ b/package/UniXNUPkg/Library/UniXNULib/PianoTools.c
-@@ -1457,7 +1457,9 @@ ToolShellRun (
-         gST->ConOut->ClearScreen (gST->ConOut);
-         gST->ConOut->EnableCursor (gST->ConOut, TRUE);
-       }
-+      PianoGhWdtDisarm (); // the shell has no guard pings, and its reset is an ordinary one
-       St = gBS->StartImage (ShellImage, NULL, NULL);
-+      PianoGhWdtArm ();
-       gBS->SetWatchdogTimer (0, 0, 0, NULL);
-       if (gST->ConOut != NULL) {
-         gST->ConOut->EnableCursor (gST->ConOut, FALSE);

@@ -116,7 +116,7 @@ class ReleaseTests(unittest.TestCase):
 class SuiteTests(unittest.TestCase):
     def test_extra_recipes_are_specific_to_their_project_paths(self):
         names = ['tooling/build/test-fetch-enhancement-packs.py', 'package/PianoFastrpc/tests/run-fastrpc-host.sh',
-                 'tooling/example/test_cache.sh', 'firmware/bootmenu/test/piano_tools_test.c',
+                 'tooling/example/test_cache.sh', 'firmware/bootmenu/test/uefi_picker_test.c',
                  'tooling/example/test-new.py']
         with patch.object(self_tests, 'tracked', return_value=names):
             tests, missing = self_tests.collect(None, {})

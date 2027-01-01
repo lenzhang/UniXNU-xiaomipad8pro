@@ -807,8 +807,10 @@ static void test_picker(void)
     b = (struct pogo_sm8750_backend){0};
     init_fake(&f);
     prepare(&f, &b, POGO_SM8750_READY);
-    add_frame(&f, 1, 0x29, 0);
-    assert(pick(&f, &b, &action) == EFI_ABORTED && action == PICKER_NO_ACTION);
+    add_frame(&f, 1, 0x29, 0); /* Esc on the first page ends the countdown, not the menu. */
+    uefi_picker_set_idle(1, 0);
+    assert(pick(&f, &b, &action) == EFI_TIMEOUT && action == PICKER_NO_ACTION);
+    uefi_picker_set_idle(15, 0);
     check_clean(&f);
 
     b = (struct pogo_sm8750_backend){0};
@@ -878,8 +880,9 @@ static void test_picker(void)
         prepare(&f, &b, POGO_SM8750_READY);
         f.bad_restore = stop_fails;
         picker_async_stop = &b;
-        assert(pick(&f, &b, &action) == EFI_ABORTED);
-        assert(action == PICKER_NO_ACTION && !picker_async_stop);
+        /* Fastboot took the bus under the menu: the cover is let go and the countdown runs on. */
+        assert(pick(&f, &b, &action) == EFI_SUCCESS);
+        assert(action == PICKER_BOOT_MACOS && !picker_async_stop);
         assert(b.state == POGO_SM8750_STOPPED && b.degraded == stop_fails);
     }
 }

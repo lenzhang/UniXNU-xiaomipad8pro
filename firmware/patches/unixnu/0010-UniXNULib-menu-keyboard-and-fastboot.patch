@@ -1,0 +1,686 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index b0c4756..ba3e4b5 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -54,6 +54,13 @@ PianoBootFlagRead (
+   );
+ 
+ // UniXNU-piano: PianoBootFlag.c
++EFI_STATUS
++PianoBootFlagApplyNoReset (
++  IN  INT32  Request,
++  OUT UINT8  *OldOut OPTIONAL,
++  OUT UINT8  *NewOut OPTIONAL
++  );
++
+ EFI_STATUS
+ PianoBootFlagAction (
+   IN INT32  Request
+@@ -533,6 +540,11 @@ PianoBootGuardPrepare (
+   OUT UNIXNU_ENTRY   **EffectiveEntry
+   );
+ 
++EFI_STATUS
++PianoBootGuardEnterAblFastboot (
++  VOID
++  );
++
+ // ---------------------------------------------------------------------------
+ // User interface (Ui.c, Font.c, Logo.c)
+ // ---------------------------------------------------------------------------
+@@ -635,7 +647,7 @@ UniXNUPickerMenuRun (
+   IN BOOLEAN        Countdown
+   );
+ 
+-VOID
++EFI_STATUS
+ UniXNUPickerShutdown (
+   VOID
+   );
+@@ -658,6 +670,44 @@ UniXNUMenuRunTools (
+   IN UNIXNU_CONFIG  *Config
+   );
+ 
++// UniXNU-piano: unified ConIn + Pogo keyboard input and lifecycle helpers (Menu.c)
++EFI_STATUS
++UniXNUPogoRegisterQuiesce (
++  VOID
++  );
++
++BOOLEAN
++UniXNUPogoFailed (
++  VOID
++  );
++
++BOOLEAN
++UniXNUToolsPollKey (
++  OUT EFI_INPUT_KEY  *Key,
++  OUT BOOLEAN        *FromPogo OPTIONAL
++  );
++
++VOID
++UniXNUToolsFlushKeys (
++  VOID
++  );
++
++BOOLEAN
++UniXNUToolsStopPogo (
++  VOID
++  );
++
++// UniXNU-piano: names of the stop terms still unverified after the last stop (Menu.c).
++CONST CHAR8 *
++UniXNUPogoTermNames (
++  VOID
++  );
++
++BOOLEAN
++UniXNUToolsPreparePogo (
++  IN EFI_HANDLE  Volume
++  );
++
+ /**
+   Ask the user to confirm an entry that has a `confirm` text. Without choices only the Enter key (the power key on a device with
+   hardware keys) confirms and any other key cancels. With choices, Up/Down step through them and a final Cancel (selected first),
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+index 2de3d44..70f79e3 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -107,6 +107,10 @@ UniXNURun (
+   UniXNUInjectAcpi (&Config, &Stats);
+ 
+   UniXNUUiInit (&Config, &Ui);
++  Status = UniXNUPogoRegisterQuiesce ();
++  if (Status != EFI_SUCCESS) {
++    return Status;
++  }
+ 
+   UnicodeSPrint (
+     Ui.Info,
+@@ -120,12 +124,14 @@ UniXNURun (
+ 
+   Countdown = TRUE;
+   for ( ; ;) {
++    UINTN    Choice;
++    CHAR16   *ConfirmArgs = NULL;
++
+     Index = UniXNUPickerMenuRun (&Ui, &Config, Countdown);
+-    Entry  = &Config.Entries[Index];
+-    BootCopy = *Entry;
+-    if (Entry->Confirm != NULL) {
+-      UINTN  Choice;
++    Entry = &Config.Entries[Index];
+ 
++    Choice = 0;
++    if (Entry->Confirm != NULL) {
+       UniXNUUiDrawFrame (&Ui, &Config);
+       UniXNUUiDrawEntry (&Ui, &Config, Index, TRUE);
+ 
+@@ -135,26 +141,37 @@ UniXNURun (
+         Countdown = FALSE;
+         continue;
+       }
++    }
+ 
+-      if (Entry->ConfirmCount > 0) {
+-        //
+-        // The chosen option's arguments follow the entry's own, on a copy: the entry itself stays as configured.
+-        //
+-        UINTN  Length = (Entry->Args != NULL ? StrLen (Entry->Args) : 0) + 1 + StrLen (Entry->ConfirmArgs[Choice]) + 1;
+-
+-        BootCopy.Args = AllocateZeroPool (Length * sizeof (CHAR16));
+-        if (BootCopy.Args != NULL) {
+-          UnicodeSPrint (BootCopy.Args, Length * sizeof (CHAR16), L"%s %s", Entry->Args != NULL ? Entry->Args : L"", Entry->ConfirmArgs[Choice]);
+-        } else {
+-          BootCopy.Args = Entry->Args;
+-        }
++    // Boot.c also handles EFI images and actions that call ResetSystem.
++    if (!UniXNUToolsStopPogo ()) {
++      Countdown = FALSE;
++      continue;
++    }
++
++    BootCopy = *Entry;
++    if ((Entry->Confirm != NULL) && (Entry->ConfirmCount > 0)) {
++      UINTN  Length = (Entry->Args != NULL ? StrLen (Entry->Args) : 0) + 1 + StrLen (Entry->ConfirmArgs[Choice]) + 1;
++
++      ConfirmArgs = AllocateZeroPool (Length * sizeof (CHAR16));
++      if (ConfirmArgs != NULL) {
++        UnicodeSPrint (ConfirmArgs, Length * sizeof (CHAR16), L"%s %s", Entry->Args != NULL ? Entry->Args : L"", Entry->ConfirmArgs[Choice]);
++        BootCopy.Args = ConfirmArgs;
+       }
+     }
+ 
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
++    if (ConfirmArgs != NULL) {
++      FreePool (ConfirmArgs);
++    }
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
+-      UniXNUPickerShutdown ();
+-      return EFI_SUCCESS;
++      Status = UniXNUPickerShutdown ();
++      if (Status == EFI_SUCCESS) {
++        return EFI_SUCCESS;
++      }
++      UniXNULog ("menu: exit refused: protocol cleanup failed (%r)", Status);
++      Countdown = FALSE;
++      continue;
+     }
+ 
+     //
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index 3abf540..4869dee 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -15,6 +15,9 @@
+ #include "PianoPicker/pogo_uefi_platform.h"
+ #include "PianoPicker/uefi_picker_disk_detect.h"
+ #include "PianoPicker/uefi_picker_glue.h"
++#include "PianoPicker/uefi_picker_record.h"
++
++#include <Library/TimerLib.h>
+ 
+ #define TICK_MS             100
+ #define DEFAULT_ROTATE_SEC  2
+@@ -61,13 +64,267 @@ CountInputDevices (
+ }
+ 
+ STATIC struct pogo_uefi_session  mPogoSession;
++STATIC UINT64                    mPogoStartTicks;
++STATIC BOOLEAN                   mPogoPreparing;
++STATIC BOOLEAN                   mPogoActive;
++STATIC BOOLEAN                   mPogoFirst;
++STATIC EFI_HANDLE                mPogoQuiesceHandle;
++
++typedef struct {
++  EFI_STATUS (EFIAPI *Quiesce)(VOID);
++} PIANO_POGO_QUIESCE_PROTOCOL;
++
++STATIC EFI_GUID  mPogoQuiesceGuid = {
++  0x9E4F9F32, 0x4698, 0x47B1, { 0xA9, 0x4E, 0x1B, 0x37, 0xEA, 0x59, 0x22, 0x58 }
++};
++
++BOOLEAN
++UniXNUPogoFailed (
++  VOID
++  )
++{
++  return mPogoSession.backend.state == POGO_SM8750_STOP_FAILED;
++}
++
++//
++// Names for the stop verification terms the last stop could not prove
++// (enum pogo_sm8750_stop_terms; bits 0-9 soft, 16-23 hard).
++//
++STATIC CONST CHAR8  *mPogoTermNames[24] = {
++  "broken", "m-active", "rx-words", "tx-words", "ios-low", "cmd-owned",
++  "bus-held", "m-irq", "se-restore", "irq-latch", NULL, NULL,
++  NULL, NULL, NULL, NULL,
++  "irq-cfg", "sleep", "reset", "settle", "rails", "pins", "clocks", "sealed"
++};
++
++STATIC
++VOID
++PogoStopTermNames (
++  IN  UINT32  Terms,
++  OUT CHAR8   *Names,
++  IN  UINTN   NamesSize
++  )
++{
++  UINTN  Len;
++  UINTN  Bit;
++  UINTN  i;
++
++  Names[0] = '\0';
++  Len      = 0;
++  for (Bit = 0; Bit < sizeof mPogoTermNames / sizeof mPogoTermNames[0]; Bit++) {
++    if (((Terms & (1u << Bit)) == 0) || (mPogoTermNames[Bit] == NULL)) {
++      continue;
++    }
+ 
++    if ((Len != 0) && (Len + 1 < NamesSize)) {
++      Names[Len++] = ' ';
++    }
++
++    for (i = 0; mPogoTermNames[Bit][i] != '\0'; i++) {
++      if (Len + 1 >= NamesSize) {
++        break;
++      }
++
++      Names[Len++] = mPogoTermNames[Bit][i];
++    }
++  }
++
++  Names[Len] = '\0';
++}
++
++STATIC
+ VOID
++PogoLogStopTerms (
++  IN BOOLEAN  Degraded
++  )
++{
++  if (Degraded) {
++    UniXNULog ("pogo: stop terms 0x%x, goes on: %a", mPogoSession.backend.stop_terms, UniXNUPogoTermNames ());
++  } else {
++    UniXNULog ("pogo: stop-failed (terms 0x%x: %a)", mPogoSession.backend.stop_terms, UniXNUPogoTermNames ());
++  }
++}
++
++// UniXNU-piano: names of the stop terms still unverified after the last stop.
++CONST CHAR8 *
++UniXNUPogoTermNames (
++  VOID
++  )
++{
++  STATIC CHAR8  Names[128];
++
++  PogoStopTermNames (mPogoSession.backend.stop_terms, Names, sizeof Names);
++  return Names;
++}
++
++BOOLEAN
++UniXNUToolsStopPogo (
++  VOID
++  )
++{
++  EFI_TPL  Tpl;
++  BOOLEAN  Ok;
++
++  Tpl = gBS->RaiseTPL (TPL_CALLBACK);
++  Ok = !mPogoPreparing && !UniXNUPogoFailed () && pogo_uefi_session_stop (&mPogoSession);
++  if (!mPogoPreparing) {
++    mPogoActive = FALSE;
++  }
++  gBS->RestoreTPL (Tpl);
++  if (!Ok) {
++    if (mPogoSession.backend.state == POGO_SM8750_STOP_FAILED) {
++      PogoLogStopTerms (FALSE);
++    } else {
++      UniXNULog ("pogo: teardown unavailable or failed");
++    }
++  } else if (mPogoSession.backend.degraded) {
++    PogoLogStopTerms (TRUE);
++  }
++
++  return Ok;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++QuiescePogo (
++  VOID
++  )
++{
++  return UniXNUToolsStopPogo () ? EFI_SUCCESS : EFI_DEVICE_ERROR;
++}
++
++STATIC PIANO_POGO_QUIESCE_PROTOCOL  mPogoQuiesce = { QuiescePogo };
++
++EFI_STATUS
++UniXNUPogoRegisterQuiesce (
++  VOID
++  )
++{
++  return gBS->InstallProtocolInterface (&mPogoQuiesceHandle, &mPogoQuiesceGuid, EFI_NATIVE_INTERFACE, &mPogoQuiesce);
++}
++
++EFI_STATUS
+ UniXNUPickerShutdown (
+   VOID
+   )
+ {
+-  pogo_uefi_session_shutdown (&mPogoSession);
++  EFI_STATUS  Status;
++
++  Status = gBS->UninstallProtocolInterface (mPogoQuiesceHandle, &mPogoQuiesceGuid, &mPogoQuiesce);
++  if (Status == EFI_SUCCESS) {
++    mPogoQuiesceHandle = NULL;
++    pogo_uefi_session_shutdown (&mPogoSession);
++  }
++  return Status;
++}
++
++BOOLEAN
++UniXNUToolsPreparePogo (
++  IN EFI_HANDLE  Volume
++  )
++{
++  enum pogo_uefi_prep_status  Prep;
++
++  if (!mPogoActive) {
++    // Preparation reads the ESP at application TPL. Fastboot must retry while it is in progress.
++    mPogoPreparing  = TRUE;
++    Prep            = pogo_uefi_session_prepare (&mPogoSession, Volume);
++    mPogoActive     = (Prep == POGO_UEFI_PREP_READY);
++    mPogoStartTicks = GetPerformanceCounter ();
++    mPogoFirst      = FALSE;
++    mPogoPreparing  = FALSE;
++    UniXNULog (
++      "pogo: %a (%a)",
++      (Prep == POGO_UEFI_PREP_READY) ? "ready" :
++      (Prep == POGO_UEFI_PREP_FALLBACK) ? "fallback" : "stop-failed",
++      (mPogoSession.reason != NULL) ? mPogoSession.reason : "?"
++      );
++    if (Prep == POGO_UEFI_PREP_STOP_FAILED) {
++      PogoLogStopTerms (FALSE);
++    }
++  }
++  return !UniXNUPogoFailed ();
++}
++
++STATIC
++BOOLEAN
++ToolsReadKey (
++  OUT EFI_INPUT_KEY  *Key,
++  OUT BOOLEAN        *FromPogo OPTIONAL
++  )
++{
++  struct pogo_uefi_key  PogoKey;
++  struct pogo_uefi_kb   *Kb;
++
++  if (Key == NULL) {
++    return FALSE;
++  }
++  if (FromPogo != NULL) {
++    *FromPogo = FALSE;
++  }
++
++  Kb = (mPogoActive && (mPogoSession.backend.state == POGO_SM8750_READY))
++       ? pogo_sm8750_keyboard (&mPogoSession.backend)
++       : NULL;
++  if (Kb != NULL) {
++    UINT64  NowMs = GetTimeInNanoSecond (GetPerformanceCounter () - mPogoStartTicks) / 1000000ULL;
++    pogo_uefi_kb_poll (Kb, NowMs);
++  }
++
++  if ((Kb != NULL) && mPogoFirst && (pogo_uefi_kb_read_key (Kb, &PogoKey) == EFI_SUCCESS)) {
++    *Key = PogoKey.key;
++    if (FromPogo != NULL) {
++      *FromPogo = TRUE;
++    }
++    mPogoFirst = FALSE;
++    return TRUE;
++  }
++
++  if ((gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, Key))) {
++    mPogoFirst = TRUE;
++    return TRUE;
++  }
++
++  if ((Kb != NULL) && !mPogoFirst && (pogo_uefi_kb_read_key (Kb, &PogoKey) == EFI_SUCCESS)) {
++    *Key = PogoKey.key;
++    if (FromPogo != NULL) {
++      *FromPogo = TRUE;
++    }
++    return TRUE;
++  }
++
++  return FALSE;
++}
++
++BOOLEAN
++UniXNUToolsPollKey (
++  OUT EFI_INPUT_KEY  *Key,
++  OUT BOOLEAN        *FromPogo OPTIONAL
++  )
++{
++  EFI_TPL  Tpl;
++  BOOLEAN  Ready;
++
++  Tpl = gBS->RaiseTPL (TPL_CALLBACK);
++  Ready = ToolsReadKey (Key, FromPogo);
++  gBS->RestoreTPL (Tpl);
++  return Ready;
++}
++
++VOID
++UniXNUToolsFlushKeys (
++  VOID
++  )
++{
++  EFI_INPUT_KEY  Key;
++  UINTN          Limit;
++
++  for (Limit = 0; Limit < 64; Limit++) {
++    if (!UniXNUToolsPollKey (&Key, NULL)) {
++      break;
++    }
++  }
+ }
+ 
+ STATIC
+@@ -421,18 +678,25 @@ UniXNUMenuConfirm (
+   OUT UINTN      *Choice
+   )
+ {
+-  EFI_INPUT_KEY  Key;
+-  UINTN          Index;
+-  UINTN          Shown;
+-  UINTN          Items;
+-  CHAR16         Line[160];
++  EFI_INPUT_KEY         Key;
++  UINTN                 Shown;
++  UINTN                 Items;
++  BOOLEAN               OwnPogo;
++  BOOLEAN               Result;
++  CHAR16                Line[160];
+ 
+   *Choice = 0;
+-  if ((gST->ConIn == NULL) || (CountInputDevices () == 0)) {
+-    UniXNULog ("menu: confirmation needs an input device, cancelled");
++  OwnPogo = !mPogoActive;
++  if (UniXNUPogoFailed () || (OwnPogo && !UniXNUToolsPreparePogo (NULL))) {
+     return FALSE;
+   }
+ 
++  if (((gST->ConIn == NULL) || (CountInputDevices () == 0)) && !mPogoActive) {
++    UniXNULog ("menu: confirmation needs an input device, cancelled");
++    Result = FALSE;
++    goto Done;
++  }
++
+   //
+   // With choices the items are the choices and then Cancel, and Cancel is shown first, so the first press cannot confirm anything.
+   //
+@@ -441,16 +705,17 @@ UniXNUMenuConfirm (
+ 
+   UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
+   UniXNUUiDrawStatus (Ui, 0, Line);
+-  UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Volume keys: choose     Power key: confirm" : L"Power key = confirm     any other key = cancel");
++  UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Vol/Arrows: choose     Power/Enter: confirm" : L"Power/Enter = confirm     any other key = cancel");
+ 
+   //
+   // The press that chose the entry, and anything typed since, must not answer the question.
+   //
+-  gBS->Stall (500000);
+-  while (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-  }
++  UniXNUToolsFlushKeys ();
+ 
++  Result = FALSE;
+   for ( ; ;) {
++    enum picker_event  Event;
++
+     if (Items > 0) {
+       UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? L"Cancel" : Entry->ConfirmTitles[Shown]);
+       UniXNUUiDrawStatus (Ui, 1, Line);
+@@ -458,39 +723,45 @@ UniXNUMenuConfirm (
+       UniXNUUiDrawStatus (Ui, 1, L"");
+     }
+ 
+-    if (EFI_ERROR (gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &Index))) {
+-      return FALSE;
+-    }
+-
+-    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-      continue;
++    if (!PianoWaitKey (&Key, NULL, PianoIdleSeconds (), TRUE)) {
++      break;
+     }
+ 
++    Event = picker_event_from_uefi_key (Key.ScanCode, Key.UnicodeChar);
+     if (Items > 0) {
+-      if (Key.ScanCode == SCAN_UP) {
++      if (Event == PICKER_PREVIOUS) {
+         Shown = (Shown + Items - 1) % Items;
+         continue;
+       }
+ 
+-      if (Key.ScanCode == SCAN_DOWN) {
++      if (Event == PICKER_NEXT) {
+         Shown = (Shown + 1) % Items;
+         continue;
+       }
+     }
+ 
+-    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
++    if (Event == PICKER_CONFIRM) {
+       if (Items > 0) {
+         if (Shown + 1 == Items) {
+-          return FALSE;
++          Result = FALSE;
++          break;
+         }
+ 
+         *Choice = Shown;
+       }
+ 
+       UniXNULog ("menu: confirmed '%a' choice %u", (Entry->Id != NULL) ? Entry->Id : "?", (UINT32)*Choice);
+-      return TRUE;
++      Result = TRUE;
++      break;
+     }
+ 
++    Result = FALSE;
++    break;
++  }
++
++Done:
++  if (UniXNUPogoFailed () || (OwnPogo && !UniXNUToolsStopPogo ())) {
+     return FALSE;
+   }
++  return Result;
+ }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+index bb85894..4e99676 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+@@ -152,11 +152,13 @@ Write8 (
+ }
+ 
+ /**
+-  Apply a bootflag.h request and restart. Returns only when the flag could not be set (the caller stays in the menu).
++  Apply a bootflag.h request with read-back verification without resetting.
+ **/
+ EFI_STATUS
+-PianoBootFlagAction (
+-  IN INT32  Request
++PianoBootFlagApplyNoReset (
++  IN  INT32  Request,
++  OUT UINT8  *OldOut OPTIONAL,
++  OUT UINT8  *NewOut OPTIONAL
+   )
+ {
+   BOOLEAN   Ee0;
+@@ -166,26 +168,51 @@ PianoBootFlagAction (
+ 
+   Apid = FindSdam (&Ee0);
+   if ((Apid < 0) || (Read8 (Apid, &Old) != 0)) {
+-    UniXNULog ("android: cell 0x7149 unreadable (APID %d)", (INT32)Apid);
++    UniXNULog ("bootflag: cell 0x7149 unreadable (APID %d)", (INT32)Apid);
+     return EFI_DEVICE_ERROR;
+   }
++  if (OldOut != NULL) {
++    *OldOut = Old;
++  }
+   if (piano_bootflag_apply (Old, Request, &New) != 0) {
+-    UniXNULog ("android: cell 0x7149 0x%02x is not ours: untouched", Old);
++    UniXNULog ("bootflag: cell 0x7149 0x%02x is not ours: untouched", Old);
+     return EFI_ACCESS_DENIED;
+   }
+   if (New != Old) {
+     if (!Ee0) {
+-      UniXNULog ("android: SDAM APID %d is not EE 0's: no write", (INT32)Apid);
++      UniXNULog ("bootflag: SDAM APID %d is not EE 0's: no write", (INT32)Apid);
+       return EFI_ACCESS_DENIED;
+     }
+     if ((Write8 (Apid, (UINT8)New) != 0) || (Read8 (Apid, &Back) != 0) || (Back != (UINT8)New)) {
+-      UniXNULog ("android: cell 0x7149 0x%02x -> 0x%02x failed, read back 0x%02x", Old, New, Back);
++      UniXNULog ("bootflag: cell 0x7149 0x%02x -> 0x%02x failed, read back 0x%02x", Old, New, Back);
+       return EFI_DEVICE_ERROR;
+     }
+   } else {
+     Back = Old;
+   }
+-  UniXNULog ("android: cell 0x7149 0x%02x -> 0x%02x, read back 0x%02x; restarting", Old, New, Back);
++  if (NewOut != NULL) {
++    *NewOut = Back;
++  }
++  UniXNULog ("bootflag: cell 0x7149 0x%02x -> 0x%02x (verified)", Old, Back);
++  return EFI_SUCCESS;
++}
++
++/**
++  Apply a bootflag.h request and restart. Returns only when the flag could not be set (the caller stays in the menu).
++**/
++EFI_STATUS
++PianoBootFlagAction (
++  IN INT32  Request
++  )
++{
++  EFI_STATUS  Status;
++  UINT8       Old = 0, New = 0;
++
++  Status = PianoBootFlagApplyNoReset (Request, &Old, &New);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  UniXNULog ("android: cell 0x7149 0x%02x -> 0x%02x, read back 0x%02x; restarting", Old, New, New);
+   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+   return EFI_SUCCESS;
+ }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
+index 5c0005d..24403c8 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
+@@ -462,3 +462,25 @@ PianoBootGuardPrepare (
+       return EFI_ABORTED;
+   }
+ }
++
++EFI_STATUS
++PianoBootGuardEnterAblFastboot (
++  VOID
++  )
++{
++  BOOLEAN     Ee0 = FALSE;
++  INTN        Apid;
++  EFI_STATUS  Status;
++
++  Apid = PianoSpmiFindPpid (PIANO_BOOTGUARD_PPID, &Ee0);
++  if ((Apid < 0) || !Ee0) {
++    UniXNULog ("bootguard: fastboot: SDAM APID %d unavailable/not EE0", (INT32)Apid);
++    return EFI_DEVICE_ERROR;
++  }
++  Status = SetAblFastbootReason (Apid, Ee0);
++  if (Status != EFI_SUCCESS) {
++    return Status;
++  }
++  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++  return EFI_DEVICE_ERROR;
++}
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 5a5fcc5..0cfc921 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -38,6 +38,8 @@
+   PianoPicker/pogo_sm8750_backend.h
+   PianoPicker/pogo_uefi_platform.c
+   PianoPicker/pogo_uefi_platform.h
++  PianoPicker/uefi_picker_record.c
++  PianoPicker/uefi_picker_record.h
+   Toml.c
+   Ui.c
+   Volume.c

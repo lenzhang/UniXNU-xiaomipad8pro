@@ -8,9 +8,8 @@ Local include paths and policy tests only. Piano keeps its selector, key handlin
 single SDAM request byte and artwork.
 From the same revision and licence, firmware/boot-manager/ErhaiGuardStore.h,
 ErhaiBootBridge.c, LinuxFdtTransplant.h and UiPicker.c provide the EFI
-journal, boot arguments, live device tree, recovery and translated text.
-generated/PickerAssets.h contributes its strings and Noto Sans CJK SC
-glyphs only (OFL-1.1.txt and sidecar). The Piano picker supplies the artwork.
+journal, boot arguments, live device tree, recovery and key handling.
+The Piano picker supplies the menu, its text and its artwork.
 drivers/common/privilege/CallerPrivilege.h supplies the root and console
 privilege check. drivers/common/boot-mailbox/ErhaiBootMailbox.cpp is adapted
 in PianoMailbox.h and the PianoDwc3 and NativeUfs integration. Terminal

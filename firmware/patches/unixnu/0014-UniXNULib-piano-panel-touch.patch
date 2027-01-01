@@ -1,8 +1,85 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+index 45870e4..29e6a90 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -7,6 +7,7 @@
+ 
+ #include "Internal.h"
+ #include "piano_gh_wdt.h"
++#include "PianoPicker/touch/confirm.h"
+ 
+ #include <Protocol/SerialIo.h>
+ 
+@@ -134,10 +135,14 @@ UniXNURun (
+ 
+     Choice = 0;
+     if (Entry->Confirm != NULL) {
++      BOOLEAN  Confirmed;
+       UniXNUUiDrawFrame (&Ui, &Config);
+       UniXNUUiDrawEntry (&Ui, &Config, Index, TRUE);
+ 
+-      if (!UniXNUMenuConfirm (&Ui, Entry, &Choice)) {
++      piano_confirm_begin (Ui.Gop, Config.FallbackTimeout);
++      Confirmed = UniXNUMenuConfirm (&Ui, Entry, &Choice);
++      piano_confirm_end ();
++      if (!Confirmed) {
+         UniXNULog ("menu: entry %u not confirmed", (UINT32)Index);
+         UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' cancelled", Entry->Title);
+         Countdown = FALSE;
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index f911ab8..3757a34 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -13,6 +13,8 @@
+ 
+ #include "Internal.h"
+ #include "piano_gh_wdt.h"
++#include "PianoPicker/touch/confirm.h"
++#include "PianoPicker/touch/controller.h"
+ #include "PianoPicker/pogo_uefi_platform.h"
+ #include "PianoPicker/uefi_picker_disk_detect.h"
+ #include "PianoPicker/uefi_picker_glue.h"
+@@ -692,7 +694,7 @@ UniXNUMenuConfirm (
+     return FALSE;
+   }
+ 
+-  if (((gST->ConIn == NULL) || (CountInputDevices () == 0)) && !mPogoActive) {
++  if (((gST->ConIn == NULL) || (CountInputDevices () == 0)) && !mPogoActive && !piano_confirm_active ()) {
+     UniXNULog ("menu: confirmation needs an input device, cancelled");
+     Result = FALSE;
+     goto Done;
+@@ -706,7 +708,13 @@ UniXNUMenuConfirm (
+ 
+   UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
+   UniXNUUiDrawStatus (Ui, 0, Line);
+-  UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Vol/Arrows: choose     Power/Enter: confirm" : L"Power/Enter = confirm     any other key = cancel");
++  if (piano_confirm_active ()) {
++    UniXNUUiDrawStatus (Ui, 2, Items > 0 ?
++      L"Volume or tap sides to choose. Power or tap middle to confirm." :
++      L"Power or tap middle to confirm. Tap sides to cancel.");
++  } else {
++    UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Vol/Arrows: choose     Power/Enter: confirm" : L"Power/Enter = confirm     any other key = cancel");
++  }
+ 
+   //
+   // The press that chose the entry, and anything typed since, must not answer the question.
+@@ -724,7 +732,9 @@ UniXNUMenuConfirm (
+       UniXNUUiDrawStatus (Ui, 1, L"");
+     }
+ 
+-    if (!PianoWaitKey (&Key, NULL, PianoIdleSeconds (), TRUE)) {
++    if (!(piano_confirm_active ()
++          ? piano_confirm_wait (&Key, Items > 0, UniXNUToolsPollKey, UniXNUPogoFailed)
++          : PianoWaitKey (&Key, NULL, PianoIdleSeconds (), TRUE))) {
+       break;
+     }
+ 
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 4d92728..84f5421 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 +++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
-@@ -42,6 +42,12 @@
-   PianoPicker/piano_tools_logic.h
+@@ -40,6 +40,12 @@
+   PianoPicker/pogo_uefi_platform.h
    PianoPicker/uefi_picker_record.c
    PianoPicker/uefi_picker_record.h
 +  PianoPicker/touch/pointer.h
@@ -14,94 +91,3 @@ diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUP
    Toml.c
    Ui.c
    Volume.c
-diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
---- a/package/UniXNUPkg/Library/UniXNULib/Main.c
-+++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
-@@ -8,6 +8,7 @@
- #include "Internal.h"
- #include "PianoPicker/piano_tools_logic.h"
- #include "piano_gh_wdt.h"
-+#include "PianoPicker/touch/confirm.h"
-
- #include <Protocol/SerialIo.h>
-
-@@ -144,11 +145,17 @@
-     Choice = 0;
-     if (Entry->Confirm != NULL) {
-+      BOOLEAN  Confirmed;
-       if (Picker || ToolLaunch) {
-         UniXNUUiDrawFrame (&Ui, &Config);
-         UniXNUUiDrawEntry (&Ui, &Config, Index, TRUE);
-       }
-
--      if (!UniXNUMenuConfirm (&Ui, Entry, &Choice)) {
-+      if (Picker && !ToolLaunch) {
-+        piano_confirm_begin (Ui.Gop, Config.FallbackTimeout);
-+      }
-+      Confirmed = UniXNUMenuConfirm (&Ui, Entry, &Choice);
-+      piano_confirm_end ();
-+      if (!Confirmed) {
-         UniXNULog ("menu: entry %u not confirmed", (UINT32)Index);
-         if (!UniXNUPogoFailed ()) {
-           UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' cancelled", Entry->Title);
-diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
---- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
-+++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -14,6 +14,8 @@
- #include "Internal.h"
- #include "piano_gh_wdt.h"
- #include "PianoPicker/piano_tools_logic.h"
-+#include "PianoPicker/touch/confirm.h"
-+#include "PianoPicker/touch/controller.h"
- #include "PianoPicker/pogo_uefi_platform.h"
- #include "PianoPicker/uefi_picker_disk_detect.h"
- #include "PianoPicker/uefi_picker_glue.h"
-@@ -560,6 +562,14 @@
-              &Action,
-              PogoBackend
-              );
-+  if (piano_panel_summary.phase != NULL) {
-+    UniXNULog (
-+      "picker: touch %a (%u ms), reads %u decoded %u checksum errors %u",
-+      piano_panel_summary.phase, piano_panel_summary.setup_ms, piano_panel_summary.reads,
-+      piano_panel_summary.decoded, piano_panel_summary.bad_checksum
-+      );
-+    piano_panel_summary.phase = NULL;
-+  }
-   mPogoActive = FALSE;
-   if (UniXNUPogoFailed ()) {
-     PogoLogStopTerms (FALSE);
-@@ -1034,7 +1044,7 @@
-     return FALSE;
-   }
-
--  if (((gST->ConIn == NULL) || (CountInputDevices () == 0)) && !mPogoActive) {
-+  if (((gST->ConIn == NULL) || (CountInputDevices () == 0)) && !mPogoActive && !piano_confirm_active ()) {
-     UniXNULog ("menu: confirmation needs an input device, cancelled");
-     Result = FALSE;
-     goto Done;
-@@ -1045,7 +1055,13 @@
-
-   UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
-   UniXNUUiDrawStatus (Ui, 0, Line);
--  UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Vol/Arrows: choose     Power/Enter: confirm" : L"Power/Enter = confirm     any other key = cancel");
-+  if (piano_confirm_active ()) {
-+    UniXNUUiDrawStatus (Ui, 2, Items > 0 ?
-+      L"Volume or tap sides to choose. Power or tap middle to confirm." :
-+      L"Power or tap middle to confirm. Tap sides to cancel.");
-+  } else {
-+    UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Vol/Arrows: choose     Power/Enter: confirm" : L"Power/Enter = confirm     any other key = cancel");
-+  }
-
-   //
-   // The press that chose the entry, and anything typed since, must not answer the question.
-@@ -1066,6 +1082,8 @@
-       UniXNUUiDrawStatus (Ui, 1, L"");
-     }
-
--    if (!UniXNUToolsWaitKey (&Key, NULL)) {
-+    if (!(piano_confirm_active ()
-+          ? piano_confirm_wait (&Key, Items > 0, UniXNUToolsPollKey, UniXNUPogoFailed)
-+          : UniXNUToolsWaitKey (&Key, NULL))) {
-       break;
-     }

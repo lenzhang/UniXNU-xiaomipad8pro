@@ -1,3 +1,5 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+index bf16753..64bb36d 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
 @@ -5,6 +5,8 @@
@@ -9,7 +11,7 @@
  #include "Internal.h"
  
  #include <Guid/Fdt.h>
-@@ -23,14 +25,19 @@
+@@ -23,14 +25,19 @@ RunAction (
    IN UNIXNU_ENTRY  *Entry
    )
  {
@@ -29,46 +31,46 @@
        break;
      case UniXNUActionExit:
        UniXNULog ("action: exit");
---- a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
-+++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
-@@ -17,6 +17,8 @@
-   SPDX-License-Identifier: BSD-2-Clause-Patent
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+index f130770..8295e07 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -750,9 +750,8 @@ AnyStringMatches (
+   return FALSE;
+ }
+ 
+-STATIC
+ BOOLEAN
+-MatchCompatible (
++UniXNUMatchCompatible (
+   IN CONST CHAR8  *Candidate
+   )
+ {
+@@ -851,7 +850,7 @@ KitMatches (
+   }
+ 
+   Value = TomlGet (Match, "fdt_compatible");
+-  if ((Value != NULL) && !AnyStringMatches (Value, MatchCompatible)) {
++  if ((Value != NULL) && !AnyStringMatches (Value, UniXNUMatchCompatible)) {
+     AsciiStrCpyS (Reason, ReasonSize, "fdt_compatible");
+     return FALSE;
+   }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index 4cc1dfd..4698994 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -505,6 +505,9 @@ UniXNUSetEntryVariables (
+   IN UNIXNU_ENTRY  *Entry
+   );
+ 
++BOOLEAN
++UniXNUMatchCompatible (IN CONST CHAR8 *Candidate);
++
+ /**
+   Return the root "compatible" list of the firmware's DTB table, or NULL.
  **/
- 
-+#include <Uefi.h>
-+#include "piano_fw_halt.h"
- #include "Internal.h"
- #include "PianoBootGuardSdam.h"
- #include "PianoPicker/piano_tools_logic.h"
-@@ -446,7 +448,9 @@
-         L"USB or Vol-Down detected: entering ABL fastboot in 5 s...",
-         5
-         );
-+      PianoFwHaltSite (PF_GUARD_FASTBOOT);
-       gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
-+      PianoFwHaltSite (0); // firmware refused the request
-       return EFI_ABORTED;
- 
-     case PIANO_BG_HALT_SHUTDOWN:
-@@ -459,7 +463,9 @@
-         L"Unplugged: powering off cleanly in 5 s to protect battery...",
-         5
-         );
-+      PianoFwHaltSite (PF_GUARD_OFF);
-       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-+      PianoFwHaltSite (0); // firmware refused the request
-       return EFI_ABORTED;
-   }
- }
-@@ -542,6 +548,8 @@
-   if (Status != EFI_SUCCESS) {
-     return Status;
-   }
-+  PianoFwHaltSite (PF_TOOLS_FASTBOOT);
-   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
-+  PianoFwHaltSite (0); // firmware refused the request
-   return EFI_DEVICE_ERROR;
- }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+index 4e99676..71082e4 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
 @@ -8,6 +8,8 @@
@@ -80,7 +82,7 @@
  #include "Internal.h"
  #include "PianoBootFlag.h"
  
-@@ -213,7 +215,9 @@
+@@ -213,7 +215,9 @@ PianoBootFlagAction (
      return Status;
    }
    UniXNULog ("android: cell 0x7149 0x%02x -> 0x%02x, read back 0x%02x; restarting", Old, New, New);
@@ -90,37 +92,45 @@
    return EFI_SUCCESS;
  }
  
---- a/package/UniXNUPkg/Library/UniXNULib/Config.c
-+++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
-@@ -750,9 +750,8 @@
-   return FALSE;
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
+index 24403c8..9ba90b2 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
+@@ -17,6 +17,8 @@
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
++#include <Uefi.h>
++#include "piano_fw_halt.h"
+ #include "Internal.h"
+ #include "PianoBootGuardSdam.h"
+ 
+@@ -445,7 +447,9 @@ PianoBootGuardPrepare (
+         L"USB or Vol-Down detected: entering ABL fastboot in 5 s...",
+         5
+         );
++      PianoFwHaltSite (PF_GUARD_FASTBOOT);
+       gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++      PianoFwHaltSite (0); // firmware refused the request
+       return EFI_ABORTED;
+ 
+     case PIANO_BG_HALT_SHUTDOWN:
+@@ -458,7 +462,9 @@ PianoBootGuardPrepare (
+         L"Unplugged: powering off cleanly in 5 s to protect battery...",
+         5
+         );
++      PianoFwHaltSite (PF_GUARD_OFF);
+       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++      PianoFwHaltSite (0); // firmware refused the request
+       return EFI_ABORTED;
+   }
  }
- 
--STATIC
- BOOLEAN
--MatchCompatible (
-+UniXNUMatchCompatible (
-   IN CONST CHAR8  *Candidate
-   )
- {
-@@ -851,7 +850,7 @@
+@@ -481,6 +487,8 @@ PianoBootGuardEnterAblFastboot (
+   if (Status != EFI_SUCCESS) {
+     return Status;
    }
- 
-   Value = TomlGet (Match, "fdt_compatible");
--  if ((Value != NULL) && !AnyStringMatches (Value, MatchCompatible)) {
-+  if ((Value != NULL) && !AnyStringMatches (Value, UniXNUMatchCompatible)) {
-     AsciiStrCpyS (Reason, ReasonSize, "fdt_compatible");
-     return FALSE;
-   }
---- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
-+++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-@@ -504,6 +504,9 @@
- UniXNUSetEntryVariables (
-   IN UNIXNU_ENTRY  *Entry
-   );
-+
-+BOOLEAN
-+UniXNUMatchCompatible (IN CONST CHAR8 *Candidate);
- 
- /**
-   Return the root "compatible" list of the firmware's DTB table, or NULL.
++  PianoFwHaltSite (PF_TOOLS_FASTBOOT);
+   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++  PianoFwHaltSite (0); // firmware refused the request
+   return EFI_DEVICE_ERROR;
+ }

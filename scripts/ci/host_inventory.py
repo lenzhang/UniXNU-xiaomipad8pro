@@ -39,7 +39,7 @@ NATIVE['package/PianoA830/board/tests/test_gpu_gmu14_replay.cpp'] = 'board'
 NATIVE['package/NativeRamBlock/Test/header-dump.cpp'] = 'store'
 NATIVE['tooling/native/piano-wifi-supplicant/tests/managed_host.c'] = 'managed'
 NATIVE['tooling/native/gop-shot/tests/gop_cli_host.c'] = 'gop-cli'
-for stem in ('piano_tools', 'pogo_sm8750', 'pogo_uefi_kb', 'pogo_uefi_platform', 'uefi_picker'):
+for stem in ('pogo_sm8750', 'pogo_uefi_kb', 'pogo_uefi_platform', 'uefi_picker'):
     NATIVE[f'firmware/bootmenu/test/{stem}_test.c'] = 'bootmenu'
 for name in ('inventory.cpp', 'mailbox.cpp', 'test_boot_guard.c', 'test_boot_manager.c',
              'test_entries.c', 'test_session.c', 'test_stage0.c', 'test_store.c', 'test_wait.c'):

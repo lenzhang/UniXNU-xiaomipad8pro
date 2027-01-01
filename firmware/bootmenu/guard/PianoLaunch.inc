@@ -42,6 +42,7 @@ STATIC EFI_STATUS PianoStart(EFI_HANDLE ImageHandle, UNIXNU_CONFIG *Config,
         PianoGhWdtArm();
     }
     Config->Entries[Index].PianoFailed = TRUE;
+    mMenu.notice = Entry->Type == UniXNUEntryAction && Entry->Action == UniXNUActionFastboot ? "Fastboot request failed" : PIANO_NOT_STARTED;
     UINTN Next = PianoAuto(&mMenu, Config);
     mMenu.no_auto = Next == Config->EntryCount;
     if (!mMenu.no_auto) Config->DefaultIndex = Next;

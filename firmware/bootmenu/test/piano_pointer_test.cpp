@@ -299,7 +299,7 @@ static void options_tests()
     state.selected = PICKER_OPTIONS;
     assert(picker_handle(&state, PICKER_CONFIRM, 0) == PICKER_NO_ACTION && state.in_options);
 
-    const picker_action actions[] = {PICKER_FASTBOOT, PICKER_TOOLS, PICKER_SHUTDOWN, PICKER_RESTART};
+    const picker_action actions[] = {PICKER_INSTALL, PICKER_FASTBOOT, PICKER_SHUTDOWN, PICKER_RESTART};
     for (int glass : {kPanelBoe, kPanelCsot})
         for (unsigned i = 0; i < 4; ++i) {
             const int pill = column(int(i));

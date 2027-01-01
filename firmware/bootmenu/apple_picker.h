@@ -6,11 +6,12 @@
 #include <stdint.h>
 
 enum picker_item {
-    PICKER_MACOS = 0, PICKER_ANDROID, PICKER_UBUNTU, PICKER_WINDOWS, PICKER_OPTIONS
+    PICKER_MACOS = 0, PICKER_ANDROID, PICKER_UBUNTU, PICKER_WINDOWS, PICKER_OPTIONS,
+    PICKER_INSTALLER    /* a preference only: the Options page with Install or Repair selected */
 };
 
 enum picker_event {
-    PICKER_TICK, PICKER_PREVIOUS, PICKER_NEXT, PICKER_CONFIRM, PICKER_BACK, PICKER_IGNORE
+    PICKER_TICK, PICKER_PREVIOUS, PICKER_NEXT, PICKER_CONFIRM, PICKER_BACK, PICKER_LANGUAGE, PICKER_IGNORE
 };
 
 enum picker_button {
@@ -19,8 +20,17 @@ enum picker_button {
 
 enum picker_action {
     PICKER_NO_ACTION = 0, PICKER_BOOT_MACOS, PICKER_BOOT_ANDROID,
-    PICKER_BOOT_UBUNTU, PICKER_BOOT_WINDOWS, PICKER_FASTBOOT, PICKER_TOOLS, PICKER_SHUTDOWN, PICKER_RESTART
+    PICKER_BOOT_UBUNTU, PICKER_BOOT_WINDOWS, PICKER_INSTALL, PICKER_FASTBOOT, PICKER_SHUTDOWN, PICKER_RESTART
 };
+
+/* Why the menu is there when it did not just open: one line below the entries. */
+enum picker_notice {
+    PICKER_NOTICE_NONE = 0, PICKER_NOTICE_MACOS_INSTALL, PICKER_NOTICE_MACOS_PAUSED, PICKER_NOTICE_MACOS_PREVIOUS,
+    PICKER_NOTICE_UBUNTU_PAUSED, PICKER_NOTICE_NOT_STARTED, PICKER_NOTICE_NOT_INSTALLED, PICKER_NOTICE_REQUEST,
+    PICKER_NOTICE_FASTBOOT, PICKER_NOTICE_SETTINGS, PICKER_NOTICE_COUNT
+};
+
+enum picker_language { PICKER_CHINESE = 0, PICKER_ENGLISH, PICKER_LANGUAGES };
 
 enum {
     PICKER_AVAIL_MACOS = 1u << PICKER_MACOS,
@@ -31,7 +41,7 @@ enum {
                        PICKER_AVAIL_WINDOWS,
     PICKER_MAX_COUNTDOWN_MS = 9000,
     PICKER_MAX_DIMENSION = 32768,
-    PICKER_ALL_OPTIONS = (1u << (PICKER_RESTART + 1)) - (1u << PICKER_FASTBOOT)
+    PICKER_ALL_OPTIONS = (1u << (PICKER_RESTART + 1)) - (1u << PICKER_INSTALL)
 };
 
 struct picker_state {
@@ -39,6 +49,8 @@ struct picker_state {
     uint32_t duration_ms, remaining_ms;
     unsigned available_mask, option, option_actions;
     int in_options;
+    enum picker_notice notice;      /* picker_init() clears both; the caller sets them before the first paint */
+    enum picker_language language;
 };
 
 struct picker_rect { int x, y, width, height; };
@@ -50,7 +62,8 @@ struct picker_surface {
 };
 
 /* Select the preferred OS when available, otherwise the first OS or Options.
- * The countdown only runs when an OS is selected and countdown_ms is positive.
+ * The countdown only runs when an OS is selected, or Install or Repair through
+ * PICKER_INSTALLER, and countdown_ms is positive.
  * option_actions contains bits indexed by picker_action. */
 enum picker_item picker_default_item(enum picker_item preferred, unsigned available_mask);
 void picker_init(struct picker_state *state, enum picker_item preferred,

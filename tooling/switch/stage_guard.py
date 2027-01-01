@@ -38,17 +38,15 @@ BOOLEAN PianoRamSession (VOID);
 EFI_HANDLE PianoFindPartitionByName (CONST CHAR8 *Name);
 EFI_STATUS PianoLinuxTree (VOID *Tree);
 BOOLEAN PianoLegacyGuard (VOID);
-BOOLEAN PianoInstalled (unsigned Id);
-BOOLEAN PianoTemporary (VOID);
 INTN PianoVbusState (VOID);
-VOID PianoGuardSummary (CHAR16 *Line, UINTN Size);
 BOOLEAN PianoHasTrustCache (EFI_HANDLE Volume, CONST CHAR16 *Path);
-EFI_STATUS PianoClearAttempts (VOID);
 UINTN PianoIdleSeconds (VOID);
 UINTN PianoResumeSeconds (VOID);
 UINTN PianoIdleTarget (UNIXNU_CONFIG *Config);
+unsigned PianoMenuNotice (CONST UNIXNU_CONFIG *Config);
 
 """ + anchor)
+        sub(r"^UINTN\nUniXNUMenuRun \(.*?^UniXNUMenuRunTools \(.*?\);\n\n", "")
     elif name == "UniXNULib.inf":
         for section, line in [
                 ("Packages", "SiliciumPkg/SiliciumPkg.dec"), ("LibraryClasses", "HobLib"),
@@ -88,6 +86,14 @@ IsRamPayloadVolume (""")
       Entry->Action = UniXNUActionFastboot;
     } else if (AsciiStrCmp (Action, "language") == 0) {
       Entry->Action = UniXNUActionLanguage;""")
+        # No usable unixnu.toml: HyperOS, Restart and Shut Down stay.
+        change(r'''  "id = \"tools\"\n"
+  "title = \"Tools\"\n"
+  "type = \"action\"\n"
+  "action = \"tools\"\n";''', r'''  "id = \"android\"\n"
+  "title = \"HyperOS\"\n"
+  "type = \"action\"\n"
+  "action = \"android\"\n";''')
         for os in ["Ubuntu", "Windows"]:
             call = f"Add{os}Loader (Config);"
             change(call, "if (!PianoRamSession ()) " + call, 2)
@@ -106,54 +112,25 @@ IsRamPayloadVolume (""")
                "&& PianoLegacyGuard () && PianoBootGuardEntryIsPersistent (Entry->Args)", 2)
     elif name == "Main.c":
         after('#include "piano_gh_wdt.h"', '#include "PianoPicker/guard/PianoBridge.inc"')
-        after("  UniXNUUiInit (&Config, &Ui);", """  Status = PianoMenuBegin (&Config, &Ui);
+        after("  UniXNUUiInit (&Config, &Ui);", """  Status = PianoMenuBegin (&Config);
   if (EFI_ERROR (Status)) return Status;""")
         change("    Entry = &Config.Entries[Index];", """    if (Index >= Config.EntryCount) {
       (VOID)UniXNUToolsStopPogo ();
-      (VOID)PianoToolsUnregister ();
       (VOID)UniXNUPickerShutdown ();
       return PianoTerminal (FALSE);
     }
     Entry = &Config.Entries[Index];""")
-        change("Status = PianoBootGuardClear (TRUE, NULL, NULL);",
-               "Status = PianoLegacyGuard () ? PianoBootGuardClear (TRUE, NULL, NULL) : PianoClearAttempts ();")
         change("UniXNUBootEntry (ImageHandle, &Config, &BootCopy);",
                "PianoStart (ImageHandle, &Config, &BootCopy, Index);")
     elif name == "Menu.c":
         after("#include <Library/TimerLib.h>", '''#include "PianoPicker/guard/PianoWait.h"
 #include "PianoPicker/guard/PianoEntries.h"''')
-        sub(r"^UniXNUToolsWaitKey \(.*?^\}", """UniXNUToolsWaitKey (
-  OUT EFI_INPUT_KEY *Key,
-  OUT BOOLEAN *FromPogo OPTIONAL
-  )
-{
-  return Key && PianoWaitKey (Key, FromPogo, PianoIdleSeconds (), FALSE);
-}""")
-        sub(r"^STATIC\nVOID\nHoldPogoFailure \(.*?^UniXNUMenuRun \(.*?^\}",
-            '#include "PianoPicker/guard/PianoFullMenu.inc"')
-        # PianoChoose applies the record's OS preference. Its once-maintenance
-        # request (patch 0014, the updater's restart) is still answered here.
-        sub(r"^    Preferred = uefi_picker_preferred_from_record \(.*?^  Available = ", """  }
-
-  if (Preferred == PICKER_OPTIONS || PianoIdleTarget (Config) >= Config->EntryCount ||
-      Config->Timeout < 0 || Ui->Notice[0]) return FALSE;
-  uefi_picker_set_idle (PianoIdleSeconds ());
-  Available = """)
-        sub(r" A\n  // record fresh for this boot .*? as it is\.\n",
-            "\n  // PianoChoose has already applied the OS it names.\n")
-        change("case UniXNUActionAndroid:  Action", """case UniXNUActionFastboot: Action = PICKER_FASTBOOT; break;
-        case UniXNUActionAndroid:  Action""")
-        sub(r'\} else if \(\(AsciiStrCmp \(Entry->Id, "ubuntu"\).*?Action = PICKER_BOOT_UBUNTU;\n        \}',
-            """} else if (PianoUbuntu (Entry)) {
-        Action = PICKER_BOOT_UBUNTU;""")
-        sub(r'\} else if \(\(Entry->Type == UniXNUEntryXnu\) &&\n +\(\(AsciiStrCmp .*?Action = PICKER_BOOT_MACOS;\n        \}',
-            """} else if (bh_str_eq (PianoPolicyId (Entry), "macos") ||
-                 (PianoPrevious (Entry) && Config->DefaultIndex == Index)) {
-        Action = PICKER_BOOT_MACOS;""")
+        # The start menu (PianoMenu.inc) is the only menu: UniXNULib's own list and its Tools page go.
+        sub(r"^STATIC\nVOID\nDrawCountdown \(.*?^(?=BOOLEAN\nUniXNUMenuConfirm \()",
+            '#include "PianoPicker/guard/PianoMenu.inc"\n\n')
+        sub(r"^#define TICK_MS .*?^#endif\n\n", "")
         change("(gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke",
                "(gST->ConIn != NULL) && gST->ConIn->ReadKeyStroke && !EFI_ERROR (gST->ConIn->ReadKeyStroke")
-        change("  gBS->Stall (500000);", "  PianoCaption (Ui, Entry, TRUE);")
-        change("UniXNUToolsWaitKey (&Key, NULL)", "PianoWaitKey (&Key, NULL, PianoIdleSeconds (), TRUE)")
     elif name == "PianoBootGuard.c":
         # Preserve "unknown" when charger discovery or a Type-C read fails.
         # Existing legacy SDAM policy still uses its boolean view.
@@ -167,56 +144,12 @@ STATIC BOOLEAN UsbVbusPresent (VOID)
 {
   return PianoVbusState () > 0;
 }""")
-    elif name == "PianoTools.c":
-        after("#include <Library/TimerLib.h>", '''#include "piano_gh_wdt.h"
-#include "PianoPicker/guard/PianoWait.h"
-#include "PianoPicker/guard/stage0_handoff.h"''')
-        sub(r"^EntryXnuPayloadPresent \(.*?^}", """EntryXnuPayloadPresent (IN UNIXNU_ENTRY *Entry)
-{
-  return Entry && Entry->Type == UniXNUEntryXnu;
-}""")
-        sub(r"^EntryMaintPayloadPresent \(.*?^}", """EntryMaintPayloadPresent (IN UNIXNU_ENTRY *Entry)
-{
-  return Entry && Entry->Type == UniXNUEntryLinux;
-}""")
-        change("Enabled[0] = Readable && Info.owned && Ee0;\n    Enabled[1] = RbOk;",
-               "Enabled[0] = PianoLegacyGuard () ? (Readable && Info.owned && Ee0) : !PianoTemporary ();\n    Enabled[1] = RbOk;")
-        change('L"Clear Bootloop Guard (0x4A -> 0x00)"', 'L"Clear boot failure counts"')
-        change("Recovery & Bootloop Guard  (SDAM 0x7100[0x4A])", "Recovery and boot guard")
-        change("Boot macOS Rollback (macos-rollback)", "Boot previous macOS")
-        change("Boot macOS Diagnostic (macos-27.3-diag)", "Boot macOS Diagnostic")
-        change('    if (!Readable) {\n      ToolsText (Gop, Content, Left + Ch / 2, Y + Ch / 2, L"SDAM 0x714A',
-               """    if (!PianoLegacyGuard ()) {
-      PianoGuardSummary (Line, sizeof (Line));
-      ToolsText (Gop, Content, Left + Ch / 2, Y + Ch / 2, Line, Scale, mText, mCard, Width - Ch);
-    } else if (!Readable) {
-      ToolsText (Gop, Content, Left + Ch / 2, Y + Ch / 2, L"SDAM 0x714A""")
-        change('L"Bootloop guard cleared (0x%02x -> 0x%02x verified)", Old, New', 'L"Boot failure counts cleared"')
-        for index, target in enumerate(["MACOS", "ANDROID", "LINUX", None, "ANDROID", "LINUX"]):
-            line = f"Enabled[{index}] = Readable && Info.owned && Ee0"
-            gate = f"PianoInstalled (STAGE0_ID_{target})" if target else "!PianoTemporary ()"
-            change(line, line + " && " + gate)
-        change("St = PianoBootGuardClear (FALSE, &Old, &New);",
-               "St = PianoLegacyGuard () ? PianoBootGuardClear (FALSE, &Old, &New) : PianoClearAttempts ();")
-        # Preserve the 5 ms poll period of the active USB mass-storage transport.
-        change("  EFI_EVENT   PollTimer = NULL;\n  UINTN       Signaled;\n", "")
-        sub(r"^  Status = gBS->CreateEvent \(EVT_TIMER, TPL_CALLBACK, NULL, NULL, &PollTimer.*?^  AssignAttempted = TRUE;", "  AssignAttempted = TRUE;")
-        change("gBS->WaitForEvent (1, &PollTimer, &Signaled)", "PianoMenuWait (5000)")
-        sub(r"^  if \(PollTimer != NULL.*?^  }\n", "")
-        for extra in [", CloseStatus = EFI_SUCCESS", " || (CloseStatus != EFI_SUCCESS)",
-                      " close event=%r", ", timer %r"]:
-            change(extra, "")
-        change(", CloseStatus", "", 2)
-        for part in text.split("  gBS->Stall (300000);")[1:]:
-            before = part.split("!UniXNUToolsWaitKey (&Key, NULL)", 1)[0]
-            change("  gBS->Stall (300000);" + before + "!UniXNUToolsWaitKey (&Key, NULL)",
-                   before + "!PianoWaitKey (&Key, NULL, PianoIdleSeconds (), TRUE)")
     return text
 
 
 def delta(root):
     for name in ("Internal.h", "UniXNULib.inf", "Config.c", "Inject.c", "Boot.c",
-                 "Main.c", "Menu.c", "PianoTools.c", "PianoBootGuard.c"):
+                 "Main.c", "Menu.c", "PianoBootGuard.c"):
         path = LIB / name
         src = (root / path).read_text()
         dst = edit(name, src)

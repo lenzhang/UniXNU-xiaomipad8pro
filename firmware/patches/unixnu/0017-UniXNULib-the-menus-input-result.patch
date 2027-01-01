@@ -13,11 +13,11 @@ index b5f11a5..97ce439 100644
    return Status;
  }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-index 6098338..6722a31 100644
+index 4698994..81d4859 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
 +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-@@ -741,6 +741,12 @@ UniXNUPogoTeardownNotice (
-   IN  UINTN   NoticeSize
+@@ -715,6 +715,12 @@ UniXNUPogoTermNames (
+   VOID
    );
  
 +// The last graphical menu's input result, for DarwinBoot to copy into the tree. Withdrawn when the loader returns.
@@ -30,10 +30,10 @@ index 6098338..6722a31 100644
  UniXNUToolsPreparePogo (
    IN EFI_HANDLE  Volume
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-index 63c621c..3f4272a 100644
+index b7841ea..401c128 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -237,6 +237,52 @@ UniXNUPickerShutdown (
+@@ -222,6 +222,52 @@ UniXNUPickerShutdown (
    return Status;
  }
  
@@ -86,21 +86,3 @@ index 63c621c..3f4272a 100644
  //
  // UniXNU-piano: the picker's own preparation of the cover's controller. It only
  // loads the firmware here. The picker's loop takes the steps, about 1.6 s of
-@@ -613,16 +659,7 @@ UniXNUPickerMenuRun (
-              &Action,
-              PogoBackend
-              );
--  if (piano_panel_summary.phase != NULL) {
--    UniXNULog (
--      "picker: touch %a (%u ms), reads %u decoded %u checksum errors %u",
--      piano_panel_summary.phase, piano_panel_summary.setup_ms, piano_panel_summary.reads,
--      piano_panel_summary.decoded, piano_panel_summary.bad_checksum
--      );
--    piano_panel_summary.phase = NULL;
--  }
--  pogo_uefi_session_settle (&mPogoSession);
--  UniXNULog ("pogo: %a", (mPogoSession.reason != NULL) ? mPogoSession.reason : "?");
-+  RecordMenuInput ();
-   mPogoActive = FALSE;
-   if (UniXNUPogoFailed ()) {
-     PogoLogStopTerms (FALSE);

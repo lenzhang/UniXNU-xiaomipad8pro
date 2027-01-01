@@ -4,14 +4,38 @@ import CoreText
 import Foundation
 
 // Sizes are expressed in pixels at the native 3200×2136 framebuffer.
+// The Chinese label, and below it the English one as NAME_en.
 let labels: [(String, String, CGFloat)] = [
     ("macos", "macOS", 56), ("hyperos", "HyperOS", 56), ("ubuntu", "Ubuntu", 56),
     ("windows", "Windows", 56),
     ("options", "选项", 56),
-    ("fastboot", "Fastboot", 48), ("tools", "Tools", 48), ("shutdown", "关机", 48),
+    ("install", "安装与修复", 48), ("fastboot", "Fastboot", 48), ("shutdown", "关机", 48),
     ("restart", "重启", 48), ("return", "返回", 48),
-    ("hints", "方向键 / 音量键 选择   ·   回车 / 电源键 确认", 36),
-    ("back_hints", "方向键 / 音量键 选择   ·   回车 / 电源键 确认   ·   Esc 返回", 36)
+    ("hints", "方向键 / 音量键 选择   ·   回车 / 电源键 确认   ·   L English", 36),
+    ("back_hints", "方向键 / 音量键 选择   ·   回车 / 电源键 确认   ·   Esc 返回   ·   L English", 36),
+    ("macos_install", "macOS 连续两次没有启动成功，可以用“安装与修复”修好它。", 40),
+    ("macos_paused", "macOS 连续两次没有启动成功。选 macOS 可以再试一次。", 40),
+    ("macos_previous", "macOS 连续两次没有启动成功，这次启动上一个版本。", 40),
+    ("ubuntu_paused", "Ubuntu 连续两次没有启动成功。选 Ubuntu 可以再试一次。", 40),
+    ("not_started", "刚才选的系统没有启动成功。", 40),
+    ("not_installed", "这次要启动的系统没有安装，请选一个系统。", 40),
+    ("request", "这次指定的系统没有启动，请选一个系统。", 40),
+    ("no_fastboot", "没能进入 Fastboot，请选一个系统。", 40),
+    ("settings", "启动菜单的设置有问题，重新运行安装程序可以修复。", 40),
+    ("options_en", "Options", 56),
+    ("install_en", "Install or Repair", 48), ("shutdown_en", "Shut Down", 48),
+    ("restart_en", "Restart", 48), ("return_en", "Back", 48),
+    ("hints_en", "Arrow / Volume Keys: Select   ·   Return / Power Button: Confirm   ·   L 中文", 36),
+    ("back_hints_en", "Arrow / Volume Keys: Select   ·   Return / Power Button: Confirm   ·   Esc: Back   ·   L 中文", 36),
+    ("macos_install_en", "macOS did not start twice in a row. Use Install or Repair to fix it.", 40),
+    ("macos_paused_en", "macOS did not start twice in a row. Choose macOS to try again.", 40),
+    ("macos_previous_en", "macOS did not start twice in a row. The previous version starts now.", 40),
+    ("ubuntu_paused_en", "Ubuntu did not start twice in a row. Choose Ubuntu to try again.", 40),
+    ("not_started_en", "The system you chose did not start.", 40),
+    ("not_installed_en", "The system set for this start is not installed. Choose a system.", 40),
+    ("request_en", "The system set for this start did not start. Choose a system.", 40),
+    ("no_fastboot_en", "Fastboot did not start. Choose a system.", 40),
+    ("settings_en", "The settings of this menu have a problem. Run the installer again to repair them.", 40)
 ] + (1...9).map { ("seconds_\($0)", "\($0)", 32) }
 
 func render(_ name: String, _ text: String, size: CGFloat) {

@@ -14,9 +14,8 @@ DISK_HEADERS = uefi_picker_disk_detect.h $(MOCK_HEADERS)
 POGO_HEADERS = pogo_uefi_kb.h apple_picker.h test/uefi/Uefi.h
 SM8750_HEADERS = pogo_sm8750_backend.h $(POGO_HEADERS)
 PLATFORM_HEADERS = pogo_uefi_platform.h $(SM8750_HEADERS) $(MOCK_HEADERS)
-TOOLS_HEADERS = piano_tools_logic.h ../selector/bootflag.h ../selector/bootguard_sdam.h
 RECORD_HEADERS = uefi_picker_record.h apple_picker.h
-UEFI_SOURCES = apple_picker.c uefi_picker_disk_detect.c uefi_picker_glue.c pogo_uefi_kb.c pogo_sm8750_backend.c pogo_uefi_platform.c piano_tools_logic.c uefi_picker_record.c
+UEFI_SOURCES = apple_picker.c uefi_picker_disk_detect.c uefi_picker_glue.c pogo_uefi_kb.c pogo_sm8750_backend.c pogo_uefi_platform.c uefi_picker_record.c
 AARCH64_OBJECTS = $(UEFI_SOURCES:%.c=$(OUT)/%-aarch64.o)
 OBJECTS = $(UEFI_SOURCES:%.c=$(OUT)/%.o) $(AARCH64_OBJECTS)
 SRC = apple_picker.c host_preview.c
@@ -65,7 +64,7 @@ $(SPRITE_STAMP): FORCE $(if $(PRIVATE_SPRITE_DIR),$(PRIVATE_SPRITE_DIR)/picker_p
 	@shasum -a 256 "$(filter-out FORCE,$^)" > "$@.tmp" && \
 	  { if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv "$@.tmp" "$@"; fi; }
 
-all: $(OBJECTS) $(OUT)/host-preview $(OUT)/uefi-picker-test $(OUT)/pogo-uefi-kb-test $(OUT)/pogo-sm8750-test $(OUT)/pogo-uefi-platform-test $(OUT)/piano-tools-test $(OUT)/piano-gh-wdt-test
+all: $(OBJECTS) $(OUT)/host-preview $(OUT)/uefi-picker-test $(OUT)/pogo-uefi-kb-test $(OUT)/pogo-sm8750-test $(OUT)/pogo-uefi-platform-test $(OUT)/piano-gh-wdt-test
 
 POINTER_OBJS = $(addprefix $(OUT)/pointer-,apple_picker.o uefi_picker_glue.o pogo_uefi_kb.o pogo_sm8750_backend.o)
 TOUCH_HEADERS = $(addprefix ../../package/PianoTouch/,TouchTrack.h TouchMatrix.h Nt36532.h)
@@ -99,7 +98,7 @@ clean:
 	rm -f $(POINTER_OBJS) "$(OUT)/piano-pointer-test"
 	rm -f "$(SPRITE_STAMP)" $(OBJECTS) "$(OUT)/host-preview" "$(OUT)/host-preview-sanitized" \
 	  "$(OUT)/uefi-picker-test" "$(OUT)/pogo-uefi-kb-test" "$(OUT)/pogo-sm8750-test" \
-	  "$(OUT)/pogo-uefi-platform-test" "$(OUT)/piano-tools-test" "$(OUT)/piano-gh-wdt-test"
+	  "$(OUT)/pogo-uefi-platform-test" "$(OUT)/piano-gh-wdt-test"
 
 test: all $(OUT)/panel-replay $(OUT)/panel-spi $(OUT)/piano-pointer-test $(OUT)/host-preview-sanitized check-aarch64 check-no-timer-ping
 	$(OUT)/host-preview
@@ -112,7 +111,6 @@ test: all $(OUT)/panel-replay $(OUT)/panel-spi $(OUT)/piano-pointer-test $(OUT)/
 	$(OUT)/pogo-uefi-kb-test
 	$(OUT)/pogo-sm8750-test
 	$(OUT)/pogo-uefi-platform-test
-	$(OUT)/piano-tools-test
 	$(OUT)/piano-gh-wdt-test
 
 # The guard must ping at progress points only: a periodic timer-event ping
@@ -173,9 +171,6 @@ $(OUT)/pogo_sm8750_backend.o: pogo_sm8750_backend.c $(SM8750_HEADERS) | $(OUT)
 $(OUT)/pogo_uefi_platform.o: pogo_uefi_platform.c $(PLATFORM_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(MOCK) $(FREESTANDING) -O2 -c $< -o $@
 
-$(OUT)/piano_tools_logic.o: piano_tools_logic.c $(TOOLS_HEADERS) | $(OUT)
-	$(CC) $(CPPFLAGS) $(FREESTANDING) -O2 -c $< -o $@
-
 $(OUT)/uefi_picker_record.o: uefi_picker_record.c $(RECORD_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(FREESTANDING) -O2 -c $< -o $@
 
@@ -197,9 +192,6 @@ $(OUT)/pogo_sm8750_backend-aarch64.o: pogo_sm8750_backend.c $(SM8750_HEADERS) | 
 $(OUT)/pogo_uefi_platform-aarch64.o: pogo_uefi_platform.c $(PLATFORM_HEADERS) | $(OUT)
 	$(CLANG) $(AARCH64) $(CPPFLAGS) $(MOCK) $(FREESTANDING) -O2 -c $< -o $@
 
-$(OUT)/piano_tools_logic-aarch64.o: piano_tools_logic.c $(TOOLS_HEADERS) | $(OUT)
-	$(CLANG) $(AARCH64) $(CPPFLAGS) $(FREESTANDING) -O2 -c $< -o $@
-
 $(OUT)/uefi_picker_record-aarch64.o: uefi_picker_record.c $(RECORD_HEADERS) | $(OUT)
 	$(CLANG) $(AARCH64) $(CPPFLAGS) $(FREESTANDING) -O2 -c $< -o $@
 
@@ -214,9 +206,6 @@ $(OUT)/pogo-sm8750-test: $(PANEL_C) $(PANEL_H) test/pogo_sm8750_test.c pogo_sm87
 
 $(OUT)/pogo-uefi-platform-test: $(PANEL_C) $(PANEL_H) test/pogo_uefi_platform_test.c pogo_uefi_platform.c pogo_sm8750_backend.c pogo_uefi_kb.c uefi_picker_glue.c apple_picker.c $(HEADERS) $(PLATFORM_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(MOCK) -I. -std=c11 $(WARN) $(SANITIZE) $(filter %.c,$^) -o $@
-
-$(OUT)/piano-tools-test: test/piano_tools_test.c piano_tools_logic.c $(TOOLS_HEADERS) | $(OUT)
-	$(CC) $(CPPFLAGS) -I. -std=c11 $(WARN) $(SANITIZE) $(filter %.c,$^) -o $@
 
 $(OUT)/piano-gh-wdt-test: test/piano_gh_wdt_test.c $(GH_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) -DPIANO_GH_WDT_HOST -std=c11 $(WARN) $(SANITIZE) $(filter %.c,$^) -o $@

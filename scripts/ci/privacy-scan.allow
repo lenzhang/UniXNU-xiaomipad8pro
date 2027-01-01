@@ -6,7 +6,6 @@
 package/PianoWifi/tests/*_host.cpp 3[cC]:52:[aA]1:10:20:([fF][eE]|30)  # host-test fixture BSSIDs, not a real station
 tooling/native/piano-bluetooth/tests/test-probe-util.py (?i)^(aa:bb:cc:dd:ee:f[ef]|f[ef]:ee:dd:cc:bb:aa|0a:1b:2c:3d:4e:5[f]|12:34:56:78:(90:12|9a:bc))$  # synthetic fixture addresses (documentation forms, byte-reversed and neighbour), not a device
 docs/el1-native-plan.md /home/thin  # privacy-scan: ok. The VM era's squashfs roots folder name, not a person's home
-firmware/patches/unixnu/0010-UniXNULib-piano-tools-suite.patch ^192\.168\.88\.2$  # fixed maintenance agent endpoint on the USB gadget link
 tooling/k273/build-k273-esp.py ^192\.168\.88\.2$  # same fixed USB gadget endpoint in the maintenance boot entry title
 patches/k27/0083-k27-volgrp-ids-paired-boot-volumes-share-one-file-id-space.patch ^/Users/Calculator\.app$  # privacy-scan: ok. The wrong bookmark path CoreServices built for /System/Applications/Calculator.app before 0083: a symptom quoted in the patch text, not a home; the patch bytes are pinned by the kernel built from them
 # The c17 release range (release 2026-12-02, S3) names the maintainer's private evidence notes by path as provenance —

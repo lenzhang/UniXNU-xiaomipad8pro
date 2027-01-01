@@ -3,8 +3,9 @@
 #ifndef PIANO_ENTRIES_H
 #define PIANO_ENTRIES_H
 #include "PianoInventory.h"
+#include "../apple_picker.h"
 
-#define PIANO_ANDROID_MENU_SECONDS 3   /* tooling/installer/menu_config.py MULTI_TIMEOUT */
+#define PIANO_ANDROID_MENU_SECONDS 3   /* tooling/installer/menu_config.py MULTI_TIMEOUT; any menu that must count down */
 
 static inline int PianoPrevious(const UNIXNU_ENTRY *e)
 {
@@ -24,14 +25,71 @@ static inline int PianoMaintenance(const UNIXNU_ENTRY *e)
         (bh_str_eq(e->Id, BOOT_INSTALLER_ENTRY) || bh_str_eq(e->Id, "maint-linux"));
 }
 
+/* "macos" or "macos-VERSION". A diagnostic start ("macos-...-diag") counts as no system: nothing falls back from it. */
+static inline int PianoMacosId(const char *id)
+{
+    static const char name[] = "macos", diag[] = "-diag";
+    unsigned n = 0, tail = 0;
+    if (!id) return 0;
+    for (; n < sizeof name - 1; ++n)
+        if (id[n] != name[n]) return 0;
+    if (!id[n]) return 1;
+    if (id[n] != '-') return 0;
+    while (id[n]) ++n;
+    while (tail < sizeof diag - 1 && id[n - 1 - tail] == diag[sizeof diag - 2 - tail]) ++tail;
+    return tail < sizeof diag - 1;
+}
+
 static inline const char *PianoPolicyId(const UNIXNU_ENTRY *e)
 {
     if (PianoUbuntu(e)) return "linux";
     if (PianoMaintenance(e)) return BOOT_INSTALLER_ENTRY;
     if (e->Type == UniXNUEntryAction && e->Action == UniXNUActionAndroid) return "android";
-    if (e->Type == UniXNUEntryXnu && !PianoPrevious(e) &&
-        piano_tools_classify_entry_id(e->Id) == PIANO_ROLE_MACOS_PRIMARY) return "macos";
+    if (e->Type == UniXNUEntryXnu && !PianoPrevious(e) && PianoMacosId(e->Id)) return "macos";
     return "";
+}
+
+/* The tile or option of the start menu an entry has, or none: PianoDiscover has already dropped what is not installed. The
+ * previous macOS has the macOS tile only while it is what starts (`automatic`), and keeps its own way in otherwise:
+ * PianoStart falls back to it. */
+static inline enum picker_action PianoPickerAction(const UNIXNU_ENTRY *e, int automatic)
+{
+    if (e->Type == UniXNUEntryAction) {
+        switch (e->Action) {
+        case UniXNUActionFastboot: return PICKER_FASTBOOT;
+        case UniXNUActionAndroid: return PICKER_BOOT_ANDROID;
+        case UniXNUActionShutdown: return PICKER_SHUTDOWN;
+        case UniXNUActionReset: return PICKER_RESTART;
+        default: return PICKER_NO_ACTION;
+        }
+    }
+    if (PianoUbuntu(e)) return PICKER_BOOT_UBUNTU;
+    if (PianoMaintenance(e)) return PICKER_INSTALL;
+    /* Windows chainloads bootmgfw.efi like any other EFI entry (Boot.c). Its loader may be gone: probe it here. */
+    if (e->Type == UniXNUEntryEfi && bh_str_eq(e->Id, "windows"))
+        return uefi_picker_has_file(e->Volume, e->Path) ? PICKER_BOOT_WINDOWS : PICKER_NO_ACTION;
+    if (bh_str_eq(PianoPolicyId(e), "macos") || (automatic && PianoPrevious(e))) return PICKER_BOOT_MACOS;
+    return PICKER_NO_ACTION;
+}
+
+#define PIANO_NOT_STARTED "the chosen entry came back"
+
+/* The line of the start menu for a notice of the boot policy (BootHandoff.h). */
+static inline enum picker_notice PianoNotice(const char *notice)
+{
+    static const struct { const char *text; enum picker_notice line; } lines[] = {
+        {"macOS failed twice in a row; Install and update selected", PICKER_NOTICE_MACOS_INSTALL},
+        {"macOS failed twice in a row; automatic boot paused", PICKER_NOTICE_MACOS_PAUSED},
+        {"macOS failed twice; loading previous macOS", PICKER_NOTICE_MACOS_PREVIOUS},
+        {"Linux failed twice in a row; automatic boot paused", PICKER_NOTICE_UBUNTU_PAUSED},
+        {"Requested system is not installed", PICKER_NOTICE_NOT_INSTALLED},
+        {"One-shot request could not be cleared", PICKER_NOTICE_REQUEST},
+        {"Fastboot request failed", PICKER_NOTICE_FASTBOOT}
+    };
+    if (!notice) return PICKER_NOTICE_NONE;
+    for (unsigned i = 0; i < sizeof lines / sizeof lines[0]; ++i)
+        if (bh_str_eq(notice, lines[i].text)) return lines[i].line;
+    return PICKER_NOTICE_NOT_STARTED;
 }
 
 /* Probe each concrete entry once. A bare GPT label or path is insufficient.

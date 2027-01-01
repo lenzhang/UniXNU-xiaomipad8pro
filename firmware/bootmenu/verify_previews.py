@@ -16,9 +16,9 @@ RIM = (58, 58, 60)
 SELECTED = (245, 245, 247)
 UNSELECTED = (142, 142, 147)
 HINT = (99, 99, 102)
-# Decoded bundled v5 scanlines with the numeric countdown (five tiles: the
+# Decoded bundled v6 scanlines with the numeric countdown (five tiles: the
 # Windows tile sits between Ubuntu and Options).
-BUNDLED_V5 = "ad8b352a59950b44591f0007f7ffcfcc511ad4fc78a634cd9b4ec0758dc6b701"
+BUNDLED_V6 = "61fd5e1d436abe63d782081ad1675194d33ece7e564a9c6a9508fadc920cb6e5"
 
 
 def decode(path, scale):
@@ -99,10 +99,10 @@ def verify(path, scale, selected, digest):
     if selected is None:
         icon(800, 296, BLACK)
         text((720, 468, 880, 502), SELECTED)
-        card((310, 521, 442, 569))
+        card((295, 521, 457, 569))
         for x in OPTION_CENTERS:
             focused = x == OPTION_CENTERS[0]
-            text((x - 48, 532, x + 48, 558), SELECTED if focused else UNSELECTED, FILL if focused else BLACK)
+            text((x - 62, 531, x + 62, 559), SELECTED if focused else UNSELECTED, FILL if focused else BLACK)
     else:
         card((selected - 104, 400, selected + 104, 634))
         assert pixel(selected - 104, 500) == pixel(selected + 103, 500) == RIM, (path, "card width")
@@ -119,7 +119,7 @@ def verify(path, scale, selected, digest):
             assert pixel(740, 733) == HINT and pixel(860, 733) == (36, 36, 38), (path, "countdown fill")
             allowed.append((716, 733, 884, 734))
 
-    text((540, 1006, 1060, 1033), HINT)
+    text((520, 1006, 1080, 1033), HINT)
 
     # The selected card, artwork and labels are the only painted areas, along with the timer and hint.
     bounds = sorted(tuple(v * scale for v in box) for box in allowed)
@@ -137,7 +137,7 @@ def verify(path, scale, selected, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--bundled-exact", action="store_true", help="check decoded pixels against the v5 bundled renders")
+    parser.add_argument("--bundled-exact", action="store_true", help="check decoded pixels against the v6 bundled renders")
     args = parser.parse_args()
     digest = hashlib.sha256()
     for scale, suffix in ((2, ".png"), (1, "-1600x1068.png")):
@@ -147,13 +147,13 @@ def main():
             (*CENTERS, None), strict=True
         )
         for scene, x in scenes:
-            artwork = verify(args.directory / f"uefi-v5-{scene}{suffix}", scale, x, digest)
+            artwork = verify(args.directory / f"uefi-v6-{scene}{suffix}", scale, x, digest)
             for center, fingerprint in artwork.items():
                 assert reference.setdefault(center, fingerprint) == fingerprint, (scene, center, "unselected icon changed")
     if args.bundled_exact:
-        assert digest.hexdigest() == BUNDLED_V5, \
-            f"bundled preview pixels differ from the v5 reference (got {digest.hexdigest()})"
-        print("PASS: all twelve bundled previews match the v5 reference pixel for pixel")
+        assert digest.hexdigest() == BUNDLED_V6, \
+            f"bundled preview pixels differ from the v6 reference (got {digest.hexdigest()})"
+        print("PASS: all twelve bundled previews match the v6 reference pixel for pixel")
 
 
 if __name__ == "__main__":

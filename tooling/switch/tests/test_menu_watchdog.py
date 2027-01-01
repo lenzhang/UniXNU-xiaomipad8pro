@@ -35,12 +35,12 @@ class WatchdogTests(unittest.TestCase):
     def test_synchronous_feed(self):
         tick = (GUARD / "PianoTick.h").read_text()
         self.assertLess(tick.index("PianoGhWdtPing();"), tick.index("gBS->Stall("))
-        for name in ("PianoTick.h", "PianoWait.h", "PianoFullMenu.inc"):
+        for name in ("PianoTick.h", "PianoWait.h", "PianoMenu.inc"):
             self.assertEqual([], violations(name, (GUARD/name).read_text()))
 
     @unittest.skipUnless(LIB, "requires a staged UniXNULib")
     def test_staged_callers(self):
-        for name in ("Menu.c", "PianoTools.c", "PianoPicker/uefi_picker_glue.c"):
+        for name in ("Menu.c", "PianoPicker/uefi_picker_glue.c"):
             with self.subTest(name=name):
                 source = (LIB/name).read_text()
                 self.assertEqual([], violations(name, source))
@@ -48,8 +48,7 @@ class WatchdogTests(unittest.TestCase):
 
     @unittest.skipUnless(LIB, "requires a staged UniXNULib")
     def test_confirmations_require_release(self):
-        for name, count in (("Menu.c", 1), ("PianoTools.c", 2)):
-            self.assertEqual(count, (LIB/name).read_text().count("PianoIdleSeconds (), TRUE)"))
+        self.assertEqual(1, (LIB/"Menu.c").read_text().count("PianoIdleSeconds (), TRUE)"))
 
 
 if __name__ == "__main__":

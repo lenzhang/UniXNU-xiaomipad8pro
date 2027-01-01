@@ -84,6 +84,12 @@ apply_series "$M" "$D"/firmware/patches/mu-silicium/*.patch
 python3 "$D/firmware/memory/stage.py" sec "$M/Silicon/Silicium/SiliciumPkg/Sec"
 # UniXNU core deltas (UniXNULib: a boot image's RAM payload wins over a FAT ESP on UFS; docs/persistent-boot.md).
 guard_patch="$R/UniXNU/package/UniXNUPkg/Library/UniXNULib/PianoPicker/guard/board.patch"
+lib=package/UniXNUPkg/Library/UniXNULib
+if [ -e "$R/UniXNU/$lib/PianoTools.c" ]; then   # the series was cut anew: its patches neither reverse nor apply there
+  printf '%s\n' "$R/UniXNU still has the start menu's text list and Tools page (the patches before W-527). Reset that folder, which drops every change in it, and rerun:" \
+    "  git -C '$R/UniXNU' clean -fdxq $lib && git -C '$R/UniXNU' checkout -- $lib" >&2
+  exit 1
+fi
 if [ -s "$guard_patch" ]; then
   git -C "$R/UniXNU" apply --reverse "$guard_patch"
   rm "$guard_patch"
@@ -101,7 +107,6 @@ for source in apple_picker.c apple_picker.h picker_font.h picker_sprites.h \
               uefi_picker_glue.c uefi_picker_glue.h pogo_uefi_kb.c pogo_uefi_kb.h \
               pogo_sm8750_backend.c pogo_sm8750_backend.h \
               pogo_uefi_platform.c pogo_uefi_platform.h \
-              piano_tools_logic.c piano_tools_logic.h \
               uefi_picker_record.c uefi_picker_record.h; do
   cmp -s "$D/firmware/bootmenu/$source" "$picker/$source" ||
     cp "$D/firmware/bootmenu/$source" "$picker/$source"

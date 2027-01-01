@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 ROOT = Path(sys.argv.pop(1)) if __name__ == "__main__" and len(sys.argv) > 1 else None
+MENU = Path(__file__).resolve().parents[3] / "firmware/bootmenu/guard/PianoMenu.inc"
 STAGE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "stage_guard.py"))
 
 STUBS = r"""
@@ -68,8 +69,15 @@ class StageGuard(unittest.TestCase):
         self.assertTrue(list(STAGE["delta"](ROOT)))
 
     def test_once_maintenance_precedes_the_automatic_target(self):
+        text = MENU.read_text()
+        self.assertLess(text.index("uefi_picker_record_wants_maint ("), text.index("return Auto;"))
+
+    def test_the_text_list_is_gone(self):
         text = STAGE["edit"]("Menu.c", (ROOT / STAGE["LIB"] / "Menu.c").read_text())
-        self.assertLess(text.index("uefi_picker_record_wants_maint ("), text.index("PianoIdleTarget (Config) >="))
+        self.assertIn('#include "PianoPicker/guard/PianoMenu.inc"', text)
+        main = STAGE["edit"]("Main.c", (ROOT / STAGE["LIB"] / "Main.c").read_text())
+        for name in ("UniXNUMenuRun", "UniXNUMenuRunTools", "DrawCountdown", "PianoTools"):
+            self.assertIsNone(re.search(rf"\b{name}\b", text + main), name)
 
     def test_grub_ubuntu_stays_beside_the_direct_boot_candidate(self):
         text = STAGE["edit"]("Config.c", (ROOT / STAGE["LIB"] / "Config.c").read_text())

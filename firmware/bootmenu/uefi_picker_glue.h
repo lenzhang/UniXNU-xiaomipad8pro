@@ -7,14 +7,20 @@
 
 #include "apple_picker.h"
 
-void uefi_picker_set_idle(unsigned seconds);
+/* Without a key or a touch for `seconds` and nothing counting down, the menu goes back to how it opened and counts down
+ * resume_ms to its preferred entry. 0: nothing starts by itself, and the run ends with EFI_TIMEOUT after twice as long. */
+void uefi_picker_set_idle(unsigned seconds, uint32_t resume_ms);
+/* The line the next runs show until something else is set. */
+void uefi_picker_set_notice(enum picker_notice notice);
 
 struct pogo_uefi_kb;
 struct pogo_sm8750_backend;
 
 /* Run on the active linear BGRX mode at TPL_APPLICATION. The OS and
- * option masks come from the detected boot targets and parsed menu. EFI_ABORTED requests the full menu.
- * Callers dispatch the returned action through their existing boot path.
+ * option masks come from the detected boot targets and parsed menu.
+ * Callers dispatch the returned action through their existing boot path. Without one: EFI_TIMEOUT when nobody chose and
+ * nothing starts by itself, EFI_UNSUPPORTED without a picture. Without any input the countdowns still run. The language the user picked stays for the
+ * runs after this one.
  *
  * An optional EFI absolute pointer must report calibrated GOP-oriented axes,
  * movement and the release position, with bounded CheckEvent/GetState calls.

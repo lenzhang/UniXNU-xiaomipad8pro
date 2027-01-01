@@ -209,7 +209,7 @@ index 416b557..f130770 100644
        //
        // Only the actions are left. Say so instead of showing a menu that
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-index 9ee1f9d..32ea219 100644
+index ba3e4b5..4cc1dfd 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
 +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
 @@ -271,6 +271,15 @@ typedef struct {
@@ -228,32 +228,11 @@ index 9ee1f9d..32ea219 100644
  } UNIXNU_ENTRY;
  
  typedef enum {
-diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-index 986811d..5791fca 100644
---- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
-+++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -460,6 +460,16 @@ UniXNUPickerMenuRun (
-         if (uefi_picker_has_file (Entry->Volume, Entry->Path)) {
-           Action = PICKER_BOOT_UBUNTU;
-         }
-+      } else if ((AsciiStrCmp (Entry->Id, "windows") == 0) && (Entry->Type == UniXNUEntryEfi)) {
-+        //
-+        // UniXNU-piano: the Windows tile chainloads bootmgfw.efi like any
-+        // other EFI entry (Boot.c LoadImage/StartImage of its volume's device
-+        // path). The pre-XNU bootloop guard never arms here: it exists for
-+        // persistent XNU boots, and Windows brings its own recovery (WinRE).
-+        //
-+        if (uefi_picker_has_file (Entry->Volume, Entry->Path)) {
-+          Action = PICKER_BOOT_WINDOWS;
-+        }
-       } else if ((Entry->Type == UniXNUEntryXnu) &&
-                  ((AsciiStrCmp (Entry->Id, "macos") == 0) || (AsciiStrnCmp (Entry->Id, "macos-", 6) == 0)))
-       {
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
-index 6adfccb..ef8f271 100644
+index 0cfc921..4d92728 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 +++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
-@@ -73,6 +73,7 @@
+@@ -70,6 +70,7 @@
  [Guids]
    gEfiEventExitBootServicesGuid   ## SOMETIMES_CONSUMES
    gEfiFileInfoGuid                ## CONSUMES

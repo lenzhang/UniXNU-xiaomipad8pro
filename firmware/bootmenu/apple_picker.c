@@ -12,7 +12,7 @@ enum {
     NAME_BASELINE = 604, ITEM_CARD_HALF_WIDTH = 104, ITEM_CARD_TOP = 400,
     ITEM_CARD_BOTTOM = 634, ITEM_CARD_RADIUS = 28,
     OPTION_Y = 545, OPTION_PITCH = 212, OPTION_CARD_HALF_HEIGHT = 24, OPTION_CARD_PADDING = 22, OPTION_CARD_RADIUS = 18,
-    COUNTDOWN_BASELINE = 714, COUNTDOWN_LINE_Y = 733, COUNTDOWN_HALF_WIDTH = 84,
+    COUNTDOWN_BASELINE = 714, COUNTDOWN_LINE_Y = 733, COUNTDOWN_HALF_WIDTH = 84, NOTICE_BASELINE = 812,
     COLOR_SELECTED = 0xf5f5f7, COLOR_UNSELECTED = 0x8e8e93, COLOR_HINT = 0x636366
 };
 
@@ -27,12 +27,25 @@ static const enum picker_action boot_actions[] = {
     PICKER_BOOT_MACOS, PICKER_BOOT_ANDROID, PICKER_BOOT_UBUNTU, PICKER_BOOT_WINDOWS
 };
 static const enum picker_action option_actions[] = {
-    PICKER_FASTBOOT, PICKER_TOOLS, PICKER_SHUTDOWN, PICKER_RESTART, PICKER_NO_ACTION
+    PICKER_INSTALL, PICKER_FASTBOOT, PICKER_SHUTDOWN, PICKER_RESTART, PICKER_NO_ACTION
 };
 enum { OPTION_COUNT = sizeof option_actions / sizeof option_actions[0] };
 
-static const struct picker_mask *const option_names[OPTION_COUNT] = {
-    &text_fastboot, &text_tools, &text_shutdown, &text_restart, &text_return
+enum { OPTION_INSTALL = 0 };
+
+static const struct picker_mask *const option_names[PICKER_LANGUAGES][OPTION_COUNT] = {
+    {&text_install, &text_fastboot, &text_shutdown, &text_restart, &text_return},
+    {&text_install_en, &text_fastboot, &text_shutdown_en, &text_restart_en, &text_return_en}
+};
+static const struct picker_mask *const options_title[PICKER_LANGUAGES] = {&text_options, &text_options_en};
+static const struct picker_mask *const hints[PICKER_LANGUAGES][2] = {
+    {&text_hints, &text_back_hints}, {&text_hints_en, &text_back_hints_en}
+};
+static const struct picker_mask *const notices[PICKER_LANGUAGES][PICKER_NOTICE_COUNT] = {
+    {NULL, &text_macos_install, &text_macos_paused, &text_macos_previous, &text_ubuntu_paused, &text_not_started,
+     &text_not_installed, &text_request, &text_no_fastboot, &text_settings},
+    {NULL, &text_macos_install_en, &text_macos_paused_en, &text_macos_previous_en, &text_ubuntu_paused_en, &text_not_started_en,
+     &text_not_installed_en, &text_request_en, &text_no_fastboot_en, &text_settings_en}
 };
 
 static unsigned item_mask(unsigned available_mask)
@@ -42,7 +55,7 @@ static unsigned item_mask(unsigned available_mask)
 
 static unsigned option_mask(unsigned actions)
 {
-    return (actions >> PICKER_FASTBOOT) | (1u << (OPTION_COUNT - 1));
+    return (actions >> PICKER_INSTALL) | (1u << (OPTION_COUNT - 1));
 }
 
 static unsigned count_bits(unsigned mask)
@@ -69,8 +82,9 @@ static int state_valid(const struct picker_state *s)
            (item_mask(s->available_mask) & (1u << s->selected)) &&
            (!s->in_options || (s->selected == PICKER_OPTIONS && s->option < OPTION_COUNT &&
                                (option_mask(s->option_actions) & (1u << s->option)))) &&
+           (unsigned)s->notice < PICKER_NOTICE_COUNT && (unsigned)s->language < PICKER_LANGUAGES &&
            s->remaining_ms <= s->duration_ms && s->duration_ms <= PICKER_MAX_COUNTDOWN_MS &&
-           (!s->remaining_ms || s->selected != PICKER_OPTIONS);
+           (!s->remaining_ms || s->selected != PICKER_OPTIONS || (s->in_options && s->option == OPTION_INSTALL));
 }
 
 enum picker_item picker_default_item(enum picker_item preferred, unsigned available_mask)
@@ -86,13 +100,15 @@ void picker_init(struct picker_state *s, enum picker_item preferred,
 {
     s->available_mask = available_mask & PICKER_AVAIL_ALL;
     s->option_actions = option_actions & PICKER_ALL_OPTIONS;
-    s->selected = picker_default_item(preferred, s->available_mask);
-    if (s->selected == PICKER_OPTIONS)
+    s->in_options = preferred == PICKER_INSTALLER && (s->option_actions & (1u << PICKER_INSTALL));
+    s->selected = s->in_options ? PICKER_OPTIONS : picker_default_item(preferred, s->available_mask);
+    if (s->selected == PICKER_OPTIONS && !s->in_options)
         countdown_ms = 0;
     s->duration_ms = countdown_ms > PICKER_MAX_COUNTDOWN_MS ? PICKER_MAX_COUNTDOWN_MS : countdown_ms;
     s->remaining_ms = s->duration_ms;
-    s->option = 0;
-    s->in_options = 0;
+    s->option = OPTION_INSTALL;
+    s->notice = PICKER_NOTICE_NONE;
+    s->language = PICKER_CHINESE;
 }
 
 enum picker_event picker_event_from_uefi_key(uint16_t scan_code, uint16_t unicode_char)
@@ -121,6 +137,9 @@ enum picker_event picker_event_from_uefi_key(uint16_t scan_code, uint16_t unicod
     case '\b':
     case 0x1b:
         return PICKER_BACK;
+    case 'l':
+    case 'L':
+        return PICKER_LANGUAGE;
     default:
         return PICKER_IGNORE;
     }
@@ -153,7 +172,7 @@ enum picker_action picker_handle(struct picker_state *s, enum picker_event event
             return PICKER_NO_ACTION;
         }
         s->remaining_ms = 0;
-        return boot_actions[s->selected];
+        return s->in_options ? option_actions[s->option] : boot_actions[s->selected];
     }
     s->remaining_ms = 0;
     if (event == PICKER_CONFIRM) {
@@ -169,6 +188,8 @@ enum picker_action picker_handle(struct picker_state *s, enum picker_event event
         s->option = move(OPTION_COUNT - 1, option_mask(s->option_actions), OPTION_COUNT, PICKER_NEXT);
     } else if (event == PICKER_BACK) {
         s->in_options = 0;
+    } else if (event == PICKER_LANGUAGE) {
+        s->language = s->language == PICKER_CHINESE ? PICKER_ENGLISH : PICKER_CHINESE;
     } else if (event == PICKER_PREVIOUS || event == PICKER_NEXT) {
         if (s->in_options)
             s->option = move(s->option, option_mask(s->option_actions), OPTION_COUNT, event);
@@ -269,9 +290,9 @@ static struct box item_card(int x)
                         PX(x + ITEM_CARD_HALF_WIDTH), PX(ITEM_CARD_BOTTOM)};
 }
 
-static struct box option_card(unsigned option, int x)
+static struct box option_card(const struct picker_state *s, unsigned option, int x)
 {
-    fixed half_width = PX(option_names[option]->width) / 4 + PX(OPTION_CARD_PADDING);
+    fixed half_width = PX(option_names[s->language][option]->width) / 4 + PX(OPTION_CARD_PADDING);
     return (struct box){PX(x) - half_width, PX(OPTION_Y - OPTION_CARD_HALF_HEIGHT),
                         PX(x) + half_width, PX(OPTION_Y + OPTION_CARD_HALF_HEIGHT)};
 }
@@ -284,16 +305,15 @@ struct picker_rect picker_dirty(const struct picker_surface *s, const struct pic
         return dirty;
     struct painter p = painter_for(s);
     if (!state_valid(before) || before->in_options != after->in_options ||
-        before->available_mask != after->available_mask || before->option_actions != after->option_actions)
+        before->available_mask != after->available_mask || before->option_actions != after->option_actions ||
+        before->notice != after->notice || before->language != after->language)
         return p.clip;
     if (after->in_options) {
         unsigned mask = option_mask(after->option_actions);
         if (before->option != after->option)
-            dirty = surround(physical_box(&p, option_card(before->option, center_x(before->option, mask, OPTION_PITCH))),
-                             physical_box(&p, option_card(after->option, center_x(after->option, mask, OPTION_PITCH))));
-        return dirty;
-    }
-    if (before->selected != after->selected) {
+            dirty = surround(physical_box(&p, option_card(before, before->option, center_x(before->option, mask, OPTION_PITCH))),
+                             physical_box(&p, option_card(after, after->option, center_x(after->option, mask, OPTION_PITCH))));
+    } else if (before->selected != after->selected) {
         unsigned mask = item_mask(after->available_mask);
         int a = center_x(before->selected, mask, ITEM_PITCH);
         int b = center_x(after->selected, mask, ITEM_PITCH);
@@ -367,7 +387,7 @@ int picker_hit_test(const struct picker_surface *surface, const struct picker_st
         if (!(mask & (1u << i)))
             continue;
         int cx = center_x(i, mask, s->in_options ? OPTION_PITCH : ITEM_PITCH);
-        struct box card = s->in_options ? option_card(i, cx) : item_card(cx);
+        struct box card = s->in_options ? option_card(s, i, cx) : item_card(cx);
         if (in_rounded(card, PX(s->in_options ? OPTION_CARD_RADIUS : ITEM_CARD_RADIUS), dx, dy))
             return (int)i;
     }
@@ -587,10 +607,26 @@ static void highlight(const struct painter *p, struct box bounds, fixed radius)
     }
 }
 
+static void countdown(const struct painter *p, const struct picker_state *s)
+{
+    static const struct picker_mask *const digits[] = {
+        &text_seconds_1, &text_seconds_2, &text_seconds_3, &text_seconds_4, &text_seconds_5,
+        &text_seconds_6, &text_seconds_7, &text_seconds_8, &text_seconds_9
+    };
+    if (!s->remaining_ms)
+        return;
+    fixed center = PX(DESIGN_W / 2), left = center - PX(COUNTDOWN_HALF_WIDTH);
+    fixed y = PX(COUNTDOWN_LINE_Y);
+    fixed extent = (PX(2 * COUNTDOWN_HALF_WIDTH) * s->remaining_ms + s->duration_ms / 2) / s->duration_ms;
+    label(p, digits[(s->remaining_ms - 1) / 1000], center, PX(COUNTDOWN_BASELINE), COLOR_HINT);
+    solid(p, (struct box){left, y, center + PX(COUNTDOWN_HALF_WIDTH), y + ONE}, ONE / 2, 0x242426);
+    solid(p, (struct box){left, y, left + extent, y + ONE}, extent < ONE ? extent / 2 : ONE / 2, COLOR_HINT);
+}
+
 static void picker_scene(const struct painter *p, const struct picker_state *s)
 {
-    static const struct picker_mask *const names[] = {
-        &text_macos, &text_hyperos, &text_ubuntu, &text_windows, &text_options
+    const struct picker_mask *const names[] = {
+        &text_macos, &text_hyperos, &text_ubuntu, &text_windows, options_title[s->language]
     };
     unsigned mask = item_mask(s->available_mask);
     for (unsigned item = 0; item <= PICKER_OPTIONS; ++item) {
@@ -603,36 +639,24 @@ static void picker_scene(const struct painter *p, const struct picker_state *s)
         volume(p, (enum picker_item)item, x, ICON_Y, focused);
         label(p, names[item], PX(x), PX(NAME_BASELINE), focused ? COLOR_SELECTED : COLOR_UNSELECTED);
     }
-    if (s->remaining_ms) {
-        static const struct picker_mask *const digits[] = {
-            &text_seconds_1, &text_seconds_2, &text_seconds_3, &text_seconds_4, &text_seconds_5,
-            &text_seconds_6, &text_seconds_7, &text_seconds_8, &text_seconds_9
-        };
-        unsigned digit_index = (s->remaining_ms - 1) / 1000;
-        fixed center = PX(DESIGN_W / 2), left = center - PX(COUNTDOWN_HALF_WIDTH);
-        fixed y = PX(COUNTDOWN_LINE_Y);
-        fixed extent = (PX(2 * COUNTDOWN_HALF_WIDTH) * s->remaining_ms + s->duration_ms / 2) / s->duration_ms;
-        label(p, digits[digit_index], center, PX(COUNTDOWN_BASELINE), COLOR_HINT);
-        solid(p, (struct box){left, y, center + PX(COUNTDOWN_HALF_WIDTH), y + ONE}, ONE / 2, 0x242426);
-        solid(p, (struct box){left, y, left + extent, y + ONE}, extent < ONE ? extent / 2 : ONE / 2,
-              COLOR_HINT);
-    }
 }
 
 static void options_scene(const struct painter *p, const struct picker_state *s)
 {
     volume(p, PICKER_OPTIONS, 800, 368, 0);
-    label(p, &text_options, PX(800), PX(493), COLOR_SELECTED);
+    label(p, options_title[s->language], PX(800), PX(493), COLOR_SELECTED);
     unsigned mask = option_mask(s->option_actions);
     for (unsigned i = 0; i < OPTION_COUNT; ++i) {
         if (!(mask & (1u << i)))
             continue;
         int x = center_x(i, mask, OPTION_PITCH);
-        const struct picker_mask *name = option_names[i];
+        const struct picker_mask *name = option_names[s->language][i];
         int focused = i == s->option;
         if (focused)
-            highlight(p, option_card(i, x), PX(OPTION_CARD_RADIUS));
-        fixed baseline = PX(OPTION_Y) - PX(name->top) / 2 - PX(name->height) / 4;
+            highlight(p, option_card(s, i, x), PX(OPTION_CARD_RADIUS));
+        /* One baseline for the English row: "Repair" has a descender, the others do not. */
+        const struct picker_mask *line = s->language == PICKER_ENGLISH ? &text_fastboot : name;
+        fixed baseline = PX(OPTION_Y) - PX(line->top) / 2 - PX(line->height) / 4;
         label(p, name, PX(x), baseline, focused ? COLOR_SELECTED : COLOR_UNSELECTED);
     }
 }
@@ -652,6 +676,9 @@ int picker_render(const struct picker_surface *s, const struct picker_state *sta
         options_scene(&p, state);
     else
         picker_scene(&p, state);
-    label(&p, state->in_options ? &text_back_hints : &text_hints, PX(DESIGN_W / 2), PX(1027), COLOR_HINT);
+    countdown(&p, state);
+    if (state->notice)
+        label(&p, notices[state->language][state->notice], PX(DESIGN_W / 2), PX(NOTICE_BASELINE), COLOR_SELECTED);
+    label(&p, hints[state->language][state->in_options], PX(DESIGN_W / 2), PX(1027), COLOR_HINT);
     return 1;
 }
