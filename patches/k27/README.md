@@ -762,7 +762,7 @@ with `piano-cdsp=0` CX was off for 94.3 % and DDR for 95.6 % of a sleep of 300 s
   which votes of ours stand asleep); an alarm whose second went by while it was written is set again;
   `machdep.piano_sleep_max_next` up to 3600 s; with `piano-sleep-shallow=N` a lost sleep does not bar `ss3` from the next boot. `tooling/k27/test-piano-suspend.py`.
 
-### Shorter ways through the kernel (0231 to 0235)
+### Shorter ways through the kernel (0231 to 0237)
 
 What [teyuu5757/Surface-X2-Hackintosh](https://github.com/teyuu5757/Surface-X2-Hackintosh) at `069e8fd` does in the kernel and this one
 did not, measured against its patches one by one in [kernel-paths.md](../../docs/kernel-paths.md). No switches. None of them changes
@@ -779,3 +779,11 @@ for the tablet: [`tooling/benchmarks/smallwork`](../../tooling/benchmarks/smallw
   atomic instruction. Its reader gets the load fence that Apple's source lacks.
 - [0235](0235-k27-the-other-cpus-are-told-only-what-they-need.patch): no TLB broadcast for a range without an entry, for a page that only
   becomes writable, and no barrier for a page that had no entry. The header has the argument from the ARM ARM.
+
+Two more are our own (W-456): the kernel's 4 KiB pages under the programs' 16 KiB ones make more steps of the same work. Host test with the
+kernel's own code and controls: `tooling/k27/test-k27-fault-cost.py`. Row for the tablet: `newmem.sh` in `smallwork`, before and after.
+
+- [0236](0236-k27-a-sequential-write-fills-the-programs-page.patch): a write fault that goes on from the kernel page before it fills the
+  program's whole 16 KiB page. New memory took four faults where a Mac takes one. Plain private memory only, and never when memory is short.
+- [0237](0237-k27-nest-the-shared-region-a-table-at-a-time.patch): a new address space takes the shared region's 2 MiB entries table by
+  table. Before, each entry was up to three walks from the root.

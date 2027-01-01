@@ -27,7 +27,7 @@ effect, not the same text.
 | 0022 | a workloop's holder is named | same: 0156 |
 | 0023 | counter of refused calls | does not apply: a diagnostic |
 | 0024 | TLB broadcasts only where needed | **0235**, stricter in one case |
-| 0025 | one fault prepares 16 KB | 0225 of W-456 (sequential writes), not merged yet |
+| 0025 | one fault prepares 16 KB | **0236**, for sequential writes only |
 | 0026 | no developer counters | same but for three small ones: 0161, 0167 |
 | 0027 | time accounts without atomics | **0234**; no account at a system call here since 0167 |
 | 0029, 0030 | a compressed file is checked when used, a signed block read whole | **missing**: large and in code signing; a job of its own (start of the system and of programs) |
@@ -35,7 +35,7 @@ effect, not the same text.
 | 0032 | 64 KB pages for pictures | 0158 has the means, off |
 | 0033 | a short wait is no sleep | **0232** |
 | 0034 | fork without sleeps | **0233** |
-| 0035 | the shared region table by table | 0226 of W-456, not merged yet |
+| 0035 | the shared region table by table | **0237** |
 | 0036 | memory beside the window | same: 0130 to 0139 |
 | build script | the linker merges the kernel's files (LTO) | `tooling/kernel/native-make.sh` |
 | smp 0001, 0002; drivers | CPU start, interrupt controller | same: ArmCpu, 0054, 0227 |
@@ -58,4 +58,5 @@ Their numbers are from their machine with their kernel at EL2. Before and after 
 | 0234 | 7 ns of a syscall | inferred: nothing at a syscall, a few ns at each thread switch |
 | 0235 | with 0025, 0026: new memory a fifth faster, one broadcast 0.5 us | inferred: `fault`, `fill`, `fork`, `exec` |
 | SSBS in the kernel (their 0018) | kernel work -6 to -28 % | measured on tablet 1, 2027-01-02, the same build but for this change, in processor cycles: `getppid` 616 to 670, `stat` 22,000 to 26,200: slower, so it is not here |
-| 0225, 0226 (W-456) | fork 1.87 to 0.38 ms with 0034 | its own job |
+| 0236 (their 0025) | new memory, with 0024 and 0026: a fifth faster | inferred: one fault instead of four for each 16 KiB written in a run |
+| 0237 (their 0035) | fork 1.87 to 0.38 ms with 0034 | computed: about 0.1 ms for each new address space |

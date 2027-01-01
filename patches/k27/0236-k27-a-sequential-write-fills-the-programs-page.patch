@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 12:00:00 +0800
+Subject: [PATCH] k27 0236: a sequential write fills the program's whole page
+
+SPDX-License-Identifier: APSL-2.0
+
+The pages of a 64-bit program are 16 KiB (0216) and the kernel's are 4 KiB,
+so new memory took four zero-fill faults where a kernel with 16 KiB pages
+takes one: four exceptions, map lookups and rounds of locks.
+
+A write fault whose preceding kernel page is already in the object now fills
+the rest of the program's page too, each kernel page with the same steps as
+the fault it saves. Without the preceding page nothing changes: a program
+that touches one kernel page here and there would only pay for more.
+
+Only plain private memory: no shadow or copy object, no pager copy of the
+page, no wiring, no executable, JIT, TPRO, purgeable or signed memory, and
+free memory above the pageout target. A page that cannot be mapped at once
+stays in the object, complete, for the next touch.
+
+Locks: the fault holds its map entry shared and the object exclusively. The
+range it locks is one kernel page (0215), but the lock is the whole entry's:
+whoever clips, protects, unmaps or forks any part of it needs it exclusively.
+The fill ends at the entry's end. It never waits for memory.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/vm/vm_fault.c | 83 +++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 83 insertions(+)
+
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 831771c..ab1bf47 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4940,6 +4940,82 @@ rollback:
+ 	return VM_PAGE_NULL;
+ }
+ 
++/* May a write at OFFSET fill more than its own kernel page? Plain private memory only, and only in a run. */
++static bool
++piano_fillable(vm_map_entry_t e, vm_object_t o, vm_object_offset_t offset, vm_prot_t prot,
++    vm_object_fault_info_t info)
++{
++	if (e->is_sub_map || e->needs_copy || e->wired_count || e->user_wired_count || e->iokit_acct ||
++	    e->no_cache || e->used_for_jit || e->used_for_tpro || e->csm_associated || e->superpage_size ||
++	    e->zero_wired_pages || e->vme_resilient_codesign || e->vme_resilient_media ||
++	    e->vme_xnu_user_debug || e->translated_allow_execute || e->vme_kernel_object ||
++	    info->pmap_options || info->cs_bypass || info->fi_change_wiring || info->no_cache ||
++	    info->fi_xnu_user_debug || info->resilient_media || prot != VM_PROT_DEFAULT) {
++		return false;
++	}
++	if (!o->internal || !o->alive || o->terminating || o->private || o->pageout || o->shadow ||
++	    o->shadow_severed || o->vo_copy || o->phys_contiguous || o->blocked_access || o->code_signed ||
++	    o->all_reusable || o->for_realtime || o->purgable != VM_PURGABLE_DENY ||
++	    (o->wimg_bits != VM_WIMG_USE_DEFAULT && o->wimg_bits != VM_WIMG_DEFAULT)) {
++		return false;
++	}
++	/* Only a run pays: a program that touches one kernel page here and there gets no more than that. */
++	return VM_DYNAMIC_PAGING_ENABLED() && vm_page_free_count > vm_page_free_target &&
++	       offset >= VME_OFFSET(e) + PAGE_SIZE && vm_page_lookup(o, offset - PAGE_SIZE) != VM_PAGE_NULL;
++}
++
++/*
++ * The pages of a 64-bit program are 16 KiB (0216), the kernel's 4 KiB: new memory takes four faults where a kernel
++ * with 16 KiB pages takes one. Fill the kernel pages from VA + 4 KiB to the end of the program's page, each like the
++ * fault it saves. The caller holds the entry and, exclusively, the object, and then fills the page at VA itself. Each
++ * page here is complete on its own, so the first obstacle just ends the run.
++ */
++static __attribute__((noinline)) void
++piano_fill_user_page(vm_map_t map, vm_map_entry_t entry, vm_object_t object, vm_map_offset_t va,
++    vm_object_offset_t offset, vm_prot_t prot, vm_prot_t access, vm_object_fault_info_t info)
++{
++	vm_map_offset_t left = VM_MAP_PAGE_MASK(map) - (va & VM_MAP_PAGE_MASK(map));
++	vm_object_offset_t entry_end = VME_OFFSET(entry) + (entry->vme_end - entry->vme_start);
++
++	vm_object_lock_assert_exclusive(object);
++	if (left < PAGE_SIZE || !piano_fillable(entry, object, offset, prot, info)) {
++		return;
++	}
++	for (vm_map_offset_t d = PAGE_SIZE; d <= left; d += PAGE_SIZE) {
++		vm_object_offset_t o = offset + d;
++		vm_external_state_t paged;
++		if (o + PAGE_SIZE > object->vo_size || o + PAGE_SIZE > entry_end ||
++		    vm_page_lookup(object, o) != VM_PAGE_NULL || MUST_ASK_PAGER(object, o, paged)) {
++			return;
++		}
++		/* Nobody waits for this page: without NOPAGEWAIT a privileged thread would sleep here with the object locked. */
++		vm_page_t m = vm_page_grab_options(VM_PAGE_GRAB_ZERO_FILL | VM_PAGE_GRAB_NOPAGEWAIT);
++		if (m == VM_PAGE_NULL) {
++			return;
++		}
++		vm_page_insert(m, object, o);
++		vm_fault_cs_clear(m);
++		m->vmp_pmapped = TRUE;
++		int type = DBG_ZERO_FILL_FAULT;
++		bool sync = false, sleep = false;
++		vm_prot_t grant = prot;
++		kern_return_t kr = vm_fault_enter_prepare(m, map->pmap, va + d, &grant, access, PAGE_SIZE, 0, access,
++		    info, &type, &sync, &sleep);
++		if (kr == KERN_SUCCESS && !sync && !sleep) {
++			kr = pmap_enter_options_check(map->pmap, va + d, 0, m, grant, access, FALSE, PMAP_OPTIONS_NOWAIT);
++		}
++		/* A page without its mapping is a page of the object all the same: the next touch finds it there. */
++		vm_fault_enqueue_throttled(object, m);
++		vm_fault_enqueue_page(object, m, false, false, VM_KERN_MEMORY_NONE, false, &type, KERN_SUCCESS);
++		vm_page_wakeup_done(object, m);
++		current_thread()->t_page_creation_count++;
++		PIANO_VM_COUNT(zero_fill);
++		if (kr != KERN_SUCCESS) {
++			return;
++		}
++	}
++}
++
+ /*
+  * A block of contiguous memory is mapped in one go, to the end of the map
+  * entry.  The entry ends on a page of the map, which can lie behind the end
+@@ -6442,6 +6518,13 @@ FastPmapEnter:
+ 						goto zero_fill_cleanup;
+ 					}
+ 				}
++				if ((fault_type & VM_PROT_WRITE) && fault_type == caller_prot &&
++				    !resilient_media_retry && !caller_pmap && !physpage_p && !wired && !rtfault &&
++				    !need_collapse && !top_object && !map->no_zero_fill && map == original_map &&
++				    real_map == map && !vml_ctx_for_vaddr && pmap != kernel_pmap && !grab_options &&
++				    fault_page_size == PAGE_SIZE && !fault_phys_offset) {
++					piano_fill_user_page(map, entry, object, vaddr, offset, prot, caller_prot, fault_info);
++				}
+ 				m = vm_page_grab_options(grab_options |
+ 				    (map->no_zero_fill
+ 				    ? VM_PAGE_GRAB_OPTIONS_NONE

@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 12:00:00 +0800
+Subject: [PATCH] k27 0237: nest the shared region a table at a time
+
+SPDX-License-Identifier: APSL-2.0
+
+Each new address space nests the shared region, and an exec nests it again.
+The step is one twig: 2 MiB with 4 KiB tables, 32 MiB with the 16 KiB ones of
+a Mac, so the same region takes sixteen times the steps. Each step walked
+the tables from the root, up to three times.
+
+The 512 twig entries of a table are in a row. Take the next one, and walk
+only for a table's first entry, after a dropped lock and where a table is
+missing. The same in the last loop of the unnest. What is written, the
+locks, the preemption points and the flushes are as before.
+
+A table of the nested pmap is read under the lock of the new one only, as
+before. pmap_trim() frees just tables that lie wholly outside the bounds,
+and the bounds are checked for each entry before its table is used.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/arm/pmap/pmap.c | 33 +++++++++++++++++++++++++++------
+ 1 file changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index bdeebdc..4223709 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10641,6 +10641,21 @@ pmap_set_shared_region(
+ 	PMAP_TRACE(2, PMAP_CODE(PMAP__SET_SHARED_REGION) | DBG_FUNC_END);
+ }
+ 
++/*
++ * The twig entry of ADDR, one twig after PREV's. A twig is 2 MiB with 4 KiB tables and 32 MiB with 16 KiB ones, so
++ * the shared region takes sixteen times the steps of a Mac here, and each one walked from the root. The 512 entries of
++ * a table are in a row: only the first needs the walk. PREV is NULL after a dropped lock or a missing table.
++ */
++static inline tt_entry_t *
++piano_next_twig(pmap_t pmap, tt_entry_t *prev, vm_map_address_t addr)
++{
++	if (prev != TT_ENTRY_NULL && addr < pmap->max &&
++	    ttn_index(pmap_get_pt_attr(pmap), addr, PMAP_TT_L2_LEVEL) != 0) {
++		return prev + 1;
++	}
++	return pmap_tte(pmap, addr);
++}
++
+ /**
+  * Embeds a range of mappings from one pmap ('subord') into another ('grand')
+  * by inserting the twig-level TTEs from 'subord' directly into 'grand'.
+@@ -10682,8 +10697,8 @@ pmap_nest_internal(
+ {
+ 	kern_return_t kr = KERN_FAILURE;
+ 	vm_map_offset_t vaddr;
+-	tt_entry_t     *stte_p;
+-	tt_entry_t     *gtte_p;
++	tt_entry_t     *stte_p = TT_ENTRY_NULL;
++	tt_entry_t     *gtte_p = TT_ENTRY_NULL;
+ 	int             expand_options = 0;
+ 	bool            grand_locked = false;
+ 
+@@ -10782,8 +10797,9 @@ pmap_nest_internal(
+ 	}
+ 
+ 	while (vaddr < true_end) {
+-		stte_p = pmap_tte(subord, vaddr);
++		stte_p = piano_next_twig(subord, stte_p, vaddr);
+ 		if (stte_p == PT_ENTRY_NULL || *stte_p == ARM_TTE_EMPTY) {
++			stte_p = TT_ENTRY_NULL;
+ 			pmap_unlock(subord, PMAP_LOCK_EXCLUSIVE);
+ 			kr = pmap_expand(subord, vaddr, expand_options, pt_attr_leaf_level(pt_attr));
+ 
+@@ -10814,6 +10830,7 @@ pmap_nest_internal(
+ 	vrestart = vaddr | PMAP_NEST_GRAND;
+ 
+ nest_grand:
++	stte_p = TT_ENTRY_NULL;
+ 	pmap_unlock(subord, PMAP_LOCK_EXCLUSIVE);
+ 
+ 	if (!(grand_locked = pmap_lock_preempt(grand, PMAP_LOCK_EXCLUSIVE))) {
+@@ -10821,8 +10838,9 @@ nest_grand:
+ 		goto done;
+ 	}
+ 	while (vaddr < true_end) {
+-		gtte_p = pmap_tte(grand, vaddr);
++		gtte_p = piano_next_twig(grand, gtte_p, vaddr);
+ 		if (gtte_p == PT_ENTRY_NULL) {
++			stte_p = TT_ENTRY_NULL;
+ 			pmap_unlock(grand, PMAP_LOCK_EXCLUSIVE);
+ 			kr = pmap_expand(grand, vaddr, expand_options, pt_attr_twig_level(pt_attr));
+ 			if (!(grand_locked = pmap_lock_preempt(grand, PMAP_LOCK_EXCLUSIVE))) {
+@@ -10855,11 +10873,13 @@ nest_grand:
+ 		 */
+ 		if (__probable((vaddr >= grand->nested_region_true_start) &&
+ 		    (vaddr < grand->nested_region_true_end))) {
+-			stte_p = pmap_tte(subord, vaddr);
++			stte_p = piano_next_twig(subord, stte_p, vaddr);
+ 			if (__improbable(stte_p == PT_ENTRY_NULL)) {
+ 				panic("%s: subord pmap %p not expanded at va 0x%llx", __func__, subord, (unsigned long long)vaddr);
+ 			}
+ 			*gtte_p = *stte_p;
++		} else {
++			stte_p = TT_ENTRY_NULL;
+ 		}
+ 
+ 		vaddr += pt_attr_twig_size(pt_attr);
+@@ -11182,9 +11202,10 @@ unnest_subord_done:
+ 	}
+ 
+ 	start = addr;
++	tte_p = TT_ENTRY_NULL;
+ 
+ 	while (addr < true_end) {
+-		tte_p = pmap_tte(grand, addr);
++		tte_p = piano_next_twig(grand, tte_p, addr);
+ 		/*
+ 		 * The nested pmap may have been trimmed before pmap_nest() completed for grand,
+ 		 * so it's possible that a region we're trying to unnest may not have been
