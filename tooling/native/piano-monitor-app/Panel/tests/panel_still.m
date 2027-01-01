@@ -9,7 +9,7 @@
 int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0);
-        NSString *owner = argc > 2 ? @(argv[2]) : @"PianoMonitor";
+        NSString *owner = argc > 2 ? @(argv[2]) : @"Piano Monitor";   // the name the window server gives on the tablet
         NSDate *end = [NSDate dateWithTimeIntervalSinceNow:argc > 1 ? atof(argv[1]) : 30];
         NSRect seen = NSZeroRect, place = NSZeroRect;   // in the last look; where the open panel rests
         unsigned openings = 0, moves = 0, still = 0;
