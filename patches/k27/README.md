@@ -273,9 +273,9 @@ python3 tooling/k27/test-piano-pfz-specres.py "$XNU" --kernel "$KERNEL"
 
 [0164](0164-k27-piano-user-ssbs-default.patch) starts user threads with
 PSTATE.SSBS=1 when ID_AA64PFR1_EL1 reports FEAT_SSBS. SM8750 reports
-FEAT_SSBS2 on all eight CPUs. Real Macs and Linux do the same. The kernel
-keeps SSBS as before. `machdep.piano_user_ssbs` (default 1) applies to
-threads created afterwards, so one boot can A/B a benchmark.
+FEAT_SSBS2 on all eight CPUs. Real Macs and Linux do the same. Since
+[0236](0236-k27-the-kernel-loads-ahead-of-a-store.patch) the kernel has it
+too, and the switch `machdep.piano_user_ssbs` is gone.
 
 [0165](0165-k27-piano-inner-shareable-normal-memory.patch) maps normal
 cacheable memory and the table walks Inner Shareable, as Linux does on
@@ -761,3 +761,6 @@ with `piano-cdsp=0` CX was off for 94.3 % and DDR for 95.6 % of a sleep of 300 s
 - [0230](0230-k27-what-of-ours-stays-voted-in-a-system-sleep.patch): the line `own:` of `machdep.piano_rpmh_tcs` (our clock votes, and
   which votes of ours stand asleep); an alarm whose second went by while it was written is set again;
   `machdep.piano_sleep_max_next` up to 3600 s; with `piano-sleep-shallow=N` a lost sleep does not bar `ss3` from the next boot. `tooling/k27/test-piano-suspend.py`.
+- [0236](0236-k27-the-kernel-loads-ahead-of-a-store.patch): `PSTATE.SSBS` = 1 in the kernel too, as on a Mac from H13 on, from
+  teyuu5757/Surface-X2-Hackintosh `069e8fd`. It gives up the protection against Spectre variant 4 inside the kernel (Linux keeps it). Leave
+  this one out to keep it; no other patch depends on it. `machdep.piano_user_ssbs` of 0164 is gone with it. 0231 to 0235 wait (W-552).
