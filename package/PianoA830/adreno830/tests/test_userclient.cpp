@@ -957,7 +957,7 @@ int main(int argc,char **argv)
             CHECK(!render.deviceInfo(&reported) && !reported.flags);
             /* the driver draws the desktop as the display said it reads it */
             render.setDesktopTiles(true);
-            CHECK(!render.deviceInfo(&reported) && reported.flags==NativeAdrenoDeviceDesktopTiles);
+            CHECK(!render.deviceInfo(&reported) && reported.flags==(NativeAdrenoDeviceDesktopTiles|NativeAdrenoDeviceScaledTiles));
             render.setDesktopTiles(false);
             CHECK(!render.deviceInfo(&reported) && !reported.flags);
             NativeAdrenoAbiBoAlloc alloc{8192,12,0};

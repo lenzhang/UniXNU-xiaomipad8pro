@@ -919,6 +919,11 @@ class Flipper {
       if (!path.pipe[side].multirect) hw.wr(b + kSrc1Addr, 0);
     }
   }
+  // The decoder on, and with a scaled desktop the scaler's own pixel extension too: the two are one word.
+  static uint32_t ubwcOpMode(const PipeState &p, const Target &t)
+  {
+    return p.opMode | kOpBwcEnable | (t.scale.scaled() ? scaler::kPixelExtensionOverride : 0u);
+  }
   void programFrame(const Target &t)
   {
     if (ubwcStaged && !t.ubwc) {
@@ -961,7 +966,7 @@ class Flipper {
         hw.wr(b + kUnpack, kTileUnpack);
         hw.wr(b + kFetchConfig, kFetchConfigUbwc);
         hw.wr(b + kSrcFormat, ps.ubwcFormat());
-        hw.wr(b + kOpMode, ps.opMode | kOpBwcEnable);
+        hw.wr(b + kOpMode, ubwcOpMode(ps, t));
         hw.wr(b + kUbwcStatic, kUbwcStaticRgb);
         // A status left by the boot loader or an earlier compressed frame would otherwise be read as this frame's decode error.
         hw.wr(b + kUbwcError, kUbwcErrorClear);
@@ -1231,7 +1236,7 @@ class Flipper {
         if (hw.rd(b + kSrc0Addr) != t.base || hw.rd(b + kSrc2Addr) != t.base1 ||
             hw.rd(b + kYStride0) != t.stride || hw.rd(b + kYStride1) != t.stride1 ||
             hw.rd(b + kSrcFormat) != pipe.ubwcFormat() || hw.rd(b + kUnpack) != kTileUnpack ||
-            hw.rd(b + kOpMode) != (pipe.opMode | kOpBwcEnable) ||
+            hw.rd(b + kOpMode) != ubwcOpMode(pipe, t) ||
             hw.rd(b + kUbwcStatic) != kUbwcStaticRgb || hw.rd(b + kFetchConfig) != kFetchConfigUbwc) {
           l.ok = false;
           l.readback = true;
@@ -2935,10 +2940,8 @@ class Flipper {
     if (!overlay::singleBaseSwap(request.activeSlots, request.changedSlots, hasCursor)) return r.result = kPianoDpuFlipPlan;
     if (hasCursor && (!cursor || !cursor->glyph.surface)) return r.result = kPianoDpuFlipCursorRefused;
     const UbwcFrame *ubwc = request.plane.modifier ? &request.plane : nullptr;
-    // A desktop of another size is its rows through the pipes' scaler, which has no tiles to read: WindowServer compresses the panel's
-    // own size alone.
+    // A desktop of another size goes through the pipes' scaler, as rows or as tiles: the decoder comes before it in the pipe.
     const overlay::BaseSize scale = directScale(r);
-    if (scale.scaled() && ubwc) return r.result = kPianoDpuFlipFormat;
     const Need need = checkSurface(r, kPianoDpuDirectVersion, ubwc,
                                    scale.scaled() ? Extent{scale.width, scale.height, smmu::kWideBytes} : Extent{});
     if (need.result != kPianoDpuFlipShown) return r.result = need.result;
@@ -3064,8 +3067,8 @@ class Flipper {
         hw.note("RGB scaler off for the boot: a desktop's program did not read back");
         return holdDirect(r);
       }
-      hw.note("RGB scaler scans the desktop out: %ux%u pitch %u window %d iova %#x, fetch vote +%u kB/s, %u us", scale.width, scale.height,
-              next.stride, s, next.base, videoVotedKBps, l.us);
+      hw.note("RGB scaler scans the desktop out: %ux%u %s pitch %u window %d iova %#x, fetch vote +%u kB/s, %u us", scale.width,
+              scale.height, next.ubwc ? "tiles" : "rows", next.stride, s, next.base, videoVotedKBps, l.us);
     }
 
     slots.shown = s;

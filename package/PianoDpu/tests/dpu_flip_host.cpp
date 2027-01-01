@@ -7105,14 +7105,38 @@ static void testScaledChoices()
 // ------------------------------------------------------------------------------------- a desktop of another size, scanned out (W-465)
 // Its own rows through the scaler of the base pair, under the producer's lease.
 constexpr overlay::BaseSize kDesktops[] = {{3600, 2403}, {2800, 1869}, {2400, 1602}, {2000, 1335}};   // 9/8, 7/8, 6/8, 5/8 of the panel
-static uint64_t desktopStride(overlay::BaseSize size) { return (uint64_t(size.width) * 4 + 63) & ~63ull; }
-static uint64_t desktopBytes(overlay::BaseSize size) { return (desktopStride(size) * size.height + 0x3fff) & ~0x3fffull; }
+static bool gDesktopTiles;   // the same desktops as UBWC tiles (W-463): every test of this part runs with both
+// Linux's layout of a compressed RGB frame: dpu_formats.c _dpu_format_populate_plane_sizes_ubwc, its else branch. Metadata first.
+struct TileLayout {
+  uint64_t metaPitch, metaBytes, pitch, bytes;
+};
+static TileLayout tileLayout(overlay::BaseSize size)
+{
+  const auto up = [](uint64_t v, uint64_t a) { return (v + a - 1) / a * a; };
+  const uint64_t metaPitch = up((size.width + 15) / 16, 64), pitch = up(size.width * 4ull, 256);
+  return {metaPitch, up(metaPitch * up((size.height + 3) / 4, 16), 4096), pitch, up(pitch * up(size.height, 16), 4096)};
+}
+static uint64_t rowStride(overlay::BaseSize size) { return (uint64_t(size.width) * 4 + 63) & ~63ull; }
+static uint64_t desktopStride(overlay::BaseSize size) { return gDesktopTiles ? tileLayout(size).pitch : rowStride(size); }
+static uint64_t desktopStart(overlay::BaseSize size) { return gDesktopTiles ? tileLayout(size).metaBytes : 0; }   // of the pixels
+static uint64_t desktopBytes(overlay::BaseSize size)
+{
+  const auto t = tileLayout(size);
+  return ((gDesktopTiles ? t.metaBytes + t.bytes : rowStride(size) * size.height) + 0x3fff) & ~0x3fffull;
+}
 static PianoDpuDirectRequest scaledRequest(Rig &r, FakeSurface *surface, overlay::BaseSize size)
 {
   auto q = directRequest(r, surface);
   q.flip.width = size.width;
   q.flip.height = size.height;
   q.flip.rowBytes = desktopStride(size);
+  if (gDesktopTiles) {
+    const auto t = tileLayout(size);
+    q.flip.offset = t.metaBytes;
+    q.flip.format = kFourccLosslessBgra;
+    q.flip.planes = 2;
+    q.plane = {0, t.metaPitch, kQcomCompressed, t.metaBytes, t.bytes, surface ? surface->seed : 0};
+  }
   return q;
 }
 // The pads' crossbar with the firmware's own blend words, and the scaler as it may have left it: on at 1:1, or off.
@@ -7164,8 +7188,14 @@ static void checkScaledPipes(Rig &r, FakeSurface &a, overlay::BaseSize size)
     CHECK(r.dpu.act(side, 0x108) == src);                                                 // SW_PIX_EXT_C0_REQ_PIXELS
     CHECK(r.dpu.act(side, 0xa04) == (1u | 1u << 14 | 3u << 16 | 1u << 31));               // enable, an alpha format's bit, bilinear, blend_cfg
     CHECK(r.dpu.act(side, kSrc0Addr) == base && (r.dpu.act(side, kYStride0) & 0xffff) == desktopStride(size));
-    CHECK((r.dpu.act(side, kOpMode) & (kOpBwcEnable | 1u << 31)) == 1u << 31);
-    CHECK(!(r.dpu.act(side, kSrcFormat) & (kFormatAlphaEnable | kFormatFrameMask)) && r.dpu.act(side, kUnpack) == r.f.path.pipe[side].unpack);
+    // One word turns on the pixel extension (bit 31) and the decoder (bit 0): each as this desktop needs it.
+    CHECK(r.dpu.act(side, kOpMode) == ((r.f.path.pipe[side].opMode & ~1u) | 1u << 31 | (gDesktopTiles ? 1u : 0u)));
+    CHECK((r.dpu.act(side, kSrcFormat) & (kFormatAlphaEnable | kFormatFrameMask)) == (gDesktopTiles ? 2u << 30 : 0u));
+    CHECK(r.dpu.act(side, kUnpack) == (gDesktopTiles ? 0x03010002u : r.f.path.pipe[side].unpack));
+    if (gDesktopTiles) {
+      CHECK(r.dpu.act(side, kSrc2Addr) == base - tileLayout(size).metaBytes && r.dpu.act(side, kYStride1) == tileLayout(size).metaPitch);
+      CHECK(r.dpu.act(side, kUbwcStatic) == 0xc0000000u && r.dpu.rd(kMdp + kPipes[side].base + kFetchConfig) == 0x000c0087u);
+    }
     // What the pixels at the ends of its half read, in 1/2^21 of a column: the picture's own positions across the middle, inside the
     // columns this pipe fetches.
     const uint64_t first = uint64_t(r.dpu.act(side, kSrcXy)) << 21, last = first + 1599ull * x;
@@ -7175,8 +7205,15 @@ static void checkScaledPipes(Rig &r, FakeSurface &a, overlay::BaseSize size)
   }
   // The first and the last pixel of both halves come from the surface's own pages.
   const auto page = [&](uint64_t offset) { return a.pages[offset / 4096] + offset % 4096; };
-  CHECK(r.dpu.lastFetch.size() >= 4 && r.dpu.lastFetch[0] == page(0) && r.dpu.lastFetch[2] == page(half * 4ull));
-  CHECK(r.dpu.lastFetch[3] == page((size.height - 1) * desktopStride(size) + size.width * 4ull - 1) && !r.f.fsr());
+  const uint64_t start = desktopStart(size);
+  const unsigned right = gDesktopTiles ? 4 : 2;   // the metadata of each half's ends comes after its pixels
+  CHECK(r.dpu.lastFetch.size() >= 2 * right && r.dpu.lastFetch[0] == page(start) && r.dpu.lastFetch[right] == page(start + half * 4ull));
+  CHECK(r.dpu.lastFetch[right + 1] == page(start + (size.height - 1) * desktopStride(size) + size.width * 4ull - 1) && !r.f.fsr());
+  if (gDesktopTiles) {
+    const uint64_t rows = (size.height - 1) / 4 * tileLayout(size).metaPitch;
+    CHECK(r.dpu.lastFetch[2] == page(0) && r.dpu.lastFetch[6] == page(half / 16) && r.dpu.lastFetch[7] == page(rows + (size.width - 1) / 16));
+    CHECK(!r.dpu.blackFrames);
+  }
 }
 
 static void testScaledDirect()
@@ -7205,7 +7242,8 @@ static void testScaledDirect()
     const bool wide = desktopBytes(size) > sm::kSlotBytes - 4 * 4096;
     CHECK(wide == (size.width == 3600));
     const unsigned slot = unsigned(r.f.slots.shown);
-    CHECK(r.f.current.base == (wide ? 0x32000000u + slot * (40u << 20) : sm::slotIova(slot)) && sm::windowAt(r.f.current.base) == int(slot));
+    CHECK(r.f.current.base == (wide ? 0x32000000u + slot * (40u << 20) : sm::slotIova(slot)) + desktopStart(size) &&
+          sm::windowAt(r.f.current.base) == int(slot));
     CHECK(!r.dpu.blackFrames && r.f.st.maps <= 3);   // the two frames are mapped once each
     // The fetch beyond the native desktop's is voted before the first of them, once.
     CHECK(gVotes.size() == (wide ? 1u : 0u) && (gVotes.empty() || gVotes[0].kbps > 0));
@@ -7226,7 +7264,7 @@ static void testScaledDirect()
     FakeSurface a(0x8c3000000ull, desktopBytes(size));
     auto qa = scaledRequest(r, &a, size), shadow = directRequest(r, nullptr);
     CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
-    const uint32_t base = r.f.current.base, end = base + uint32_t(a.pages.size()) * 4096;
+    const uint32_t base = r.f.current.base - uint32_t(desktopStart(size)), end = base + uint32_t(a.pages.size()) * 4096;
     CHECK(sm::lookup(r.f.tables, base).pa == a.pages[0] && sm::lookup(r.f.tables, end - 4096).pa == a.pages.back());
     CHECK(sm::lookup(r.f.tables, end).pa == r.f.guardPa && !sm::lookup(r.f.tables, end + 4 * 4096).ok);
     r.smmu.fault(base + 0x2010000, 3, 2);
@@ -7246,7 +7284,7 @@ static void testScaledDirect()
     CHECK(r.f.requestDirect(q) == why && r.dpu.writes.size() == writes && r.f.directBusy() && a.lease.references == 1 && !b.refs);
   };
   auto bad = qb;
-  bad.plane = {0, 256, kQcomCompressed, 4096, 4096, 1};
+  bad.plane = {0, 256, 5, 4096, 4096, 1};   // no layout the decoder knows
   refused(bad, kPianoDpuFlipFormat);
   bad = qb;
   bad.flip.rowBytes += 32;
@@ -7347,7 +7385,9 @@ static void testScaledDirectRates()
     auto qa = scaledRequest(r, &a, kDesktops[0]);
     gVoteOk = false;
     const auto writes = r.dpu.writes.size();
-    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipScale && r.dpu.writes.size() == writes && !a.refs && !a.lease.references);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipScale && !a.refs && !a.lease.references);
+    // The decoder's own words in MDSS top can be set by then (every compressed frame needs the same ones); no pipe's are.
+    for (size_t i = writes; i < r.dpu.writes.size(); ++i) CHECK(gDesktopTiles && pianodpu::ubwc::isMdssWord(r.dpu.writes[i].first));
     gVoteOk = true;
   }
   std::printf("PianoDpu scaled scanout: %u sizes and rates on the pipes, %u composed (its core clock), a rate change under each\n", shown, composed);
@@ -7494,6 +7534,76 @@ static void testScaledDirectCursor()
   std::puts("PianoDpu scaled scanout: the hardware pointer over it, alone and with a frame, kept, returned and refused");
 }
 
+// WindowServer's desktop changes its size, and a surface with no room for tiles comes as rows: every order of the four kinds of frame,
+// one flush each, and no word of the one before left in the pipes.
+static void testScaledTilesAndRows()
+{
+  unsigned changes = 0;
+  for (const auto size : kDesktops)
+    for (unsigned order = 0; order < 16; ++order) {
+      Rig r;
+      scaledRig(r, order & 1);
+      FakeSurface surface[2][2] = {{{0x8c3000000ull, 12800ull * 2136}, {0x8d3000000ull, kUbwcBytes}},
+                                   {{0x8e3000000ull, 36ull << 20}, {0x8f3000000ull, 36ull << 20}}};
+      for (unsigned step = 0; step < 6; ++step) {
+        const unsigned kind = step % 2 ? order >> 2 : order & 3;   // bit 0: tiles, bit 1: scaled
+        const bool tiles = kind & 1, scaled = kind & 2;
+        auto &a = surface[scaled][tiles];
+        gDesktopTiles = tiles;
+        auto q = scaled ? scaledRequest(r, &a, size) : tiles ? directTiles(r, a) : directRequest(r, &a);
+        const auto flushes = r.dpu.flushWrites;
+        const uint32_t got = r.f.requestDirect(q);
+        if (step && (order >> 2) == (order & 3)) {
+          CHECK(got == kPianoDpuFlipStale);   // the one surface of that kind is on the panel
+          break;
+        }
+        CHECK(got == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 1 && r.f.current.ubwc == tiles && r.f.current.scale.scaled() == scaled);
+        ++changes;
+        if (scaled) {
+          checkScaledPipes(r, a, size);
+        } else {
+          for (unsigned side = 0; side < 2; ++side) {
+            const auto &p = r.f.path.pipe[side];
+            CHECK(r.dpu.act(side, kOpMode) == ((p.opMode & ~1u) | (tiles ? 1u : 0u)) && r.dpu.act(side, kSrcXy) == side * 1600 &&
+                  r.dpu.act(side, kSrcSize) == (2136u << 16 | 1600u) && (r.dpu.act(side, scaler::kMode) & 1u) == (order & 1));
+          }
+        }
+        if (!tiles)
+          for (unsigned side = 0; side < 2; ++side) {
+            const auto &p = r.f.path.pipe[side];
+            CHECK(r.dpu.act(side, kSrc2Addr) == p.addr2 && r.dpu.act(side, kYStride1) == p.ystride1 && r.dpu.act(side, kUbwcStatic) == p.ubwcStatic &&
+                  r.dpu.rd(kMdp + kPipes[side].base + kFetchConfig) == p.fetchConfig);
+          }
+      }
+      auto shadow = directRequest(r, nullptr);
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && scansSplash(r) && !windowLeases(r) && !r.f.current.ubwc && !r.f.scalerStaged);
+    }
+  // A tile the decoder refuses: the frame is held for its copy, as at the panel's own size, and the next one is offered again.
+  gDesktopTiles = true;
+  for (const auto size : kDesktops) {
+    Rig r;
+    scaledRig(r);
+    FakeSurface a(0x8c3000000ull, desktopBytes(size));
+    auto qa = scaledRequest(r, &a, size), shadow = directRequest(r, nullptr);
+    r.dpu.ubwcErrorPipe = kMdp + kPipes[1].base;
+    r.dpu.ubwcErrorBits = 4;
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipIndeterminate && a.lease.references == 1 && r.f.st.decodeErrors == 1);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && scansSplash(r) && !a.lease.references);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    checkScaledPipes(r, a, size);
+    // The pixel extension's bit does not hold beside the decoder's: the frame is not taken for shown.
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    r.hw.observeRead = [&](uint64_t reg, uint32_t val) {
+      return reg == kMdp + kPipes[0].base + kOpMode && (r.dpu.act(0, kOpMode) & 1u) ? val & ~(1u << 31) : val;
+    };
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipIndeterminate && a.lease.references == 1);
+    r.hw.observeRead = nullptr;
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !a.lease.references);
+  }
+  gDesktopTiles = false;
+  std::printf("PianoDpu scaled scanout: %u changes between rows and tiles, the panel's size and the four others; decode errors\n", changes);
+}
+
 int main(int argc, char **argv)
 {
   testram::bind();   // the probed PA domain, before any page is offered to a window
@@ -7530,10 +7640,16 @@ int main(int argc, char **argv)
   testRgbScaler();
   testScaledChoices();
   testNativeWrites();
-  testScaledDirect();
-  testScaledDirectRates();
-  testScaledDirectReturns();
-  testScaledDirectCursor();
+  for (const bool tiles : {false, true}) {
+    gDesktopTiles = tiles;
+    std::printf("the scaled desktops as %s:\n", tiles ? "tiles" : "rows");
+    testScaledDirect();
+    testScaledDirectRates();
+    testScaledDirectReturns();
+    testScaledDirectCursor();
+  }
+  gDesktopTiles = false;
+  testScaledTilesAndRows();
   testDirectScanout();
   testRecoveryDirectVictim();
   testDirectLeaseHandoff();

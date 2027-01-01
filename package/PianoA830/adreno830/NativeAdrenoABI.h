@@ -424,7 +424,8 @@ enum {
     NativeAdrenoDeviceCachedCoherent = 2, /* flags: unused until IO-coherent BO memory exists */
     NativeAdrenoDeviceRaytracing = 4,     /* flags: CX_MISC_SW_FUSE_VALUE.RAYTRACING was set at S2 */
     NativeAdrenoDeviceRenderServer = 8,   /* flags: this connection is the render server's (its window's size does not say so) */
-    NativeAdrenoDeviceDesktopTiles = 16   /* flags: the desktop's surfaces hold UBWC tiles, not rows (NativeGopDisplay GopDesktopTiles.h) */
+    NativeAdrenoDeviceDesktopTiles = 16,  /* flags: the desktop's surfaces hold UBWC tiles, not rows (NativeGopDisplay GopDesktopTiles.h) */
+    NativeAdrenoDeviceScaledTiles = 32    /* flags: so do those of a scaled desktop (SurfacePixels.h). A kernel without it reads rows there */
 };
 struct NativeAdrenoAbiDeviceInfo {
     uint32_t chip_id;             /* ADRENO_CHIPID, e.g. 0x43050a01 */

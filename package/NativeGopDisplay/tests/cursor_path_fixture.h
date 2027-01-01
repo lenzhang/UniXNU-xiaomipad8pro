@@ -157,18 +157,19 @@ struct GpuClient {
   IOSurface *rows = nullptr;   // null: no client answers
   void *decoded = nullptr;
   NGPImage tiles{};
+  uint32_t width = 3200, height = 2136;   // of the desktop it is asked for
 } gGpu;
 static OSObject *lookupProduct(uint32_t) { return nullptr; }
 gopgpu::Result gopgpu::present(IOMemoryMap *, const Frame &frame)
 {
   ++gGpu.offers;
-  assert(frame.format == NGP_DECODE_BGRA && frame.product && frame.width == 3200 && frame.height == 2136);
+  assert(frame.format == NGP_DECODE_BGRA && frame.product && frame.width == gGpu.width && frame.height == gGpu.height);
   if (!gGpu.rows) return Result::noClient;
   gGpu.decoded = frame.surface;
   gGpu.tiles = frame.product->layout;
   gGpu.rows->retain();
   frame.product->surface = gGpu.rows;
-  frame.product->layout = {0, 0, 12800, 27340800, 0, 0, 0};
+  frame.product->layout = {0, 0, gGpu.width * 4ull, gGpu.width * 4ull * gGpu.height, 0, 0, 0};
   return Result::gpu;
 }
 struct IOService {

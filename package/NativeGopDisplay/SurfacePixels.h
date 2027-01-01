@@ -13,8 +13,8 @@
  * DRM_FORMAT_MOD_QCOM_COMPRESSED) and the display controller reads them (Linux dpu_formats.c). The pixels are R, G, B, A in this
  * order whatever the surface's format says.
  *
- * Only a frame of the panel's size is compressed. The DPU's VIG pair is the one display path that decodes UBWC: the cursor plane,
- * the RGB scaler and an external head's composition all read rows, and none of them takes a frame of this size from '&BGA'. */
+ * Only a desktop is compressed: a frame of the panel's size, or of one of the sizes its VIG pair scales to the panel while it decodes
+ * them. The cursor plane and the packed copy of a scaled desktop are rows. */
 enum : uint32_t { SurfacePanelWidth = 3200, SurfacePanelHeight = 2136 };
 enum : uint32_t { SurfaceLosslessBgra = 0x26424741u };   /* '&BGA' */
 /* IOSurface value the Direct plugin sets when it binds a compressed desktop surface as UBWC tiles. Core Animation's
@@ -35,12 +35,21 @@ struct SurfacePixels {
 };
 
 static constexpr uint64_t surfaceAlign(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
-/* tiles: whether this WindowServer's desktop is compressed at all, one value for both ends (GopDesktopTiles.h). */
-static constexpr SurfacePixels surfacePixels(const SurfacePlane &plane, bool tiles)
+/* The desktops of the display's modes: 5 to 9 eighths of the panel, an eighth being 400 x 267 (GopModes.h kPanelEighths). */
+static constexpr bool surfaceDesktopSize(uint64_t width, uint64_t height, bool scaled)
+{
+    const uint64_t eighths = width / (SurfacePanelWidth / 8);
+    return width == eighths * (SurfacePanelWidth / 8) && height == eighths * (SurfacePanelHeight / 8) &&
+           (eighths == 8 || (scaled && eighths >= 5 && eighths <= 9));
+}
+/* tiles: whether this WindowServer's desktop is compressed at all, one value for both ends (GopDesktopTiles.h). scaled: whether the
+ * display decodes the scaled sizes too: always true in the display; the driver knows it from the kernel (NativeAdrenoDeviceScaledTiles).
+ * Core Animation's room is made for Apple's blocks, not for these: at some sizes the tiles do not fit in it, and both ends see rows. */
+static constexpr SurfacePixels surfacePixels(const SurfacePlane &plane, bool tiles, bool scaled)
 {
     /* Offset zero: the shader binding of an optimally laid out texture starts at its allocation. */
     if (!tiles || plane.pixelFormat != SurfaceLosslessBgra || plane.planes != 1 || !plane.compressionType || plane.bytesPerElement != 4 ||
-        plane.width != SurfacePanelWidth || plane.height != SurfacePanelHeight || plane.offset)
+        !surfaceDesktopSize(plane.width, plane.height, scaled) || plane.offset)
         return {};
     const uint64_t flagsRow = surfaceAlign(surfaceAlign(plane.width, 16) / 16, 64);
     const uint64_t flags = surfaceAlign(flagsRow * surfaceAlign(surfaceAlign(plane.height, 4) / 4, 16), 4096);

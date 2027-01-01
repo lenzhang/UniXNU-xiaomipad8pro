@@ -1295,7 +1295,7 @@ IOReturn NativeAdrenoUserClient::deviceInfo(NativeAdrenoAbiDeviceInfo *reply)
     *reply=*info_;
     if(window_bytes_){reply->va_start=window_start_;reply->va_size=window_bytes_;}
     if(reader_)reply->flags|=NativeAdrenoDeviceRenderServer;
-    if(desktop_tiles_)reply->flags|=NativeAdrenoDeviceDesktopTiles;
+    if(desktop_tiles_)reply->flags|=NativeAdrenoDeviceDesktopTiles|NativeAdrenoDeviceScaledTiles;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::attachStatus(const NativeAdrenoStatus *status)

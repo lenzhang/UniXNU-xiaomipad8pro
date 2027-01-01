@@ -655,6 +655,72 @@ static void scaledDesktopDirect()
   std::puts("NativeGopDisplay scaled desktops: 4 sizes direct with the pointer's plane, one refused frame packed and back, rate change, unfinished frame");
 }
 
+// The same desktops as the tiles Metal drew (W-463): the surface itself on the pipes, rows from the GPU for a CPU reader alone.
+static void scaledDesktopTiles()
+{
+  struct Case { uint32_t w, h; uint64_t pitch, data, metaPitch, meta; };   // Linux's sizes of a UBWC frame (dpu_formats.c)
+  goptiles::desktop.want(true);
+  goptiles::desktop.connected(9001);
+  for (const Case &c : {Case{3600, 2403, 14592, 35254272, 256, 155648}, {2800, 1869, 11264, 21086208, 192, 94208},
+                        {2400, 1602, 9728, 15720448, 192, 81920}, {2000, 1335, 8192, 11010048, 128, 45056}})
+    for (const bool room : {true, false}) {   // false: the surface is a page too small, and both ends see rows
+      const uint64_t bytes = c.meta + c.data - (room ? 0 : 4096), pitch = c.w * 4ull;
+      std::vector<uint8_t> image(bytes), decoded(pitch * c.h, 0x5a);
+      IOSurface a{.format = kFormatBGRALossless, .width = c.w, .height = c.h, .rowBytes = pitch, .memory = {bytes, image.data()},
+                  .planes = 1, .compression = 2, .plane = {c.w, c.h, 0, pitch, 4}}, b = a, arrow;
+      IOSurface rows{.memory = {decoded.size(), decoded.data()}};
+      gGpu = {.rows = &rows, .width = c.w, .height = c.h};
+      NativeGopDisplay d;
+      IOLock lock;
+      d.fCopyLock = &lock;
+      d.fDirectEnabled = d.scalerTakes = true;
+      unsigned serial = 0;
+      for (IOSurface *base : {&a, &b, &a}) {
+        Job job{};
+        job.kind = Job::kFull;
+        job.serial = ++serial;
+        job.base = base;
+        job.overlay = &arrow;
+        job.x1 = 1577;
+        job.y1 = 40;
+        job.fence = 1;
+        job.scaledWidth = c.w;
+        job.scaledHeight = c.h;
+        job.flip = job.fenced = job.scanoutFamilyReady = job.scanoutFullscreen = job.overlayChanged = true;
+        job.scanoutActive = job.scanoutChanged = 3;
+        job.scanout[0] = {d.producer, &base->memory, base->seed};
+        job.scanout[1] = {d.producer, &arrow.memory, arrow.seed};
+        bool flipped = false, shown = false;
+        assert(d.runDirectJob(job, true, true, flipped, &shown) && flipped && shown && d.dpu.base == base && d.dpu.visible);
+        const auto &f = d.dpu.scanned;
+        assert(f.surface == base && f.memory == &base->memory);
+        if (room)
+          assert(f.format == kFormatBGRALossless && f.planes == 2 && f.offset == c.meta && f.rowBytes == c.pitch && !f.plane.metaOffset &&
+                 f.plane.modifier == 0x0500000000000001ull && f.plane.metaStride == c.metaPitch && f.plane.metaBytes == c.meta &&
+                 f.plane.dataBytes == c.data && f.plane.seed == base->seed);
+        else
+          assert(f.format == kFormatBGRA && f.planes == 1 && !f.offset && f.rowBytes == pitch && !f.plane.modifier);
+      }
+      assert(d.fDirectHits == 3 && !d.fDirectFallbacks && !d.packed && !d.copies && !gGpu.offers);
+      assert(d.fSwapTimeline->compressedShown == (room ? 3u : 0u) && d.keepDirect());
+      // The packed copy, for a picture the pipes did not take, reads rows of the desktop's own size.
+      RowSource source;
+      NativeGopDisplay::Mapped mapped{};
+      if (!room) image.assign(image.size(), 0x5a);
+      assert(d.openSource(&b, &source, &mapped, true) && source.width == c.w && source.height == c.h && source.rowBytes == pitch);
+      assert(source.format == kFormatBGRA && source.bytes == (room ? decoded.data() : image.data()) && gGpu.offers == (room ? 1u : 0u));
+      if (room) {
+        assert(gGpu.decoded == &b && gGpu.tiles.offset == c.meta && gGpu.tiles.pitch == c.pitch && gGpu.tiles.flagsPitch == c.metaPitch);
+        gGpu.rows = nullptr;   // nobody decodes: the picture is held for another try, never read as rows
+        ++b.seed;
+        assert(!d.openSource(&b, &source, &mapped, true) && d.scratch.frameHeld);
+      }
+      assert(d.restoreDirect());
+    }
+  gGpu = {};
+  std::puts("NativeGopDisplay scaled desktops: the tiles of 4 sizes direct, rows where the surface has no room, one decode for a CPU reader");
+}
+
 // A frame that gets no lease is composed under the direct one before it, and the pointer moves on its plane meanwhile. The plane stays
 // over the composed picture, which has no pointer of its own. The boot framebuffer has its last whole picture until the new one is whole.
 static void pointerDuringFallback()
@@ -1120,6 +1186,7 @@ int main()
   directDesktopWithCursor();
   pointerDuringFallback();
   scaledDesktopDirect();
+  scaledDesktopTiles();
   directBootCover();
   windowServerLosslessDesktop();
   NativeGopDisplay d;

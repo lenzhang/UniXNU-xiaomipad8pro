@@ -2,6 +2,7 @@
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Wno-multichar -fsanitize=address,undefined -fno-sanitize-recover=all -I .. gop_direct_scanout_host.cpp -o /tmp/gop_direct_scanout_host && /tmp/gop_direct_scanout_host
 #include "GopDesktopTiles.h"
 #include "GopDirectScanout.h"
+#include "GopModes.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -658,7 +659,7 @@ static void scaledDesktopHandoff()
     Layer l = good; l.surface.fourcc = gopcompose::kFormatBGRALossless; l.surface.planes = 1;
     assert(ask(l) == Reason::none);                            // rows under CA's lossless tag
     l.surface.layout = Layout::compressed;
-    assert(ask(l) == Reason::format);
+    assert(ask(l) == Reason::format);                          // and with something else there than either end knows
     l = good; l.surface.fourcc = gopcompose::kFormatRGhA; l.surface.bytesPerElement = 8;
     assert(ask(l) == Reason::format);
     l = good; l.src.w -= 2;
@@ -681,6 +682,52 @@ static void scaledDesktopHandoff()
   assert(validatePixels(own, true) == Reason::bounds);
   // Beyond the scaler's ratios.
   assert(validatePixels(scaledDesktop(13000, 534), true) == Reason::geometry);
+}
+
+// The same desktops as tiles (W-463), where their surface has the room. Linux's numbers (dpu_formats.c), not the code's own answer.
+static void scaledDesktopTiles()
+{
+  struct Case { uint32_t w, h; uint64_t pitch, data, metaPitch, meta; };
+  for (const Case &c : {Case{3600, 2403, 14592, 35254272, 256, 155648}, {2800, 1869, 11264, 21086208, 192, 94208},
+                        {2400, 1602, 9728, 15720448, 192, 81920}, {2000, 1335, 8192, 11010048, 128, 45056}}) {
+    const auto describe = [&](uint64_t allocation, bool tiles, uint32_t w, uint32_t h) {
+      Layer l = scaledDesktop(w, h);
+      Surface &s = l.surface;
+      s.fourcc = gopcompose::kFormatBGRALossless;
+      s.planes = 1;
+      s.allocation = allocation;
+      s.layout = Layout::compressed;
+      placeLossless(s, 2, allocation, tiles);
+      s.layout = packedRgbLayout(s.layout, s);
+      return l;
+    };
+    const auto ask = [](const Layer &l) { return compositorHandoff(true, 3, 1, l, true, true); };
+    const uint64_t need = c.meta + c.data;
+    const Layer l = describe(need, true, c.w, c.h);
+    const Surface &s = l.surface;
+    assert(s.layout == Layout::compressed && s.offset == c.meta && s.rowBytes == c.pitch && s.ubwc.bytes == c.data);
+    const auto plane = compressedPlane(s, 9);
+    assert(plane.modifier == 0x0500000000000001ull && !plane.metaOffset && plane.metaStride == c.metaPitch && plane.metaBytes == c.meta &&
+           plane.dataBytes == c.data && plane.seed == 9);
+    assert(ask(l) == Reason::none && !bgraReadFormat(s) && bgraFetchFormat(s) == gopcompose::kFormatBGRALossless);
+    assert(validatePixels(l, false) == Reason::geometry);      // never an overlay
+    // No marker, a byte of room too little, or another size: rows at both ends, scanned out as they were.
+    for (const Layer &rows : {describe(need, false, c.w, c.h), describe(need - 1, true, c.w, c.h), describe(need, true, c.w - 8, c.h)})
+      assert(rows.surface.layout == Layout::linear && !rows.surface.ubwc.compressed() && !rows.surface.offset && ask(rows) == Reason::none);
+    Layer wide = describe(pianodpu::smmu::kWideBytes, true, c.w, c.h);   // a window's guard pages
+    assert(wide.surface.ubwc.compressed() && ask(wide) == Reason::bounds);
+    // A driver that was not told (an older kernel) draws rows at these sizes, and tiles at the panel's own.
+    const SurfacePlane drawn{SurfaceLosslessBgra, 1, 2, 0, c.w, c.h, 4, need};
+    static_assert(surfacePixels({SurfaceLosslessBgra, 1, 2, 0, 3200, 2136, 4, 27983872}, true, false).compressed());
+    assert(surfacePixels(drawn, true, true).compressed() && !surfacePixels(drawn, true, false).compressed() && !surfacePixels(drawn, false, true).compressed());
+  }
+  // The sizes are the display's own modes, and no others.
+  for (unsigned eighths = 1; eighths <= 32; ++eighths) {
+    const bool offered = std::find(std::begin(gopmodes::kPanelEighths), std::end(gopmodes::kPanelEighths), eighths) != std::end(gopmodes::kPanelEighths);
+    assert(surfaceDesktopSize(3200 * eighths / 8, 2136 * eighths / 8, true) == offered);
+    assert(surfaceDesktopSize(3200 * eighths / 8, 2136 * eighths / 8, false) == (eighths == 8));
+  }
+  assert(!surfaceDesktopSize(3600, 2402, true) && !surfaceDesktopSize(3599, 2403, true) && !surfaceDesktopSize(0, 0, true));
 }
 
 static void scaledCopyKeepsSourceEdges()
@@ -886,6 +933,7 @@ int main()
   desktopUbwcGuard();
   scaledSwapSnapshots();
   scaledDesktopHandoff();
+  scaledDesktopTiles();
   scaledCopyKeepsSourceEdges();
   idleWatchdogRecovery();
   yuvSurfaces();
