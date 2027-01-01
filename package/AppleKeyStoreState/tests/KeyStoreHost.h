@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -70,7 +71,11 @@ struct IOLock { std::mutex mutex; };
 inline IOLock *IOLockAlloc() { ++gAllocated; return new IOLock; }
 inline void IOLockFree(IOLock *l) { --gAllocated; delete l; }
 inline void IOLockLock(IOLock *l) { l->mutex.lock(); }
-inline void IOLockUnlock(IOLock *l) { l->mutex.unlock(); }
+inline thread_local std::function<void()> gNextUnlock;   // another thread that gets the lock the next time it is free
+inline void IOLockUnlock(IOLock *l) {
+    l->mutex.unlock();
+    if (const auto other = std::exchange(gNextUnlock, nullptr)) other();
+}
 constexpr uint64_t NSEC_PER_SEC = 1000000000;
 inline std::atomic<uint64_t> gContinuous{1000}, gAbsolute{1000};   // ns; the absolute clock stops in sleep
 inline uint64_t mach_continuous_time() { return gContinuous; }

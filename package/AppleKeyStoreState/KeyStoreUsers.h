@@ -112,6 +112,16 @@ class UserStates {
         }
         return changed;
     }
+    // With fLock held: the account's keys open and its screen unlocks. Returns whether that shows, and whether it is the first time.
+    bool opened(Node *n, bool &first) {
+        const bool changed = visible(n) != 0;
+        first = !n->unlockedSinceBoot;
+        n->open = n->unlockedSinceBoot = true;
+        n->locked = false;
+        n->deadline = 0;
+        fConsole = n->uid;
+        return changed;
+    }
     void announce(uint32_t message) {
         int32_t handle = kDeviceHandle;
         fService->messageClients(message, &handle, sizeof handle);
@@ -207,7 +217,7 @@ public:
                 changed = visible(n) != 1;
                 n->registered = n->open = false;
                 n->locked = true;
-                n->deadline = 0;
+                n->deadline = n->fingerGrant = 0;
                 ok = true;
             }
         }
@@ -223,7 +233,7 @@ public:
             if (staging.active) { staging.open = false; rc = kIOReturnSuccess; }
         } else if (handleUser(handle, uid)) {
             Node *n = ensure(uid, false);
-            if (n) n->open = false;
+            if (n) { n->open = false; n->fingerGrant = 0; }
             rc = n ? kIOReturnSuccess : kIOReturnNoMemory;
         }
         IOLockUnlock(fLock);
@@ -281,10 +291,10 @@ public:
         if (Node *n = find(uid ? uid : fConsole)) {
             const uint8_t before = visible(n);
             fConsole = n->uid;
+            if (delay < never) n->fingerGrant = 0;   // also when the lock comes later: none is given while one is pending
             if (delay == 0) {
                 n->locked = true;
                 n->deadline = 0;
-                n->fingerGrant = 0;
             } else if (!n->locked && !n->deadline && delay < never) {
                 uint64_t interval = 0;
                 nanoseconds_to_absolutetime((uint64_t)delay * NSEC_PER_SEC, &interval);
@@ -323,26 +333,24 @@ public:
         IOLockUnlock(fLock);
         return misses;
     }
-    // The account's finger: the misses before it are forgotten, and for SCREEN its screen may be unlocked for a moment.
+    // The account's finger: the misses before it are forgotten, and for SCREEN its screen unlocks, and may be for a moment.
     bool fingerMatched(uint32_t uid, bool screen) {
         uint64_t interval = 0;
+        bool changed = false, first = false;
         nanoseconds_to_absolutetime((uint64_t)kFingerGrantSeconds * NSEC_PER_SEC, &interval);
         IOLockLock(fLock);
         Node *n = find(uid);
         const bool allowed = n && n->unlockedSinceBoot && n->fingerMisses < kFingerMisses;
         if (allowed) {
             n->fingerMisses = 0;
-            if (screen) n->fingerGrant = mach_continuous_time() + interval;
+            if (screen) {
+                changed = opened(n, first);
+                n->fingerGrant = mach_continuous_time() + interval;
+            }
         }
         IOLockUnlock(fLock);
+        if (changed) announce(kLockStateChangedMessage);
         return allowed;
-    }
-    bool fingerGranted(uint32_t uid) const {
-        IOLockLock(fLock);
-        const Node *n = find(uid);
-        const bool granted = n && n->fingerGrant && mach_continuous_time() < n->fingerGrant;
-        IOLockUnlock(fLock);
-        return granted;
     }
     // The account's password was right, whatever it was asked for.
     void passwordProved(uint32_t uid) {
@@ -350,25 +358,21 @@ public:
         if (Node *n = find(uid)) n->fingerMisses = 0;
         IOLockUnlock(fLock);
     }
-    // The account's password or finger was checked: its keys open and its screen unlocks.
-    IOReturn unlock(uint32_t uid) {
+    // The account's password was checked: its keys open and its screen unlocks. With FINGER instead: only if a match still allows it,
+    // asked under the same lock, so that no lock of the screen comes in between.
+    IOReturn unlock(uint32_t uid, bool finger = false) {
         uint64_t next = 0;
         bool changed = false, first = false;
         IOLockLock(fLock);
-        changed = settle(mach_continuous_time(), next);
-        Node *n = ensure(uid, true);
-        if (n) {
-            changed |= visible(n) != 0;
-            first = !n->unlockedSinceBoot;
-            n->open = n->unlockedSinceBoot = true;
-            n->locked = false;
-            n->deadline = 0;
-            fConsole = uid;
-        }
+        const uint64_t now = mach_continuous_time();
+        changed = settle(now, next);
+        Node *n = finger ? find(uid) : ensure(uid, true);
+        const bool allowed = !finger || (n && n->fingerGrant && now < n->fingerGrant);
+        if (n && allowed) changed |= opened(n, first);
         IOLockUnlock(fLock);
         if (changed) announce(kLockStateChangedMessage);
-        if (first && n) announce(kFirstUnlockMessage);
-        return n ? kIOReturnSuccess : kIOReturnNoMemory;
+        if (first) announce(kFirstUnlockMessage);
+        return !allowed ? kIOReturnNotPermitted : n ? kIOReturnSuccess : kIOReturnNoMemory;
     }
     // Without a password: succeeds only while unlocked, and ends a pending lock (the wake within the lock delay).
     bool stayUnlocked(uint32_t uid) {

@@ -299,6 +299,33 @@ void finger() {
     pass(2, true);
     assert(login.unlock(-3, matched, 1) == kDenied);
 
+    // Every lock ends it, each well within the half minute: one with a delay, from the request on, and the bag's.
+    const auto touch = [&] { assert(piano_aks_finger_matched(kAlice, true, bytes(matched)) == kOK && secd.state(-3) == 4); };
+    Client daemon(service, gKeyStoreDaemon, 0);
+    assert(daemon.call(2, {}, 1) == kOK && daemon.call(5, {1, kAlice}) == kOK && login.setDelay(-3, 5, "") == kOK);
+    touch();
+    assert(login.call(8, {u64(-3)}) == kOK && login.unlock(-3, matched, 1) == kDenied);
+    pass(6);
+    assert(secd.state(-3) == 5 && login.unlock(-3, matched, 1) == kDenied && secd.state(-3) == 5);
+    touch();
+    assert(login.setDelay(-3, 0x7fffffff, "") == kOK && login.call(8, {u64(-3)}) == kOK && login.unlock(-3, matched, 1) == kOK);   // no lock at all
+    for (uint32_t closes : {13u, 4u}) {
+        std::vector<uint8_t> blob;
+        touch();
+        assert(daemon.call(closes, {u64(-501)}) == kOK && login.unlock(-3, matched, 1) == kDenied && secd.wrap(0, blob) == kDenied);
+    }
+
+    // A lock in the same moment, from another processor: whichever comes second counts, and a lock after the check is never undone.
+    const auto lock = [&] { assert(login.call(32, {u64(-3)}) == kOK); };
+    touch();
+    gNextUnlock = lock;
+    (void)login.unlock(-3, matched, 1);
+    assert(!gNextUnlock && secd.state(-3) == 5);
+    gNextUnlock = lock;
+    (void)piano_aks_finger_matched(kAlice, true, bytes(matched));
+    assert(!gNextUnlock && secd.state(-3) == 5 && login.unlock(-3, matched, 1) == kDenied);
+    touch();
+
     // Five wrong fingers in a row, then the password. A right one in between starts the count again.
     for (uint32_t n = 1; n < 5; ++n) assert(piano_aks_finger_missed(kAlice) == n);
     assert(piano_aks_finger_matched(kAlice, false, bytes(matched)) == kOK && piano_aks_finger_state(kAlice) == 0);

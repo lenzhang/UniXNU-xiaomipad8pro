@@ -309,10 +309,9 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     IOReturn unlockWithFinger(uint32_t uid, IOExternalMethodArguments *args) {
         Secret context;
         if (context.read(args->scalarInput[1], args->scalarInput[2], kAcmHandleBytes) != kIOReturnSuccess ||
-            context.length() != kAcmHandleBytes || !fUsers->fingerGranted(uid) || !fUsers->unlockedSinceBoot(uid) ||
-            !acmHasCredential(context.bytes(), kAcmBiometryMatched))
+            context.length() != kAcmHandleBytes || !acmHasCredential(context.bytes(), kAcmBiometryMatched))
             return kIOReturnNotPermitted;
-        return fUsers->unlock(uid);
+        return fUsers->unlock(uid, true);
     }
     IOReturn unlockDevice(IOExternalMethodArguments *args) {
         if (!may(kCapDevice)) return kIOReturnNotPermitted;
@@ -672,6 +671,5 @@ extern "C" uint32_t piano_aks_finger_missed(uint32_t uid) {
 }
 extern "C" IOReturn piano_aks_finger_matched(uint32_t uid, bool screen, const uint8_t context[16]) {
     if (!gAksUsers || !isUser(uid) || !context) return kIOReturnBadArgument;
-    if (!acmHasCredential(context, kAcmBiometryMatched) || !gAksUsers->fingerMatched(uid, screen)) return kIOReturnNotPermitted;
-    return screen ? gAksUsers->unlock(uid) : kIOReturnSuccess;
+    return acmHasCredential(context, kAcmBiometryMatched) && gAksUsers->fingerMatched(uid, screen) ? kIOReturnSuccess : kIOReturnNotPermitted;
 }
