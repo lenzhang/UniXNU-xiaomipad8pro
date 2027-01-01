@@ -253,7 +253,7 @@ DSP reads the right bytes.
 DirectInfer measured on a tablet that one HMX multiply gets slower the wider its result rows are spread: 2,048 rows of 8 KB take
 6.7 to 6.9 ms within 4 MB, 7.7 ms within 16 MB and 9.8 ms within 64 MB. Their explanation is the SMMU's TLB. So a buffer of 2 MiB
 or more that the driver allocates (`rpcmem_alloc`, and a DSP process's own heap requests) begins with as many contiguous 2 MiB
-pieces as the driver gets in 20 ms. File imports are not changed (above), nor is the process's message arena.
+pieces as the driver gets in a limited time. File imports are not changed (above), nor is the process's message arena.
 
 | Piece | What the SMMU reads | One TLB entry can cover |
 | --- | --- | --- |
@@ -268,13 +268,21 @@ pieces as the driver gets in 20 ms. File imports are not changed (above), nor is
   mini, and XNU's zeroing 3 us and 11 us.
 - **No search for 64 KiB pieces.** The first version asked for them after the 2 MiB ones. On tablet 2 that made a 352 MiB buffer
   take 1.93 s instead of 0.08 s, at about 0.35 ms a piece (DirectInfer): 20 ms would buy 57 of them, 1% of that buffer.
-- **The limit.** A buffer asks for pieces for 20 ms, keeps what it has, and takes ordinary pages for the rest. 20 ms is a quarter
-  of what that 352 MiB buffer takes with ordinary pages only. XNU passes about 4 GB of memory in that time, by the 0.24 s of a
-  failed search, which is three passes over 16 GB. If DirectInfer's 266 MiB buffer (0.46 s) was all 2 MiB pieces, one costs
-  3.5 ms, and a buffer now gets 6 of them, or 12 MiB. Where memory is free and contiguous it gets more.
-- **What a miss costs.** The limit cannot cut short a search under way, and a failed one takes about 0.24 s and holds up the whole
-  tablet. So a miss ends the asking, and for 5 s no buffer asks, as in the GPU driver. A test that frees a buffer and wants large
-  pages again waits 5 s first. An allocation never fails because memory is fragmented.
+- **The limit.** A buffer looks for pieces for 1 ms for each 2 MiB that it has, at least 20 ms, keeps what it has, and takes
+  ordinary pages for the rest. A piece saves the DSP about 2.3 ms, once, when it first maps the buffer (DirectInfer, tablet 2,
+  2027-01-02).
+- **What a search locks.** XNU's search (`vm_page_find_contiguous`) holds three locks of the whole system, the compressor's, the
+  page queues' and the free pages', and lets go of them for 10 us after every 1,000 pages. Page faults on all CPUs need them.
+  Nothing can stop a search. Without a piece it passes over all memory three times, with two zone collections between: 0.24 s on
+  the 16 GB tablet, 0.42 s on the 24 GB one (28 failed searches, 11,690 ms). In v1.3.8 that broke the limit
+  (`last_search_ms=398`).
+- **The driver looks first.** XNU keeps its free pages one by one and has no count of larger pieces. So before each search the
+  driver reads XNU's record of each page (`vm_pages`), without a lock, and applies XNU's own test, from the place where the last
+  search ended. It asks only if a whole 2 MiB is free or can be moved within the time that is left, at 12 us for each 2 MiB that
+  XNU passes (from the failed searches above), and if XNU has the free pages to move others into.
+- **What is left.** It is a guess. If the piece goes in between, or another driver has moved XNU's place, a search can take
+  longer; a failed one ends the asking for 5 s, as in the GPU driver. A found piece holds the locks while XNU takes its 512 pages
+  and copies those in use. An allocation never fails because memory is fragmented.
 - **A buffer without large pages.** `RPCMEM_ORDINARY_PAGES` (`0x100`) in the flags of `rpcmem_alloc`, `rpcmem_alloc2` or the user
   client's allocation: no search, 4 KiB pages as before. It is there to measure the gain against a control. Qualcomm's `rpcmem.h`
   uses bits 0 and 24 to 31, and Android's ION for Qualcomm chips bits 0, 13 and 16 to 31. All other bits are accepted and ignored.
@@ -290,17 +298,21 @@ pieces as the driver gets in 20 ms. File imports are not changed (above), nor is
 `machdep.piano_fastrpc_state` ends with a line that says how the buffers are made up, in bytes (an example):
 
 ```
-pages 2m=12582912 64k=0 4k=489684992 last_2m=12582912 last_64k=0 last_4k=463470592 searches=6 misses=0 paused=0 search_ms=21 last_search_ms=21
+pages 2m=12582912 64k=0 4k=489684992 last_2m=12582912 last_64k=0 last_4k=463470592 searches=6 misses=0 paused=0 none=1 search_ms=9 last_search_ms=9
 ```
 
 `2m`, `64k` and `4k` are all live buffers of the driver's own, the arenas included (they are in `4k`). `last_*` is the newest buffer
 of 2 MiB or more, of any program. `searches` counts the pieces asked for since the start, `misses` the failed ones, and `paused` the
-buffers that did not ask because of a miss in the last 5 s. `search_ms` is the time that large pages have cost since the start, and
-`last_search_ms` that of the buffer in `last_*`: the searches and everything each piece needs, the cleaning and the release
-included. It is 0 for a buffer that did not search. Read the line right after an allocation, and keep it with the
+buffers that did not ask because of a miss in the last 5 s. `none` counts the buffers that stopped because no piece was in reach:
+none in the memory that XNU passes in the time left, 3.3 GB in 20 ms. `search_ms` is the time that large pages have cost since the
+start, and `last_search_ms` that of the buffer in `last_*`: the searches and everything each piece needs, the cleaning and the
+release included. It is 0 for a buffer that did not search. Read the line right after an allocation, and keep it with the
 measurement: without large pages in `last_2m` the run says nothing about them.
 
-Not measured yet on a tablet: the gain, the time an allocation takes with the limit, and how many 2 MiB pieces fit into it.
+Measured by DirectInfer on tablet 2 with v1.3.8 (2027-01-02): 352 MiB take 41 to 44 ms, and 20 to 22 ms without large pages. The
+DSP's first use of such a buffer takes 390 to 480 ms with ordinary pages only. Once the model file is wired, few pieces are left
+(88 MB large, 1,091 MB small), so a program should allocate its large buffers before it imports its model. Not measured yet: the
+look before the search.
 
 ## D1: the NPU lane probe (REA 2026-12-16)
 

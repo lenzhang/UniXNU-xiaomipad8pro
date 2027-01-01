@@ -127,6 +127,7 @@ typedef struct {
        bit, single 4 KiB entries. now: all live ones, the processes' arenas included; last: the newest of 2 MiB or more. */
     struct PfDmaPages {uint64_t m2, k64, k4;} now, last;
     uint64_t searches, misses, paused;     /* for contiguous memory; paused: not asked for, 5 s after a miss */
+    uint64_t none;                         /* buffers that stopped asking because no contiguous 2 MiB were in reach */
     uint64_t search_us, last_search_us;    /* what contiguous memory took to get, in all and for the buffer in last */
     unsigned blocks, bank, banks, fsr, fsynr0;
     unsigned translating;                  /* the compute banks are ours and on */
@@ -150,11 +151,11 @@ static inline int pf_dma_state_text(char *out, size_t capacity, const PfDmaFacts
 static inline int pf_dma_pages_text(char *out, size_t capacity, const PfDmaFacts *f) {
     return snprintf(out, capacity,
              "pages 2m=%llu 64k=%llu 4k=%llu last_2m=%llu last_64k=%llu last_4k=%llu searches=%llu misses=%llu paused=%llu "
-             "search_ms=%llu last_search_ms=%llu\n",
+             "none=%llu search_ms=%llu last_search_ms=%llu\n",
              (unsigned long long)f->now.m2, (unsigned long long)f->now.k64, (unsigned long long)f->now.k4,
              (unsigned long long)f->last.m2, (unsigned long long)f->last.k64, (unsigned long long)f->last.k4,
              (unsigned long long)f->searches, (unsigned long long)f->misses, (unsigned long long)f->paused,
-             (unsigned long long)f->search_us / 1000, (unsigned long long)f->last_search_us / 1000);
+             (unsigned long long)f->none, (unsigned long long)f->search_us / 1000, (unsigned long long)f->last_search_us / 1000);
 }
 
 /* machdep.piano_fastrpc_ready (world readable): exactly one line, "stage=<int> (<stage name>) up=<0|1>

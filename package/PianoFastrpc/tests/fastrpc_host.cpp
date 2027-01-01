@@ -1112,8 +1112,8 @@ static void dma_run()
         CHECK(!strcmp(text, "dma bytes=51511296 high=51511296 limit=18537897984 failed=0 no_address=0 maps=2 unmaps=0 blocks=25 read_only=0\n"
                             "smmu bank=81 banks=10 faults=0 fsr=0 fsynr0=0 fault_address=0\n"));
         pf_dma_pages_text(text, sizeof text, &facts);
-        CHECK(!strcmp(text, "pages 2m=0 64k=0 4k=51204096 last_2m=0 last_64k=0 last_4k=24989696 searches=1 misses=1 paused=0 "
-                            "search_ms=0 last_search_ms=0\n"));
+        CHECK(!strcmp(text, "pages 2m=0 64k=0 4k=51204096 last_2m=0 last_64k=0 last_4k=24989696 searches=0 misses=0 paused=0 "
+                            "none=1 search_ms=0 last_search_ms=0\n"));
         a->retain();                                         // a CPU mapping outlives the handle
         a->release();
         CHECK(dma_reads_whole(a));
@@ -1189,8 +1189,8 @@ static void dma_run()
             PfBufferMemory *b = PfBufferMemory::make((2 << 20) + 4096);
             CHECK(b && !dmashim::failIn && dma_reads_whole(b) && pf_dma_facts().searches == was.searches);
             b->release();
-            b = PfBufferMemory::make((2 << 20) + 4096);      // ... and none there: one search, and then none for 5 s
-            CHECK(b && pf_dma_facts().misses == was.misses + 1);
+            b = PfBufferMemory::make((2 << 20) + 4096);      // ... and none there: no search
+            CHECK(b && pf_dma_facts().searches == was.searches && pf_dma_facts().none == was.none + 1);
             b->release();
         }
         for (int step = 1;; ++step) {
@@ -1677,8 +1677,8 @@ static void dma_large_pages()
     using namespace fastrpcsmmu;
     constexpr uint64_t M2 = PF_IOVA_BLOCK, K64 = kContiguousBytes, K4 = kPage;
     SmmuModel &m = dmashim::smmu;
-    const auto fresh = [](uint64_t m2) {
-        dmashim::available = m2;
+    const auto fresh = [](uint64_t m2, uint64_t gap = 2) {
+        dmashim::setAvailable(m2, gap);
         dmashim::searched = dmashim::missed = 0;
         dmashim::now += 5000000;
     };
@@ -1695,16 +1695,16 @@ static void dma_large_pages()
     const DmaState base;
     CHECK(!strcmp("", dmashim::errors ? "earlier errors" : ""));
     // The sizes: 2 MiB pieces that the system has; a length; how much of the buffer they make; the searches.
-    constexpr uint64_t many = 1 << 20;
+    constexpr uint64_t many = 680;
     const struct {uint64_t has, bytes, m2; unsigned asks;} rows[] = {
         {many, 455 * M2, 455 * M2, 455},                     // whole blocks: no table at all
         {many, M2, M2, 1},
         {many, M2 - K4, 0, 0},                               // below 2 MiB: as before
         {many, 3 * M2 + 5 * K64 + 3 * K4, 3 * M2, 3},
         {many, M2 + K4, M2, 1},
-        {70, 100 * M2 + K4, 70 * M2, 71},                    // fragmented: one miss ends the asking
-        {64, 65 * M2, 64 * M2, 65},                          // the miss is the first ask of a batch
-        {0, 64 * M2, 0, 1},
+        {70, 100 * M2 + K4, 70 * M2, 70},                    // fragmented: no search for what is not there
+        {64, 65 * M2, 64 * M2, 64},
+        {0, 64 * M2, 0, 0},
     };
     for (const auto &row : rows) {
         fresh(row.has);
@@ -1712,7 +1712,7 @@ static void dma_large_pages()
         PfBufferMemory *b = PfBufferMemory::make(row.bytes);
         is(dma_made(b), row.m2, 0, row.bytes - row.m2);
         CHECK_EQ(dmashim::searched, row.asks);
-        CHECK(dmashim::missed <= 1);
+        CHECK(!dmashim::missed);
         CHECK(dmashim::pieceBytesHigh <= 64 * M2);
         const PfDmaFacts f = pf_dma_facts();
         CHECK(f.now.m2 == row.m2 && !f.now.k64 && f.now.k4 == row.bytes - row.m2);
@@ -1730,53 +1730,155 @@ static void dma_large_pages()
         CHECK_EQ(pf_dma_facts().now.k4, PF_POOL_BYTES);
         arena->release();
     }
-    {   // after a miss nobody searches for 5 s
-        fresh(1);
+    {   // a piece can go between the look and the search: after such a miss nobody searches for 5 s
+        fresh(many);
         const PfDmaFacts was = pf_dma_facts();
+        dmashim::vanishes = true;
         PfBufferMemory *a = PfBufferMemory::make(2 * M2);
-        is(dma_made(a), M2, 0, M2);
+        dmashim::vanishes = false;
+        is(dma_made(a), 0, 0, 2 * M2);
         CHECK_EQ(pf_dma_facts().misses, was.misses + 1);
-        dmashim::available = many;
         dmashim::now += 4999999;
         PfBufferMemory *b = PfBufferMemory::make(2 * M2);
         is(dma_made(b), 0, 0, 2 * M2);
-        CHECK(dmashim::searched == 2 && pf_dma_facts().paused == was.paused + 1);
+        CHECK(dmashim::searched == 1 && pf_dma_facts().paused == was.paused + 1);
         dmashim::now += 1;
         PfBufferMemory *c = PfBufferMemory::make(2 * M2);
         is(dma_made(c), 2 * M2, 0, 0);
         for (PfBufferMemory *each : {a, b, c}) each->release();
         CHECK(DmaState{} == base);
     }
-    {   // a buffer asks for 20 ms and keeps what it has. Running out of time is no miss: the next buffer asks again
-        const struct {uint64_t takes, m2, ms;} slow[] = {
-            {1000, 20, 20}, {999, 21, 20}, {3500, 6, 21}, {19999, 2, 39}, {20000, 1, 20}, {240000, 1, 240}, {600, 32, 19}};
+    {   // a buffer asks for 1 ms for each 2 MiB, at least 20 ms, and keeps what it has. Running out of time is no miss
+        const struct {uint64_t takes, blocks, m2, ms;} slow[] = {
+            {1000, 32, 32, 32}, {1001, 32, 32, 32}, {1100, 32, 30, 33}, {3500, 32, 10, 35}, {1000, 176, 176, 176}, {2000, 176, 88, 176},
+            {1999, 176, 89, 177}, {1999, 20, 11, 21}, {2000, 20, 10, 20}, {2000, 2, 2, 4}, {20000, 2, 1, 20}, {19999, 2, 2, 39}};
         for (const auto &row : slow) {
-            fresh(many);
+            fresh(many, 0);
             dmashim::searchTakes = row.takes;
             const PfDmaFacts was = pf_dma_facts();
             PfBufferMemory *each[2];
             for (PfBufferMemory *&b : each) {
-                b = PfBufferMemory::make(32 * M2);
-                is(dma_made(b), row.m2 * M2, 0, (32 - row.m2) * M2);
+                b = PfBufferMemory::make(row.blocks * M2);
+                is(dma_made(b), row.m2 * M2, 0, (row.blocks - row.m2) * M2);
                 CHECK_EQ(pf_dma_facts().last_search_us, row.m2 * row.takes);
                 CHECK_EQ(pf_dma_facts().last_search_us / 1000, row.ms);
             }
             dmashim::searchTakes = 0;
             const PfDmaFacts f = pf_dma_facts();
-            CHECK(f.misses == was.misses && f.paused == was.paused && f.searches == was.searches + 2 * row.m2);
+            CHECK(f.misses == was.misses && f.paused == was.paused && f.none == was.none && f.searches == was.searches + 2 * row.m2);
             CHECK_EQ(f.search_us, was.search_us + 2 * row.m2 * row.takes);
             for (PfBufferMemory *b : each) b->release();
         }
         // The time of a failed search counts too, and a buffer that does not search took none.
-        fresh(0);
+        fresh(many);
         dmashim::searchTakes = 240000;
+        dmashim::vanishes = true;
         const uint64_t was = pf_dma_facts().search_us;
         PfBufferMemory *a = PfBufferMemory::make(2 * M2);
         CHECK_EQ(pf_dma_facts().last_search_us, 240000);
         PfBufferMemory *b = PfBufferMemory::make(2 * M2);
         dmashim::searchTakes = 0;
+        dmashim::vanishes = false;
         CHECK(!pf_dma_facts().last_search_us && pf_dma_facts().search_us == was + 240000);
         a->release();
+        b->release();
+        CHECK(DmaState{} == base);
+    }
+    {   // a search passes 2 MiB in 12 us. One that cannot end in time is not begun, and the next buffer with more time does it
+        const struct {uint64_t away, blocks; bool gets;} far[] = {
+            {0, 1, true}, {1666, 1, true}, {1667, 1, false}, {1667, 20, false}, {1667, 24, true}, {1999, 24, true}, {2000, 23, false}};
+        for (const auto &row : far) {
+            fresh(0);
+            const PfDmaFacts was = pf_dma_facts();
+            dmashim::setBlock((dmashim::searchAt + row.away) % 2048, 3);
+            dmashim::passTakes = 12;
+            dmashim::longest = 0;
+            PfBufferMemory *b = PfBufferMemory::make(row.blocks * M2);
+            dmashim::passTakes = 0;
+            is(dma_made(b), row.gets * M2, 0, (row.blocks - row.gets) * M2);
+            CHECK(dmashim::longest <= std::max<uint64_t>(20000, row.blocks * 1000) && !dmashim::missed);
+            CHECK_EQ(pf_dma_facts().none, was.none + (row.blocks > row.gets));
+            b->release();
+        }
+        // Time that is spent shortens the reach: 15 ms for the first piece leave 5 ms, and the next one is 12 ms away.
+        fresh(0);
+        dmashim::setBlock(dmashim::searchAt, 3);
+        dmashim::setBlock((dmashim::searchAt + 1001) % 2048, 3);
+        dmashim::passTakes = 12;
+        dmashim::searchTakes = 15000;
+        PfBufferMemory *two = PfBufferMemory::make(2 * M2);
+        dmashim::passTakes = dmashim::searchTakes = 0;
+        is(dma_made(two), M2, 0, M2);
+        CHECK_EQ(pf_dma_facts().last_search_us, 15000);
+        two->release();
+        // Nothing anywhere, and a buffer with all the time there is: no search, and no pause for the next one.
+        fresh(0);
+        PfBufferMemory *b = PfBufferMemory::make(1000 * M2);
+        CHECK(b && !dmashim::searched);
+        if (b) b->release();
+        const uint64_t paused = pf_dma_facts().paused;
+        dmashim::setAvailable(many);
+        b = PfBufferMemory::make(2 * M2);
+        is(dma_made(b), 2 * M2, 0, 0);
+        CHECK_EQ(pf_dma_facts().paused, paused);
+        b->release();
+        CHECK(DmaState{} == base);
+    }
+    {   // the look and XNU's own test agree on every kind of page, wherever it lies in the piece
+        for (unsigned kind = 0; kind < 16 * 11; ++kind) for (const unsigned at : {0u, 255u, 511u}) {
+            fresh(0);
+            const uint64_t block = dmashim::searchAt;
+            dmashim::setBlock(block, 3);
+            vm_page &page = dmashim::pagesOf(block)[at];
+            page.q_state = kind % 16 & 15;
+            page.tabled = 1;
+            page.busy = 0;
+            switch (kind / 16) {
+            case 1: page.busy = 1; break;
+            case 2: page.tabled = 0; break;
+            case 3: page.gobbled = 1; break;
+            case 4: page.laundry = 1; break;
+            case 5: page.wanted = 1; break;
+            case 6: page.cleaning = 1; break;
+            case 7: page.overwriting = 1; break;
+            case 8: page.free_when_done = 1; break;
+            case 9: page.dirty = page.precious = page.pmapped = page.xpmapped = page.wpmapped = page.clustered = page.hashed = 1; break;
+            case 10: page.absent = page.error = page.unused = page.canonical = page.lopage = 1; page.others = 63; page.on_specialq = 3; break;
+            }
+            if (page.q_state == 15) continue;                // there is no such queue
+            const bool can = dmashim::relocatable(page);
+            PfBufferMemory *b = PfBufferMemory::make(M2);
+            CHECK(dmashim::searched == can && !dmashim::missed && pf_dma_facts().last.m2 == can * M2);
+            b->release();
+        }
+    }
+    {   // too few free pages for XNU to put its own pages elsewhere: no search
+        fresh(many);
+        const unsigned count = vm_page_free_count;
+        vm_page_free_count = vm_page_free_reserved + 511;
+        PfBufferMemory *b = PfBufferMemory::make(M2);
+        CHECK(!dmashim::searched);
+        b->release();
+        ++vm_page_free_count;
+        b = PfBufferMemory::make(M2);
+        CHECK(dmashim::searched == 1);
+        b->release();
+        vm_page_free_count = count;
+    }
+    {   // another driver moved XNU's place, or its memory begins elsewhere: the next piece tells where it goes on
+        fresh(many);
+        dmashim::searchAt = (dmashim::searchAt + 1000) % 2048;
+        PfBufferMemory *b = PfBufferMemory::make(40 * M2);
+        is(dma_made(b), 40 * M2, 0, 0);
+        b->release();
+        // A kernel with another struct vm_page: one piece, then the pause.
+        fresh(many);
+        dmashim::strange = true;
+        const PfDmaFacts was = pf_dma_facts();
+        b = PfBufferMemory::make(3 * M2);
+        dmashim::strange = false;
+        is(dma_made(b), M2, 0, 2 * M2);
+        CHECK(dmashim::searched == 1 && pf_dma_facts().misses == was.misses + 1);
         b->release();
         CHECK(DmaState{} == base);
     }
@@ -1925,7 +2027,7 @@ static void dma_large_pages()
         CHECK_EQ(at(blockOf(pageEntry(0x40000000)), 21), 0x40000000 + 21 * kPage);
         CHECK(!at(blockOf(pageEntry(0x40001000)), 21));
     }
-    dmashim::available = 0;
+    dmashim::setAvailable(0);
     CHECK_EQ(dmashim::errors, 0);
 }
 

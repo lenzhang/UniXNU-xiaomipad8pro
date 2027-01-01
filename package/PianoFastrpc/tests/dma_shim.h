@@ -138,10 +138,10 @@ inline bool isWired(uint64_t pa) {
 // after a 2 MiB boundary; or all in one aligned piece.
 enum class Layout {Scattered, Mixed, Misaligned, Contiguous};
 inline Layout layout;
-// Contiguous memory: how many pieces of 2 MiB the system has, the driver's searches, and how long each takes (us).
-inline uint64_t available;
+// Contiguous memory: the driver's searches, and how long each takes (us) beside the blocks it passes.
 inline unsigned searched, missed;
 inline uint64_t searchTakes;
+inline bool strange;                                 // a piece's pages do not read as wired
 inline bool misplaced;                               // pieces that are not aligned as asked
 inline uint64_t pieceBytes, pieceBytesHigh;          // the pieces' kernel mappings, now and at most
 inline uint64_t pieceSlots;                          // kernel addresses given to pieces so far
@@ -161,11 +161,69 @@ inline std::vector<uint64_t> takePages(uint64_t bytes) {
         return pages;
     }
     for (uint64_t n = 0; n < bytes / 4096; ++n) {
-        if (!(n % 4)) ++nextCluster;
+        if (!(n % 4)) do ++nextCluster; while (isWired(0x880000000 + (nextCluster * 40503 % 0x100000) * 16384));
         pages.push_back(0x880000000 + (nextCluster * 40503 % 0x100000) * 16384 + n % 4 * 4096);
         rule(wired.insert(pages.back()).second, "a page has two owners");
     }
     return pages;
+}
+}  // namespace dmashim
+
+// XNU's record of each page (osfmk/vm/vm_page.h), for 4 GiB that only contiguous pieces come from.
+struct vm_page {
+    uint32_t pageq[2], specialq[2], listq[2], next, object;
+    uint64_t offset;
+    uint16_t wire_count;
+    struct {uint8_t q_state : 4, on_specialq : 2, lopage : 1, canonical : 1;};
+    struct {uint8_t gobbled : 1, laundry : 1, others : 6;};
+    uint32_t busy : 1, wanted : 1, tabled : 1, hashed : 1, unused : 1, clustered : 1, pmapped : 1, xpmapped : 1, wpmapped : 1,
+        free_when_done : 1, absent : 1, error : 1, dirty : 1, cleaning : 1, precious : 1, overwriting : 1, more : 16;
+};
+static_assert(sizeof(vm_page) == 48);
+inline unsigned vm_pages_count = 2048 * 512, vm_pages_first_pnum = 0x780000, vm_page_free_count = 100000, vm_page_free_reserved = 7000;
+inline vm_page *vm_pages = static_cast<vm_page *>(calloc(vm_pages_count, sizeof(vm_page)));
+namespace dmashim {
+inline uint64_t searchAt;                            // the 2 MiB block where XNU's search goes on
+inline uint64_t passTakes;                           // us for each block that it passes
+inline uint64_t longest;                             // us of the longest search so far
+inline bool vanishes;                                // what looked free is gone when the search comes
+inline std::set<uint64_t> given;                     // blocks given out
+inline vm_page *pagesOf(uint64_t block) {return vm_pages + block * 512;}
+inline void setBlock(uint64_t block, unsigned state) {
+    for (unsigned i = 0; i < 512; ++i) {pagesOf(block)[i] = {}; pagesOf(block)[i].q_state = state & 15; pagesOf(block)[i].busy = 1;}
+}
+// n free blocks from XNU's place on, `gap` used ones before each.
+inline void setAvailable(uint64_t n, uint64_t gap = 2) {
+    for (uint64_t i = 0; i < 2048; ++i) {
+        const uint64_t block = (searchAt + i) % 2048;
+        if (given.count(block)) continue;
+        const bool is = i % (gap + 1) == gap && n;
+        setBlock(block, is ? 3 : 1);
+        n -= is;
+    }
+}
+// vm_page_is_relocatable(): 0 no queue, 1 wired, 3 free, 4 a CPU's free list, 7 pageout, 14 wired for I/O.
+inline bool relocatable(const vm_page &m) {
+    if (m.q_state == 1 || m.q_state == 14 || m.gobbled || m.laundry || m.wanted || m.cleaning || m.overwriting || m.free_when_done) return false;
+    if (m.q_state == 0 || m.q_state == 4 || m.q_state == 7) return false;
+    return m.q_state == 3 || (m.tabled && !m.busy);
+}
+// vm_page_find_contiguous() for 2 MiB: the block, or -1 after three passes.
+inline int64_t findContiguous() {
+    for (uint64_t i = 0; i < 2048 && !vanishes; ++i) {
+        const uint64_t block = (searchAt + i) % 2048;
+        unsigned good = 0;
+        while (good < 512 && relocatable(pagesOf(block)[good])) ++good;
+        if (good < 512) continue;
+        longest = std::max(longest, i * passTakes);
+        now += i * passTakes;
+        searchAt = (block + 1) % 2048;
+        return int64_t(block);
+    }
+    longest = std::max(longest, 3 * 2048 * passTakes);
+    now += 3 * 2048 * passTakes;
+    searchAt = 0;
+    return -1;
 }
 }  // namespace dmashim
 
@@ -361,12 +419,15 @@ inline IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t user, u
 // The VM object behind a contiguous piece: its pages live as long as somebody wires them.
 struct PieceObject {
     uint64_t pa, bytes;
+    int64_t block;
     int wires = 0;
     void wire() {if (!wires++) for (uint64_t o = 0; o < bytes; o += 4096) dmashim::rule(dmashim::wired.insert(pa + o).second, "a page has two owners");}
     void unwire() {
         dmashim::rule(wires > 0, "a piece is unwired too often");
         if (--wires) return;
         for (uint64_t o = 0; o < bytes; o += 4096) {dmashim::wired.erase(pa + o); dmashim::dirty.erase(pa + o);}
+        dmashim::given.erase(block);
+        dmashim::setBlock(block, 3);
     }
 };
 
@@ -397,11 +458,11 @@ public:
         ++searched;
         now += searchTakes;
         const bool failed = fails();
-        if (failed || !available) {++missed; return false;}
-        --available;
-        nextLarge = (nextLarge + bytes - 1) & ~(bytes - 1);
-        piece = std::make_shared<PieceObject>(PieceObject{nextLarge + (misplaced ? 4096 : 0), bytes});
-        nextLarge += 3 * bytes;                      // no two pieces adjoin
+        const int64_t block = failed ? -1 : findContiguous();
+        if (block < 0) {++missed; return false;}
+        given.insert(block);
+        setBlock(block, strange ? 9 : 14);           // wired for I/O by the descriptor
+        piece = std::make_shared<PieceObject>(PieceObject{(vm_pages_first_pnum + uint64_t(block) * 512) * 4096 + (misplaced ? 4096 : 0), bytes, block});
         piece->wire();
         for (uint64_t o = 0; o < bytes; o += 4096) dirty[piece->pa + o] = 64;
         length = bytes;
@@ -441,6 +502,7 @@ public:
     IOReturn complete(IODirection = 0) override {drop(); return kIOReturnSuccess;}
     IOByteCount getLength() const override {return length;}
     addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *run, IOOptionBits = 0) override {
+        if (piece) {if (run) *run = length - offset; return piece->pa + offset;}      // wired from the start
         const uint64_t n = offset / 4096;
         if (!holds || n >= pages.size() || (!known.count(n) && dmashim::fails())) return 0;
         known.insert(n);
