@@ -5178,6 +5178,7 @@ void PianoPower::stepPolicy(uint64_t now)
       note("policy: sleep cancellation refused while charge handover is unverified");
   }
   if (fHandover.takeAck(o.handoverReady, now)) {
+    piano_adsp_sleep_monitor();
     acknowledgeSetPowerState();
     if (!o.handoverReady) {
       fHandoverFault = true;

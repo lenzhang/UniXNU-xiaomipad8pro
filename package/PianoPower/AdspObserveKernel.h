@@ -105,6 +105,81 @@ void registerSleepStats() {
     static struct sysctl_oid oid;
     pianoobserve::registerReadOnly(oid,"piano_rpmh_subsys",0,sysctlSleepStats);
 }
+
+// ---- who holds CX up in a system sleep (CxHolders.h; docs/power.md section 3.8) ----
+// machdep.piano_cx_monitor (root; 0, the default: off): with 1 the AOP writes down, for each system sleep, who held CX. It wakes once a
+// second for that, so a sleep whose battery use is measured has it off. machdep.piano_cx_holders (root, read only) has the last one.
+int gCxMonitor;
+struct CxSleep {
+    Window ram;
+    uint32_t words[cxholders::kBytes / 4];
+    uint64_t at;                 // the counter when they were read, just after the wake
+    uint32_t sleeps;             // sleeps read
+    int sent;                    // the last message: 0, or why it did not reach the AOP
+    bool on;                     // the monitor runs (PianoPower's thread)
+    volatile bool due;           // a sleep began with it on
+} gCxSleep;
+int cxSend(const char *text) {
+    if (!gAoss.va || !gIpcc.va || !gKnobs.qmp) return -6;
+    PianoAossMailboxGuard mailbox;
+    if (!mailbox.take(10)) return -16;
+    QcomQmp qmp;                 // the link the DSP's start opened is taken as it is
+    qcom_qmp_init(&qmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
+    unsigned ms = 0;
+    while (qcom_qmp_step(&qmp) != QcomQmpOpen && qmp.state > 0 && ms++ < 100) IOSleep(1);
+    if (qmp.state != QcomQmpOpen) return qmp.state < 0 ? qmp.state : -60;
+    if (const int rc = qcom_qmp_send(&qmp, text); rc != QcomQmpSending) return rc;
+    for (ms = 0; qcom_qmp_step(&qmp) != QcomQmpOpen; IOSleep(1))
+        if (ms++ == 100) {qcom_qmp_abandon(&qmp); return -60;}
+    return 0;
+}
+void cxRead(uint32_t (&words)[cxholders::kBytes / 4]) {
+    for (uint32_t i = 0; i < cxholders::kBytes / 4; ++i) words[i] = rd(gCxSleep.ram, 4 * i);
+}
+void cxTell(pianoobserve::Text &t, const char *what, const uint32_t (&words)[cxholders::kBytes / 4]) {
+    cxholders::Seen seen;
+    const bool valid = cxholders::decode(words, seen);
+    t.add("%s status=%s lines=%u cx_off=%u head=%08x/%08x first=%llu last=%llu\n", what, valid ? "ok" : "no-log", seen.lines, seen.off,
+          seen.head[0], seen.head[1], (unsigned long long)seen.first, (unsigned long long)seen.last);
+    for (unsigned i = 0; i < cxholders::kCount; ++i)
+        if (seen.held[i]) t.add("  client=%s lines=%u low=%u high=%u\n", cxholders::kClients[i], seen.held[i], seen.low[i], seen.high[i]);
+    for (unsigned i = 0; valid && i < 2 + seen.lines * cxholders::kLineWords; ++i) t.add("%s%08x", i % 8 == 2 || !i ? "\n  " : " ", words[i]);
+    t.add("\n");
+}
+int sysctlCxHolders(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return pianoobserve::readOnly(req,[](pianoobserve::Text &t){
+        uint64_t now=0;
+        __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(now));
+        t.add("cx-holders version=1 monitor=%d running=%u sent=%d sleeps=%u read_at=%llu now=%llu\n", __atomic_load_n(&gCxMonitor,__ATOMIC_ACQUIRE),
+              gCxSleep.on, gCxSleep.sent, gCxSleep.sleeps, (unsigned long long)gCxSleep.at, (unsigned long long)now);
+        if (gCxSleep.sleeps) cxTell(t, "last-sleep", gCxSleep.words);
+        if (!gCxSleep.ram.va) return;
+        static uint32_t words[cxholders::kBytes / 4];   // readers of a root-only diagnostic may mix two pictures of one log
+        cxRead(words);
+        cxTell(t, "live", words);
+    });
+}
+int sysctlCxMonitor(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int v = __atomic_load_n(&gCxMonitor, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oid, &v, 0, req);
+    if (error || !req->newptr) return error;
+    if (v != 0 && v != 1) return EINVAL;
+    __atomic_store_n(&gCxMonitor, v, __ATOMIC_RELEASE);
+    return 0;
+}
+void registerCxHolders() {
+    static struct sysctl_oid holders, monitor;
+    pianoobserve::registerReadOnly(holders, "piano_cx_holders", 0, sysctlCxHolders);
+    monitor.oid_parent = &sysctl__machdep_children;
+    monitor.oid_number = OID_AUTO;
+    monitor.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_OID2 | CTLFLAG_LOCKED);
+    monitor.oid_name = "piano_cx_monitor";
+    monitor.oid_handler = sysctlCxMonitor;
+    monitor.oid_fmt = "I";
+    monitor.oid_descr = "PianoPower: the AOP records who holds CX up in each system sleep (root; 1 = on, from the next sleep)";
+    monitor.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&monitor);
+}
 void registerObserve() {
     static struct sysctl_oid oid[4];
     static const char *const names[]={"piano_glink_fifo","piano_smem_state","piano_smem_crash","piano_glink_owner"};

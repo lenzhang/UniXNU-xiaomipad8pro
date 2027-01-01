@@ -59,6 +59,7 @@
 extern "C" { uint32_t piano_aoss_mailbox_owner; }
 #include "AdspObserve.h"
 #include "AdspTrace.h"
+#include "CxHolders.h"
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
 #include <PianoRpmhVote.h>
@@ -1709,6 +1710,29 @@ extern "C" void piano_adsp_wake(void) {wake(kEvSend);}
 // After every suspend: what the DSP sent while the kernel's idle loop cleared its doorbells (k27 0206) is read now.
 extern "C" void piano_adsp_wake_drain(void) {
     if (gStarted) wake(kEvGlink | kEvSmp2p | kEvAop);
+    if (!__atomic_exchange_n(&gCxSleep.due, false, __ATOMIC_ACQ_REL)) return;
+    cxRead(gCxSleep.words);
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(gCxSleep.at));
+    ++gCxSleep.sleeps;
+    cxholders::Seen seen;
+    char line[256] = {};
+    pianoobserve::Text t = {line, sizeof line};
+    const bool valid = cxholders::decode(gCxSleep.words, seen);
+    cxholders::holders(t, seen);
+    say("cx: %s: %u lines of %u ms, CX off in %u, held by:%s", valid ? "the AOP's log of this sleep" : "the AOP wrote no log", seen.lines,
+        seen.head[1] & 0xffff, seen.off, line);
+}
+
+// The system goes to sleep, on PianoPower's thread before it answers the power change: the monitor is started, or stopped once after the
+// switch went off. At most 0.3 s, and the sleep goes on whatever the AOP says.
+extern "C" void piano_adsp_sleep_monitor(void) {
+    const bool want = __atomic_load_n(&gCxMonitor, __ATOMIC_ACQUIRE) != 0;
+    if (!want && !gCxSleep.on) return;
+    if (!mapWindow(gCxSleep.ram, cxholders::kBase, cxholders::kBytes)) gCxSleep.sent = -12;
+    else gCxSleep.sent = cxSend(want ? cxholders::kStart : cxholders::kStop);
+    if (!gCxSleep.sent) gCxSleep.on = want;
+    else say("cx: the monitor did not %s (%d)", want ? "start" : "stop", gCxSleep.sent);
+    __atomic_store_n(&gCxSleep.due, gCxSleep.on, __ATOMIC_RELEASE);
 }
 
 extern "C" uint64_t piano_adsp_now_ms(void) {return nowMs();}
@@ -1766,6 +1790,7 @@ extern "C" void piano_adsp_start(void) {
     __atomic_store_n(&gTraceEnabled, sensors == 4, __ATOMIC_RELEASE);
     if (gTraceEnabled) registerObserve();
     registerSleepStats();   // machdep.piano_rpmh_subsys: read only, on every boot
+    registerCxHolders();    // machdep.piano_cx_monitor and _holders: off until asked for
     if (gTraceEnabled) say("[sens-trace1] ev=armed cap=64-per-port-per-boundary doorbells=64-per-direction trigger=first-514");
     if (gKnobs.delay > 600) gKnobs.delay = 600;
     if (gKnobs.map > 2) gKnobs.map = 0;

@@ -248,3 +248,7 @@ BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors.
 End any active pump or raised PD/PPS/QC charge session before shutdown or restart, honouring the pump session's
 0 mA buck barrier while SC8541 stops and waiting up to 10 s for the 5 V withdrawal and VBUS < 6 V readback.
 No donor board, SUPERVOOC or battery values.
+
+Linux (Xiaomi's GPL-2.0 kernel for this SoC, drivers/soc/qcom/sys_pm_vx.c) and this tablet's stock device tree (qcom,sys-pm-sun):
+facts only, for CxHolders.h (W-522): the address and layout of the AOP's low-power monitor log, its two messages and the order of its
+clients' names. No code is taken.

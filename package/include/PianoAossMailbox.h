@@ -12,9 +12,9 @@ public:
     PianoAossMailboxGuard(const PianoAossMailboxGuard &) = delete;
     PianoAossMailboxGuard &operator=(const PianoAossMailboxGuard &) = delete;
 
-    bool take()
+    bool take(unsigned tries = 500)   // 10 ms apart
     {
-        for (unsigned i = 0; i < 500; ++i) {
+        for (unsigned i = 0; i < tries; ++i) {
             uint32_t free = 0;
             if (__atomic_compare_exchange_n(&piano_aoss_mailbox_owner, &free, 1u, false,
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
