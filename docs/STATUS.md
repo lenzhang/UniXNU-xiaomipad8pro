@@ -1,9 +1,9 @@
 English | [简体中文](STATUS.zh-CN.md)
 
-# Support status (v1.3.8, 2027-01-02)
+# Support status (v1.3.9, 2027-01-02)
 
-**New in v1.3.8**: exFAT and FAT disks, OpenCL, charging while switched off, deeper sleep and downloads on demand such as wallpapers. What was
-measured is in the rows below; the rest is in the [release notes](release-notes/v1.3.8.en.md).
+**New in v1.3.9**: fingerprint unlock, a faster kernel, and a split on-screen keyboard that loses no letters. What was measured is in the rows
+below; the rest is in the [release notes](release-notes/v1.3.9.en.md).
 
 One row per feature. ✅ works, measured on a tablet · 🟡 works, with the gap named · ❌ does not work. "Tablet 1" has 16 GB, "tablet 2" 24 GB.
 Older builds and their tables are in Git's history and in the `results-*.md` pages. Open problems in plain words: [Known issues](known-issues.md).
@@ -41,7 +41,7 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 | ✅ | On-screen keyboard, touch lock (PIN, pattern) | tablet 1, 12-31 and 01-01 | its new place on the password page is not verified on a tablet yet |
 | 🟡 | Face unlock | since `v1.3.4` | a photo can fool it |
 | 🟡 | Xiaomi Focus Pen | host tests only | waits for a user with the pen |
-| 🟡 | Fingerprint (Touch ID) | the contributor's own tablet, before our changes | our version has passed host checks only |
+| 🟡 | Fingerprint (Touch ID) | the service starts, stops and falls back; the page that adds a finger opens and cancels (tablet 1, 01-02) | adding a finger and unlocking are not verified with our version yet |
 
 ## Media and wireless
 

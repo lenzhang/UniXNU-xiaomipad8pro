@@ -1,9 +1,9 @@
 # Known issues
 
-What you can run into with `v1.3.8`, and what has changed since `v1.3.7`. Checked on 2027-01-02 against the code, our two
+What you can run into with `v1.3.9`, and what has changed since `v1.3.7`. Checked on 2027-01-02 against the code, our two
 tablets and the reports users sent. Older entries are in Git's history. What works: [Support status](STATUS.md).
 
-"Since v1.3.8" means: the change is in that version and tested on a computer. It has run on a tablet only where it says "verified".
+"Since v1.3.8" or "since v1.3.9" means: the change is in that version and tested on a computer. It has run on a tablet only where it says "verified".
 
 ## Installation
 
@@ -40,6 +40,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **Apple Music and other protected (FairPlay) content does not play.** It needs keys that only Apple's hardware has. Not planned.
 - **The speakers are 4.5 dB quieter than in HyperOS** up to v1.3.7. Since v1.3.8 the installer reads this tablet's own speaker values from its
   HyperOS, and the driver plays as loud with speaker protection on ([Audio §12.2](drivers/audio.md)); not verified on a tablet yet.
+- **The Bilibili client uses much power for a video**: while its home window is open, it redraws at the display's rate all the time. Minimise
+  that window and switch the comments off: about 7.5 W became about 5.5 W, measured on tablet 1 (`W-533`).
 - **There is no Dolby processing**, so the speakers still sound different from HyperOS.
 - **GoodNotes closes when a PDF is opened** up to v1.3.7. Changed since v1.3.8 (`W-531`); not tried with GoodNotes itself yet.
 - **The wallpaper cannot be changed or downloaded, and dictation and voices do not download** up to v1.3.7. Changed since v1.3.8,
@@ -70,13 +72,13 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **With some display sizes ("More Space" and others) moving windows is less smooth** than with the default size. Being worked on.
 - **An external display at 60 Hz may show fewer than 60 pictures a second** up to v1.3.7. Changed since v1.3.8 (`W-511`); not verified on
   a tablet yet.
-- **On the split on-screen keyboard, letters are lost when one thumb comes down before the other is up** (`W-580`). The change in v1.3.8 had
-  no effect on the tablet; open. The whole keyboard is right.
+- **On the split on-screen keyboard, letters are lost when one thumb comes down before the other is up** up to v1.3.8. Since v1.3.9
+  none is lost, verified on tablet 1 (`W-580`).
 - **On the password page the on-screen keyboard covers part of the clock** up to v1.3.7. Changed since v1.3.8 (`W-489`); not verified on a
   tablet yet.
 - **Xiaomi Focus Pen**: since `v1.3.7` it should write. We have no such pen and wait for a user's word.
 - **The display may flicker a few times after unlocking** (one user). Record it once with `Report a Problem`; `v1.3.7` keeps what we need.
-- **Fingerprint unlock** is new in `v1.3.8` and has passed host checks only. It needs one update with the installer. App Store purchases and
+- **Fingerprint unlock** is new in `v1.3.9`. Adding a finger and unlocking are not verified on a tablet yet. It needs one update with the installer. App Store purchases and
   Apple Pay ask for the password. A photo can fool the face unlock.
 
 ## Not available
