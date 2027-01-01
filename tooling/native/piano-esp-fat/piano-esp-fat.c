@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -32,6 +33,9 @@
 #include <sys/disk.h>
 #include <sys/ioctl.h>
 #endif
+
+/* A device has no advisory lock of its own; piano-update.sh runs fsck_msdos under the same file (lockf -k). */
+#define DEVICE_LOCK      "/private/var/run/piano-esp-fat.lock"
 
 #define PAGE_ALIGN_BYTES 16384u
 #define IO_CHUNK_BYTES   (4u * 1024u * 1024u)
@@ -93,6 +97,7 @@ static void *alloc_aligned_zero(size_t size) {
 
 typedef struct {
     int fd;
+    int lock_fd;
     bool writable;
     uint64_t dev_bytes;
     uint32_t io_align;
@@ -286,12 +291,16 @@ static void esp_close(EspFat *v) {
         close(v->fd);
         v->fd = -1;
     }
+    if (v->lock_fd >= 0) {
+        close(v->lock_fd);
+    }
     free(v->fat_bytes);
     free(v->fat_dirty);
     free(v->bounce);
     free(v->io_buf);
     memset(v, 0, sizeof(*v));
     v->fd = -1;
+    v->lock_fd = -1;
 }
 
 static bool is_pow2(uint32_t x) {
@@ -301,6 +310,7 @@ static bool is_pow2(uint32_t x) {
 static int esp_open(EspFat *v, const char *dev_path, bool writable) {
     memset(v, 0, sizeof(*v));
     v->fd = -1;
+    v->lock_fd = -1;
     v->writable = writable;
 
     int flags = writable ? O_RDWR : O_RDONLY;
@@ -316,6 +326,19 @@ static int esp_open(EspFat *v, const char *dev_path, bool writable) {
     if (fstat(v->fd, &st) != 0) {
         esp_close(v);
         return EF_ERR_IO;
+    }
+
+    /* One writer at a time, and no reader beside it: each run holds the whole FAT in memory. The startup job, an update and the
+     * switches of Piano Monitor may all be at the partition. */
+    if (!S_ISREG(st.st_mode)) {
+        v->lock_fd = open(DEVICE_LOCK, O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+    }
+    int lock_on = S_ISREG(st.st_mode) ? v->fd : v->lock_fd;
+    while (lock_on >= 0 && flock(lock_on, writable ? LOCK_EX : LOCK_SH) != 0) {
+        if (errno != EINTR) {
+            esp_close(v);
+            return EF_ERR_IO;
+        }
     }
 
     uint32_t dev_bs = 4096u;
@@ -2114,6 +2137,34 @@ static int cmd_extract(int argc, char **argv) {
     return 0;
 }
 
+/* The entry ITEM gets other contents: the boot menu is replaced this way from the running macOS, and the tablet must start whenever the
+ * power goes. First the new chain is in the FAT, then one write of the entry's directory cluster leads to it, and only then the old
+ * chain is free (the caller flushes that). At no point is the name gone or leads to clusters the FAT calls free. */
+static int repoint_entry(EspFat *v, DirBuffer *db, const DirItem *item, uint32_t first_cluster, uint32_t size) {
+    int rc = esp_flush(v);
+    if (rc != EF_OK) {
+        return rc;
+    }
+    uint8_t *slot = db->buf + (size_t)item->sfn_slot * 32u;
+    uint16_t ddate = 0, dtime = 0;
+    fat_dos_now(&ddate, &dtime);
+    slot[11] = ATTR_ARCHIVE;
+    wr16(slot + 18, ddate);
+    wr16(slot + 20, (uint16_t)((first_cluster >> 16u) & 0x0FFFu));
+    wr16(slot + 22, dtime);
+    wr16(slot + 24, ddate);
+    wr16(slot + 26, (uint16_t)(first_cluster & 0xFFFFu));
+    wr32(slot + 28, size);
+    rc = dirbuf_write_slot_range(v, db, item->sfn_slot, item->sfn_slot);
+    if (rc != EF_OK) {
+        return rc;
+    }
+    if (fsync(v->fd) != 0) {
+        return EF_ERR_IO;
+    }
+    return free_chain(v, item->first_cluster);
+}
+
 static int cmd_put(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: piano-esp-fat put <dev> <host_src> <rel_path>\n");
@@ -2200,6 +2251,20 @@ static int cmd_put(int argc, char **argv) {
         esp_close(&v);
         fprintf(stderr, "piano-esp-fat: write %s failed (%d)\n", argv[2], rc);
         return 1;
+    }
+
+    if (had_existing && !pre_freed_old && strcmp(existing.name, leaf_name) == 0) {
+        rc = repoint_entry(&v, &pdb, &existing, new_first_cluster, file_size);
+        dirbuf_free(&pdb);
+        if (rc == EF_OK) {
+            rc = esp_flush(&v);
+        }
+        esp_close(&v);
+        if (rc != EF_OK) {
+            fprintf(stderr, "piano-esp-fat: replacing %s failed (%d)\n", argv[2], rc);
+            return 1;
+        }
+        return 0;
     }
 
     if (had_existing && !pre_freed_old) {

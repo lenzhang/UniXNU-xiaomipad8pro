@@ -253,6 +253,55 @@ class PianoEspFatTest(unittest.TestCase):
         img512 = self.make_fat32_image('esp-512-spc1.img', sector_bytes=512, spc=1, size_mib=64)
         self._exercise_image(img512, expected_sector=512, expected_cluster=512)
 
+    def test_04_a_power_cut_leaves_the_old_or_the_new_contents(self):
+        # The running macOS replaces the boot menu (piano-update island). Stop at every write in turn: the name always leads to one whole file.
+        shim = self.root / 'cut.h'
+        shim.write_text('''#include <stdlib.h>
+#include <unistd.h>
+static inline ssize_t cut_pwrite(int fd, const void *buf, size_t n, off_t off) {
+    static int done;
+    if (done++ == atoi(getenv("CUT"))) _exit(99);
+    return pwrite(fd, buf, n, off);
+}
+#define pwrite cut_pwrite
+''')
+        cut_bin = self.root / 'cut'
+        subprocess.run(['xcrun', 'clang', '-std=c11', '-D_DARWIN_C_SOURCE', '-include', str(shim), str(SRC), '-o', str(cut_bin)], check=True)
+        img = self.make_fat32_image('esp-cut.img', sector_bytes=4096, spc=1, size_mib=264)
+        menu = 'EFI/UniXNU/unixnu.toml'
+        old, new, src = b'old menu\n' * 700, b'new menu with a word more\n' * 700, self.root / 'menu'
+        src.write_bytes(old)
+        self.run_fat('put', img, src, menu)
+        src.write_bytes(new)
+        seen, cut = [], 0
+        while True:
+            trial = self.root / 'trial.img'
+            trial.unlink(missing_ok=True)
+            subprocess.run(['cp', '-c', str(img), str(trial)], check=True)
+            code = subprocess.run([str(cut_bin), 'put', str(trial), str(src), menu], env={**os.environ, 'CUT': str(cut)}).returncode
+            self.assertIn(code, (0, 99))
+            seen.append(self.mcopy_read(trial, menu))
+            self.assertIn(seen[-1], (old, new), f'after {cut} writes')
+            if code == 0:
+                break
+            cut += 1
+        self.assertGreaterEqual(cut, 5)
+        self.assertEqual((seen[0], seen[-1]), (old, new))
+        self.assertEqual(seen, sorted(seen, key=(old, new).index), 'once new, always new')
+        self.assert_fsck_clean(trial)
+
+    def test_05_writers_wait_for_each_other(self):
+        img = self.make_fat32_image('esp-many.img', sector_bytes=4096, spc=1, size_mib=264)
+        src = self.root / 'many'
+        src.write_bytes(os.urandom(50000))
+        self.run_fat('put', img, src, 'EFI/UniXNU/first')
+        running = [subprocess.Popen([str(self.san_bin), 'put', str(img), str(src), f'EFI/UniXNU/file {n}'],
+                                    env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}) for n in range(12)]
+        self.assertEqual([p.wait() for p in running], [0] * 12)
+        self.assert_fsck_clean(img)
+        for n in range(12):
+            self.assertEqual(self.mcopy_read(img, f'EFI/UniXNU/file {n}'), src.read_bytes())
+
     def test_03_userland_toml_plan_includes_piano_esp_fat(self):
         plan = subprocess.run(
             ['python3', str(REPO / 'tooling/userland/stage.py'), '--plan'],
