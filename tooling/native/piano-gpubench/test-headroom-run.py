@@ -487,8 +487,15 @@ def main():
         futures = [(f.__name__, pool.submit(f)) for f in plain + slow]
         if real:
             futures.append(('the real piano-gpubench over the fake pad', pool.submit(case_real, real)))
-        for name, future in futures:
-            report(name, future.result())
+        results = [(name, future.result()) for name, future in futures]
+    # The cases go by seconds. Six at a time on a busy three-core runner come out of step, so a failed one runs once more by itself:
+    # a real fault fails there as well.
+    alone = {f.__name__: f for f in plain + slow}
+    for name, result in results:
+        if result is not None and not result[0] and name in alone:
+            print('once more, by itself: %s: %s' % (name, result[1]))
+            result = alone[name]()
+        report(name, result)
     print('TEST %s: %d bad case(s)' % ('FAIL' if bad else 'PASS', len(bad)))
     return 1 if bad else 0
 

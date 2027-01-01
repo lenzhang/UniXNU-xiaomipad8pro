@@ -240,3 +240,9 @@ tooling/native/npu/anehelper/tests/test_aneinstalled.py   # SUITE: tooling/nativ
 tooling/native/npu/anehelper/tests/test_anemil.py         # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
 tooling/native/npu/anehelper/tests/test_anemil_reference.py # INPUT: needs ANEMIL_REFERENCE_DIR with private compiled Core ML models
 tooling/native/npu/anehelper/tests/test_anenpu.py         # SUITE: tooling/native/npu/anehelper/tests/run-anehelper-host.sh
+tooling/native/fp-probe/tests/flow.c                      # SUITE: tooling/native/fp-probe/tests/test_on_tablet.py
+tooling/native/fp-probe/tests/flow_gfpia.c                # SUITE: tooling/native/fp-probe/tests/run.sh
+tooling/native/piano-unlock/Face/tests/face_frame_test.cpp # SUITE: tooling/native/piano-unlock/tests/run-unlock-host.sh
+tooling/native/piano-unlock/Face/tests/face_host_test.cpp # SUITE: tooling/native/piano-unlock/tests/run-unlock-host.sh
+tooling/native/piano-unlock/Face/tests/face_net_probe.cpp # SUITE: tooling/native/piano-unlock/tests/run-unlock-host.sh
+tooling/native/piano-unlock/Face/tests/fake_facecam.cpp   # SUITE: tooling/native/piano-unlock/tests/run-unlock-host.sh
