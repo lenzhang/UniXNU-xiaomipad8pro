@@ -1389,9 +1389,9 @@ default_on = true
 
 [[unit.file]]
 build = "script"
-command = ["make", "-B", "-C", "tooling/native/piano-touchid", "BUILD=../../../out/piano-touchid", "daemon"]
+command = ["bash", "tooling/native/piano-touchid/build.sh", "out/piano-touchid"]
 output = "out/piano-touchid/bin/piano-biometrickitd"
-inputs = ["tooling/native/piano-touchid/Makefile", "tooling/native/piano-touchid/*.mm", "tooling/native/piano-touchid/*.c",
+inputs = ["tooling/native/piano-touchid/build.sh", "tooling/native/piano-touchid/Makefile", "tooling/native/piano-touchid/*.mm", "tooling/native/piano-touchid/*.c",
           "tooling/native/piano-touchid/macos_compat/*.h", "tooling/native/piano-touchid/macos_compat/*/*.h",
           "third_party/piano-goodix/*.[ch]", "third_party/qcbor/inc/*.h", "third_party/qcbor/inc/*/*.h", "third_party/qcbor/src/*.[ch]",
           "package/PianoFingerprint/PianoFingerprintABI.h"]

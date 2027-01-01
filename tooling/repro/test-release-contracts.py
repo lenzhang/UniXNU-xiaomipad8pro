@@ -161,7 +161,8 @@ class ManifestContracts(unittest.TestCase):
                                  or dest in (LIBEXEC + 'piano-disabled-jobs', LIBEXEC + 'piano-restored-jobs', stage.NPU_SKEL)
                                  or dest in (LIBEXEC + 'piano-unlock/face.model', LIBEXEC + 'piano-unlock/face.NOTICE')
                                  or (dest.startswith(LIBEXEC + 'piano-update/') and dest != LIBEXEC + 'piano-update/piano-esp-fat')
-                                 or dest.startswith(('/private/etc/', '/Library/Displays/', '/Library/Preferences/', '/usr/local/include/'))
+                                 or dest.startswith(('/private/etc/', '/Library/Displays/', '/Library/Preferences/', '/usr/local/include/',
+                                                    '/usr/local/share/piano-touchid/'))
                                  or stage.BUNDLED_AGENT.fullmatch(dest)
                                  or stage.view_job(dest)
                                  or (dest.startswith(('/Applications/', '/Library/PreferencePanes/', '/Library/Input Methods/',
