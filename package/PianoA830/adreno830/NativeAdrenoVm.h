@@ -159,7 +159,8 @@ class NativeAdrenoVm final {
     size_t class_spans_[16]{};   /* ranges_ per alias class, so a map counts the other classes without a walk */
     NativeAdrenoPhysPageIndex phys_index_;
     bool phys_index_degraded_=false;
-    bool physicalOwner(uint64_t page,uint32_t &owner) const;
+    bool physicalOwner(uint64_t page,uint32_t &owner,uint32_t reader=UINT32_MAX) const;
+    uint32_t ownReader(const IOMemoryDescriptor *) const;
     bool preflightIndexed(const NativeAdrenoMemory &,unsigned alias_class) const;
     void indexMapping(const Mapping &);
     void unindexMapping(const Mapping &);
@@ -172,6 +173,7 @@ class NativeAdrenoVm final {
         bool operator==(const DisplayProof &) const = default;
     } display_proofs_[4]{};
     unsigned display_proof_next_=0;
+    uint32_t leasedWithReader(uint64_t page) const;
     bool displayBackingBusy(const NativeAdrenoMemory &) const;
     size_t import_spans_[16]{};   /* the imported mappings' ranges per alias class */
     uint32_t maintained_head_=UINT32_MAX;
@@ -365,7 +367,10 @@ public:
     /* Taken without Ring, which no wait for the table lock and no page walk may hold. The caller asks the unfinished jobs about the BO
      * (NativeAdrenoSubmit::writerOpen) under Ring once the lease stands. A live mapping pins the BO while its display lease exists.
      * preparation: what stands for the memory's wired pages, a value of this one preparation and no other (0: nothing does). The pages
-     * are then compared at the first lease alone, until the memory is prepared anew, the BO is mapped anew or some page becomes shared. */
+     * are then compared at the first lease alone, until the memory is prepared anew, the BO is mapped anew or some page becomes shared.
+     * A page of the memory has one mapping, the BO's, and besides at most the driver's own import of this descriptor that the GPU can only
+     * read (W-663: a mirrored desktop). With that one the desktop stays on the panel, and it can be made while the lease stands: it has
+     * the same cache class, or mapClient() refuses it. Paged tables only. */
     NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr,uint64_t preparation=0,
         uint64_t *handle=nullptr);   /* handle: the mapping's, what a job that uses the buffer names */
     void endDisplayLease(NativeAdrenoMemory *);

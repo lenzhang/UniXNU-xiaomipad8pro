@@ -461,9 +461,18 @@ bool NativeAdrenoVm::preflightIndexed(const NativeAdrenoMemory &memory,unsigned 
     return true;
 }
 
-bool NativeAdrenoVm::physicalOwner(uint64_t page,uint32_t &owner) const
+bool NativeAdrenoVm::physicalOwner(uint64_t page,uint32_t &owner,uint32_t reader) const
 {
-    return paged_?pg_->aliases.findPage(page,owner):phys_index_.findPage(page,owner);
+    return paged_?pg_->aliases.findPage(page,owner,reader):phys_index_.findPage(page,owner);
+}
+/* The slot of the driver's own read-only mapping of all of memory (NativeAdrenoMemory::importDescriptor), UINT32_MAX without one. */
+uint32_t NativeAdrenoVm::ownReader(const IOMemoryDescriptor *memory) const
+{
+    for(size_t i=0;i<high_;++i) {
+        const auto &mapping=mappings_[i];
+        if(mapping.memory && mapping.memory->ownImport()==memory && !(mapping.permissions&ArmSmmu4KWrite))return uint32_t(i);
+    }
+    return UINT32_MAX;
 }
 
 uint64_t native_adreno_lease_pages[2]={};
@@ -487,11 +496,12 @@ NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory
 
     IOByteCount length=0;
     const auto first=memory->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
-    uint32_t owner;
+    uint32_t owner,reader=UINT32_MAX;
     if(!first)return fail(F::firstMissing);
     if(first&4095)return fail(F::firstAlign);
     if(length<4096)return fail(F::firstShort);
     if(!physicalOwner(first>>12,owner))return fail(F::firstUnmapped);
+    if(owner>=high_ && (reader=ownReader(memory))!=UINT32_MAX)(void)physicalOwner(first>>12,owner,reader);
     if(owner>=high_)return fail(F::firstAlias);
     auto &mapping=mappings_[owner];
     auto *bo=mapping.memory;
@@ -513,7 +523,7 @@ NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory
         const auto &span=bo->spans()[i];
         for(uint64_t page=span.physical>>12,end=page+span.bytes/4096;page<end;++page) {
             uint32_t mapped;
-            if(!physicalOwner(page,mapped))return fail(F::pageUnmapped);
+            if(!physicalOwner(page,mapped,reader))return fail(F::pageUnmapped);
             if(mapped!=owner)return fail(F::pageAlias);
         }
     }
@@ -540,6 +550,22 @@ void NativeAdrenoVm::endDisplayLease(NativeAdrenoMemory *bo)
     }
 }
 
+/* Of a page with more than one mapping: the leased one, if the driver's own reader is the other (beginDisplayLease). */
+uint32_t NativeAdrenoVm::leasedWithReader(uint64_t page) const
+{
+    for(const auto *leased:display_leases_) {
+        uint32_t other;
+        if(!leased || !physicalOwner(page,other,uint32_t(leased-mappings_)) || other>=high_)continue;
+        const auto &mapping=mappings_[other];
+        if(!mapping.memory || !mapping.memory->ownImport() || (mapping.permissions&ArmSmmu4KWrite))continue;
+        /* Two others' slots can give the same number. */
+        for(size_t i=0;i<leased->memory->spanCount();++i) {
+            const auto &span=leased->memory->spans()[i];
+            if(page>=span.physical>>12 && page<(span.physical+span.bytes)>>12)return uint32_t(leased-mappings_);
+        }
+    }
+    return UINT32_MAX;
+}
 bool NativeAdrenoVm::displayBackingBusy(const NativeAdrenoMemory &bo) const
 {
     if(!__atomic_load_n(&display_lease_count_,__ATOMIC_RELAXED))return false;
@@ -548,7 +574,7 @@ bool NativeAdrenoVm::displayBackingBusy(const NativeAdrenoMemory &bo) const
             const auto &span=bo.spans()[i];
             for(uint64_t page=span.physical>>12,end=page+span.bytes/4096;page<end;++page) {
                 uint32_t owner;
-                if(!physicalOwner(page,owner) || owner>=high_)continue;
+                if(!physicalOwner(page,owner) || (owner>=high_ && (owner=leasedWithReader(page))>=high_))continue;
                 auto *memory=mappings_[owner].memory;
                 if(memory && memory->displayLease().held()) {
                     memory->displayLease().requestRetire();
@@ -1723,7 +1749,8 @@ inline __attribute__((always_inline)) IOReturn NativeAdrenoVm::mapPagedLocked(
     if(!memory)return VM_REFUSE(Request,kIOReturnBadArgument,permissions,writeback,shareability,memory);
     const uint64_t bytes=memory->bytes();
     IOReturn checked=preflightPaged(memory,iova,permissions,writeback,shareability);if(checked)return checked;
-    if(displayBackingBusy(*memory))return VM_REFUSE(Hold,kIOReturnBusy,0,0,0,memory);
+    /* A mapping of a leased buffer waits for the display, but for the driver's own reader (beginDisplayLease). */
+    if(!(memory->ownImport() && !(permissions&ArmSmmu4KWrite)) && displayBackingBusy(*memory))return VM_REFUSE(Hold,kIOReturnBusy,0,0,0,memory);
     if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
     if(!(permissions&ArmSmmu4KPrivileged) && !pg_->aliases.ready(*memory)) {
         pg_->short_alias=true;

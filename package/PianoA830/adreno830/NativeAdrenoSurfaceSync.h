@@ -202,5 +202,7 @@ void NativeAdrenoSurfaceScanout(void *surface,uint32_t lane);
 /* The calling process hands over what it drew into the surface with this IOSurfaceID as `task` sees it. *shown: to the display
  * (NativeAdrenoScanout::handOver). NotFound: no such surface, or no connection imported it. */
 IOReturn NativeAdrenoSurfaceShown(uint32_t surface_id,void *task,bool *shown);
+/* The IOSurface with this IOSurfaceID as `task` sees it, with a reference; nullptr: none, or no accelerator yet. */
+void *NativeAdrenoSurfaceLookUp(uint32_t surface_id,void *task);
 extern "C" void native_adreno_surface_sync_stats(NativeAdrenoSurfaceSyncStats *out);
 #endif

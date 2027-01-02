@@ -1646,6 +1646,7 @@ A830_STATIC_ASSERT(PKX110_PANEL_FRAME_BYTES == 0xC3F000u && PKX110_SCANOUT_BUF(2
 #define A8XX_CP_BLIT_OP_SCALE           3u
 #define A8XX_EVENT_CCU_CLEAN_COLOR      0x21u          /* vgt_event_type（A7XX 起） */
 #define A8XX_GRAS_A2D_BLT_CNTL          0x08500u
+#define A8XX_GRAS_A2D_SRC_XMIN          0x08501u       /* XMIN, XMAX, YMIN, YMAX: the first and the last pixel, << 8 */
 #define A8XX_GRAS_A2D_DEST_TL           0x08505u       /* a6xx_reg_xy：X [13:0]，Y [29:16] */
 #define A8XX_GRAS_A2D_DEST_BR           0x08506u
 #define A8XX_RB_CCU_CACHE_CNTL          0x088E5u       /* COLOR_OFFSET [13:0]>>12、COLOR_CACHE_SIZE [15:14]、DEPTH_OFFSET [29:16]>>12、DEPTH_CACHE_SIZE [31:30] */
@@ -1654,10 +1655,25 @@ A830_STATIC_ASSERT(PKX110_PANEL_FRAME_BYTES == 0xC3F000u && PKX110_SCANOUT_BUF(2
 #define A8XX_RB_A2D_DEST_BUFFER_INFO    0x08C17u       /* COLOR_FORMAT [7:0]、TILE_MODE [9:8]、COLOR_SWAP [11:10] */
 #define A8XX_RB_A2D_DEST_BUFFER_BASE    0x08C18u       /* reg64，64 字节对齐 */
 #define A8XX_RB_A2D_DEST_BUFFER_PITCH   0x08C1Au       /* 字节 >> 6；单行缓冲为 0 */
+#define A8XX_RB_A2D_DEST_FLAG_BUFFER_BASE 0x08C20u     /* reg64, then the pitch: a row's bytes >> 6 [10:0], all bytes >> 9 [28:11] */
 #define A8XX_RB_A2D_CLEAR_COLOR_DW0     0x08C2Cu       /* DW0..DW3 */
 #define A8XX_SP_A2D_OUTPUT_INFO         0x0A9BFu       /* HALF [0]、IFMT_TYPE [2:1]、COLOR_FORMAT [10:3]、SRGB [11]、MASK [15:12] */
+#define A8XX_TPL1_A2D_SRC_TEXTURE_INFO  0x0B2C0u       /* then WIDTH [14:0] HEIGHT [29:15], reg64 BASE, a row's bytes << 3 */
+#define A8XX_TPL1_A2D_SRC_FLAG_BASE     0x0B2CAu       /* reg64, then the pitch, as the destination's */
 #define A8XX_TPL1_A2D_BLT_CNTL          0x0B2D2u       /* RAW_COPY [0]、TYPE [31:29] */
 #define A8XX_FMT6_32_UINT               0x4Bu          /* a6xx_enums.xml */
+#define A8XX_FMT6_8_8_8_8_UNORM         0x30u
+#define A8XX_FMT6_10_10_10_2_UNORM      0x36u          /* as a texture; as a destination: _DEST */
+#define A8XX_FMT6_10_10_10_2_UNORM_DEST 0x37u
+#define A8XX_FMT6_16_16_16_16_FLOAT     0x62u
+#define A8XX_R2D_UNORM8                 0u
+#define A8XX_R2D_FLOAT16                3u
+#define A8XX_OUTPUT_IFMT_2D_FLOAT       0u
+#define A8XX_A2D_BUFFER_UBWC            (3u << 8 | 1u << 12)   /* TILE_MODE TILE6_3, FLAGS */
+#define A8XX_A2D_BUFFER_BGRA            (1u << 10)     /* COLOR_SWAP WXYZ: blue lowest, red above green */
+#define A8XX_A2D_SRC_NEAREST            (1u << 20 | 1u << 22)              /* Turnip always sets these two (r2d_src) */
+#define A8XX_A2D_SRC_LINEAR             (1u << 16 | A8XX_A2D_SRC_NEAREST)  /* FILTER */
+#define A8XX_A2D_BLT_CNTL_SOLID         (1u << 7)
 #define A8XX_R2D_INT32                  7u
 #define A8XX_OUTPUT_IFMT_2D_UINT        2u
 #define A8XX_TEX_2D                     1u

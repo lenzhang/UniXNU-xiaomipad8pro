@@ -42,6 +42,33 @@ Before the first recovery, opens and closes follow the kext12 slot policy. The f
 
 The watchdog looks every 250 ms and calls a hang after 500 ms in which no job of a ring advanced and the shader cores were idle. The service thread asks a long job on its own to make room for a moment. A shader that keeps the cores busy is waited for, however long another program's switch waits for it: from outside, one that ends in 8 s looks like one that never does. Only the GPU's own hang detector (RBBM, `A830FaultHang`) ends the second kind. The latest `GPU recovery event` in `machdep.piano_gpu_recovery` includes the outcome, cause, reason, culprit PID and name, captured fault address, elapsed microseconds, innocent submits replayed and orphans freed during reopen. The unified log emits up to eight such lines per minute. An unknown address means neither captured context bank reported a fault. An unknown owner means the driver could not attribute the event.
 
+## Mirroring (W-663)
+
+2027-01-03; host-tested, not yet run on a tablet. For every mirrored display (AirPlay, a program's virtual display, USB-C) WindowServer makes the picture with one scaled copy of the desktop's surface. It asks IOSurfaceAccelerator, and that asks the
+IOKit service `AppleM2ScalerCSCDriver`. Without the service `IOSurfaceAcceleratorCreate` gives no object, WindowServer ends on that, and the
+desktop session ends with it. A copy that is refused or fails only leaves the picture as it was.
+
+- **The service** (`board/PianoA830Mirror.cpp`) has that name and the one selector that is used (1, a request of 0x1b0 bytes, 26C91). Only
+  WindowServer can open it. A request names its surfaces by ID, looked up in WindowServer's own list, and is checked field by field. What is
+  taken: plain and lossless `BGRA`, `l10r`, `w30r` and `RGhA`, any scale, the black border around a picture of another shape. Anything
+  else is refused with a reason in the log.
+- **Apple's class of the same name** stays out of the collection: `ARMPlatformStandIn` stands in for its kext and has the three symbols
+  IOMobileGraphicsFamily takes from it (`ScalerStandIn.cpp`).
+- **The copy** (`adreno830/A830Mirror.h`) is a job of the 2D engine, as Turnip's `vkCmdBlitImage` makes one. It is in line before the request
+  returns: behind the frame that draws the desktop, and before whoever reads the picture next. A thread of the service waits for the end
+  and then signals the events and the callback.
+- **Its place in line** is the desktop's ring, behind the compositor's jobs. The source is only read, so the next frame of the desktop
+  waits for nothing but the copy's own time on the ring, about 1 ms at 3200 x 2136 (inferred from the engine's fill rate, not measured).
+- **Memory**: the surfaces stay imported while they are mirrored, and go one second after the last copy.
+- **The panel stays on direct scan-out.** The display leases the desktop's surface only when nobody else has its pages mapped
+  (`NativeAdrenoVm::beginDisplayLease`). It now allows one more mapping: the mirror's own, read only, of the same descriptor. Any other
+  second mapping ends the lease as before.
+- **Sleep, a hang, a lost GPU**: the copies are an ordinary client's jobs (`NativeAdrenoOwnClient.h`), under the name `mirror`. A job the
+  recovery gives up ends with an error in its callback. A surface that its owner lets go is kept until its job is over.
+- **The rotated desktop** reaches the service as an upright picture: WindowServer asks for no turn.
+
+To look: `ioreg -rc AppleM2ScalerCSCDriver` has `Copied`, `Failed` and `Refused`. The reasons are in the kernel's log as `PianoA830: mirror`.
+
 ## Host audit for OWNER-GOAL-GPU-1650 (2026-11-28)
 
 The daily profile keeps `piano-gpu=2 piano-gpu-daily=1 piano-gpu-r3b=1`. Its `piano-gpu-user-vm=1` is retired (IMPL-WP5, 2026-12-08): the kext no longer reads the argument and prints no `gpu bo backing: user fallback` line.

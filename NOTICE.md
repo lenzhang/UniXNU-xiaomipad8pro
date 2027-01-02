@@ -129,7 +129,8 @@ Every directory with an `UPSTREAM` provenance file:
 
 | Directory | Licence | Upstream (pinned commit) |
 |---|---|---|
-| `package/ARMPlatformStandIn/` | GPL-2.0-or-later | Droid-VM/macOS-DroidVM `11ac316b789d81fc9f734e15645456f536c05141` (`ARMPlatformStandIn.cpp` unchanged; the stand-in keys files are our own) |
+| `package/ARMPlatformStandIn/` | GPL-2.0-or-later | Droid-VM/macOS-DroidVM `11ac316b789d81fc9f734e15645456f536c05141` (`ARMPlatformStandIn.cpp` but for its comment; the stand-in keys files are our own) |
+| `package/ARMPlatformStandIn/ScalerStandIn.cpp`, `package/ARMPlatformStandIn/ScalerFixedPoint.h` | BSD-2-Clause-Patent | yzddmr6/onepluspad-2pro-macos `4f80465c44b2d36bcfda9453594b95dfd8abae17` |
 | `package/AppleKeyStoreState/` | BSD-2-Clause-Patent | UniXNU/AppleKeyStoreState `58e5461ed3b751e4c91426b72d8686419abe9550`; bag, lock, password and configuration calls and host doubles adapted from yzddmr6/onepluspad-2pro-macos `8ba1bacd308cd8c9f370867ffa0f331450a854c4` `drivers/common/platform/KeyStoreStandIn.cpp` and `KeyStoreHostFixture.h`, Copyright (c) 2026 yzddMr6 and contributors; software SecureToken, reference keys and their access rules (`KeyStoreFileVault.h`, `KeyStoreAcm.h`, `KeyStoreRefKey.h`, `KeyStoreSecret.h`) adapted from the same file, one row per imported commit in `package/AppleKeyStoreState/NOTICE.full-keys-1227.md` |
 | package/PianoDp/DpAuxEngine.cpp and DpEdid.h | BSD-2-Clause-Patent portions | yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/dp/{DpHotplug,DpEdid,DpOutput}.h adapted. |
 | `firmware/bootmenu/touch/` | BSD-2-Clause-Patent | yzddmr6/onepluspad-2pro-macos `8ba1bacd308cd8c9f370867ffa0f331450a854c4`, touch SPI timing, NT36536 protocol and boot manager touch, adapted to Piano; files in its `UPSTREAM` |

@@ -42,6 +42,10 @@ Without the key (v1.3.9 and older) the pictures have only the size that fits, 16
 screen for the display hardware to put them. The driver takes a desktop only at the size of the mode, so the external display is black
 while it mirrors. An extended desktop has the size of the mode anyway.
 
+Since `W-663` these copies go through the graphics driver's `AppleM2ScalerCSCDriver` service first ([gpu.md](gpu.md#mirroring-w-663)). That does
+not change what this section says: the black display came from the size of the picture, not from who draws it. Should the service
+refuse a copy, WindowServer draws that one itself, as before.
+
 The key does not change how an extended desktop is drawn. Besides mirroring, Core Animation (QuartzCore 27.3, 26C60) reads it for display
 rotation and overscanned modes, which we do not publish; for the HDR metadata of a display in a Dolby Vision or PQ mode, and ours are
 8-bit RGB; and for the gain map of an HDR photo, where a layer with one no longer counts as covering what is below it: more drawing, the

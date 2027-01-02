@@ -339,6 +339,16 @@ IOReturn NativeAdrenoSurfaceShown(uint32_t surface_id,void *task_,bool *shown)
     return known?kIOReturnSuccess:kIOReturnNotFound;
 }
 
+void *NativeAdrenoSurfaceLookUp(uint32_t surface_id,void *task_)
+{
+    if(!__atomic_load_n(&gLock,__ATOMIC_ACQUIRE))return nullptr;
+    IOLockLock(gLock);
+    if(!gRoot && (gRoot=gFindRoot()))gAcceleratorId=gRoot->generateUniqueAcceleratorID(gAccelerator);
+    IOSurface *surface=gRoot?gRoot->lookupSurface(surface_id,static_cast<task *>(task_)):nullptr;
+    IOLockUnlock(gLock);
+    return surface;
+}
+
 IOReturn NativeAdrenoSurfaceSyncStart(void *accelerator,IOSurfaceRoot *(*root)(void),const NativeAdrenoSurfaceWaiter *waiter)
 {
     if(!accelerator || !root || !waiter)return kIOReturnBadArgument;

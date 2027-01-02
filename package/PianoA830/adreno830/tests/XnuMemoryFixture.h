@@ -293,7 +293,7 @@ public:
 /* A user range pinned with withAddressRange/prepare: pages at a fixed physical stride (every other page), so imports are scattered. */
 class IOMemoryDescriptor {
     task_t task_=nullptr;
-    bool wired_=false;
+    unsigned wires_=0,references_=1;
     bool tracksTaskRange() const {return task_==fixture.task_range.task && address==fixture.task_range.address;}
 public:
     uint64_t address=0,bytes=0,physical_base=0;unsigned options=0;
@@ -308,25 +308,30 @@ public:
         fixture.next_physical+=2*bytes+0x10000;
         fixture.import_descriptors.push_back(d);++fixture.imported;++fixture.imports_live;return d;
     }
-    IOReturn prepare() {
+    void retain() {++references_;}
+    unsigned wires() const {return wires_;}
+    unsigned references() const {return references_;}
+    /* direction: in place of the descriptor's own. */
+    IOReturn prepare(IODirection direction=0) {
         ++fixture.prepared;
-        if(fixture.write_protected_imports && (options&1))return 2;
+        if(fixture.write_protected_imports && ((direction?direction:options)&1))return 2;
         if(fixture.prepare_fail)return kIOReturnIOError;
         // A new wire resolves the current task mapping unless a named entry already holds the backing.
-        if(!wired_ && !(options&kIOMemoryPersistent) && tracksTaskRange()) {
+        if(!wires_ && !(options&kIOMemoryPersistent) && tracksTaskRange()) {
             if(!fixture.task_range.physical)return kIOReturnIOError;
             physical_base=fixture.task_range.physical;
         }
-        wired_=true;
+        ++wires_;
         return kIOReturnSuccess;
     }
     IOReturn complete() {
         ++fixture.completed;
         if(fixture.complete_fail)return kIOReturnIOError;
-        wired_=false;
+        if(wires_)--wires_;
         return kIOReturnSuccess;
     }
     void release() {
+        if(--references_)return;
         const auto at=std::find(fixture.import_descriptors.begin(),fixture.import_descriptors.end(),this);
         if(at==fixture.import_descriptors.end())std::abort();
         fixture.import_descriptors.erase(at);--fixture.imports_live;delete this;

@@ -279,7 +279,7 @@ def stage(out, adreno_firmware):
     shutil.rmtree(src, ignore_errors=True)
     shutil.copytree(PACKAGE / 'adreno830', src / 'adreno830')
     # Preserve package-relative API and model headers in the staged test layout (PianoPower: the shared Sm8750Scm and its test).
-    for name in ('include', 'PianoThermal', 'PianoDpu', 'PianoPower'):
+    for name in ('include', 'NativeGopDisplay', 'PianoThermal', 'PianoDpu', 'PianoPower'):
         shared = out / name
         if shared.is_symlink():
             shared.unlink()

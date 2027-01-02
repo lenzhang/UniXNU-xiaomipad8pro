@@ -416,7 +416,8 @@ public:
     /* BoImport: pins the caller's pages. Only the IOKit wrapper can call it, with the calling task; dispatch() refuses the method
      * because it has no task (the kernel mailbox path cannot import). An address range inside the task's scanout mapping (setScanout)
      * becomes a BO of the scanout's own physical range instead (M9): nothing is wired, the GPU maps it non-cacheable and writes it. */
-    IOReturn importBo(const NativeAdrenoAbiBoImport *,void *task,NativeAdrenoAbiBoAllocReply *);
+    /* whole: the driver's own import (NativeAdrenoOwnClient.h) of all of this memory, of which the request has the size and the surface. */
+    IOReturn importBo(const NativeAdrenoAbiBoImport *,void *task,NativeAdrenoAbiBoAllocReply *,IOMemoryDescriptor *whole=nullptr);
     /* M9: the scanout mapping of the calling task, as the wrapper found it right before an import (memory null or bytes 0: none). */
     void setScanout(const NativeAdrenoScanoutMapping *);
     /* Whether [address, address + bytes) of task lies inside its scanout mapping; *offset is then its offset in the scanout. */

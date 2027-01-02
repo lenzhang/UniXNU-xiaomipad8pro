@@ -452,6 +452,7 @@ void PianoGLSurfaceClient::noteUnsupported(uint32_t selector)
 #ifndef ADRENO830_HOST_TEST // The host fixture builds the same GL methods above with IOKit doubles.
 #ifdef ADRENO830_MACOS
 #include "NativeAdrenoDisplayLease.h"
+#include "NativeAdrenoOwnClient.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
 #include "../../PianoDpu/DpuSmmu.h"
 #include "../../NativeGopDisplay/NativeGOPWire.h"   /* NGPSurface */
@@ -939,6 +940,11 @@ class AGXDeviceUserClient : public AGXDeviceUserClientSuper {
     bool live_=false;
     bool handoffOnly_=false;
     bool kernel_=false;
+#ifdef ADRENO830_MACOS
+    bool own_=false;   /* the driver's, for WindowServer (NativeAdrenoOwnClient.h) */
+#else
+    static constexpr bool own_=false;
+#endif
     uint32_t closing_=0;
 #ifdef ADRENO830_MACOS
     bool displayProducer_=false;  /* under g.lock once mounted */
@@ -998,7 +1004,8 @@ class AGXDeviceUserClient : public AGXDeviceUserClientSuper {
     /* refusal (optional, UniXNU-piano): why the core refused the last try (lastSubmitRefusal, copied under the connection lock). */
     IOReturn submit(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,
         NativeAdrenoSubmitRefusal *refusal=nullptr,NativeAdrenoPinTable *pins=nullptr);
-    IOReturn importBo(const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoFailureSnapshot *failure=nullptr);
+    IOReturn importBo(const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoFailureSnapshot *failure=nullptr,
+        IOMemoryDescriptor *whole=nullptr);
     IOReturn perfCounters(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn computeHold(const void *input,size_t input_size,size_t output_size);
 public:
@@ -1008,6 +1015,12 @@ public:
     static bool tryReclaim(unsigned slot,unsigned id,uint64_t quiet_before,bool discard_volatile);
 #endif
     void setHandoffOnly() {handoffOnly_=true;}
+#ifdef ADRENO830_MACOS
+    void setOwn() {own_=true;}   /* before mount() */
+    friend IOReturn native_adreno_own_call(NativeAdrenoOwnClient *,uint32_t,const void *,size_t,void *,size_t);
+    friend IOReturn native_adreno_own_import(NativeAdrenoOwnClient *,IOMemoryDescriptor *,const NativeAdrenoAbiBoImport *,
+        NativeAdrenoAbiBoAllocReply *);
+#endif
     /* memory policy A1: the opening task (referenced by the caller, released in free()); mount() hands it to the core */
     void setOwnerTask(task_t task) {ownerTask_=task;}
     IOReturn mount(bool kernel,unsigned limit,const char *&why);
@@ -1429,7 +1442,9 @@ bool AGXDeviceUserClient::openWaitingLocked(bool render_server)
 }
 IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
 {
-    proc_selfname(name_,sizeof name_);
+    /* Under a name of its own: an ordinary place, and a hang in there is not WindowServer's. */
+    if(own_)strlcpy(name_,"mirror",sizeof name_);
+    else proc_selfname(name_,sizeof name_);
     const bool render_server=!kernel && isRenderServer(name_,sizeof name_);
 #ifdef ADRENO830_MACOS
     const uint64_t admissionStart=render_server?nowUs():0;
@@ -1535,7 +1550,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
         box->core.setSurfaceOps(&native_adreno_surface_ops);
 #endif
         /* The queue meter's attribution (ARCHITECTURE 4.13.5): the render server's jobs, in whatever slot it got, against everyone's. */
-        box->core.setRenderServer(render_server);
+        box->core.setRenderServer(render_server || own_);
 #ifdef ADRENO830_MACOS
         if(!kernel) {   /* no display, or one that does not know the question: rows */
             NGPDesktopTiles desktop{render_server?uint32_t(proc_selfpid()):0u,0};
@@ -1545,7 +1560,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
 #endif
         /* memory policy A1: this connection's client BOs are charged to the task that opened it (the kernel's own client: to nobody) */
         box->core.setOwnerTask(kernel?nullptr:ownerTask_);
-        box->core.setGpuBudget(kernel?nullptr:&gMemory,render_server);
+        box->core.setGpuBudget(kernel?nullptr:&gMemory,render_server || own_);
         status=kernel?box->core.setScope(0,0,0):
             box->core.setScope(slot*NativeAdrenoAbiMaxQueues,g.places.map().window(slot).start,g.places.map().window(slot).bytes);
         if(status) {
@@ -1561,7 +1576,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
 #endif
         /* Under g.lock, as the ledger's open and close need. */
         const A830Fence *const meter=A830Fence::instance();
-        frame_row_=kernel?uint32_t(NativeAdrenoFrameDriver):
+        frame_row_=kernel || own_?uint32_t(NativeAdrenoFrameDriver):
             native_adreno_frame_ledger.open(proc_selfpid(),name_,render_server,meter?meter->queueSeen():0);
         box_->core.setFrameRow(frame_row_);
         if(kernel)g.kernel_client=this;
@@ -2249,7 +2264,7 @@ IOReturn __attribute__((noinline)) AGXDeviceUserClient::submit(uint32_t method,c
 /* BoImport: the pages belong to the task making this call (an external method runs in the caller's context). A range inside the task's
  * mapping of the hand-off scanout (memory type 0x5343, M9) becomes a BO of the scanout's physical range (ARCHITECTURE 5.3.2). */
 IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void *output,size_t output_size,
-    NativeAdrenoFailureSnapshot *snapshot)
+    NativeAdrenoFailureSnapshot *snapshot,IOMemoryDescriptor *whole)
 {
 #ifndef ADRENO830_MACOS
     (void)snapshot;
@@ -2261,9 +2276,9 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
     NativeAdrenoAbiBoImport request{};
     memcpy(&request,input,sizeof(request));
     NativeAdrenoAbiBoAllocReply reply{};
-    task_t task=current_task();
+    task_t task=whole?ownerTask_:current_task();
     NativeAdrenoScanoutMapping scanout{};
-    IOMemoryDescriptor *memory=gDisplayHandoff.memory();   /* retained for this call; the presenter keeps its own */
+    IOMemoryDescriptor *memory=whole?nullptr:gDisplayHandoff.memory();   /* retained for this call; the presenter keeps its own */
     if(memory) {
         /* The task's existing mapping of the scanout descriptor (made through clientMemoryForType), found without creating one. */
         IOMemoryMap *map=memory->createMappingInTask(task,0,kIOMapAnywhere|kIOMapReference,0,0);
@@ -2278,7 +2293,7 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
         lockMetered(lock_,Adreno830WaitConnection);
         if(live_ && !closing()) {
             box_->core.setScanout(scanout.memory?&scanout:nullptr);
-            status=box_->core.importBo(&request,task,&reply);
+            status=box_->core.importBo(&request,task,&reply,whole);
 #ifdef ADRENO830_MACOS
             if(shortOfMemory(status,box_->core)) {   /* as for BoAlloc (locked) */
                 IOLockUnlock(lock_);
@@ -2286,7 +2301,7 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
                 lockMetered(lock_,Adreno830WaitConnection);
                 if(live_ && !closing()) {
                     box_->core.setScanout(scanout.memory?&scanout:nullptr);
-                    status=box_->core.importBo(&request,task,&reply);
+                    status=box_->core.importBo(&request,task,&reply,whole);
                 } else status=kIOReturnNotReady;
             }
             if(status && snapshot) {
@@ -2822,6 +2837,44 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     *handler=connection;
     return kIOReturnSuccess;
 }
+#ifdef ADRENO830_MACOS
+/* The driver's own connection (NativeAdrenoOwnClient.h): a user client nobody has a port to, of the service it works for. */
+static AGXDeviceUserClient *ownConnection(NativeAdrenoOwnClient *client) {return reinterpret_cast<AGXDeviceUserClient *>(client);}
+IOReturn native_adreno_own_open(IOService *provider,task_t owner,NativeAdrenoOwnClient **out)
+{
+    *out=nullptr;
+    if(!g.published)return kIOReturnNotReady;
+    auto *connection=new AGXDeviceUserClient;
+    if(!connection)return kIOReturnNoMemory;
+    if(!connection->initWithTask(owner,nullptr,NativeAdrenoPluginOpenType,nullptr)) {connection->release();return kIOReturnNoResources;}
+    task_reference(owner);
+    connection->setOwnerTask(owner);
+    connection->setOwn();
+    const char *why="its service";
+    const bool attached=connection->attach(provider),started=attached && connection->start(provider);
+    const IOReturn status=started?connection->mount(false,0,why):kIOReturnNoResources;
+    if(status) {
+        IOLog("PianoA830: no connection for the mirror: %#x, %s\n",unsigned(status),why);
+        if(attached)connection->detach(provider);
+        connection->release();
+        return status;
+    }
+    *out=reinterpret_cast<NativeAdrenoOwnClient *>(connection);
+    return kIOReturnSuccess;
+}
+IOReturn native_adreno_own_call(NativeAdrenoOwnClient *client,uint32_t method,const void *input,size_t input_size,void *output,
+    size_t output_size)
+{
+    return ownConnection(client)->run(method,input,input_size,output,output_size);
+}
+IOReturn native_adreno_own_import(NativeAdrenoOwnClient *client,IOMemoryDescriptor *memory,const NativeAdrenoAbiBoImport *request,
+    NativeAdrenoAbiBoAllocReply *reply)
+{
+    return ownConnection(client)->importBo(request,sizeof *request,reply,sizeof *reply,nullptr,memory);
+}
+void native_adreno_own_close(NativeAdrenoOwnClient *client) {(void)ownConnection(client)->clientClose();}
+void native_adreno_own_release(NativeAdrenoOwnClient *client) {ownConnection(client)->release();}
+#endif
 extern "C" void native_adreno_note_property_read(const char *key)
 {
     if(key && !strcmp(key,"MetalPluginName")) {

@@ -170,7 +170,7 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *,size
 class NativeAdrenoMemory final {
     IOBufferMemoryDescriptor *descriptor_=nullptr;
     IOMemoryDescriptor *imported_=nullptr;
-    bool read_only_=false,device_=false,live_import_=false,persistent_import_=false;
+    bool read_only_=false,device_=false,live_import_=false,persistent_import_=false,own_import_=false;
     bool unmapped_=false,accounted_=false;
     NativeAdrenoMemoryFailure failure_{};
     IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,const uint32_t *cancel=nullptr,void *client=nullptr);
@@ -181,6 +181,7 @@ class NativeAdrenoMemory final {
     bool prepared_=false,quarantined_=false,write_combined_=false;
     adrenodisplay::BackingLease display_lease_;
     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+    IOReturn importSpans(size_t bytes,uint64_t limit);
     /* UniXNU-piano (2026-12-08, memory policy A1): the client this BO's named entries were charged to (a task reference, taken with the
      * first charge, given back in release()) and the bytes charged, subtracted from native_adreno_ownership[0] with them. */
     void *owner_task_=nullptr;
@@ -276,6 +277,11 @@ public:
      * There is no kernel mapping: the owner keeps its CPU mapping and does its own cache maintenance around GPU use, so
      * publishForDevice/acquireDeviceWrites have nothing to do for this object. Spans and PA bounds are checked as for allocate. */
     IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget);
+    /* W-663: all of memory, an IOSurface's own descriptor, which is retained and stays wired until release(): the driver's own import
+     * (NativeAdrenoOwnClient.h). The rest is importTask()'s. */
+    IOReturn importDescriptor(IOMemoryDescriptor *memory,size_t bytes,unsigned output_bits);
+    /* That descriptor; null for every other kind. */
+    const IOMemoryDescriptor *ownImport() const {return own_import_?imported_:nullptr;}
     /* M9 (ARCHITECTURE 4.14.1, IMPLEMENTATION_PLAN M9): the scanout buffer of the display hand-off as a BO, from the physical
      * segments of the presenter's IODeviceMemory at [offset, offset + bytes) (page aligned). Device memory is not wired and has no
      * kernel mapping here; the descriptor is not retained (the presenter's scanout memory lives for the boot) and must outlive the

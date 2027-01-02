@@ -42,7 +42,7 @@ uses = ["PianoA830/adreno830/NativeAdrenoSurfaceFence.h", "PianoBacklight/PianoB
 [group.gpu]
 modules = ["PianoA830"]
 builder = "tooling/k27/build-native-piano-a830.sh"
-uses = ["NativeGopDisplay/NativeGOPWire.h", "PianoDpu/DpuBandwidth.h", "PianoDpu/DpuHw.h", "PianoDpu/DpuModes.h",
+uses = ["NativeGopDisplay/NativeGOPWire.h", "NativeGopDisplay/SurfacePixels.h", "PianoDpu/DpuBandwidth.h", "PianoDpu/DpuHw.h", "PianoDpu/DpuModes.h",
         "PianoDpu/DpuSmmu.h", "PianoDpu/DpuSurvey.h", "PianoDpu/PianoDpuFlipClient.h", "PianoPower",
         "PianoThermal/KnobTable.h", "PianoThermal/Perf.h", "firmware/known-sets", "tooling/firmware",
         "tooling/k27/gen-piano-gpu-inputs.py", "tooling/k27/stage-piano-gpu-firmware.py",

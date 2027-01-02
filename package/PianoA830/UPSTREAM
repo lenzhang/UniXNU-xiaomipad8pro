@@ -280,3 +280,14 @@ yzddmr6/onepluspad-2pro-macos #608 and d98fc4b7 found that Unreal Engine looks f
 yzddmr6/onepluspad-2pro-macos ff75edc147a1 (2026-12-28, stmtc233), MIT as the file (adreno830/LICENSE): NativeAdrenoRing.cpp writeFenced
 looks at the AHB fence after each half of a 64-bit register; A830FakeCp.h collapse() and the case in test_a830rings.cpp after its
 GpuMachine.h and a830-rings.cpp. Here collapse() also takes the switch registers, which are in no IFPC restore list (A830HwInit.h).
+
+Mirrored displays (W-663, 2027-01-03, docs/drivers/gpu.md "Mirroring") · yzddmr6/onepluspad-2pro-macos f446e348c49f9f9a6c829c9b85b9285a366dbab4
+(the final state; 644f9fae before it), by yzddmr6:
+  drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Mirror.h and Adreno830Scale.h (MIT, adreno830/LICENSE) -> adreno830/A830Mirror.h, and the A2D
+    constants in adreno830/A830Regs.h.
+  drivers/soc/gpu/Sm8750Gpu/board/Sm8750Mirror.h (BSD-2-Clause-Patent) -> board/PianoA830Mirror.cpp.
+  drivers/soc/gpu/tests/a830-scale.cpp (MIT) -> parts of board/tests/test_mirror.cpp; its doubles in board/tests/mirror-kit are this project's.
+Kept: the request's layout, which options are taken, the 2D engine's words, the order of wait, copy, signal and answer.
+Changed: where a surface's pixels are follows our Metal driver (package/NativeGopDisplay/SurfacePixels.h); the jobs go through a connection
+of our own ABI (NativeAdrenoOwnClient.h, NativeAdrenoPublish.cpp); the surfaces stay imported between two frames; a request without a
+callback is taken; the display's lease of a surface allows the mirror's own read-only mapping of it (NativeAdrenoVm.cpp).

@@ -34,6 +34,12 @@
       "MetalPluginClassName": "@NATIVE_ADRENO_PLUGIN_CLASS_NAME@",
       "IOGLBundleName": "AppleMetalOpenGLRenderer",
       "IOGLESBundleName": "AppleMetalGLRenderer"
+    },
+    "AppleM2ScalerCSCDriver": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoA830",
+      "IOClass": "AppleM2ScalerCSCDriver",
+      "IOProviderClass": "NativeAdrenoGpuPublished",
+      "IOMatchCategory": "AppleM2ScalerCSCDriver"
     }
   },
   "vtable": {

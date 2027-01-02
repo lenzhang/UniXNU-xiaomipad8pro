@@ -1835,6 +1835,78 @@ static void leaseKnowsItsPages()
     scrap();
 }
 
+/* W-663: the desktop is mirrored, by the driver's own import of the surface's descriptor that the GPU only reads. It comes while the
+ * frame is on the panel, stays between two frames, and the panel goes on showing the desktop from its own memory. Any other second
+ * mapping ends that, as before. */
+static void mirroredDesktop()
+{
+    using F=pianodisplay::LeaseFailure;
+    constexpr uint64_t base=UINT64_C(0x100000000);
+    constexpr size_t pages=64,bytes=pages*4096;
+    const unsigned coherence=NativeAdrenoVm::coherence();
+    NativeAdrenoVm::setCoherence(NativeAdrenoCoherenceCached);
+    Paged p;
+    CHECK(up(p,config())==kIOReturnSuccess);
+    void *task=reinterpret_cast<void *>(0x57);
+    NativeAdrenoMemory desktop,mirror,written,foreign;
+    uint64_t h=0,m=0,x=0;
+    CHECK(!desktop.importTask(task,0x20000000,bytes,40,bytes) && !p.vm.mapClient(&desktop,base,3,0,2,&h));
+    IOMemoryDescriptor *surface=IOMemoryDescriptor::withAddressRange(0x40000000,bytes,kIODirectionInOut|kIOMemoryMapperNone,task);
+    CHECK(surface && !surface->prepare());
+    surface->physical_base=desktop.spans()[0].physical;
+    const auto lease=[&](uint64_t wired) {
+        pianodisplay::LeaseDiagnostic why;
+        NativeAdrenoMemory *const memory=p.vm.beginDisplayLease(surface,&why,wired);
+        CHECK(!memory || memory==&desktop);
+        return why.failure;
+    };
+    const auto compared=[] {return native_adreno_lease_pages[1];};
+    CHECK(mirror.importDescriptor(surface,bytes-4096,40)==kIOReturnBadArgument && mirror.importDescriptor(nullptr,bytes,40)==kIOReturnBadArgument);
+    CHECK(surface->references()==1 && surface->wires()==1);
+    fixture.prepare_fail=true;
+    CHECK(mirror.importDescriptor(surface,bytes,40)==kIOReturnIOError && surface->references()==1 && !mirror.backed());
+    fixture.prepare_fail=false;
+    CHECK(!mirror.importDescriptor(surface,bytes,40) && mirror.ownImport()==surface && !mirror.readOnly() && !mirror.parkable());
+    CHECK(surface->references()==2 && surface->wires()==2 && mirror.spans()[0].physical==desktop.spans()[0].physical);
+    OK(lease(7)==F::none);
+    OK(!p.vm.mapClient(&mirror,base+bytes,1,0,2,&m) && desktop.displayLease().effective());   /* made over the shown frame */
+    p.vm.endDisplayLease(&desktop);
+    const auto before=compared();
+    for(unsigned frame=0;frame<8;++frame) {
+        OK(lease(7)==F::none);
+        p.vm.endDisplayLease(&desktop);
+    }
+    OK(compared()==before+1);   /* the pages are looked at once more, not at every frame */
+    OK(lease(7)==F::none);
+    /* A second mapping the GPU could write, the driver's or a program's, still waits for the display and keeps the next frame from it. */
+    CHECK(!written.importDescriptor(surface,bytes,40));
+    OK(p.vm.mapClient(&written,base+2*bytes,3,0,2,&x)==kIOReturnBusy && !desktop.displayLease().effective());
+    p.vm.endDisplayLease(&desktop);
+    OK(!p.vm.mapClient(&written,base+2*bytes,3,0,2,&x) && lease(7)==F::firstAlias);
+    OK(!p.vm.unmap(m) && lease(7)==F::firstAlias);   /* nor is it the reader */
+    OK(!p.vm.mapClient(&mirror,base+bytes,1,0,2,&m) && !p.vm.unmap(x) && !written.release() && lease(7)==F::none);
+    p.vm.endDisplayLease(&desktop);
+    const auto next=fixture.next_physical;
+    fixture.next_physical=surface->physical_base+2*(bytes-4096);   /* the last page alone is a program's too */
+    CHECK(!foreign.importTask(task,0x60000000,4096,40,4096));
+    fixture.next_physical=next;
+    OK(!p.vm.mapClient(&foreign,base+3*bytes,1,0,2,&x) && lease(7)==F::pageAlias);
+    OK(!p.vm.unmap(m) && lease(7)==F::pageAlias);
+    OK(!p.vm.unmap(x) && !foreign.release() && lease(7)==F::none);
+    OK(!p.vm.mapClient(&mirror,base+bytes,1,0,2,&m) && !p.vm.unmap(m));   /* and it goes while the frame is shown */
+    p.vm.endDisplayLease(&desktop);
+    /* Nobody draws into it any more: the mirror's mapping is not one to show. */
+    OK(!p.vm.mapClient(&mirror,base+bytes,1,0,2,&m) && !p.vm.unmap(h) && lease(7)==F::mappingWritable);
+    CHECK(!p.vm.unmap(m) && !mirror.release() && !mirror.ownImport() && surface->references()==1 && surface->wires()==1);
+    fixture.write_protected_imports=true;   /* a program's read-only surface can be mirrored from */
+    CHECK(!mirror.importDescriptor(surface,bytes,40) && mirror.readOnly() && !mirror.release());
+    fixture.write_protected_imports=false;
+    CHECK(!desktop.release() && !surface->complete());
+    surface->release();
+    down(p);
+    NativeAdrenoVm::setCoherence(coherence);
+}
+
 /* A table page whose publication fails poisons the VM (no later map, every reference kept). */
 static void publishFailure()
 {
@@ -2024,7 +2096,7 @@ int main(int argc,char **argv)
     freeDuringASubmission();
     pipelinedRetirement();
     panelKeepsWritersOnly();
-    leaseKnowsItsPages();
+    leaseKnowsItsPages();mirroredDesktop();
     const unsigned replayed=replay(false);
     std::printf("PASS: paged GPU VM (GPU-PAGED P1): %u checks: the paged root encodes the live pool's image but TTBR0; leaves from each BO's "
         "spans, no SMMU register per map, one record per mapping (findAddress, handleAt, locate, holes); unmaps never unlink a table "

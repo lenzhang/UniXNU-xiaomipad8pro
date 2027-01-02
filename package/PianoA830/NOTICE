@@ -69,4 +69,9 @@ adapted from yzddmr6/onepluspad-2pro-macos 3b47a26e7951103e2ed6e8d33bb5f15270974
 c457af4a146a926ff89837d91d87a1f9b753f421 and 67ddc545f1500a0e416f9f02e0585a38b0fc5bba
 (adreno830/A830Governor.UPSTREAM). Copyright (c) 2026 yzddMr6 and contributors.
 MIT license in adreno830/LICENSE; board/tests BSD-2-Clause-Patent.
+
+The copies for mirrored displays are adapted from yzddmr6/onepluspad-2pro-macos
+f446e348c49f9f9a6c829c9b85b9285a366dbab4 (UPSTREAM). Copyright (c) 2026 yzddMr6 and
+contributors. adreno830/A830Mirror.h and the tests: MIT license in adreno830/LICENSE;
+board/PianoA830Mirror.cpp: BSD-2-Clause-Patent.
 SPDX-License-Identifier: MIT

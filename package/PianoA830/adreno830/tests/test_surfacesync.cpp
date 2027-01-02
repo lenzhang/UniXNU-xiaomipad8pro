@@ -37,6 +37,24 @@ static void IOLockUnlock(IOLock *lock) {lock->mutex.unlock();}
 static void IOLog(const char *,...) {}
 #include "../NativeAdrenoSurfaceSync.cpp"
 #include "HostIOSurface.h"
+/* What the mirror's engine names of IOKit, as this file's surfaces and the fixture's user memory. */
+class OSObject {
+    HostSurface *surface() {return reinterpret_cast<HostSurface *>(this);}
+public:
+    void retain() {std::lock_guard<std::mutex> held(surface()->lock);++surface()->references;}
+    void release() {surface()->asSurface()->release();}
+};
+task_t const hostTask=reinterpret_cast<task_t>(0x7c);
+struct HostWordsMemory : IOMemoryDescriptor {
+    static HostWordsMemory *inTaskWithOptions(task_t,unsigned options,size_t bytes,size_t align)
+    {
+        return static_cast<HostWordsMemory *>(withAddressRange(uint64_t(std::aligned_alloc(align,bytes)),bytes,options|kIOMemoryMapperNone,hostTask));
+    }
+    void *getBytesNoCopy() {return reinterpret_cast<void *>(address);}
+};
+#define IOBufferMemoryDescriptor HostWordsMemory
+#include "../A830Mirror.h"
+#undef IOBufferMemoryDescriptor
 
 namespace {
 /* The GPU thread checks retirement while the producer submits. Counting must not synchronize them. */
@@ -258,6 +276,65 @@ struct Process {
     }
     void exit() {EXPECT(!client.releaseAll(&gpu->clock,0));}
 };
+
+constexpr uint64_t mirrorBase=UINT64_C(16)<<30;
+}
+/* NativeAdrenoOwnClient.h over the same core: a connection that is the render server's for the rings and waits by itself. */
+struct NativeAdrenoOwnClient {
+    NativeAdrenoUserClient core;
+    std::mutex lock;
+    std::atomic<bool> closed{false};
+};
+IOReturn native_adreno_own_open(IOService *,task_t,NativeAdrenoOwnClient **out)
+{
+    auto *c=*out=new NativeAdrenoOwnClient;
+    EXPECT(!c->core.open(NativeAdrenoAbiVersion,&gpu->vm,&gpu->submit,36,36,NativeAdrenoClientMinObjects));
+    c->core.setRenderServer(true);
+    EXPECT(!c->core.setScope(2*NativeAdrenoAbiMaxQueues,mirrorBase,UINT64_C(8)<<30));
+    c->core.setSurfaceOps(&native_adreno_surface_ops);
+    static NativeAdrenoAbiDeviceInfo info;
+    info.chip_id=0x44050001;info.va_size=UINT64_C(1)<<36;
+    EXPECT(!c->core.attachDeviceInfo(&info));
+    return kIOReturnSuccess;
+}
+IOReturn native_adreno_own_call(NativeAdrenoOwnClient *c,uint32_t method,const void *input,size_t bytes,void *output,size_t output_bytes)
+{
+    if(method!=NativeAdrenoMethodWaitFence) {
+        std::lock_guard<std::mutex> held(c->lock);
+        if(c->closed)return kIOReturnNotReady;
+        NativeAdrenoPinTable table;
+        const bool job=method==NativeAdrenoMethodSubmitJob;
+        if(job)if(const IOReturn status=table.prepare(input,bytes,gpu->submit,c->core.capacity()))return status;
+        return c->core.dispatch(method,input,bytes,output,output_bytes,&gpu->clock,job?&table:nullptr);
+    }
+    NativeAdrenoAbiWaitFence wait=*static_cast<const NativeAdrenoAbiWaitFence *>(input);
+    wait.timeout_ns=0;
+    for(;;) {
+        {
+            std::lock_guard<std::mutex> held(c->lock);
+            if(c->closed)return kIOReturnNotReady;
+            const IOReturn status=c->core.waitFence(&wait,&gpu->clock);
+            if(status!=kIOReturnTimeout)return status;
+        }
+        a830SleepUs(200);
+    }
+}
+IOReturn native_adreno_own_import(NativeAdrenoOwnClient *c,IOMemoryDescriptor *memory,const NativeAdrenoAbiBoImport *request,
+    NativeAdrenoAbiBoAllocReply *reply)
+{
+    std::lock_guard<std::mutex> held(c->lock);
+    if(c->closed)return kIOReturnNotReady;
+    return c->core.importBo(request,const_cast<void *>(TaskA),reply,memory);
+}
+void native_adreno_own_close(NativeAdrenoOwnClient *c) {c->closed=true;}
+/* The publish shell keeps the core until its last job is over. */
+void native_adreno_own_release(NativeAdrenoOwnClient *c)
+{
+    gpu->complete(gpu->submit.line().lastSubmitted());
+    EXPECT(!c->core.releaseAll(&gpu->clock,0));
+    delete c;
+}
+namespace {
 
 /* A thread that locks a surface; done() once it holds the lock. */
 struct Locker {
@@ -603,6 +680,123 @@ void imports()
     EXPECT(!a.free(two) && surface->caches.empty() && !surface->current && surface->references==1);
     a.exit();b.exit();plain.exit();
     surface->asSurface()->release();
+}
+
+/* The mirror's engine (A830Mirror.h) over this core, as NativeAdrenoPublish.cpp's connection of its own is one. */
+struct Mirror {
+    enum : uint32_t {Width=32,Height=8,Row=256};
+    A830Mirror engine;
+    unsigned answers=0;
+    Mirror() {EXPECT(!engine.start(nullptr,const_cast<task_t>(TaskA)) && engine.ready());}
+    ~Mirror() {engine.stop();}
+    /* A surface IOSurface lends out: its memory is the surface's own, whoever imports it. */
+    static MirrorSurface surface(HostSurface *of,IOMemoryDescriptor *memory)
+    {
+        MirrorSurface s{};
+        s.object=reinterpret_cast<OSObject *>(of);s.memory=memory;s.id=of->id;
+        MirrorFacts f{};
+        f.format=0x42475241;f.width=Width;f.height=Height;f.pitch=Row;f.bytes=f.memoryBytes=2*page;
+        EXPECT(!mirrorPlace(s,f,Width,Height,false));
+        return s;
+    }
+    static MirrorJob job(const MirrorSurface &from,const MirrorSurface &to)
+    {
+        MirrorJob j{};
+        j.q.width=j.q.targetWidth=Width;j.q.height=j.q.targetHeight=Height;
+        j.from=from;j.to=to;
+        EXPECT(!mirrorGeometry(j) && !mirrorFormats(j));
+        return j;
+    }
+};
+void mirrorCopies()
+{
+    auto *panel=hostSurfaces.create(80,{TaskA}),*screen=hostSurfaces.create(81,{TaskA});
+    auto *memory=IOMemoryDescriptor::withAddressRange(0x50000000,2*page,3|kIOMemoryMapperNone,hostTask);
+    auto *target=IOMemoryDescriptor::withAddressRange(0x50100000,2*page,3|kIOMemoryMapperNone,hostTask);
+    Process server(TaskA,0);
+    server.client.setRenderServer(true);
+    const uint64_t drawn=server.surface(80),shown=server.surface(81,1);
+    {
+        Mirror m;
+        const MirrorSurface from=Mirror::surface(panel,memory),to=Mirror::surface(screen,target);
+        /* Behind the frame that draws the panel and before whoever reads the picture, by the request alone. */
+        const uint32_t frame=server.submit({{drawn,true}});
+        MirrorJob one=Mirror::job(from,to);
+        EXPECT(!m.engine.send(one) && one.fence && screen->current);
+        const uint32_t next=server.submit({{drawn,true}}),reader=server.submit({{shown,false}});
+        const auto desktop=[](uint32_t fence) {   /* its number on the desktop's ring */
+            unsigned ring=0;
+            uint32_t number=0;
+            EXPECT(gpu->submit.line().on(fence,&ring,&number) && ring==A830Rings::Desktop);
+            return number;
+        };
+        const uint32_t first=desktop(frame);
+        EXPECT(desktop(uint32_t(one.fence))==first+1);
+        {
+            Locker other(screen);
+            EXPECT(other.waits());
+            gpu->complete(frame);
+            EXPECT(other.waits());
+            gpu->complete(uint32_t(one.fence));
+            EXPECT(other.returns());
+        }
+        EXPECT(desktop(next)==first+2 && desktop(reader)==first+3);
+        EXPECT(!m.engine.finish(one));
+        m.engine.done(one);
+        gpu->complete(reader);
+        for(uint32_t f:{frame,next,reader})server.reap(f);
+        /* The panel's memory is read, the screen's is written, and both stay for the next frame. */
+        EXPECT(memory->wires()==1 && target->wires()==1);
+        const unsigned imported=fixture.prepared;
+        MirrorJob two=Mirror::job(from,to);
+        EXPECT(!m.engine.send(two) && fixture.prepared==imported);
+        /* Nobody else has the surface any more: it stays until its job is over. */
+        const int held=int(screen->references);
+        EXPECT(!m.engine.rest() && int(screen->references)==held && memory->wires()==1 && target->wires()==1);
+        gpu->complete(uint32_t(two.fence));
+        EXPECT(!m.engine.finish(two) && !m.engine.rest());   /* not over before done() */
+        m.engine.done(two);
+        EXPECT(m.engine.rest() && !memory->wires() && !target->wires());
+        /* The GPU hung in a copy: that one is lost, its callback says so, and the next one is made. */
+        MirrorJob gone=Mirror::job(from,to);
+        EXPECT(!m.engine.send(gone));
+        std::atomic<IOReturn> end{1};
+        std::thread waits([&] {end=m.engine.finish(gone);});
+        settle();
+        EXPECT(end==1);
+        gpu->cp.hang_at=uint32_t((mirrorBase+(gone.place-1)*512)>>8);
+        gpu->cp.run();
+        gpu->reset();
+        EXPECT(gpu->restart(true)==gone.fence);
+        gpu->running(uint32_t(gone.fence));
+        waits.join();
+        EXPECT(end==kIOReturnIOError);
+        m.engine.done(gone);
+        MirrorJob after=Mirror::job(from,to);
+        EXPECT(!m.engine.send(after));
+        gpu->complete(uint32_t(after.fence));
+        EXPECT(!m.engine.finish(after));
+        m.engine.done(after);
+        /* A surface WindowServer does not know: refused, nothing stays behind. */
+        auto *strange=hostSurfaces.create(82,{TaskB});
+        MirrorJob no=Mirror::job(from,Mirror::surface(strange,target));
+        EXPECT(m.engine.send(no)==kIOReturnNotFound && !no.fence);
+        m.engine.done(no);
+        EXPECT(strange->references==1 && strange->caches.empty());
+        strange->asSurface()->release();
+        /* The connection closes under a job in line. */
+        MirrorJob last=Mirror::job(from,to);
+        EXPECT(!m.engine.send(last));
+        m.engine.close();
+        EXPECT(m.engine.finish(last)==kIOReturnNotReady);
+        m.engine.done(last);
+        gpu->complete(uint32_t(last.fence));
+    }
+    server.exit();
+    EXPECT(memory->references()==1 && target->references()==1 && !memory->wires() && !target->wires());
+    memory->release();target->release();
+    EXPECT(panel->references==1 && screen->references==1);
+    panel->asSurface()->release();screen->asSurface()->release();
 }
 
 /* Which surfaces are the display's own (W-220, NativeAdrenoScanout.h): asked at every hand-over, true for the frame the display reads
@@ -1154,6 +1348,7 @@ int main()
     processDeath();
     lastImportUnderLockers();
     imports();
+    mirrorCopies();
     scanoutRotation();
     scanoutReuse();
     scanoutEnds();
@@ -1172,5 +1367,5 @@ int main()
     const auto total=checks.load(std::memory_order_relaxed);
     std::printf("PASS: CPU locks of imported IOSurfaces: %u checks: held until the last writer retired, by signal neither, a seed for every write, several "
         "surfaces per job, undeclared jobs, consecutive writers of two processes, replay, discard and loss, a dead writer, the last import freed under lockers, refused "
-        "imports, a stall reported and released, slow work never, events signalled on finish, reference balance, the frame ledger, and %u jobs against three readers with resets\n",total>4000?4000:total,1500u);
+        "imports, a stall reported and released, slow work never, the mirror's copies between the frame they show and their reader, events signalled on finish, reference balance, the frame ledger, and %u jobs against three readers with resets\n",total>4000?4000:total,1500u);
 }

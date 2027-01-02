@@ -16,3 +16,9 @@ names Apple's userland reads; no Apple code. 2027-01-01: also the user's "yes" t
 WifiVendorStandIn.cpp: UniXNU-piano's own (GPL-2.0-or-later), 2026-12-27: AppleOLYHAL, one object matched on IOResources with the string
 "vendor-id" in its personality. The class, the property and the 5 s wait are described by yzddmr6/onepluspad-2pro-macos
 6a4503b5241d30cc0fa5321d2936b6439d7a6fcf (drivers/common/platform/WifiModuleVendor.cpp, BSD-2-Clause-Patent); no source copied.
+ScalerStandIn.cpp and ScalerFixedPoint.h: yzddmr6/onepluspad-2pro-macos 4f80465c44b2d36bcfda9453594b95dfd8abae17
+(drivers/common/platform/ScalerStandIn.cpp, BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors), 2027-01-03; the
+multiplication sits in a header of its own for the host test, which is this project's. Checked against the 27.3 mac17j collection:
+IOMobileGraphicsFamily is the one kept kext that refers to AppleM2ScalerCSCDriver, to these three symbols, and the multiplication works on
+the magnitudes, so it rounds towards zero. Without Apple's driver its library IODARTFamily leaves the collection too; no kept kext
+refers to it.

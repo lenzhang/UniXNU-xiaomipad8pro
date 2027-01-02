@@ -53,7 +53,7 @@ GEN8="Adreno830Status Adreno830Start A830Smmu A830GmuFirmware A830Gmu A830Votes 
 SRC=()
 for s in $INHERITED $GEN8; do SRC+=("$A/$s.cpp"); done
 SRC+=("$A"/platform/sm8750/Sm8750{GpuPower,Rpmh,SocInfo,AossQmp,Tsens}.c "$D/package/PianoPower/Sm8750Scm.c" "$K/AdrenoPM4/AdrenoPM4.c" "$K"/ArmSmmu4K/ArmSmmu4K*.c)
-SRC+=("$B/PianoA830.cpp" "$B/PianoA830Board.cpp" "$B/PianoA830Survey.cpp" "$D/tooling/k27/NativeKextGlue.cpp")
+SRC+=("$B/PianoA830.cpp" "$B/PianoA830Mirror.cpp" "$B/PianoA830Board.cpp" "$B/PianoA830Survey.cpp" "$D/tooling/k27/NativeKextGlue.cpp")
 SRC+=("$O/gen/PianoFwSets.c")
 [ -f "$O/gen/PianoA830Firmware.c" ] && SRC+=("$O/gen/PianoA830Firmware.c")
 rm -rf "$O/obj"
@@ -80,7 +80,17 @@ python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix __ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE \
   --library-prefix __ZN20IOSurfaceSharedEvent15signalCompletedEy --library-prefix __ZNK20IOSurfaceSharedEvent6retainEv \
   --library-prefix __ZNK20IOSurfaceSharedEvent7releaseEv \
-  --library-prefix __ZN20IOSurfaceDeviceCache10setCurrentEv --library-prefix __ZN20IOSurfaceDeviceCache20processorDataUpdatedEb
+  --library-prefix __ZN20IOSurfaceDeviceCache10setCurrentEv --library-prefix __ZN20IOSurfaceDeviceCache20processorDataUpdatedEb \
+  --library-prefix __ZNK9IOSurface14getPixelFormatEv --library-prefix __ZNK9IOSurface8getWidthEv \
+  --library-prefix __ZNK9IOSurface9getHeightEv --library-prefix __ZNK9IOSurface13getBaseOffsetEv \
+  --library-prefix __ZNK9IOSurface14getBytesPerRowEv --library-prefix __ZNK9IOSurface13getPlaneCountEv \
+  --library-prefix __ZNK9IOSurface14getPlaneOffsetEj --library-prefix __ZNK9IOSurface19getPlaneBytesPerRowEj \
+  --library-prefix __ZNK9IOSurface13getPlaneWidthEj --library-prefix __ZNK9IOSurface14getPlaneHeightEj \
+  --library-prefix __ZNK9IOSurface23getPlaneBytesPerElementEj --library-prefix __ZNK9IOSurface20getPlaneElementWidthEj \
+  --library-prefix __ZNK9IOSurface21getPlaneElementHeightEj --library-prefix __ZNK9IOSurface25getCompressionTypeOfPlaneEj \
+  --library-prefix __ZNK9IOSurface14getAllocOffsetEv --library-prefix __ZNK9IOSurface12getAllocSizeEv \
+  --library-prefix __ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj \
+  --library-prefix __ZN20IOSurfaceSharedEvent13waitCompletedEyy
 python3 "$D/tooling/k27/plugin-name.py" --header "$A/NativeAdrenoABI.h" \
   --json "$D/tooling/k27/kext/PianoA830.json" --out "$D/out/k27/kext/PianoA830.json" --out-root "$D/out"
 echo "$D/out/k27/kext/PianoA830.json"

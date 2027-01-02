@@ -561,8 +561,36 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
         if(status==kIOReturnSuccess)read_only_=true;
     }
     if(status!=kIOReturnSuccess) {failure_.status=status;imported_->release();imported_=nullptr;return status;}
-    prepared_=true;bytes_=bytes;persistent_import_=persistent;
-    status=kIOReturnUnsupported;
+    persistent_import_=persistent;
+    return importSpans(bytes,limit);
+}
+IOReturn NativeAdrenoMemory::importDescriptor(IOMemoryDescriptor *memory,size_t bytes,unsigned bits)
+{
+    native_adreno_import_stage=10;
+    failure_={"import-busy",kIOReturnBusy};
+    if(descriptor_ || parts_ || imported_ || spans_ || quarantined_)return kIOReturnBusy;
+    native_adreno_import_stage=11;
+    failure_={"import-validate",kIOReturnBadArgument};
+    if(!memory || !bytes || (bytes&4095) || bytes>NativeAdrenoMemoryMaxBytes || memory->getLength()!=bytes || !outputWidth(bits))
+        return kIOReturnBadArgument;
+    native_adreno_import_stage=15;
+    failure_.stage="import-prepare";
+    IOReturn status=memory->prepare();
+    if(status==kNativeAdrenoProtectionFailure) {   /* as in importTask() */
+        failure_.stage="import-readonly-prepare";
+        status=memory->prepare(kIODirectionOut);
+        if(status==kIOReturnSuccess)read_only_=true;
+    }
+    if(status!=kIOReturnSuccess) {failure_.status=status;return status;}
+    memory->retain();
+    imported_=memory;own_import_=true;
+    return importSpans(bytes,UINT64_C(1)<<bits);
+}
+/* The rest of an import: imported_ is prepared. */
+IOReturn NativeAdrenoMemory::importSpans(size_t bytes,uint64_t limit)
+{
+    prepared_=true;bytes_=bytes;
+    IOReturn status=kIOReturnUnsupported;
     native_adreno_import_stage=16;
     failure_.stage="import-layout";
     if(imported_->getLength()!=bytes)goto failed;
@@ -855,7 +883,7 @@ IOReturn NativeAdrenoMemory::release()
             if(status!=kIOReturnSuccess) {quarantined_=true;return status;}
             prepared_=false;
         }
-        imported_->release();imported_=nullptr;persistent_import_=false;
+        imported_->release();imported_=nullptr;persistent_import_=own_import_=false;
     }
     if(sources_) {IODelete(sources_,NativeAdrenoMemory *,span_count_);sources_=nullptr;prepared_=false;}
     /* The presenter's descriptor of a device import was never retained or wired: only the spans go. */

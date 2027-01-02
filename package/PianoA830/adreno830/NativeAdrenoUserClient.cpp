@@ -644,7 +644,7 @@ bool NativeAdrenoUserClient::isScanoutAddress(void *task,uint64_t address,uint64
     return true;
 }
 IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request,void *task,
-    NativeAdrenoAbiBoAllocReply *reply)
+    NativeAdrenoAbiBoAllocReply *reply,IOMemoryDescriptor *whole)
 {
     if(!request || !reply)return kIOReturnBadArgument;reply->handle=0;
 #ifdef ADRENO830_MACOS
@@ -653,7 +653,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
     if(!open_)return ALLOC_REFUSE(NotOpen,BoImport,kIOReturnNotReady,0,0,0);
     native_adreno_import_diag[0]=native_adreno_import_diag[0]+1;
     const uint64_t limit=maxObjectBytes();
-    if(!task || !request->address || ((request->address|request->bytes)&4095) || !request->bytes || request->bytes>limit) {
+    if(!task || (!request->address && !whole) || ((request->address|request->bytes)&4095) || !request->bytes || request->bytes>limit) {
         noteImport(kIOReturnBadArgument,1,request->bytes,request->address);
         if(task && request->address && !((request->address|request->bytes)&4095) && request->bytes)
             return ALLOC_REFUSE(Limit,BoImport,kIOReturnBadArgument,request->bytes,limit,window_bytes_);
@@ -690,7 +690,8 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
 #endif
     {
         NativeAdrenoSubmitGuard memory(submit_,NativeAdrenoSubmitLockMemory);
-        status=scanout?entry->memory.importDevice(scanout_.memory,offset,(size_t)request->bytes):
+        status=whole?entry->memory.importDescriptor(whole,(size_t)request->bytes,output_bits_):
+            scanout?entry->memory.importDevice(scanout_.memory,offset,(size_t)request->bytes):
             entry->memory.importTask(task,request->address,(size_t)request->bytes,output_bits_,(size_t)request->bytes);
 #ifdef ADRENO830_MACOS
         /* The stage is shared by all connections: copy it before dropping the Memory lock, and before cleanup. */

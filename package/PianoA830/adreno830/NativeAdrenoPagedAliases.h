@@ -82,12 +82,14 @@ public:
         const Entry word=lookup(pfn)->page[pfn&511];   // prepared
         return !word || (word&7)==cls;
     }
-    bool findPage(uint64_t pfn,uint32_t &owner) const {
+    // reader: a mapping known to have the page. The other one owns it then, if there is just one.
+    bool findPage(uint64_t pfn,uint32_t &owner,uint32_t reader=UINT32_MAX) const {
         if(pfn>>36)return false; // external display descriptor
         auto *b=lookup(pfn);
         if(!b)return false;
         const Entry &e=b->page[pfn&511];
-        owner=((e&refsMask)>>3)==1?uint32_t(e>>ownerShift):UINT32_MAX;
+        const uint64_t refs=(e&refsMask)>>3;
+        owner=refs==1?uint32_t(e>>ownerShift):refs==2 && reader!=UINT32_MAX?uint32_t(e>>ownerShift)^reader:UINT32_MAX;
         return e!=0;
     }
     // Pages mapped while something else had them mapped. A page with one owner keeps it for as long as this stands still and the
