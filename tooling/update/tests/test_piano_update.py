@@ -483,7 +483,9 @@ class Round(unittest.TestCase):
         return subprocess.run(['sh', self.piano / 'userland/install.sh', '--boot'], env=env, capture_output=True).returncode
 
     def start(self, made, archive=True, lock=0, then='', **more):
-        """A start into the kernel of kit MADE, while another installer has the install lock for LOCK seconds more and does THEN last."""
+        """A start into the kernel of kit MADE, while another installer has the install lock for LOCK seconds more and does THEN last.
+        LOCK 'cleared': until this start clears the boot guard, which is after its try for the lock, however slow the machine is. A start
+        that waits for the lock instead gets it after 120 s (the slowest of these tests took 61 s on GitHub's machines), guard not cleared."""
         home = self.home / made.name
         if archive:
             home.mkdir(exist_ok=True)
@@ -497,11 +499,14 @@ class Round(unittest.TestCase):
         for name, text in {'lockf': 'exec /usr/bin/lockf "$@"', 'launchctl': 'exit 113'}.items():
             (self.root / 'bin' / name).write_text('#!/bin/sh\n' + text + '\n')
             (self.root / 'bin' / name).chmod(0o755)
+        (self.root / 'guard').write_text('82')                          # the firmware arms it for each start
         job = None
         if lock:
+            wait = f'sleep {lock}' if lock != 'cleared' else \
+                f'n=0; until [ "$(cat "{self.root}/guard")" = 0 ] || [ $n = 2400 ]; do sleep 0.05; n=$((n + 1)); done'
             held = self.root / 'held'
             held.unlink(missing_ok=True)
-            job = subprocess.Popen(['/usr/bin/lockf', '-k', self.db / 'install.lock', 'sh', '-c', f'touch "{held}"; sleep {lock}; {then}'])
+            job = subprocess.Popen(['/usr/bin/lockf', '-k', self.db / 'install.lock', 'sh', '-c', f'touch "{held}"; {wait}; {then}'])
             while not held.exists():
                 time.sleep(0.02)
         code, said = self.tool('boot', PIANO_USERLAND_NOCHOWN='1', **more)
@@ -570,7 +575,7 @@ class Round(unittest.TestCase):
         a, b = self.kit('A', 'A'), self.kit('B', 'B')
         self.start(a)
         self.start(b)
-        said = self.start(a, archive=False, lock=1, PIANO_USERLAND_LOCK_WAIT='0')
+        said = self.start(a, archive=False, lock='cleared', PIANO_USERLAND_LOCK_WAIT='0')
         self.assertIn('another install', said)
         for text in (self.text(), (self.db / 'live.log').read_text()):
             self.assertIn('another install', text)
@@ -604,8 +609,7 @@ class Round(unittest.TestCase):
         a, b = self.kit('A', 'A'), self.kit('B', 'B')
         self.start(a)
         self.start(b)
-        (self.root / 'guard').write_text('82')
-        self.start(a, archive=False, lock=5, then=f'cp "{self.root}/guard" "{self.root}/guard-then"', PIANO_USERLAND_LOCK_WAIT='0')
+        self.start(a, archive=False, lock='cleared', then=f'cp "{self.root}/guard" "{self.root}/guard-then"', PIANO_USERLAND_LOCK_WAIT='0')
         self.assertEqual((self.root / 'guard-then').read_text().strip(), '0')       # cleared while the lock was still held
         self.assertIn('another install', self.text())
 
