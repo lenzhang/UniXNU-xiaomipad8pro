@@ -36,7 +36,7 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **After a sleep, AirDrop, Handoff and Find My may no longer see the tablet, and Bluetooth uses power for nothing**, until you restart,
   up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-534`).
 - **After a sleep a Bluetooth mouse or keyboard may not connect again**, until you restart. The tablet also sleeps about 15 seconds after
-  its display goes off. Changed after v1.3.11; not verified on a tablet yet (`W-630`).
+  its display goes off. Changed since v1.3.12; not verified with a real mouse or keyboard yet (`W-630`).
 - **Connecting USB does not wake a sleeping tablet.** Press the power key or a key on the keyboard.
 - **After a sleep Wi-Fi needs about 4 seconds to connect again** up to v1.3.7. Since v1.3.8 it is 2.26 to 2.43 seconds, verified on a
   tablet with 5 wakes (`W-020`).
@@ -87,7 +87,7 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   (`W-549`); its speed is not measured.
 - **A part of DaVinci Resolve's window, such as the timeline, stays black** up to v1.3.7. Since v1.3.8 the kind of shader
   that failed there works, verified on tablet 1; DaVinci Resolve itself has not been tried (`W-574`). Up to v1.3.11 a second feature it
-  draws with is refused; changed after v1.3.11, not verified on a tablet yet (`W-632`).
+  draws with is refused; changed since v1.3.12, not verified on a tablet yet (`W-632`).
 - **Video that a camera recorded in 4:2:2 (HEVC, 10 bits) stutters, and DaVinci Resolve shows no picture of it.** The tablet's video
   decoder takes 4:2:0 only, so the processor decodes it, too slowly for 4K; in Resolve a later step fails as well. Record in 4:2:0, or convert the
   file to HEVC 4:2:0 with 10 bits first, for example with `ffmpeg -i in.mov -pix_fmt yuv420p10le -c:v libx265 -tag:v hvc1 -c:a copy out.mov`
@@ -103,16 +103,10 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since v1.3.11 (`W-615`): verified on
   tablet 1 with a program acting as the lifting finger, not with a real one yet.
 - **The screen goes black about 2 seconds after the start and the power key does not light it; only a restart helps** up to v1.3.11, seldom.
-  Changed since then (`W-627`, GitHub #62); not verified on a tablet yet.
-- **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since v1.3.11 (`W-615`); not verified on a
-  tablet yet.
+  Repaired since v1.3.12 (`W-627`, GitHub #62); verified on tablet 1 with a change made to fail.
 - **With two fingers on the keyboard cover's trackpad, a slide sometimes clicks** (`W-618`). Open; the cause is not known. Reports of v1.3.11 carry
   a line for every touch: please send one when it happens.
-- **The screen stays black after a change of the refresh rate that failed, about 2 s after a start** (one tablet, once, v1.3.10, GitHub #62): hold the power
-  button to restart; the next start is normal. Being looked into (`W-627`).
-- **The menu bar flickers while the picture is still, on some tablets with a BOE screen** (GitHub #63). Being looked into (`W-631`).
-- **The sound stops for about 1.6 s when a charger is connected** (`W-629`), and **a Bluetooth mouse or keyboard may not come back after the tablet slept**
-  (`W-630`): changes for both are written, not tested on a tablet yet.
+- **The sound stops for about 1.6 s when a charger is connected** up to v1.3.11. Changed since v1.3.12 (`W-629`); not verified on a tablet yet.
 - **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
 - **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Repaired since v1.3.10 (`W-609`); verified on tablet 1.
 - **The on-screen keyboard comes up by itself in Maps, Weather and other programs made with UIKit** up to v1.3.9. Changed since v1.3.10
@@ -132,8 +126,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **The on-screen keyboard comes up while you write with the pen** up to v1.3.10. Changed since v1.3.11 (`W-620`, GitHub #61); not verified on a
   tablet yet.
 - **The menu bar flickers when the picture comes to rest or moves again**, on tablets with the BOE panel (GitHub #63), from v1.3.8 to v1.3.11.
-  Changed after v1.3.11 (`W-631`): a still picture is shown at 60 Hz, as HyperOS does, and not at 30; not verified on a tablet yet. Until then,
-  `sudo sysctl machdep.piano_dpu_still=0` stops it until the next start.
+  Changed since v1.3.12 (`W-631`): a still picture is shown at 60 Hz, as HyperOS does, and not at 30; not verified by eye yet. If it still flickers,
+  `sudo sysctl machdep.piano_dpu_still=0` stops it until the next start; please tell us.
 - **The display may flicker a few times after unlocking** (one user). Record it once with `Report a Problem`; `v1.3.7` keeps what we need.
 - **Fingerprint unlock** is new in `v1.3.9`. Adding a finger and unlocking are not verified on a tablet yet. It needs one update with the installer. App Store purchases and
   Apple Pay ask for the password. A photo can fool the face unlock.

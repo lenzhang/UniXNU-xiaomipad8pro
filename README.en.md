@@ -3,9 +3,9 @@
 # UniXNU-piano
 
 **Native macOS 27.3.1 on Xiaomi Pad 8 Pro · Snapdragon 8 Elite (SM8750)**<br>
-[Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [Latest release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.3.11) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
+[Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [Latest release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.3.12) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
 
-[![v1.3.11](https://img.shields.io/badge/UniXNU--piano-v1.3.11-0071e3)](docs/release-notes/v1.3.11.en.md)
+[![v1.3.12](https://img.shields.io/badge/UniXNU--piano-v1.3.12-0071e3)](docs/release-notes/v1.3.12.en.md)
 ![macOS 27.3.1](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -29,11 +29,11 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 ---
 
 > [!IMPORTANT]
-> **v1.3.11 (2027-01-02 · macOS 27.3.1 / 26C91). Every user should update:**
-> - **Opening Stocks no longer ends the desktop**: the picture froze and the lock screen came back.
-> - **The online update works on a tablet without developer tools.** If an update from `v1.3.10` or an older version says "Pre-Download Did Not Complete … python3 is not available", choose **Restart into Wizard Anyway**, then **Check for update**, join the Wi-Fi and follow the steps. It happens only this once.
-> - **Pen, trackpad and installer**: no tail after the pen is lifted, no on-screen keyboard while you write, and you choose what the pen's buttons do. On the keyboard cover's trackpad, tap and then hold to drag. In the installer, one tap types one character.
-> - Stocks and the online update are verified on a tablet; most of the rest is checked on a computer only. Please tell us how it goes. See the [v1.3.11](docs/release-notes/v1.3.11.en.md) release notes; earlier versions: [v1.3.10](docs/release-notes/v1.3.10.en.md), [v1.3.9](docs/release-notes/v1.3.9.en.md), [v1.3.8](docs/release-notes/v1.3.8.en.md), [v1.3.7](docs/release-notes/v1.3.7.en.md), [v1.3.6](docs/release-notes/v1.3.6.en.md), [v1.3.5](docs/release-notes/v1.3.5.en.md), [v1.3.4](docs/release-notes/v1.3.4.en.md), [v1.3.3](docs/release-notes/v1.3.3.en.md), [v1.3.2](docs/release-notes/v1.3.2.en.md), [v1.3.1](docs/release-notes/v1.3.1.en.md), [v1.3.0](docs/release-notes/v1.3.0.en.md).
+> **v1.3.12 (2027-01-02 · macOS 27.3.1 / 26C91). Every user should update:**
+> - **The screen no longer stays black until a restart** when a change of the refresh rate fails: one press of the power key lights it again. Verified on a tablet.
+> - **The menu bar no longer flickers** on tablets with a BOE screen; **music goes on** when the charger is plugged in; **a Bluetooth mouse and keyboard connect again** after the tablet slept.
+> - Updating from `v1.3.10` or older, you may see "Pre-Download Did Not Complete … python3 is not available": choose "Restart into Wizard Anyway", tap "Check for update", join the Wi-Fi and follow the steps. It happens only once.
+> - Everything but the black screen is checked on a computer only. Please tell us how it goes. See the [v1.3.12](docs/release-notes/v1.3.12.en.md) release notes; earlier versions: [v1.3.11](docs/release-notes/v1.3.11.en.md), [v1.3.10](docs/release-notes/v1.3.10.en.md), [v1.3.9](docs/release-notes/v1.3.9.en.md), [v1.3.8](docs/release-notes/v1.3.8.en.md), [v1.3.7](docs/release-notes/v1.3.7.en.md), [v1.3.6](docs/release-notes/v1.3.6.en.md), [v1.3.5](docs/release-notes/v1.3.5.en.md), [v1.3.4](docs/release-notes/v1.3.4.en.md), [v1.3.3](docs/release-notes/v1.3.3.en.md), [v1.3.2](docs/release-notes/v1.3.2.en.md), [v1.3.1](docs/release-notes/v1.3.1.en.md), [v1.3.0](docs/release-notes/v1.3.0.en.md).
 
 ## Install and upgrade
 
@@ -42,13 +42,13 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 
 ### 1. Download the all-in-one bundle for your computer
 
-Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS slot A. Download the `v1.3.11` bundle for your host OS:
+Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS slot A. Download the `v1.3.12` bundle for your host OS:
 
 | Host OS | Direct Download (includes pre-packaged `cache/`) | Size |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.11-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-windows.zip) | 212.1 MiB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.11-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-macos.zip) | 212.1 MiB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.11-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-linux.zip) | 212.1 MiB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.12-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.12/UniXNU-piano-1.3.12-windows.zip) | 212.1 MiB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.12-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.12/UniXNU-piano-1.3.12-macos.zip) | 212.1 MiB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.12-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.12/UniXNU-piano-1.3.12-linux.zip) | 212.1 MiB |
 
 Release bundles contain zero Apple payloads, vendor firmware blobs or unit-specific calibration data (the small UEFI boot modules, about 8 MB, are fetched by the install script on the computer before the tablet starts, through mirrors when GitHub cannot be reached, the script also fetches the 31 MiB of Apple's kernel files an update needs, from Apple's own server, so that an update with a computer needs no network on the tablet; for a clean install or a reinstall the tablet pulls macOS directly from Apple's official CDN; you can also run `./install.sh --prefetch-apple` beforehand to cache Apple's OS payload onto a USB drive for a 100% offline install).
 
@@ -71,8 +71,8 @@ All **Update** flows preserve your macOS user accounts, apps and device identity
 
 | Scenario | How to run | Flow & effect on data |
 | --- | --- | --- |
-| **Daily 1-click wireless OTA (`v1.2.1+`, e.g. `v1.2.1 → v1.3.11`, recommended)** | Click **`Piano Monitor → All Settings → Updates → Install & Update`** in the menu bar (or `sudo piano-update stage-system --restart`) | **Single-flow offline continuation**: no Fastboot or PC needed—built-in `piano-esp-fat` self-checks the hidden `ESP` partition, pre-downloads and SHA-256-verifies packages, updates ESP's installer in place, reboots once to upgrade offline, and syncs the status-bar release automatically. 100% of user data is preserved (if a `v1.2.0 → v1.2.1` wireless upgrade still shows `1.2.0` in the status bar, run the 1-line sync command in the [v1.2.1 notes](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) once first).<br>"python3 is not available" while updating from `v1.3.8` to `v1.3.10`: choose **Restart into Wizard Anyway**, then **Check for update**, join the Wi-Fi and follow the steps. |
-| **Lossless USB upgrade `v1.0.0` / `v1.2.0` → `v1.3.11`** | Boot tablet to **Fastboot (Power + Volume Down)**, run the `v1.3.11` `.zip` launcher on your PC, and tap **Update to 1.3.11** on the tablet | Your PC imports all dependencies over USB so the upgrade finishes in **1 single pass** and permanently enables computer-free wireless OTA. Empty `<= 8 GB` `v1.0.0` `Shared` partitions merge back into OS storage by default; custom `> 8 GB` or user-populated `Shared` volumes stay untouched (toggleable on Confirm). |
+| **Daily 1-click wireless OTA (`v1.2.1+`, e.g. `v1.2.1 → v1.3.12`, recommended)** | Click **`Piano Monitor → All Settings → Updates → Install & Update`** in the menu bar (or `sudo piano-update stage-system --restart`) | **Single-flow offline continuation**: no Fastboot or PC needed—built-in `piano-esp-fat` self-checks the hidden `ESP` partition, pre-downloads and SHA-256-verifies packages, updates ESP's installer in place, reboots once to upgrade offline, and syncs the status-bar release automatically. 100% of user data is preserved (if a `v1.2.0 → v1.2.1` wireless upgrade still shows `1.2.0` in the status bar, run the 1-line sync command in the [v1.2.1 notes](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) once first).<br>"python3 is not available" while updating from `v1.3.8` to `v1.3.10`: choose **Restart into Wizard Anyway**, then **Check for update**, join the Wi-Fi and follow the steps. |
+| **Lossless USB upgrade `v1.0.0` / `v1.2.0` → `v1.3.12`** | Boot tablet to **Fastboot (Power + Volume Down)**, run the `v1.3.12` `.zip` launcher on your PC, and tap **Update to 1.3.12** on the tablet | Your PC imports all dependencies over USB so the upgrade finishes in **1 single pass** and permanently enables computer-free wireless OTA. Empty `<= 8 GB` `v1.0.0` `Shared` partitions merge back into OS storage by default; custom `> 8 GB` or user-populated `Shared` volumes stay untouched (toggleable on Confirm). |
 | **Reinstall macOS** | Boot the [maintenance installer](docs/maintenance-release.md) and choose **Reinstall macOS** | Erases macOS accounts and files for a fresh macOS volume while leaving Android, Ubuntu and existing partitions intact. |
 | **Boot or restore stock Android** | Pick **HyperOS** in the 3-second boot menu, or choose **Restore Android** in the maintenance installer | Booting HyperOS from the menu touches no data; **Restore Android** removes macOS, restores the stock single-OS partition table and **erases all user data**. |
 
@@ -90,7 +90,7 @@ Any other pack is refused, with nothing changed. Restart afterwards. `v1.3.1` an
 
 ✅ Verified on hardware · 🟡 Partial or optimization in progress · ❌ Unsupported
 
-See the [v1.3.11 release notes](docs/release-notes/v1.3.11.en.md), [changelog](CHANGELOG.en.md) and [support status](docs/STATUS.md) for per-build scope and measurements.
+See the [v1.3.12 release notes](docs/release-notes/v1.3.12.en.md), [changelog](CHANGELOG.en.md) and [support status](docs/STATUS.md) for per-build scope and measurements.
 
 ### System and storage
 

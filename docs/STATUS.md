@@ -1,9 +1,10 @@
 English | [简体中文](STATUS.zh-CN.md)
 
-# Support status (v1.3.11, 2027-01-02)
+# Support status (v1.3.12, 2027-01-02)
 
-**New in v1.3.11**: Stocks no longer ends the desktop, the online update needs no developer tools, and repairs for the pen, the trackpads, typing in
-the installer and tablets with faulty memory. Stocks and the online update are verified on a tablet; the others are not yet. See the [release notes](release-notes/v1.3.11.en.md).
+**New in v1.3.12**: the screen no longer stays black until a restart after a failed change of the refresh rate (verified on a tablet); the menu bar on BOE
+screens, music while the charger is plugged in, Bluetooth devices after a sleep and a graphics feature of DaVinci Resolve are not verified on a tablet
+yet. See the [release notes](release-notes/v1.3.12.en.md).
 
 One row per feature. ✅ works, measured on a tablet · 🟡 works, with the gap named · ❌ does not work. "Tablet 1" has 16 GB, "tablet 2" 24 GB.
 Older builds and their tables are in Git's history and in the `results-*.md` pages. Open problems in plain words: [Known issues](known-issues.md).
@@ -27,7 +28,7 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 | ✅ | 60, 90, 120 and 144 Hz | 59, 89, 118 and 143 pictures a second while a window is dragged (tablet 1, 01-01) | with "More Space" the panel uses 120 Hz instead of 144 |
 | ✅ | Display off and on | 80 of 80 (tablet 1, 12-31); no failure in users' reports | |
 | 🟡 | Display sizes | sizes from 5/8 to 9/8 | some are less smooth than the default |
-| ✅ | GPU (DirectMetal) | 1100 MHz kept after 7.5 hours of sleep and after 94 °C; no GPU recovery in any of 23 users' reports; Stocks opens since v1.3.11 (tablet 1, 01-02) | threadgroup memory in tile shaders and ray tracing in render passes do not work |
+| ✅ | GPU (DirectMetal) | 1100 MHz kept after 7.5 hours of sleep and after 94 °C; no GPU recovery in any of 23 users' reports; Stocks opens since v1.3.11 (tablet 1, 01-02) | threadgroup memory in tile shaders is there since v1.3.12 and not verified on a tablet yet; ray tracing in render passes does not work |
 | ✅ | Computing with OpenCL | 5 of 5 parts of the check program (tablet 2, 01-01) | its speed is not measured |
 | 🟡 | External display (USB-C) | picture, touch and extended desktop | frame timing at 60 Hz (v1.3.8) and the black picture while mirroring (v1.3.10) are changed, not verified on a tablet yet |
 | ✅ | Brightness, automatic brightness, rotation | confirmed by hand (12-31) | |
