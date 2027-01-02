@@ -484,10 +484,12 @@ static void lostWakeOf(uint32_t queues)
 {
   world.queues = queues;
   world.sleepInvoke = 5;
+  const uint64_t began = nowUs(nullptr);
   CHECK(start(woke, &gWakes));
   EVENTUALLY(world.asleep == 1);
   const uint32_t waited = gpuCall();
-  CHECK(queues >= 2 ? waited == 0 : waited > 100 && waited < 2 * kCallLimitUs / 1000);
+  // With one queue the GPU has the lock only after the limit of our call. How long it waited says less: a busy computer asks for it late.
+  CHECK(queues >= 2 ? waited == 0 : nowUs(nullptr) - began >= kCallLimitUs && waited < 2 * kCallLimitUs / 1000);
   CHECK(settle() == AuthService::failed && status().step == Step::load && status().failedStep == 5 && status().scm == -ETIMEDOUT);
   CHECK(status().abandoned == 1 && status().parked == 1 && world.invokes == 5 && !world.resumed && logged("given up"));
   CHECK(!sm8750_scm_owner && !latencyHolds && gWork->shared[kIn].memory && gWork->shared[kOut].memory && gWork->shared[kRpmb].memory && gWork->shared[kIn].memory->prepared == 1);
