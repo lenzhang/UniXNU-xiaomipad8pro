@@ -62,6 +62,12 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **Apple Music and other protected (FairPlay) content does not play.** It needs keys that only Apple's hardware has. Not planned.
 - **The speakers are 4.5 dB quieter than in HyperOS** up to v1.3.7. Since v1.3.8 the installer reads this tablet's own speaker values from its
   HyperOS, and the driver plays as loud with speaker protection on ([Audio §12.2](drivers/audio.md)); not verified on a tablet yet.
+- **Weather and Photos drop pictures while they scroll, and use much power**: about 65 to 70 pictures a second in Weather on a 90 Hz screen.
+  The GPU runs at its top clock and still needs more time than there is: the desktop takes about 9 ms a picture, and Weather's moving
+  background 10 ms more, 30 times a second. Choosing 60 Hz should give an even picture and use less power; that is calculated from a user's report,
+  not measured. Being worked on (`W-636`, `W-547`).
+- **Videos in Safari, on pages with many short videos, sometimes stand still while the sound goes on, or begin again**. Neither Safari nor the
+  video decoder reported an error in the one report there is, and the cause is not known (`W-637`).
 - **The Bilibili client uses much power for a video**: while its home window is open, it redraws at the display's rate all the time. Minimise
   that window and switch the comments off: about 7.5 W became about 5.5 W, measured on tablet 1 (`W-533`).
 - **Noise from the speakers in Soda Music** (`W-599`). Open; it did not happen on our tablet. If you hear it, please send a problem report while
