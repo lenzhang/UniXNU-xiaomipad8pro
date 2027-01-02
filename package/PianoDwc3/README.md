@@ -4,7 +4,7 @@ A USB device-mode debug channel for native macOS 27 on piano: the DWC3 controlle
 the UEFI in device mode, enumerates on the Mac as CDC-ACM serial ports.
 
 - port 0, the kernel console: the console log streamed live (replayed from boot when the Mac opens the port) and a kernel
-  monitor (`help`, `usb`, `ioreg`, `peek`, `args`, `reset`, `panic`, ...);
+  monitor (`help`, `usb`, `ioreg`, `args`, `reset`, ...; with `piano-usb-shell=1` also `peek` and `panic`);
 - port 1, the user pipe `/dev/pianousb` (`piano-usb-shell=1`), for `tooling/native/pianousb-shell` (a shell) or `log stream`;
 - port 2, only with `piano-usb-hid=1`: input from the Mac (`tooling/native/piano-input.py`) into a keyboard and a pointer HID
   device (`PianoUsbHID`, PianoKeyboard's report descriptors);

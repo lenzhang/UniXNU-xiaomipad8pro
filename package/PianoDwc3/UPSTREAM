@@ -116,3 +116,5 @@ yzddmr6/onepluspad-2pro-macos (files read: BSD-2-Clause-Patent only, each SPDX c
     PianoUsbNet.cpp sendFrame and deliver, as they are there, and the two includes. deliver keeps this repository's session
     epoch: a frame of a gone link is freed before the counters. tests/{UsbNetKpi.h,usbnet_stats_host.cpp,test_usbnet_stats.py} are
     this repository's own.
+  42166e5b0c2c0ecd486f9edd10b55e269327f98e (yzddmr6) "usb: only a development start reads memory or panics from the console":
+    the two conditions and the help in PianoDwc3.cpp. tests/test_console_gate.py is this repository's own.

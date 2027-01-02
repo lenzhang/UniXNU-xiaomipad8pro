@@ -21,6 +21,7 @@ done
 python3 "$P/tests/test_piano_usbnet_tx.py"
 python3 "$P/tests/test_log_wake.py"
 python3 "$P/tests/test_log_lines.py"
+python3 "$P/tests/test_console_gate.py"
 python3 "$P/tests/test_completion_loop.py"
 python3 "$P/tests/test_sleep_step.py"
 python3 "$P/tests/test_usbc_port.py"

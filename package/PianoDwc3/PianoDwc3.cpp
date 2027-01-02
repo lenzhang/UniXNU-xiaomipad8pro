@@ -6,7 +6,7 @@
 // functions, which the Mac's own CDC-ACM driver turns into /dev/cu.usbmodem* nodes:
 //   port 0: the kernel console (the pstore-console ring of k27 0055/0058, else the message buffer) streamed live, with the
 //           whole retained boot log replayed when the Mac opens the port, and a line-based kernel monitor (help, ioreg,
-//           peek, reset, ...);
+//           reset, ...; peek and panic with piano-usb-shell=1);
 //   port 1: a byte pipe to user space, /dev/pianousb (piano-usb-shell=1), for a shell or `log stream` (docs);
 //   with piano-usb-hid=1 a third port, input from the Mac into two HID devices; with piano-usb-net=1 a CDC-NCM network function
 //   after the ports, whose macOS side is PianoUsbNet.cpp's IOEthernetController (an Ethernet link to the Mac).
@@ -135,7 +135,7 @@ struct Args {
   bool cachedDma;     // piano-usb-cached-dma=0 rolls back to the WC view
   uint32_t utmi;      // piano-usb-utmi: 1 (default) the UTMI clock as PIPE clock (high-speed-only operation)
   uint32_t delay;     // piano-usb-delay=<s> before the takeover
-  uint32_t shell;     // piano-usb-shell=1: /dev/pianousb on port 1
+  uint32_t shell;     // piano-usb-shell=1, for development: /dev/pianousb on port 1; the monitor reads memory and panics
   uint32_t poke;      // piano-usb-poke=1: the monitor may write physical addresses
   uint32_t replay;    // piano-usb-replay: 1 (default) the first open replays the retained log, a later one resumes where the last
                       // session stopped; 2 every open replays it; 0 every session starts from now
@@ -986,15 +986,16 @@ void execute(const char *line)
             "  usb cold [sim M]  a cold start of the controller now (piano-usb-cold), after the test hook M (piano-usb-cold-sim)\n"
             "  spmi           the SPMI lock every kext shares: its owner now, every kext's counts, this kext's\n"
             "  ioreg [depth]  the IOService plane (default and limit: depth 32); Ctrl-C stops it\n"
-            "  peek PA [n]    n 32-bit words at physical address PA (uncached mapping)\n"
-            "  poke PA V      write V at PA (needs piano-usb-poke=1)\n"
             "  args           kernel boot arguments\n"
             "  uptime         time since boot\n"
             "  waits [name]   every user thread's kernel wait, folded (name: a process-name prefix); Ctrl-C stops it\n"
             "  reset          restart through PSCI (with piano-reset-to, back to ABL fastboot)\n"
             "  reset fastboot restart into ABL fastboot (sets the PMIC restart reason first)\n"
-            "  reset [fastboot] force  restart immediately, bypassing orderly shutdown\n"
-            "  panic          panic on purpose\n");
+            "  reset [fastboot] force  restart immediately, bypassing orderly shutdown\n");
+    if (gArgs.shell)
+      cprintf("  peek PA [n]    n 32-bit words at physical address PA (uncached mapping)\n"
+              "  poke PA V      write V at PA (needs piano-usb-poke=1)\n"
+              "  panic          panic on purpose\n");
   } else if (word(s, "log")) {
     __atomic_store_n(&gRewindRequest, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gLive, true, __ATOMIC_RELEASE);
@@ -1030,7 +1031,7 @@ void execute(const char *line)
   } else if (word(s, "ioreg")) {
     if (!parseNumber(s, &a) || a > 32) a = 32;
     dumpEntry(IORegistryEntry::getRegistryRoot(), 0, unsigned(a));
-  } else if (word(s, "peek")) {
+  } else if (gArgs.shell && word(s, "peek")) {
     if (!parseNumber(s, &a)) { cprintf("peek PA [count]\n"); return; }
     if (!parseNumber(s, &b)) b = 4;
     peek(a, b);
@@ -1104,7 +1105,7 @@ void execute(const char *line)
     piano_halt_release(owner);
     IOLog("PianoDwc3: reset: PEHaltRestart returned %d after %llu ms: the shutdown notifications are done and the platform did "
           "not restart\n", rc, (unsigned long long)((nowNs() - began) / 1000000ull));
-  } else if (word(s, "panic")) {
+  } else if (gArgs.shell && word(s, "panic")) {
     if (!piano_halt_claim(PH_EMERGENCY)) { cprintf("shutdown already in progress\n"); return; }
     piano_halt_stage(PH_USB_PANIC);
     panic("PianoDwc3: panic requested on the USB console");

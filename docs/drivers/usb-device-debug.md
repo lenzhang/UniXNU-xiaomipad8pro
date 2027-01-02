@@ -95,7 +95,7 @@ Mac sees a composite USB device with two CDC-ACM serial ports (no driver to inst
 
 | Port | Mac node | Tablet side |
 |---|---|---|
-| 0 "piano kernel console" | `/dev/cu.usbmodem…` | the console log streamed live; on open, the whole retained log (the pstore ring, ~650 KB) is replayed first; a line-based kernel monitor (`help`, `usb`, `ioreg`, `peek`, `args`, `uptime`, `waits [name]` (k27 0177: every user thread's kernel wait, folded, `patches/k27/README.md`), `reset`, `reset fastboot` (PMIC restart reason bootloader: ABL fastboot after this reset, also on an installed system; both first mark the restart begun, `machdep.piano_restart_started`, so the boot guard leaves the reason alone, and with k27 0069 the reset is immediate, `docs/halt.md`), `panic`, `log`, `live`) |
+| 0 "piano kernel console" | `/dev/cu.usbmodem…` | the console log streamed live; on open, the whole retained log (the pstore ring, ~650 KB) is replayed first; a line-based kernel monitor (`help`, `usb`, `ioreg`, `args`, `uptime`, `waits [name]` (k27 0177: every user thread's kernel wait, folded, `patches/k27/README.md`), `reset`, `reset fastboot` (PMIC restart reason bootloader: ABL fastboot after this reset, also on an installed system; both first mark the restart begun, `machdep.piano_restart_started`, so the boot guard leaves the reason alone, and with k27 0069 the reset is immediate, `docs/halt.md`), `log`, `live`). The console is in every release and asks for no password, so `peek` (any physical memory) and `panic` need `piano-usb-shell=1`, the argument that opens the root shell on the same cable (W-654) |
 | 1 "piano user pipe" | `/dev/cu.usbmodem…` | `/dev/pianousb` (`piano-usb-shell=1`): a byte pipe to user space for a root shell (`tooling/native/pianousb-shell`) or `log stream > /dev/pianousb` |
 | 2 "piano input" (only with `piano-usb-hid=1`) | `/dev/cu.usbmodemPIANODBG5` (expected) | keyboard and mouse input from the Mac (`tooling/native/piano-input.py`) into two HID devices, §12 |
 | "piano network" (only with `piano-usb-net=1`; not a serial port) | an Ethernet interface `en…`, MAC 02:50:49:41:4e:03 | `PianoUsbNet`, an Ethernet interface `en…` (configd names it), MAC 02:50:49:41:4e:02: IP over the cable, §14 |
@@ -315,7 +315,7 @@ RAM boots only, cable to the Mac, owner present; `piano-reset-after` stays the b
 | Step | Image | Look for | Pass / next |
 |---|---|---|---|
 | T1 probe | `piano-usb=1` | `GCC usb30 gdsc …` (bit 31 = on), `USB core powered and clocked`, `core GSNPSID 3331…/3332…`, DCTL RUN_STOP 0 / DSTS DEVCTRLHLT, QSCRATCH session bits, M31 `[54 common0]` (0x6b on, bit 2 = SIDDQ powered down), repeater `fd08/fd46 = 80`, `SMMU stream 0x40: … -> keep/bypass bank N`, `stage probe done` | everything read without a hang → T2. Clocks off → T2 with `piano-usb=3`; M31 powered down → add `piano-usb-phy=1`; SMMU line missing (hang) → `piano-usb-smmu=0` and report |
-| T2 console | `piano-usb=2` | log stages 10–20, then on the Mac: `usb-console.py --list` shows two ports within seconds; port 0 prints the banner and the replayed boot log; `usb`, `ioreg 4`, `args`, `peek 0x139004` answer | enumeration + live log: the channel works. No `bus reset` note → DSTS link state in the log; try `piano-usb-phy=1`, then `piano-usb=3` |
+| T2 console | `piano-usb=2` | log stages 10–20, then on the Mac: `usb-console.py --list` shows two ports within seconds; port 0 prints the banner and the replayed boot log; `usb`, `ioreg 4`, `args` answer | enumeration + live log: the channel works. No `bus reset` note → DSTS link state in the log; try `piano-usb-phy=1`, then `piano-usb=3` |
 | T3 soak | `piano-usb=2` | leave `--capture 1800` running across the boot to login; `usb` counters: no command errors/timeouts, `tx0 dropped` small | no stall of the boot, nothing lost besides overruns while the port was closed |
 | T4 shell | `piano-usb=2 piano-usb-shell=1` + helper in the root image | `usb-console.py --port 1`: a zsh prompt as root | interactive shell |
 
@@ -364,7 +364,7 @@ included). If the takeover fails, the driver logs the stage and leaves the contr
   only on the matching thread after NativeUfs. A hang there is caught by the watchdog; `piano-usb-smmu=0` skips it.
 - **Core soft reset without PHY clocks**: CSFTRST times out (logged, stage −16); the UTMI select exists to avoid the PIPE
   clock dependency.
-- **The monitor's `peek`** of an unclocked block hangs the CPU (as any such read); `poke` is off unless asked for.
+- **The monitor's `peek`** of an unclocked block hangs the CPU (as any such read); it needs `piano-usb-shell=1`, and `poke` `piano-usb-poke=1`.
 - **No disconnect detection** (VBUS forced valid); unplug/replug shows as a bus reset — harmless.
 - **Security**: port 1 + the helper is an unauthenticated root shell: development tablets, boot-arg gated, never by default.
 - **Charging** is unaffected (the PMIC charger is not touched; the override is in the DWC3 glue only).
