@@ -50,6 +50,7 @@ struct Track {
   TrackState state = TrackState::free;
   uint8_t id = 0;
   bool palm = false, matched = false;
+  bool leaving = false;            // its load falls as only a lifting finger's does (detail::leaving): the trackpad's pointer stays
   uint8_t seen = 0, missed = 0;
   int32_t x = 0, y = 0;            // panel pixels, jitter filtered: what the gestures see
   int32_t steadyX = 0, steadyY = 0;   // the same before the jitter filter: rawX / rawY, or where a still finger is held (the trackpad's)
@@ -69,6 +70,7 @@ struct Hold {
   int32_t heldLoad = 0, newLoad = 0;
   uint64_t restMs = 0;             // within stillPx of restX / restY since then
   uint64_t loadMs = 0;             // while held: the load within an eighth of newLoad since then
+  int32_t recentLoad = 0;          // the load of the last frames: up at once, down by an eighth of the way a frame
 };
 struct PalmZone {
   bool live = false;
@@ -216,6 +218,13 @@ inline void settle(Track &k, Hold &h, int32_t x, int32_t y, uint64_t now)
   h = Hold();
   rest(h, x, y, now);
 }
+// A finger that lifts loses its load within a few frames, and its centre slides 1 to 3 mm meanwhile (W-615). 24 recorded contacts: at rest
+// or moving, the load is never below 0.92 of recentLoad (2510 frames); in the last 1 to 4 frames before every lift it is below 0.875.
+inline bool leaving(Hold &h, int32_t load)
+{
+  h.recentLoad = load > h.recentLoad ? load : h.recentLoad - (h.recentLoad - load) / 8;
+  return int64_t(load) * 8 < int64_t(h.recentLoad) * 7;
+}
 // The contact is now at (x, y) with this load: steadyX / steadyY.
 inline void steady(Track &k, Hold &h, const TrackConfig &c, int32_t x, int32_t y, int32_t load, uint64_t now)
 {
@@ -310,6 +319,7 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
     k.rawX = p.x;
     k.rawY = p.y;
     steady(k, tr.hold[pairs[q].slot], tr.cfg, p.x, p.y, p.load, now);
+    k.leaving = leaving(tr.hold[pairs[q].slot], p.load);
     k.x = trail(k.x, k.steadyX, tr.cfg.jitterPx);
     k.y = trail(k.y, k.steadyY, tr.cfg.jitterPx);
     k.peak = p.peak;
@@ -357,6 +367,7 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
     if (k.palm) ++tr.palms;
     k.seen = 1;
     settle(k, tr.hold[s], pts[j].x, pts[j].y, now);
+    tr.hold[s].recentLoad = pts[j].load;
     k.peak = k.maxPeak = pts[j].peak;
     k.area = k.maxArea = pts[j].area;
     k.blobPeaks = pts[j].blobPeaks;

@@ -241,6 +241,28 @@ settings replace the defaults of our personality in them (measured: `Clicking = 
   done; the stroke itself starts after its hold-back, as every stroke does (`touch_trackpad_host`).
 - While a drag holds the button, MultitouchHID may log `No change in device button state` for each frame (from the binary).
 
+**The pointer stays when the finger lifts** (W-615, 2027-01-02, host-tested, not run on a tablet). A user of v1.3.9 wrote that the pointer
+jumps about. Every contact in their recording came from `PianoTouchMT`, so the tablet was in trackpad mode, and its trace of the display
+shows, ten times and more, a pointer at rest for 0.1 to 1.3 s that moves for 2 to 6 refreshes and then the finger's lift 40 ms later. A
+finger that leaves the glass slides: 1 to 3 mm in its last 100 ms (recorded fingers). Our frames say one size and one pressure for every
+finger, so macOS cannot tell it from a movement.
+
+- `TouchTrack.h` `leaving`: the contact's load is more than an eighth below that of its last frames. In 24 recorded contacts it never was
+  while a finger rested or moved (2510 frames, 0.926 at the lowest), and it was in the last 1 to 4 frames before every recorded lift.
+- `VirtualTrackpad` then leaves the finger where it is (`OneEuro2D::stay`), unless it goes 37 mm/s or more: a flick's last frames carry the
+  speed macOS makes momentum of. A finger that only lightened goes on from there, without a jump.
+- Seven recorded lifts of a finger that had held a place, each replayed from every third frame on, moved the trackpad's finger by 0.93 mm
+  in the median and 1.96 mm at worst; now 0.18 and 0.48 (the slide before the load falls). `tests/LiftingFinger.h` has three of them and a flick.
+- Chromium's touchpad library has the same rule: no movement from a slow finger while its pressure changes ("It's likely leaving the
+  touchpad", `immediate_interpreter.cc` `StationaryFingerPressureChangingSignificantly`). Read for the rule, no code taken.
+- The touch screen is not changed: a touch has its place, and macOS moves no arrow for it (12 users' reports, 38 stretches of 10 s with
+  touches only: not one of 15702 pictures moved the pointer alone).
+- On a tablet, the injector's area is the load: `sysctl machdep.piano_touch_mode=1`, then
+  `sysctl machdep.piano_touch_inject="700:1600,1000,40 40:1604,1018,34 24:1608,1034,24 16:1618,1046,8 80:"`: a lift
+  that slides 3.6 mm. In the host's replay the trackpad's finger goes 3.27 mm without the change and 0.28 mm with it.
+- Open: a finger that lands at most two empty frames (17 ms) after another lifted, within 88 mm of it, is taken for the same contact
+  (`gatePx` grows with each frame missed), and the pointer would fly that far. No recording shows it: the shortest gap is 342 ms.
+
 ### 6. Boot args
 
 | Argument | Default | Meaning |

@@ -84,6 +84,7 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 
 ## Display, touch and pen
 
+- **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since (`W-615`); not verified on a tablet yet.
 - **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
 - **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Repaired since v1.3.10 (`W-609`); verified on tablet 1.
 - **The on-screen keyboard comes up by itself in Maps, Weather and other programs made with UIKit** up to v1.3.9. Changed since v1.3.10

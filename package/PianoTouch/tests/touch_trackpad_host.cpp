@@ -9,8 +9,10 @@
 //   - FourFingerDoubleTap detector (valid 4-finger double-tap toggle, rejection of 4-finger swipe, symmetric 4-finger pinch/spread,
 //     3-finger / 5-finger taps, long holds, long gaps, and intervening touches), and a hand's double-tap: fingers landing and lifting one
 //     after another, ring and little finger rolling, against staggered swipes, pinches and rotations.
+//   - The pointer stays when a finger lifts (W-615): recorded lifts (LiftingFinger.h), a flick, a finger that lightens and goes on.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. touch_trackpad_host.cpp -o /tmp/touch_trackpad_host && /tmp/touch_trackpad_host
 #include "TouchTrackpad.h"
+#include "LiftingFinger.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -615,6 +617,97 @@ static void testFourFingerDoubleTap()
   }
 }
 
+// The pointer stays when a finger lifts (W-615). A finger that had held a place slides 1 to 3 mm in its last frames, and macOS cannot tell:
+// our fingers have one size and one pressure. Recorded fingers, through the tracker and the trackpad, as macOS gets them (mm on the glass).
+struct LiftRig {
+  Tracker tr{};
+  VirtualTrackpad tp;
+  TrackpadOut out;
+  double at = 1000;
+  double x = 0, y = 0;   // the finger macOS has
+  LiftRig() { trackerReset(tr, TrackConfig{}); }
+  void frame(const LiftingFrame &f, int32_t dx = 0)
+  {
+    MatrixPoint p = pt(1600 + f.x + dx, 1000 + f.y, 9);
+    p.peak = f.peak;
+    p.load = f.load;
+    p.strong = f.peak >= 200;
+    at += 1000.0 / 120;
+    trackerUpdate(tr, &p, 1, uint64_t(at));
+    tp.frame(tr, 0, uint64_t(at), true, out);
+    if (!out.frameCount || !out.frames[0].n) return;
+    x = out.frames[0].f[0].x * 236.8 / (kMtMaxX - kMtMinX + 1);
+    y = -out.frames[0].f[0].y * 236.8 / (kMtMaxY - kMtMinY + 1);
+  }
+};
+template <unsigned N>
+static double liftSlide(const LiftingFrame (&f)[N])
+{
+  LiftRig r;
+  for (unsigned i = 0; i < N - 12; ++i) r.frame(f[i]);
+  CHECK(r.tp.open() == 1);   // past a tap's time: macOS has the finger
+  const double x = r.x, y = r.y;
+  double most = 0;
+  for (unsigned i = N - 12; i < N; ++i) {
+    r.frame(f[i]);
+    most = std::max(most, std::hypot(r.x - x, r.y - y));
+  }
+  for (int i = 0; i < 4; ++i) {
+    r.at += 1000.0 / 120;
+    trackerUpdate(r.tr, nullptr, 0, uint64_t(r.at));
+    r.tp.frame(r.tr, 0, uint64_t(r.at), true, r.out);
+  }
+  CHECK(r.tp.idle());
+  const double finger = std::hypot(f[N - 1].x - f[N - 13].x, f[N - 1].y - f[N - 13].y) * 0.074;
+  std::printf("  a finger at rest lifts: it slides %.2f mm in its last 100 ms, the trackpad's moves %.2f\n", finger, most);
+  return most;
+}
+static void testLift()
+{
+  // What is left is the slide before the load falls. Seven recorded lifts, each from every third frame on (the hold of a resting finger may be
+  // on or off when it lifts): 0.93 mm in the median and 1.96 at worst before W-615, 0.18 and 0.48 now.
+  CHECK(liftSlide(kLiftA) < 0.6);
+  CHECK(liftSlide(kLiftB) < 0.6);
+  CHECK(liftSlide(kLiftC) < 0.6);
+
+  // A flick keeps its last frames: macOS makes the momentum of them.
+  {
+    LiftRig r;
+    double last = 0, x = 0, y = 0;
+    for (const LiftingFrame &f : kFlick) {
+      x = r.x;
+      y = r.y;
+      r.frame(f);
+      last = std::hypot(r.x - x, r.y - y);
+    }
+    std::printf("  a flick: the trackpad's finger goes %.2f mm in its last frame\n", last);
+    CHECK(last > 3.5);
+  }
+  // A finger that only lightens its touch, its centre sliding 1.5 mm, and goes on: no jump back, and the movement is the finger's.
+  {
+    LiftRig r;
+    for (int i = 0; i < 60; ++i) r.frame({0, 0, 1400, 14000});
+    const double x = r.x;
+    double most = 0;
+    for (int i = 1; i <= 4; ++i) r.frame({int16_t(5 * i), 0, 1200, int16_t(14000 - 1750 * i)});
+    for (int i = 0; i < 60; ++i) {
+      r.frame({20, 0, 1200, 7000});
+      most = std::max(most, std::fabs(r.x - x));
+    }
+    CHECK(most < 0.25);
+    const double from = r.x;
+    double step = 0;
+    for (int i = 1; i <= 120; ++i) {
+      const double before = r.x;
+      r.frame({int16_t(20 + 5 * i), 0, 1200, 7000});
+      step = std::max(step, r.x - before);
+    }
+    std::printf("  a finger lightens and goes on for %.1f mm: the trackpad's %.1f, %.2f at most in a frame (the finger %.2f)\n", 600 * 0.074, r.x - from,
+                step, 5 * 0.074);
+    CHECK(std::fabs(r.x - from - 600 * 0.074) < 1.0 && step < 2 * 5 * 0.074);
+  }
+}
+
 static void testTrackpadGpuBoost()
 {
   Tracker tr{};
@@ -667,6 +760,7 @@ int main()
   testOneFingerAfterThreeFingerDrag();
   testFourFingerDoubleTap();
   testHumanDoubleTap();
+  testLift();
   testTrackpadGpuBoost();
   if (failures) {
     std::printf("touch_trackpad_host: %d checks, %d failure(s)\n", checks, failures);

@@ -45,18 +45,33 @@ struct OneEuro2D {
 
   int32_t xQ10 = 0, yQ10 = 0;
   int32_t vx = 0, vy = 0;   // smoothed velocity in panel px/s
+  int32_t offX = 0, offY = 0;   // panel pixels: the slide of a finger that seemed to lift and did not (stay), never given
   uint64_t lastMs = 0;
   bool primed = false;
 
+  // A finger slower than this (37 mm/s) that loses its load is taken to lift where it is. A faster one is a stroke that ends in a
+  // flick: its last frames carry the speed macOS makes momentum from.
+  static constexpr int32_t kSlowPxPerSec = 500;
+
   void reset() { *this = {}; }
+  bool slow() const { return vx * int64_t(vx) + vy * int64_t(vy) < int64_t(kSlowPxPerSec) * kSlowPxPerSec; }
 
   void start(int32_t rawX, int32_t rawY, uint64_t nowMs)
   {
     xQ10 = rawX << kShift;
     yQ10 = rawY << kShift;
     vx = vy = 0;
+    offX = offY = 0;
     lastMs = nowMs;
     primed = true;
+  }
+
+  // The finger is at (rawX, rawY) and counts as where it was. If it goes on, it goes on from there: a trackpad gives movement, not places.
+  void stay(int32_t rawX, int32_t rawY, uint64_t nowMs)
+  {
+    offX = (xQ10 >> kShift) - rawX;
+    offY = (yQ10 >> kShift) - rawY;
+    lastMs = nowMs;
   }
 
   void step(int32_t rawX, int32_t rawY, uint64_t nowMs)
@@ -69,7 +84,7 @@ struct OneEuro2D {
     const int64_t dtMs = delta > 100 ? 100 : (delta ? int64_t(delta) : 1);
     lastMs = nowMs;
 
-    const int32_t targetX = rawX << kShift, targetY = rawY << kShift;
+    const int32_t targetX = (rawX + offX) * (1 << kShift), targetY = (rawY + offY) * (1 << kShift);
     const int32_t rawVx = int32_t((int64_t(targetX - xQ10) * 1000) / (dtMs << kShift));
     const int32_t rawVy = int32_t((int64_t(targetY - yQ10) * 1000) / (dtMs << kShift));
     vx += int32_t((int64_t(rawVx - vx) * dtMs) / (dtMs + kTauDerivativeMs));
@@ -354,7 +369,9 @@ class VirtualTrackpad {
       }
       if (existing >= 0) {
         nextFilters[nextCount] = filters_[existing];
-        nextFilters[nextCount].step(t.steadyX, t.steadyY, nowMs);
+        OneEuro2D &filter = nextFilters[nextCount];
+        if (t.leaving && filter.slow()) filter.stay(t.steadyX, t.steadyY, nowMs);
+        else filter.step(t.steadyX, t.steadyY, nowMs);
         nextFingers[nextCount] = fingers_[existing];
         nextFingers[nextCount].state = kMtStateTouching;
       } else {
