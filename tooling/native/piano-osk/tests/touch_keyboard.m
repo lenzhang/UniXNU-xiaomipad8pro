@@ -888,6 +888,7 @@ static void testByHand(Keyboard *k) {
     sendMode(OSK_AUTO);
     if (k.isShown) [k toggle];
     finishSlide(k);
+    pass(looked);  // the looks that the test before asked for
     assert(barItem.length == NSSquareStatusItemLength);
     hostCFPrefsSet(CFSTR(OSK_BY_HAND_KEY), kCFBooleanTrue, CFSTR(OSK_BY_HAND_DOMAIN));
     sendMode(OSK_MANUAL);
