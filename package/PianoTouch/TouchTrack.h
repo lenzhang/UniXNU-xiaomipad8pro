@@ -8,7 +8,8 @@
 //     when its first peak reaches fastPeak: the first report one frame sooner); a contact it already follows continues on a weaker
 //     point (TouchMatrix.h lowPercent), and ends after `hold` frames in a row without one (a dropout shorter than that keeps it, ID
 //     and position), or at the first frame without one once it was last seen liftMs ago (frames that come slowly: the lift is not
-//     held back by `hold` slow frames); its position moves only when it moved more than jitterPx (a resting finger sends nothing);
+//     held back by `hold` slow frames); its position trails the finger's by jitterPx on each axis (a resting finger sends nothing, and
+//     one whose noise is wider moves by what is past that, not by all of it: W-598);
 //   - a still finger (steady): the centre of a fingertip that flattens moves too. A contact that stayed within stillPx for stillMs is
 //     held where it is until the finger moved more than holdPx, or more than that while it presses harder or lighter (its load
 //     changed: pressPx for all of it). Then it moves at once by what is past that, and the rest is made up over twice its distance:
@@ -34,7 +35,7 @@ struct TrackConfig {
   uint32_t liftMs = 40;          // or one frame without it once it was last seen this long ago (slow frames: the lift seen at once)
   int32_t fastPeak = 400;        // a first frame this strong counts at once (0: always `confirm` frames)
   int32_t gatePx = 400;          // the farthest a contact is followed from one frame to the next
-  int32_t jitterPx = 2;          // its position changes only past this
+  int32_t jitterPx = 2;          // its position changes only past this, and by what is past it
   uint32_t stillMs = 250;        // a finger that stayed within stillPx this long is still (0: never)
   int32_t stillPx = 3;           // 0.22 mm in 250 ms: slower than any stroke
   int32_t holdPx = 5;            // a still finger moves past this: 0.37 mm, the noise
@@ -190,6 +191,11 @@ inline int32_t length(int64_t x, int64_t y)
     if ((r + bit) * (r + bit) <= v) r += bit;
   return int32_t(r);
 }
+// One axis of a position that follows another at `slack`: only what is past that moves it (piano-thp's moveTowardByExcess).
+inline int32_t trail(int32_t at, int32_t to, int32_t slack)
+{
+  return to > at + slack ? to - slack : to < at - slack ? to + slack : at;
+}
 // A vector made shorter: `to` of its length `from`.
 inline void shorten(int32_t &x, int32_t &y, int32_t to, int32_t from)
 {
@@ -304,10 +310,8 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
     k.rawX = p.x;
     k.rawY = p.y;
     steady(k, tr.hold[pairs[q].slot], tr.cfg, p.x, p.y, p.load, now);
-    if (absolute(k.steadyX - k.x) > tr.cfg.jitterPx || absolute(k.steadyY - k.y) > tr.cfg.jitterPx) {
-      k.x = k.steadyX;
-      k.y = k.steadyY;
-    }
+    k.x = trail(k.x, k.steadyX, tr.cfg.jitterPx);
+    k.y = trail(k.y, k.steadyY, tr.cfg.jitterPx);
     k.peak = p.peak;
     if (p.peak > k.maxPeak) k.maxPeak = p.peak;
     k.area = p.area;

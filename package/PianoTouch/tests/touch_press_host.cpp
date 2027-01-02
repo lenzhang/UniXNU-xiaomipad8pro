@@ -3,6 +3,7 @@
 // matrixFeed, on packets) and the tracker (TouchTrack.h). The finger is a model; its two ends are a user's log: one contact whose
 // peak went 402 -> 745 and whose area 9 -> 21 nodes while the finger rested. Every place between the nodes is tried. What is
 // printed is what the change is judged by; the checks are its bounds. tooling/k27/build-native-piano-touch.sh runs it.
+// RestingFinger.h is not a model: a person's finger that holds a place (W-598), its decoded positions through the tracker.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include "TouchTrackpad.h"
 #include "TouchTrace.h"
 #include "TouchInject.h"
+#include "RestingFinger.h"
 
 using namespace pianotouch;
 
@@ -297,6 +299,57 @@ void testMoving()
   }
 }
 
+// The recorded finger through the tracker, somewhere on the glass.
+struct Recorded {
+  static constexpr int kFrames = int(sizeof kRestingFinger / sizeof kRestingFinger[0]);
+  static constexpr double kFrameMs = 1000.0 / 120;
+  Tracker tr;
+  int frame = 0;
+  Recorded() { trackerReset(tr, TrackConfig()); }
+  // The next recorded frame, moved on by (x, y) mm.
+  const Track &next(double x = 0, double y = 0)
+  {
+    const RestingFrame &f = kRestingFinger[frame];
+    MatrixPoint p{};
+    p.x = 1600 + f.x + int32_t(std::lround(x / kMmPerPx));
+    p.y = 1000 + f.y + int32_t(std::lround(y / kMmPerPx));
+    p.peak = 1500;
+    p.load = f.load;
+    p.area = 20;
+    p.blobPeaks = 1;
+    p.strong = true;
+    trackerUpdate(tr, &p, 1, uint64_t(1000 + frame++ * kFrameMs));
+    return tr.t[0];
+  }
+};
+
+// It holds its place for 2.7 s, its decoded position 1 to 2 px to and fro and a few px along: what macOS is given never goes back and
+// forth, and a step of 3 px or more is one the finger made in that frame (until W-598 every step was 3 or 4 px).
+void testRecordedRest()
+{
+  Recorded r;
+  r.next();
+  double longest = 0, decoded = 0;
+  int steps = 0, back = 0, large = 0, hops = 0, dx = 0, dy = 0;
+  while (r.frame < Recorded::kFrames) {
+    const int32_t x = r.tr.t[0].x, y = r.tr.t[0].y, rawX = r.tr.t[0].rawX, rawY = r.tr.t[0].rawY;
+    const Track &t = r.next();
+    const double own = std::hypot(t.rawX - rawX, t.rawY - rawY);
+    decoded = std::max(decoded, own * kMmPerPx);
+    if (t.x == x && t.y == y) continue;
+    ++steps;
+    back += (t.x - x) * dx + (t.y - y) * dy < 0;
+    dx = t.x - x;
+    dy = t.y - y;
+    large += std::hypot(dx, dy) >= 3;
+    hops += std::hypot(dx, dy) >= 3 && std::hypot(dx, dy) > own;
+    longest = std::max(longest, std::hypot(dx, dy) * kMmPerPx);
+  }
+  std::printf("    a recorded finger holds a place: %d steps, %d of them back, %d of 3 px or more (%d not the finger's), the longest %.2f mm (decoded %.2f)\n",
+              steps, back, large, hops, longest, decoded);
+  CHECK(back == 0 && hops == 0 && longest <= decoded);
+}
+
 // The script of tooling/native/piano-touch-press/README.md: the injected finger rolls 0.95 mm as it presses, and the touch stays.
 void testInjected()
 {
@@ -349,6 +402,7 @@ int main()
   testNeighbour();
   testStill();
   testMoving();
+  testRecordedRest();
   testTrace();
   testInjected();
   std::printf("touch_press_host: %u checks, %u failed\n", gChecks, gFailed);
