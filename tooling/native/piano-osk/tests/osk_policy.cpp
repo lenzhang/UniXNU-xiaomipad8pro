@@ -76,22 +76,47 @@ static void testDeviceClassification() {
     assert(!osk_is_external_keyboard(false, "Bluetooth", "Gamepad", 0, 0, 1, 5));             // gamepad
     assert(!osk_is_external_keyboard(false, "Bluetooth Low Energy", "Remote", 0, 0, 12, 1));  // remote
     // Real external USB and Bluetooth physical keyboards (including an unrelated vendor that happens to reuse PID 20565) still match.
-    for (const char *transport : {"USB", "Bluetooth", "BluetoothLowEnergy", ""})
+    for (const char *transport : {"USB", "Bluetooth", "BluetoothLowEnergy"})
         assert(osk_is_external_keyboard(false, transport, "Magic Keyboard", 0x05ac, 0x029c, 1, 6));
     assert(osk_is_external_keyboard(false, "USB", "External USB Keyboard", 0x046d, 20565, 1, 6));
-    assert(osk_is_external_keyboard(false, nullptr, nullptr, 0, 0, 1, 6));
+    // Karabiner's DriverKit keyboard: a program's, without a transport of its own or of a bus above it.
+    assert(!osk_is_external_keyboard(false, "", "Karabiner DriverKit VirtualHIDKeyboard", 0x16c0, 0x27db, 1, 6));
+    assert(!osk_is_external_keyboard(false, nullptr, nullptr, 0, 0, 1, 6));
 }
 
 static void testRules() {
     // Every row of docs/on-screen-keyboard.md, with each of the facts a row does not look at both ways.
-    for (unsigned bits = 0; bits < 256; ++bits) {
-        const OskFacts now = {bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8), bool(bits & 16), bool(bits & 32), bool(bits & 64), bool(bits & 128)};
+    for (unsigned bits = 0; bits < 512; ++bits) {
+        const OskFacts now = {bool(bits & 1), bool(bits & 2), bool(bits & 128), bool(bits & 4), bool(bits & 8), bool(bits & 16), bool(bits & 32), bool(bits & 64), bool(bits & 256)};
         OskMode want = now.loginOrLocked ? OSK_ALWAYS : now.byHand ? OSK_MANUAL : OSK_AUTO;
         if (now.loginOrLocked && (now.pad || !now.lockNeedsInput)) want = OSK_MANUAL;
         if (now.switchControl || now.displayOff || now.coverUnknown) want = OSK_MANUAL;
-        if (now.keyboard) want = OSK_HARDWARE;
+        // Beside a keyboard that is only connected the locked screen waits for a finger.
+        if (now.keyboard) want = want == OSK_ALWAYS && !now.cover ? OSK_FINGER : OSK_HARDWARE;
         assert(osk_mode(now) == want);
+        assert((unsigned(want) & OSK_MODE_BITS) == unsigned(want));
     }
+}
+
+// A locked screen beside an external keyboard that may be out of reach: a finger raises ours, a mouse does not, and the keyboard is down
+// again when the next one comes or the screen is unlocked.
+static void testFinger() {
+    OskRise k = {};
+    osk_set_mode(&k, OSK_FINGER);
+    assert(!k.up);
+    osk_pressed(&k, true);
+    assert(!k.up);
+    osk_pressed(&k, false);
+    assert(k.up);
+    k.up = false;   // its hide key
+    osk_pressed(&k, false);
+    assert(k.up);
+    osk_set_mode(&k, OSK_HARDWARE);
+    assert(!k.up);
+    osk_set_mode(&k, OSK_ALWAYS);
+    assert(k.up);
+    osk_set_mode(&k, OSK_FINGER);
+    assert(!k.up);
 }
 
 static void testRise() {
@@ -345,7 +370,8 @@ static void testFocus() {
 // With only the pen connected, the field keeps focus through a lock and a change of orientation.
 static void testPenFocus() {
     const bool pen = osk_is_external_keyboard(false, "Bluetooth Low Energy", "Pen", 0, 0, 1, 6) && osk_types_letters(kPen, sizeof(kPen));
-    OskFacts now = {false, pen, false, false, false, true, false, false};
+    OskFacts now = {};
+    now.keyboard = pen, now.lockNeedsInput = true;
     assert(osk_mode(now) == OSK_AUTO);
     int field = 0, next = 0;
     TouchFocus f = {};
@@ -453,6 +479,7 @@ int main() {
     testLetters();
     testDeviceClassification();
     testRules();
+    testFinger();
     testRise();
     testByHand();
     testPen();

@@ -508,7 +508,7 @@ static Keyboard *keyboard;
 
 - (void)pinch:(BOOL)shrink on:(TouchBoard *)board center:(NSPoint)screenCenter {
     (void)board;
-    if (rise.mode == OSK_ALWAYS || focus.away) return;
+    if (osk_locked_mode(rise.mode) || focus.away) return;
     [self letGo];
     NSScreen *screen = [self builtinScreen];
     if (shrink && !floating) {
@@ -537,7 +537,7 @@ static Keyboard *keyboard;
 }
 
 - (void)dragFloatingBy:(NSPoint)delta ended:(BOOL)ended {
-    if (!floating || rise.mode == OSK_ALWAYS) return;
+    if (!floating || osk_locked_mode(rise.mode)) return;
     NSScreen *screen = [self builtinScreen];
     if (!screen) return;
     NSRect base = hasFloatingFrame ? floatingFrame : panels[0].frame;
@@ -912,11 +912,11 @@ static bool takesText(id<IMKTextInput> client) {
     [self settleAfter:0];
 }
 
-// Beside a physical keyboard (OSK_HARDWARE) or before piano-osk asks for OSK_ALWAYS, a desktop keyboard drops at once on lock.
+// Beside a physical keyboard (OSK_HARDWARE) or before piano-osk names the mode of the locked screen, a desktop keyboard drops at once on lock.
 - (void)lock {
     [touchAssist setSessionAway:YES];
     [quickPill hide];
-    if (rise.mode != OSK_ALWAYS) {
+    if (!osk_locked_mode(rise.mode)) {
         rise.up = false;
         [self takeAway];
     } else {
@@ -931,7 +931,7 @@ static bool takesText(id<IMKTextInput> client) {
 }
 - (void)sleep { [self leaveDesktop:TOUCH_ASLEEP]; }
 - (void)wake {
-    if (screenIsLocked() && rise.mode != OSK_ALWAYS) rise.up = false;
+    if (screenIsLocked() && !osk_locked_mode(rise.mode)) rise.up = false;
     [self returnToDesktop:TOUCH_ASLEEP];
 }
 - (void)resign { [self leaveDesktop:TOUCH_OTHER_SESSION]; }
@@ -966,7 +966,7 @@ static bool takesText(id<IMKTextInput> client) {
 
 - (void)syncQuickPillOnScreen:(NSScreen *)screen {
     const BOOL wantPill = desktopSession && quickPillEnabled && screen != nil && !focus.away &&
-                          rise.mode != OSK_ALWAYS && focus.takesText && !rise.up && !screenIsLocked();
+                          !osk_locked_mode(rise.mode) && focus.takesText && !rise.up && !screenIsLocked();
     if (wantPill) [quickPill showInVisibleFrame:screen.visibleFrame];
     else [quickPill hide];
 }
@@ -983,7 +983,7 @@ static void place(NSPanel *panel, NSRect at) {
 - (BOOL)fieldIsLow {
     uint64_t page = OSK_PAGE_NONE;
     if (pageToken != NOTIFY_TOKEN_INVALID) notify_get_state(pageToken, &page);
-    return rise.mode == OSK_ALWAYS && page != OSK_PAGE_PASSWORD;
+    return osk_locked_mode(rise.mode) && page != OSK_PAGE_PASSWORD;
 }
 
 - (void)settleAfter:(NSTimeInterval)delay {
@@ -991,9 +991,9 @@ static void place(NSPanel *panel, NSRect at) {
     if (screen && NSIsEmptyRect(lastVisibleFrame)) lastVisibleFrame = screen.visibleFrame;
     [self syncQuickPillOnScreen:screen];
     const BOOL raise = screen && !focus.away && rise.up;
-    const BOOL useFloating = floating && rise.mode != OSK_ALWAYS;
+    const BOOL useFloating = floating && !osk_locked_mode(rise.mode);
     // Lowered, it may come up long after the focus did: the window has moved since, or was not there yet.
-    if (raise && !shown && rise.mode != OSK_ALWAYS) [self readCaret];
+    if (raise && !shown && !osk_locked_mode(rise.mode)) [self readCaret];
     if (raise) {
         if (useFloating) {
             atTop = NO;

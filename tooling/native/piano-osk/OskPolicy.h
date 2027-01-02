@@ -187,8 +187,10 @@ static inline bool osk_is_external_keyboard(bool builtIn,
                                             uint32_t productId,
                                             uint32_t primaryUsagePage,
                                             uint32_t primaryUsage) {
+    // A real keyboard has the transport of its bus, its own or its parent's. A program's is "Virtual" (IOHIDUserDevice) or has none
+    // (a DriverKit one below IOUserResources, as Karabiner's).
     return !builtIn && primaryUsagePage == OSK_HID_PAGE_GENERIC_DESKTOP && primaryUsage == OSK_HID_USAGE_GD_KEYBOARD &&
-           !(transport && strcmp(transport, "Virtual") == 0) &&
+           transport && *transport && strcmp(transport, "Virtual") != 0 &&
            !osk_is_internal_keyboard_device(product, vendorId, productId);
 }
 
@@ -233,9 +235,14 @@ static inline bool osk_types_letters(const uint8_t *d, size_t length) {
 }
 
 // What raises PianoTouchKeyboard: its menu bar icon alone, a finger in a text too, or nothing has to, where there is no focus to
-// follow. OSK_HARDWARE is OSK_MANUAL because the cover's or an external keyboard is there: the unlock page asks which it is.
-enum OskMode { OSK_MANUAL, OSK_AUTO, OSK_ALWAYS, OSK_HARDWARE };
-enum { OSK_MODE_BITS = 3 };
+// follow. OSK_HARDWARE is OSK_MANUAL because the cover's or an external keyboard is there: the unlock page asks which it is. Of an
+// external one only the connection is known: it may be in the next room, or a receiver that calls itself a keyboard. A locked screen has
+// no menu bar icon, and who cannot type there stays locked out: OSK_FINGER, down until a finger touches the screen.
+enum OskMode { OSK_MANUAL, OSK_AUTO, OSK_ALWAYS, OSK_HARDWARE, OSK_FINGER };
+enum { OSK_MODE_BITS = 7 };
+
+// The screen is locked, or nobody has logged in, and a password is typed there.
+static inline bool osk_locked_mode(enum OskMode mode) { return mode == OSK_ALWAYS || mode == OSK_FINGER; }
 
 // The user's choice for the desktop, which Piano Monitor writes: true, and the menu bar icon alone raises the keyboard (W-657). None or
 // false: a finger in a text too. The name is posted after each change.
@@ -258,6 +265,7 @@ enum OskPage {
 typedef struct {
     bool switchControl;   // it draws a keyboard of its own
     bool keyboard;        // the cover's or an external one
+    bool cover;           // the cover's: it is attached, so one can type on it
     bool coverUnknown;    // waiting for the first WN8030 report
     bool loginOrLocked;   // no input method runs there
     bool displayOff;      // never raise a keyboard behind a dark panel
@@ -267,10 +275,11 @@ typedef struct {
 } OskFacts;
 
 static inline enum OskMode osk_mode(OskFacts now) {
-    if (now.keyboard) return OSK_HARDWARE;
-    if (now.switchControl || now.coverUnknown || now.displayOff) return OSK_MANUAL;
-    if (!now.loginOrLocked) return now.byHand ? OSK_MANUAL : OSK_AUTO;
-    return now.lockNeedsInput && !now.pad ? OSK_ALWAYS : OSK_MANUAL;
+    enum OskMode mode = now.lockNeedsInput && !now.pad ? OSK_ALWAYS : OSK_MANUAL;
+    if (!now.loginOrLocked) mode = now.byHand ? OSK_MANUAL : OSK_AUTO;
+    if (now.switchControl || now.coverUnknown || now.displayOff) mode = OSK_MANUAL;
+    if (!now.keyboard) return mode;
+    return mode == OSK_ALWAYS && !now.cover ? OSK_FINGER : OSK_HARDWARE;
 }
 
 // When PianoTouchKeyboard is up: a finger or a tap of the pen raises it, the focus only says where the text goes.
@@ -290,7 +299,7 @@ static inline void osk_set_mode(OskRise *k, enum OskMode mode) {
 static inline void osk_pressed(OskRise *k, bool pointer) {
     k->pointer = pointer;
     k->passed = false;
-    if (!pointer && k->mode == OSK_ALWAYS) k->up = true;
+    if (!pointer && osk_locked_mode(k->mode)) k->up = true;
 }
 
 static inline void osk_focused(OskRise *k, bool text) {

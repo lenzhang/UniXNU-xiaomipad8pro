@@ -57,3 +57,8 @@ written in C after theofanisv/touch-bridge, as published in vipincr/touch-bridge
 b5b82dcc761f533549ceaef85e86ce497bbadb41 (rust/crates/touchplatform/src/event.rs and
 docs/backlog.md, item 5), MIT, Copyright (c) 2026 theofanisv. Licence text in
 LICENSES/MIT.txt at the repository root. The recognizer and where it applies are ours.
+
+yzddmr6/onepluspad-2pro-macos 2a04516c (a keyboard without a transport is a program's) and
+dccd6d54 (a locked tablet always has a keyboard), BSD-2-Clause-Patent, Copyright (c) 2026
+yzddMr6 and contributors: OskPolicy.h, TouchKeyboard.m, piano-osk.m. Ours has a mode of its
+own for it, OSK_FINGER, and leaves the keyboard down beside the attached cover.

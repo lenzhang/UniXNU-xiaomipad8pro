@@ -9,6 +9,7 @@ over Apple's pages, whose field is in the lower half, and at the bottom over our
 | Where | Keyboard |
 | --- | --- |
 | the cover attached, or a USB or Bluetooth keyboard | by its menu bar icon alone (`OSK_HARDWARE`) |
+| locked or at the login window with a USB or Bluetooth keyboard alone | down until a finger touches the screen (`OSK_FINGER`): the keyboard may be in the next room, and there is no menu bar icon (W-654) |
 | desktop, no physical keyboard | `PianoTouchKeyboard` (`OSK_AUTO`), in `/Library/Input Methods`, raised by a finger or a tap of the pen in a text field |
 | the same, with "only from the keyboard icon in the menu bar" chosen | `PianoTouchKeyboard` by its menu bar icon alone (`OSK_MANUAL`, below) |
 | Apple's login window, lit password lock screen | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the top of the screen in a space above `loginwindow` |

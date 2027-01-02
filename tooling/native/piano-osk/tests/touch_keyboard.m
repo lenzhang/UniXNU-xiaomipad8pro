@@ -395,8 +395,8 @@ static TestScreen *startScreen;  // of a keyboard that has none of its own yet
 @end
 
 static void sendMode(enum OskMode mode) {
-    static uint64_t stamp = 100;
-    stamp += 4;
+    static uint64_t stamp = 0;
+    stamp += OSK_MODE_BITS + 1;
     hostModeState = stamp | mode;
     if (hostModeBlock) hostModeBlock(2);
 }
@@ -529,6 +529,18 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
     passSlide();
     assert(!onScreen);
     sendMode(OSK_ALWAYS);
+    assert(onScreen && k.isAtTop);
+
+    // 1b. OSK_FINGER (locked beside an external keyboard): down until a finger touches the screen, not for a mouse.
+    sendMode(OSK_FINGER);
+    passSlide();
+    assert(!onScreen);
+    hostMouseMonitor([NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSZeroPoint modifierFlags:0
+                                       timestamp:29 windowNumber:0 context:nil eventNumber:1 clickCount:1 pressure:1]);
+    pass(0.05);
+    assert(!onScreen);
+    hostTouchMonitor();
+    pass(0.05);
     assert(onScreen && k.isAtTop);
 
     // 2. OSK_AUTO (desktop): a mouse click on a text field does NOT raise the keyboard, a finger tap DOES.

@@ -729,7 +729,7 @@ static void testUnlockPage(void) {
         setCover(false);
         assert(touchLockKeyboard());
         deviceComes(200, bluetoothKeyboard());
-        assert(!anyKeyboard() && touchMode() == OSK_HARDWARE);
+        assert(!anyKeyboard() && touchMode() == OSK_FINGER);  // beside an external one ours waits for a finger
         deviceGoes(200);
         assert(touchLockKeyboard());
 
@@ -784,6 +784,14 @@ static void testAccessories(void) {
     deviceComes(202, bluetoothKeyboard());
     setCover(false);
     assert(gExternalCount == 1 && touchMode() == OSK_HARDWARE);
+    // Locked with only an external keyboard, which may be in the next room: a finger is to raise ours.
+    setLocked(true);
+    assert(touchMode() == OSK_FINGER);
+    setCover(true);
+    assert(touchMode() == OSK_HARDWARE);
+    setCover(false);
+    setLocked(false);
+    assert(touchMode() == OSK_HARDWARE);
     deviceGoes(202);
     assert(!gExternalCount && touchKeyboard() && !later.count);
     setLocked(true);

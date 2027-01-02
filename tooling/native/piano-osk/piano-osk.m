@@ -344,6 +344,7 @@ static OskFacts facts(void) {
     return (OskFacts){
         .switchControl = gSwitchControlEnabled && gSwitchControlEnabled(),
         .keyboard = gCoverAttached || gExternalCount > 0,
+        .cover = gCoverAttached,
         .coverUnknown = !gCoverKnown,
         .loginOrLocked = gLocked || atLoginWindow(),
         .displayOff = gDisplayOff,
@@ -354,7 +355,7 @@ static OskFacts facts(void) {
 }
 
 static const char *modeName(enum OskMode mode) {
-    static const char *const names[] = {"manual", "auto", "always", "manual, beside a keyboard"};
+    static const char *const names[] = {"manual", "auto", "always", "manual, beside a keyboard", "at a finger, beside a keyboard"};
     return names[mode];
 }
 

@@ -864,7 +864,7 @@ inline LoginKeyboard loginKeyboard() {
     LoginKeyboard is;
     is.available = isLoginTouchKeyboardPresent();
     is.active = is.available && mode == OSK_ALWAYS;
-    is.hardware = isKeyboardCoverAttached() || mode == OSK_HARDWARE;
+    is.hardware = isKeyboardCoverAttached() || mode == OSK_HARDWARE || (mode == OSK_FINGER && is.available);
     return is;
 }
 
