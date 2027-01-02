@@ -59,6 +59,13 @@ run_video_test() {
         -framework IOSurface -o "$build_dir/$test"
       "$build_dir/$test"
       ;;
+    hevc_software_host)
+      xcrun clang "${checks[@]}" -c tooling/native/piano-video-encoders/PianoVideoEncoders.c -o "$build_dir/$test.o"
+      "${CXX:-c++}" -std=c++20 "${checks[@]}" -Wno-deprecated-declarations -fobjc-arc -I package/PianoVideo \
+        package/PianoVideo/tests/hevc_software_host.mm "$build_dir/$test.o" -framework Foundation -framework AVFoundation \
+        -framework CoreMedia -framework CoreVideo -framework VideoToolbox -o "$build_dir/$test"
+      "$build_dir/$test"
+      ;;
     video_4k_multi_host)
       "${CXX:-c++}" -std=c++20 "${checks[@]}" -Wno-deprecated-declarations -fobjc-arc -I package/PianoVideo \
         package/PianoVideo/tests/video_4k_multi_host.mm -framework Foundation -framework AVFoundation \
@@ -85,7 +92,8 @@ run_video_test() {
           ;;
         hevc_host)
           python3 package/PianoVideo/tests/hevc_files_host.py --host "$build_dir/hevc_host" \
-            package/PianoVideo/tests/fixtures/v9/main10-1080.mp4 package/PianoVideo/tests/fixtures/v9/main8-1080.mp4
+            package/PianoVideo/tests/fixtures/v9/main10-1080.mp4 package/PianoVideo/tests/fixtures/v9/main8-1080.mp4 \
+            package/PianoVideo/tests/fixtures/tile/tile-420.mp4
           ;;
       esac
       ;;
@@ -103,6 +111,6 @@ tests=(burst_host arena_pages_host native_slots_host native_two_session_host vid
 if elsewhere "$0" "$@"; then tests=(); fi
 if [ "$(uname -s)" = Darwin ]; then   # always here: these need ffmpeg and ffprobe, the next ones Apple's frameworks
   tests+=(hevc_host fixture_host vt_cancel_host)
-  tests+=(vt_serializer_host direct_corevideo_host avc_4k_files_host avc_config_files_host video_4k_multi_host)
+  tests+=(vt_serializer_host direct_corevideo_host avc_4k_files_host avc_config_files_host video_4k_multi_host hevc_software_host)
 fi
 run_host_jobs "$build_dir" run_video_test "${tests[@]}"

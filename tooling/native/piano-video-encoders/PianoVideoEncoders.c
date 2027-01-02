@@ -7,6 +7,10 @@
 // lists as "paravirtualized:<name>". Apple's own record of these names needs Apple's encoder in the IORegistry, so it is dropped here.
 // Version 2: of two records with one name the registry keeps the higher version, and the earlier one, Apple's, when they are equal.
 // Rating -1: VideoToolbox never picks a record by itself, only by name.
+//
+// The third record is a decoder (GitHub #71, section 22): what stands behind the second HEVC decoder in PianoVideo's list, for streams the
+// chip has no mode for. It hands back Apple's own software decoder. Apple's decoder service finds it here by the name in the list, also
+// for a process that cannot read this folder. VTAllowSandboxedDecode: a program that can read it has the service decode as well.
 #include <VideoToolbox/VideoToolbox.h>
 
 #include "../../../package/PianoVideo/vt/PianoVideoVTEncoderNames.h"
@@ -27,6 +31,23 @@ OSStatus PianoVideoEncoderCreate(CMVideoCodecType codec, CFAllocatorRef allocato
   CFDictionaryRef specification = CFDictionaryCreate(allocator, &key, &name, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
   if (!specification) return kVTAllocationFailedErr;
   const OSStatus status = VTSelectAndCreateVideoEncoderInstance(codec, allocator, specification, encoder);
+  CFRelease(specification);
+  return status;
+}
+
+#define APPLE_SOFTWARE_HEVC "com.apple.videotoolbox.videodecoder.hevc.vcp"   // VCPHEVC.bundle
+
+extern OSStatus VTSelectAndCreateVideoDecoderInstance(CMVideoCodecType codec, CFAllocatorRef allocator, CFDictionaryRef specification,
+                                                      CFTypeRef *decoder);
+extern const CFStringRef kVTVideoDecoderSpecification_DecoderID;
+
+__attribute__((visibility("default")))
+OSStatus PianoVideoDecoderCreate(CMVideoCodecType codec, CFAllocatorRef allocator, CFTypeRef *decoder)
+{
+  const void *key = kVTVideoDecoderSpecification_DecoderID, *name = CFSTR(APPLE_SOFTWARE_HEVC);
+  CFDictionaryRef specification = CFDictionaryCreate(allocator, &key, &name, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  if (!specification) return kVTAllocationFailedErr;
+  const OSStatus status = VTSelectAndCreateVideoDecoderInstance(codec, allocator, specification, decoder);
   CFRelease(specification);
   return status;
 }

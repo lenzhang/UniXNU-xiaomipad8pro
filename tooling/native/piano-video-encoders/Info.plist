@@ -90,6 +90,36 @@
 			<key>VTEncoderName</key>
 			<string>Apple HEVC (HW)</string>
 		</dict>
+		<dict>
+			<key>CMClassID</key>
+			<string>com.apple.videotoolbox.videodecoder</string>
+			<key>CMClassImplementationID</key>
+			<string>paravirtualized:com.unixnu.pianovideo.decoder.hevc.software</string>
+			<key>CMClassImplementationName</key>
+			<string>HEVC that PianoVideo cannot decode, in software</string>
+			<key>CMClassImplementationVersion</key>
+			<integer>2</integer>
+			<key>CMExecutableArchitectures</key>
+			<array>
+				<string>arm64e</string>
+				<string>arm64</string>
+			</array>
+			<key>CMFactoryFunction</key>
+			<string>PianoVideoDecoderCreate</string>
+			<key>CMManufacturer</key>
+			<string>UniXNU</string>
+			<key>CMMatchingInfo</key>
+			<dict>
+				<key>VTCodecType</key>
+				<string>hvc1</string>
+				<key>VTRating</key>
+				<integer>-1</integer>
+				<key>VTIsHardwareAccelerated</key>
+				<true/>
+				<key>VTAllowSandboxedDecode</key>
+				<true/>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

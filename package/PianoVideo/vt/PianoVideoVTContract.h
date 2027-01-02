@@ -6,6 +6,7 @@
 #include "PianoVideoNal.h"
 #include "PianoVideoCadence.h"
 #include "PianoVideoVTWire.h"
+#include "PianoVideoVTEncoderNames.h"
 #include "PianoVideoNative.h"
 #include "../VideoDirectAttributes.h"
 #include "../VideoEncode.h"
@@ -69,6 +70,18 @@ inline int inventoryEntry(vtwire::Plist &p,bool hevc,bool wide = false,bool hevc
   const int types[]={p.string(hevc?"hvc1":"avc1"),hevc?p.string("hev1"):-1};
   const int keys[]={p.string("VTCodecType"),p.string("CMClassImplementationName"),p.string("IsPreferredInternalPlugin"),p.string("VTRating"),p.string("CMClassImplementationID"),p.string("VTDecoderCapabilities")};
   const int values[]={p.array(types,hevc?2:1),p.string(hevc?"PianoVideo native bounded HEVC Main Main10":"PianoVideo native bounded AVC High"),p.boolean(false),p.integer(400),p.string(hevc?"com.unixnu.pianovideo.decoder.hevc":"com.unixnu.pianovideo.decoder.avc"),capabilities(p,hevc,wide,hevcL61)};
+  return p.dict(keys,values,6);
+}
+// The second HEVC decoder of the list (docs/drivers/video.md section 22): for what the chip has no mode for, 4:4:4 above all.
+// VideoToolbox goes down the list while a decoder refuses the stream, and our list is the only one that reaches a process whose
+// sandbox hides /Library/Video/Plug-Ins (avconferenced). The name leads Apple's decoder service to PianoVideoEncoders.bundle there.
+// Rating -1: after our decoder and after Apple's own software decoder. The capabilities say what it is, a software decoder.
+inline int softwareHevcEntry(vtwire::Plist &p) {
+  const int type=p.string("hvc1"),profile=p.integer(4),hardware=p.string("VTIsHardwareAccelerated"),no=p.boolean(false);
+  const int support=p.dict(&hardware,&no,1),name=p.string("4"),profiles=p.array(&profile,1);
+  const int capKeys[]={p.string("VTSupportedProfiles"),p.string("VTPerProfileSupport")},capValues[]={profiles,p.dict(&name,&support,1)};
+  const int keys[]={p.string("VTCodecType"),p.string("CMClassImplementationName"),p.string("IsPreferredInternalPlugin"),p.string("VTRating"),p.string("CMClassImplementationID"),p.string("VTDecoderCapabilities")};
+  const int values[]={p.array(&type,1),p.string("HEVC that PianoVideo cannot decode, in software"),p.boolean(false),p.integer(-1),p.string(PIANO_VT_DECODER_HEVC_SOFTWARE),p.dict(capKeys,capValues,2)};
   return p.dict(keys,values,6);
 }
 // PV JPEG: CMPhoto's hardware JPEG path in a guest (VTParavirtualizedJPEGSession: jcap when the session is created, then jdec/jenc).

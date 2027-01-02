@@ -901,3 +901,38 @@ questions, 1400x934, key frames and HEVC low latency passed. **H.264 low latency
   being restarted) has no hardware encoder until that app starts again; the system need not be restarted.
 - *Not lost:* `encoder-held` counts sessions that are running and is given back when each closes, also when the app dies. `encoder-parked-aerial`
   counts moving wallpapers stopped to make room; they return by themselves.
+
+### 22. HEVC the chip has no mode for: 4:4:4 (W-668)
+
+Screen Sharing's "High Performance" mode to a newer Mac showed a black window (GitHub #71). That Mac sends HEVC Main 4:4:4. The chip decodes
+4:2:0 only, so PianoVideo answers -12910, and the viewer allows no software decoder (`RequireHardwareAcceleratedVideoDecoder`).
+
+**Nobody asks first.** AVConference offers 4:4:4 on every Mac with an Apple chip: `-[VCHardwareSettingsMac isAppleSiliconMac]` is a constant,
+and so is the list of pixel formats behind it (27.3.1). It looks at no list of decoders and no capability, so there is no answer of ours that
+would make the other Mac send 4:2:0. `VTIsHardwareDecodeSupported` and the capabilities of our HEVC decoder were true before and are unchanged.
+
+**What happens now.** When a decoder refuses a stream, `VTDecompressionSessionCreate` takes the next one of its list. For "hardware required" the
+list had one HEVC decoder. It has a second now, rating -1, so it comes after ours and after Apple's software decoder:
+
+1. PianoVideo publishes it next to its own (`softwareHevcEntry`, `vt/PianoVideoVTContract.h`). This list is the only one that reaches
+   `avconferenced`, whose sandbox hides `/Library/Video/Plug-Ins`. Its capabilities say what it is: 4:4:4, not hardware.
+2. VideoToolbox has every decoder of our list run in Apple's decoder service (`VTDecoderXPCService`), by name.
+3. The service may read the folder. There the name belongs to PianoVideoEncoders.bundle (section 21): version 2, which goes before the record
+   from the driver. `PianoVideoDecoderCreate` hands back Apple's own software decoder (`com.apple.videotoolbox.videodecoder.hevc.vcp`).
+
+4:2:0 stays on the chip, which is always asked first. The second decoder takes whatever HEVC the chip refuses: 4:4:4, 4:2:2, or 4:2:0 at a
+moment when no video core is free. A program that insisted on hardware got an error for these. A program that did not insist gets Apple's software
+decoder as before. Without the bundle, the second request ends in the driver too and is refused as before.
+
+**What it costs.** 3840x2160 at 60 in 4:4:4, as four strips of 3840x544 at 68 Mbit/s: 1.6 processor cores of an M5 Pro, and 1.0 to 1.3 ms a strip at
+full speed, where 4.17 ms is enough (measured with Apple's software decoder). Two to three of the tablet's eight cores is an estimate; the tablet
+row measures it. A 4:4:4 picture costs power and warmth that a 4:2:0 picture does not.
+
+**The green strip.** With 4:2:0 and four strips, the bottom quarter stayed green. The decoder is not the cause. VideoProcessing copies the strips
+into one picture of 2160 rows, and the fourth ends at row 2176. An Apple GPU writes the part that lies inside; our Metal driver refused the whole
+copy (read from its source). That belongs to DirectMetal and reaches a tablet with its next pack.
+
+**Evidence.** On a Mac whose hardware decoder was kept from the test program, with the bundle loaded from `/Library/Video/Plug-Ins`' place in
+VideoToolbox's search: "hardware required" gave -12913 without the record and 60 of 60 pictures with it, also through VideoProcessing's own
+session, which Screen Sharing uses. `hevc_software_host` decodes a 3840x544 tile of each kind and checks the pixels;
+`vt_cancel_host` and `test-stage.py` check the two records. **The whole way, through the driver's list and the service, is pending on a tablet.**

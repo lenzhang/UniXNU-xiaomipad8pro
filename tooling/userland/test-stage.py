@@ -231,7 +231,7 @@ def manifest_tests(tmp):
           'install.sh puts PianoUnlock.bundle in place under umask 077 and its seal holds: ' + done.stdout[-300:])
     check({p.stat().st_mode & 0o777 for p in [placed_unlock, *placed_unlock.rglob('*')] if p.is_dir()} == {0o755},
           'PianoUnlock.bundle directories are 0755')
-    # The bundle of encoder names: sealed, both slices trusted (VideoToolbox takes it by the trust cache alone), its records the driver's names.
+    # The bundle of codec names: sealed, both slices trusted (VideoToolbox takes it by the trust cache alone), its records the driver's names.
     encoders = names['piano-video-encoders']
     encoder_bundle = '/Library/Video/Plug-Ins/PianoVideoEncoders.bundle'
     encoder_inside = [f'{encoder_bundle}/Contents/{name}' for name in ('Info.plist', 'MacOS/PianoVideoEncoders', '_CodeSignature/CodeResources')]
@@ -251,14 +251,26 @@ def manifest_tests(tmp):
     check(done.returncode == 0 and sh(['codesign', '--verify', '--strict', str(placed_encoder)], timeout=30).returncode == 0 and
           {p.stat().st_mode & 0o777 for p in [placed_encoder, *placed_encoder.rglob('*')] if p.is_dir()} == {0o755},
           'install.sh puts PianoVideoEncoders.bundle in place under umask 077, its seal holds, its directories are 0755: ' + done.stdout[-300:])
-    records = {r['CMClassImplementationID'].removeprefix('com.apple.videotoolbox.videoencoder.'): r for r in
-               plistlib.loads((placed_encoder / 'Contents/Info.plist').read_bytes())['CMClassImplementations']}
+    classes = plistlib.loads((placed_encoder / 'Contents/Info.plist').read_bytes())['CMClassImplementations']
+    decoders = [r for r in classes if r['CMClassID'] == 'com.apple.videotoolbox.videodecoder']
+    records = {r['CMClassImplementationID'].removeprefix('com.apple.videotoolbox.videoencoder.'): r for r in classes if r not in decoders}
     published = re.findall(r'^#define PIANO_VT_ENCODER_\w+ "com\.apple\.videotoolbox\.videoencoder\.([a-z.]+)"$',
                            (D / 'package/PianoVideo/vt/PianoVideoVTEncoderNames.h').read_text(), re.M)
     check(published == ['ave.avc', 'ave.hevc'] and sorted(records) == published and
           all(r['CMFactoryFunction'] == 'PianoVideoEncoderCreate' and r['CMMatchingInfo']['VTRating'] == -1 for r in records.values()) and
           all(records[n]['CMMatchingInfo'].get('VTIsHardwareAccelerated') is True for n in published),
           "the bundle has the driver's two names, taken by name only")
+    # HEVC the chip has no mode for (4:4:4): VideoToolbox finds this record by the name in the driver's list, behind a newer version of it.
+    # A program that insists on hardware gets only records that say so, and the service decodes, not the program.
+    software = re.search(r'^#define PIANO_VT_DECODER_HEVC_SOFTWARE "([a-z.]+)"$',
+                         (D / 'package/PianoVideo/vt/PianoVideoVTEncoderNames.h').read_text(), re.M)
+    check(software and [r['CMClassImplementationID'] for r in decoders] == [f'paravirtualized:{software[1]}'] and
+          all(r['CMFactoryFunction'] == 'PianoVideoDecoderCreate' and r['CMClassImplementationVersion'] == 2 and
+              r['CMMatchingInfo'] == {'VTCodecType': 'hvc1', 'VTRating': -1, 'VTIsHardwareAccelerated': True, 'VTAllowSandboxedDecode': True}
+              for r in decoders),
+          "the bundle stands behind the driver's second HEVC decoder")
+    exported = sh(['nm', '-gU', str(placed_encoder / 'Contents/MacOS/PianoVideoEncoders')], timeout=30, capture_output=True, text=True).stdout
+    check(all(f' T _{r["CMFactoryFunction"]}\n' in exported for r in classes), "every record's function is in the bundle")
     # VideoToolbox's registry drops a record whose name it has with the same version, and it reads Apple's folder first.
     apple = Path('/System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/Contents/Info.plist')
     theirs = {r['CMClassImplementationID'].removeprefix('com.apple.videotoolbox.videoencoder.'): r['CMClassImplementationVersion']

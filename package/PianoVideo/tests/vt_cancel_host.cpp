@@ -1971,7 +1971,7 @@ static void codecMaskCases(){
 // candidate VT can register, with the same six keys and rating as the qualified entries, the class id +dec selects and
 // the stub's hardware-only capability dictionary. encs never gains a stub entry.
 static unsigned codecInventoryCases(){
-  struct InvCase{uint32_t mask;uint64_t count;const char *const fourccs[4];};
+  struct InvCase{uint32_t mask;uint64_t count;const char *const fourccs[4];};   // the software HEVC entry follows each list
   const InvCase cases[]={
     {0,2,{"avc1","hvc1",""}},                    // off: exactly the two qualified entries
     {1,3,{"avc1","hvc1","vp09",""}},             // bit0 advertises vp09 only
@@ -1987,8 +1987,9 @@ static unsigned codecInventoryCases(){
   // a golden the driver can drift away from. Same uuid and request id as the requests below, so the bytes compare.
   auto golden=[]{
     uint8_t b[4096],uuid[16]={};vtwire::Plist p;
-    const int items[]={pianovideo::vtcontract::inventoryEntry(p,false,false),pianovideo::vtcontract::inventoryEntry(p,true,false)};
-    const int list=p.array(items,2);
+    const int items[]={pianovideo::vtcontract::inventoryEntry(p,false,false),pianovideo::vtcontract::inventoryEntry(p,true,false),
+      pianovideo::vtcontract::softwareHevcEntry(p)};
+    const int list=p.array(items,3);
     Writer w(b,sizeof b);w.header(cc("decs"),FlagReply,uuid,901);w.plist(cc(",dec"),p,list);w.u32(cc(",ver"),6);
     return std::vector<uint8_t>(b,b+w.size());
   };
@@ -2004,8 +2005,21 @@ static unsigned codecInventoryCases(){
     Param list;assert(param(reply.data(),uint32_t(reply.size()),cc(",dec"),list)&&list.type==cc("=pls"));
     const InventoryView view(list.value,list.size);
     uint64_t count;const auto *items=view.body(view.top,10,count);
-    assert(count==c.count);
-    for(uint64_t i=0;i<count;++i){
+    assert(count==c.count+1);
+    // W-668: last in the list and last by rating, so VideoToolbox asks it only when the decoders before it refused the stream. It says
+    // that it is no hardware, and only for 4:4:4. Without it a program that insists on hardware had no picture (-12910, GitHub #71).
+    {
+      const uint64_t entry=items[c.count];uint64_t n;
+      const auto *types=view.body(view.key(entry,"VTCodecType"),10,n);
+      assert(n==1&&view.string(types[0],"hvc1")&&view.members(entry)==6&&view.integer(view.key(entry,"VTRating"))==-1&&
+        view.marker(view.key(entry,"IsPreferredInternalPlugin"))==8&&
+        view.string(view.key(entry,"CMClassImplementationID"),PIANO_VT_DECODER_HEVC_SOFTWARE));
+      const auto cap=view.key(entry,"VTDecoderCapabilities"),per=view.key(cap,"VTPerProfileSupport");
+      const auto *profiles=view.body(view.key(cap,"VTSupportedProfiles"),10,n);
+      assert(n==1&&view.integer(profiles[0])==4&&view.members(per)==1&&
+        view.marker(view.key(view.key(per,"4"),"VTIsHardwareAccelerated"))==8);
+    }
+    for(uint64_t i=0;i<c.count;++i){
       const uint64_t entry=items[i];
       uint64_t number;const auto *types=view.body(view.key(entry,"VTCodecType"),10,number);
       assert(number==(i==1?2u:1u)&&view.string(types[0],c.fourccs[i]));
@@ -2124,12 +2138,12 @@ static void vp9NativeCases(){
     {Harness g(false);uint8_t b[256],uuid[16]={};Writer w(b,sizeof b);w.header(cc("decs"),FlagRequest,uuid,39);assert(!g.ingress(w,b));
      Param list;assert(param(g.messages.back().data(),uint32_t(g.messages.back().size()),cc(",dec"),list));
      const InventoryView view(list.value,list.size);uint64_t count;view.body(view.top,10,count);
-     assert(count==2);}   // the two qualified entries only
+     assert(count==3);}   // the two qualified entries and the software HEVC entry
     piano_video_codecs_mask=1;
     {Harness g(false);uint8_t b[4096],uuid[16]={};Writer w(b,sizeof b);w.header(cc("decs"),FlagRequest,uuid,40);assert(!g.ingress(w,b));
      Param list;assert(param(g.messages.back().data(),uint32_t(g.messages.back().size()),cc(",dec"),list));
      const InventoryView view(list.value,list.size);uint64_t count;const auto *items=view.body(view.top,10,count);
-     assert(count==3);
+     assert(count==4);
      uint64_t number;const auto *types=view.body(view.key(items[2],"VTCodecType"),10,number);
      assert(number==1&&view.string(types[0],"vp09"));
      assert(view.string(view.key(items[2],"CMClassImplementationName"),"PianoVideo native bounded VP9 profiles 0/2"));
@@ -2231,7 +2245,7 @@ static void av1NativeCases(){
     {Harness g(false);uint8_t b[4096],uuid[16]={0x5};Writer w(b,sizeof b);w.header(cc("decs"),FlagRequest,uuid,49);assert(!g.ingress(w,b));
      Param list;assert(param(g.messages.back().data(),uint32_t(g.messages.back().size()),cc(",dec"),list));
      const InventoryView view(list.value,list.size);uint64_t count;const auto *items=view.body(view.top,10,count);
-     assert(count==3);
+     assert(count==4);
      uint64_t number;const auto *types=view.body(view.key(items[2],"VTCodecType"),10,number);
      assert(number==1&&view.string(types[0],"av01"));
      assert(view.string(view.key(items[2],"CMClassImplementationName"),"PianoVideo native bounded AV1 Main"));
@@ -2249,7 +2263,7 @@ static void av1NativeCases(){
   {Harness g(false);native.reset();uint8_t b[256],uuid[16]={0x6};Writer w(b,sizeof b);w.header(cc("decs"),FlagRequest,uuid,50);assert(!g.ingress(w,b));
    Param list;assert(param(g.messages.back().data(),uint32_t(g.messages.back().size()),cc(",dec"),list));
    const InventoryView view(list.value,list.size);uint64_t count;view.body(view.top,10,count);
-   assert(count==2);}
+   assert(count==3);}
   {Harness g(false);native.reset();std::vector<std::string> captured;ioLogCapture=&captured;
    uint8_t b[128],uuid[16]={0x7};Writer w(b,sizeof b);w.header(cc("dcap"),FlagRequest,uuid,51);w.s32(cc(",cod"),int32_t(cc("av01")));w.u32(cc(",ver"),6);
    assert(!g.ingress(w,b));
@@ -3547,8 +3561,9 @@ static void chromeVp9Default() {
     const InventoryView view(list.value, list.size);
     uint64_t count;
     const auto *entries = view.body(view.top, 10, count);
-    assert(count == 4);
+    assert(count == 5);   // the fifth is the software HEVC entry, codecInventoryCases
     const auto vp9 = entries[2], av1 = entries[3];
+    assert(view.string(view.key(entries[4], "CMClassImplementationID"), PIANO_VT_DECODER_HEVC_SOFTWARE));
     const auto av1Type = view.key(av1, "VTCodecType");
     const auto *av1Types = view.body(av1Type, 10, count);
     assert(count == 1 && view.string(av1Types[0], "av01"));
@@ -3851,7 +3866,7 @@ static void browserMatrix() {
       InventoryView inventory(list.value,list.size);
       uint64_t entries;
       const auto *items=inventory.body(inventory.top,10,entries);
-      assert(entries==4); // AVC, HEVC, VP9 and AV1 are offered to every client.
+      assert(entries==5); // AVC, HEVC, VP9 and AV1 are offered to every client, then the software HEVC entry.
       const auto checkCapabilities=[](const InventoryView &v,uint64_t caps,bool hevc,int level){
         uint64_t profiles;
         const auto *ids=v.body(v.key(caps,"VTSupportedProfiles"),10,profiles);

@@ -7,3 +7,6 @@
 // PianoVideoEncoders.bundle (tooling/native/piano-video-encoders) leads the names without the prefix here as well.
 #define PIANO_VT_ENCODER_AVC "com.apple.videotoolbox.videoencoder.ave.avc"
 #define PIANO_VT_ENCODER_HEVC "com.apple.videotoolbox.videoencoder.ave.hevc"
+// The name behind our HEVC decoder in the decoder list (section 22). VideoToolbox asks it when the first has refused a stream, e.g. 4:4:4,
+// and PianoVideoEncoders.bundle answers with Apple's software decoder.
+#define PIANO_VT_DECODER_HEVC_SOFTWARE "com.unixnu.pianovideo.decoder.hevc.software"

@@ -2195,7 +2195,7 @@ void inventory(Client *c,const Header &h) {
   struct ReplyBuf { uint8_t data[4096]; };
   Plist *p=new Plist();ReplyBuf *buf=p?new ReplyBuf():nullptr;
   if(!p||!buf){delete p;delete buf;status(c,h,kNoMemory);return;}
-  int entries[4]={};
+  int entries[5]={};
   const bool ready=piano_video_native_ready();
   const bool wideHevc=wideHevcForDecode();
   const bool offerHevc=c->identity.offersHevc(wideHevc);
@@ -2209,6 +2209,7 @@ void inventory(Client *c,const Header &h) {
   const uint32_t mask=__atomic_load_n(&piano_video_codecs_mask,__ATOMIC_ACQUIRE);
   if(h.type==cc("decs")&&ready&&(mask&1u))entries[n++]=stubInventoryEntry(*p,cc("vp09"));
   if(h.type==cc("decs")&&ready&&(mask&2u))entries[n++]=stubInventoryEntry(*p,cc("av01"));
+  if(h.type==cc("decs")&&ready&&offerHevc)entries[n++]=contract::softwareHevcEntry(*p);
   const int list=p->array(entries,n);
   Writer w(buf->data,sizeof buf->data);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,buf->data);delete buf;delete p;
   if(!frameLogging())return;

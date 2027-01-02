@@ -75,7 +75,8 @@ std::vector<std::string> codecs(const Identity &identity) {
   return out;
 }
 void offers() {
-  const std::vector<std::string> all = {"avc1", "hvc1", "hev1", "vp09", "av01"}, noHevc = {"avc1", "vp09", "av01"};
+  // The second hvc1 is the software decoder behind ours.
+  const std::vector<std::string> all = {"avc1", "hvc1", "hev1", "vp09", "av01", "hvc1"}, noHevc = {"avc1", "vp09", "av01"};
   for (bool wide : {false, true}) {
     wideHeld = wide;
     for (const auto &client : authorized) {
