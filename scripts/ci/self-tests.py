@@ -132,6 +132,8 @@ TEST_TIMEOUTS = {
     'tooling/native/piano-gpubench/test-headroom-run.py': 1200,
     # Measured standalone under host load on 2026-12-17: 670 s; give headroom above the shared 600 s limit under full-suite load.
     'tooling/userland/test-stage.py': 1800,
+    # Measured on 2027-01-02 beside two release builds: 1026 s, of them 159 s of work; the rest are its windows' own times, 32 faults long.
+    'tooling/native/piano-osk/tests/run-osk-host.sh': 1800,
 }
 PY_RE = re.compile(r'^tooling/k27/tests/appledouble4\.py$|(^|/)(test[-_][^/]*\.py|run-[^/]*(?:tests?|-host)\.py)$')
 SH_RE = re.compile(r'(^|/)(test-[^/]*\.sh|run-tests\.sh|run-[^/]*-host\.sh|tests/run\.sh)$')
