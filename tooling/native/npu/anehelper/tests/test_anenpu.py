@@ -80,6 +80,16 @@ class Translation(unittest.TestCase):
             self.assertEqual(status, 0, out)
             self.assertIn("entry: same, %d operations" % operations, out)
 
+    def test_an_input_that_is_a_result_too(self):
+        """A later part of a function can hand one of its inputs back as it is (anemil.c): like the CPU's, never zeros."""
+        x = mil.tensor((1, 6, 9, 10), "x")
+        entry, r = mil.Mil.entry(self, mil.model([x], ['tensor<fp16, [1, 6, 9, 10]> y = mul(x = x, y = fp16(3))[name = string("y")]']),
+                                 [mil.descriptor("x", (1, 6, 9, 10), False), mil.descriptor("x@output", (1, 6, 9, 10), True), mil.descriptor("y@output", (1, 6, 9, 10), True)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        status, out = self.run_it("entry", entry)
+        self.assertEqual(status, 0, out)
+        self.assertIn("entry: same, ", out)
+
     def test_proof(self):
         status, out = self.run_it("probe")
         self.assertEqual(status, 0, out)

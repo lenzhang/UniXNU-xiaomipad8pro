@@ -33,6 +33,7 @@ typedef struct {
     char name[128];                // as the clients are told
     char config[128];              // the network's configuration, "" = its default
     char function[128];            // an ML Program: the function's name in the cut ("main")
+    int segment;                   // an ML Program: which of the engine's parts of its function (anemil.c), 0 = the first
     char failed[200];              // an ML Program: why its proof did not build it, "" = built
     double seconds;                // one run on the CPU, about, from the program's proof
     int n_in, n_out;

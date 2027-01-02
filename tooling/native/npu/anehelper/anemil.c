@@ -104,6 +104,7 @@ static void *grow(B *b, void *p, int n, int *cap, size_t size, int limit)
 }
 
 static int is(Str s, const char *lit) { return s.n == (int)strlen(lit) && !memcmp(s.p, lit, (size_t)s.n); }
+static Str str(const char *s) { return (Str){s, (int)strlen(s)}; }
 static int same(Str a, Str b) { return a.n == b.n && !memcmp(a.p, b.p, (size_t)a.n); }
 
 // ---- text
@@ -413,7 +414,9 @@ int ag_mil_has_function(int fd, const char *name, size_t len)
 }
 
 // The function a procedure selects: the longest F with procedure == F, F + "_ane" (configuration "") or F + "_ane_" + C
-// (configuration C). Sets the procedure's configuration and the function's name.
+// (configuration C). Where the engine computes several parts of one function, the later ones are F + "_ane0", F + "_ane1"
+// (seen: md10-text-encoder, main_ctx_512_ane and main_ctx_512_ane0). Sets the procedure's configuration, segment and
+// the function's name.
 static void switch_func(B *b, Func *f)
 {
     b->func = f;
@@ -426,22 +429,26 @@ static void switch_func(B *b, Func *f)
 static Func *func_for(B *b, APProcedure *q)
 {
     Func *best = NULL;
-    int best_len = -1, cfg_len = 0;
+    int best_len = -1, cfg_len = 0, segment = 0;
     const char *cfg = "";
     const size_t pl = strlen(q->name);
     for (Func *f = b->funcs; f; f = f->next) {
         const size_t fl = (size_t)f->name.n;
         const char *c = NULL;
         size_t cl = 0;
+        int part = 0;
         if (pl == fl && !memcmp(q->name, f->name.p, fl)) { c = ""; cl = 0; }
         else if (pl == fl + 4 && !memcmp(q->name, f->name.p, fl) && !memcmp(q->name + fl, "_ane", 4)) { c = ""; cl = 0; }
         else if (pl > fl + 5 && !memcmp(q->name, f->name.p, fl) && !memcmp(q->name + fl, "_ane_", 5)) { c = q->name + fl + 5; cl = pl - fl - 5; }
-        if (c && (int)fl > best_len) { best = f; best_len = (int)fl; cfg = c; cfg_len = (int)cl; }
+        else if (pl > fl + 4 && pl < fl + 8 && !memcmp(q->name, f->name.p, fl) && !memcmp(q->name + fl, "_ane", 4) &&
+                 strspn(q->name + fl + 4, "0123456789") == pl - fl - 4) { c = ""; part = atoi(q->name + fl + 4) + 1; }
+        if (c && (int)fl > best_len) { best = f; best_len = (int)fl; cfg = c; cfg_len = (int)cl; segment = part; }
     }
     if (!best) die(b, "procedure %.80s: no function in model.mil", q->name);
     if (cfg_len >= (int)sizeof q->config) die(b, "procedure %.80s: configuration", q->name);
     snprintf(q->config, sizeof q->config, "%.*s", cfg_len, cfg);
     snprintf(q->function, sizeof q->function, "%.*s", best->name.n > (int)sizeof q->function - 1 ? (int)sizeof q->function - 1 : best->name.n, best->name.p);
+    q->segment = segment;
     switch_func(b, best);
     return best;
 }
@@ -1597,18 +1604,22 @@ static void translate(B *b, const Op *o)
 // ---- the cut
 
 // The model's tensor for a name in the compiled program. Core ML's compiler marks outputs with "@output"; when it splits
-// a model between engines, the tensors at the seams carry the name of the engine they go to (seen: _ane, _bnns).
+// a model between engines, the tensors at the seams carry the name of the engine they go to (seen: _ane, _bnns). A tensor
+// that is a result of the function too has "MEM_OPT" in hexadecimal before that (seen: hidden_embed_4D454D5F4F5054_bnns).
 static Val *bound_value(B *b, const char *name, int output)
 {
     static const char *const seam[] = {"_ane", "_bnns"};
     Str s = {name, (int)strlen(name)};
-    static const char mark[] = "@output";
-    const int ml = (int)sizeof mark - 1;
+    static const char mark[] = "@output", kept[] = "_4D454D5F4F5054";
+    const int ml = (int)sizeof mark - 1, kl = (int)sizeof kept - 1;
     if (output && s.n > ml && !memcmp(s.p + s.n - ml, mark, (size_t)ml)) s.n -= ml;
     Val *v = find(b, s);
     for (size_t i = 0; !v && i < sizeof seam / sizeof seam[0]; i++) {
         const int l = (int)strlen(seam[i]);
-        if (s.n > l && !memcmp(s.p + s.n - l, seam[i], (size_t)l)) v = find(b, (Str){s.p, s.n - l});
+        if (s.n <= l || memcmp(s.p + s.n - l, seam[i], (size_t)l)) continue;
+        const Str own = {s.p, s.n - l};
+        v = find(b, own);
+        if (!v && own.n > kl && !memcmp(own.p + own.n - kl, kept, (size_t)kl)) v = find(b, (Str){own.p, own.n - kl});
     }
     if (!v) die(b, "tensor %.100s of the compiled program is not in model.mil", name);
     if (v->lit) die(b, "tensor %.100s of the compiled program is a constant in model.mil", name);
@@ -2116,7 +2127,23 @@ static void check_procedure(B *b, APProcedure *q, int bind)
         if (v->bound >= 0) die(b, "tensor %.80s is bound twice", p->name);
         v->bound = i;
     }
+    // The runtime leaves a result that is an input at zero and reports nothing (measured): the cut takes such an input
+    // under a name of its own and copies it.
+    for (int i = 0; i < q->n_in; i++) for (int k = q->n_in; k < q->n_in + q->n_out; k++) {
+        char *blob = q->port[i].blob;
+        if (strcmp(blob, q->port[k].blob)) continue;
+        if (strlcat(blob, "_given", sizeof q->port[i].blob) >= sizeof q->port[i].blob || find(b, str(blob))) die(b, "tensor %.80s: name", q->port[i].name);
+        break;
+    }
     if (bind) mark(b);
+}
+
+// The first procedure with the same cut as procedure i: the same part of the same function (in another configuration).
+static int first_like(const CutJob *j, int i)
+{
+    int k = 0;
+    while (j->of[k] != j->of[i] || j->p->proc[k].segment != j->p->proc[i].segment) k++;
+    return k;
 }
 
 static void cut_all(B *b, const void *ctx)
@@ -2129,43 +2156,34 @@ static void cut_all(B *b, const void *ctx)
         Func *f = func_for(b, q);
         check_shapes(b, q, f);
         check_procedure(b, q, 0);
-        int seen = 0;
-        for (int k = 0; k < i && !seen; k++) seen = j->of[k] == f;
-        if (!seen) distinct++;
         j->of[i] = f;
+        distinct += first_like(j, i) == i;
     }
-    // One cut serves all procedures. e5rt compiles only the function named main: a cut of one function is written as main.
-    const int rename = distinct == 1;
+    // One cut serves all configurations. The only cut is written as main; of several each keeps its function's name, and a
+    // later part of a function gets one of its own. The child names the function it has compiled.
     for (int i = 0; i < prog->n_proc; i++) {
         APProcedure *q = &prog->proc[i];
         const Func *f = j->of[i];
-        if (rename) snprintf(q->function, sizeof q->function, "main");
-        else snprintf(q->function, sizeof q->function, "%.*s", f->name.n > (int)sizeof q->function - 1 ? (int)sizeof q->function - 1 : f->name.n, f->name.p);
+        char part[16] = "";
+        if (q->segment) snprintf(part, sizeof part, "_part%d", q->segment);
+        if (distinct == 1) snprintf(q->function, sizeof q->function, "main");
+        else if (snprintf(q->function, sizeof q->function, "%.*s%s", f->name.n, f->name.p, part) >= (int)sizeof q->function) die(b, "procedure %.80s: name", q->name);
     }
-    // The program's header up to its '{'; then each function the procedures select (once), cut at their tensors.
+    // The program's header up to its '{'; then each part the procedures select (once), cut at their tensors.
     fwrite(b->text, 1, (size_t)(b->body - b->text), j->out);
     int written = 0;
     for (int i = 0; i < prog->n_proc; i++) {
-        int seen = 0;
-        for (int k = 0; k < i && !seen; k++) seen = j->of[k] == j->of[i];
-        if (seen) continue;
+        if (first_like(j, i) != i) continue;
         APProcedure *q = &prog->proc[i];
         const Func *f = j->of[i];
         switch_func(b, j->of[i]);
+        for (int k = 0; k < b->n_op; k++) b->op[k].needed = 0;              // another part of the function may have been cut
+        for (int k = 0; k < b->n_val; k++) { b->val[k].needed = 0; b->val[k].bound = -1; }
         check_procedure(b, q, 1);
-        const int is_main = f->name.n == 4 && !memcmp(f->name.p, "main", 4), as_main = rename || is_main;
-        if (!written && f == b->funcs) {                    // the model's first function: keep its own spacing (cut bytes unchanged)
-            if (as_main && is_main) fwrite(b->body, 1, (size_t)(f->inputs - b->body), j->out);
-            else {
-                fwrite(b->body, 1, (size_t)(f->start - b->body), j->out);
-                if (as_main) fprintf(j->out, "func main%.*s", (int)(f->inputs - f->after_name), f->after_name);
-                else fprintf(j->out, "%.*s", (int)(f->inputs - f->start), f->start);
-            }
-        } else {
-            fputc('\n', j->out);
-            if (as_main) fprintf(j->out, "func main%.*s", (int)(f->inputs - f->after_name), f->after_name);
-            else fprintf(j->out, "%.*s", (int)(f->inputs - f->start), f->start);
-        }
+        if (!written && f == b->funcs) fwrite(b->body, 1, (size_t)(f->start - b->body), j->out);      // the model's first function: its own spacing (cut bytes unchanged)
+        else fputc('\n', j->out);
+        if (same(f->name, str(q->function))) fprintf(j->out, "%.*s", (int)(f->inputs - f->start), f->start);
+        else fprintf(j->out, "func %s%.*s", q->function, (int)(f->inputs - f->after_name), f->after_name);
         for (int k = 0; k < q->n_in; k++) {
             const Val *v = bound_value(b, q->port[k].name, 0);
             fprintf(j->out, "%s%.*s %s", k ? ", " : "(", v->declared.n, v->declared.p, q->port[k].blob);
@@ -2173,6 +2191,10 @@ static void cut_all(B *b, const void *ctx)
         fprintf(j->out, ")");
         if (f->attrs.n) fprintf(j->out, " %.*s", f->attrs.n, f->attrs.p);
         fprintf(j->out, " {\n");
+        for (int k = 0; k < q->n_in; k++) {
+            const Val *v = bound_value(b, q->port[k].name, 0);
+            if (!same(v->name, str(q->port[k].blob))) fprintf(j->out, "%.*s %.*s = identity(x = %s);\n", v->declared.n, v->declared.p, v->name.n, v->name.p, q->port[k].blob);
+        }
         for (int k = 0; k < b->n_op; k++) if (b->op[k].needed) {
             for (int a = 0; a < b->op[k].n_args; a++) open_files(b, &b->op[k].arg[a]);
             fprintf(j->out, "%.*s\n", b->op[k].text.n, b->op[k].text.p);

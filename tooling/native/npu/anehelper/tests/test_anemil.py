@@ -483,6 +483,16 @@ class Mil(unittest.TestCase):
         self.assertIn("tensor nowhere@output of the compiled program is not in model.mil", self.serve(text, {"x": x}, {"nowhere": x.shape}))
         self.assertIn("another shape in model.mil", self.serve(text, {"x": Array((1, 2, 4, 1), x.v)}, {"b": x.shape}))
 
+    def test_a_later_part_of_a_function(self):
+        """<function>_ane0 is the engine's second part of the function; an input of it can be one of its results, and is named for that."""
+        text, x = model([tensor((1, 2, 2, 2), "x", "fp32")], self.CHAIN), ramp((1, 2, 2, 2))
+        self.assertEqual(self.serve(text, {"x": x}, {"b": x.shape}, procedure="main_ane")[0].v, [v + 1 for v in x.v])
+        got = self.serve(text, {"s_4D454D5F4F5054_bnns": x}, {"s": x.shape, "c": x.shape}, procedure="main_ane0")
+        self.assertIsInstance(got, list, "%s" % (got,))
+        self.assertEqual([g.v for g in got], [x.v, [3 * v for v in x.v]])
+        for name in ("main_ane0x", "main_ane1000", "main_an0"):
+            self.assertIn("no function in model.mil", self.serve(text, {"x": x}, {"b": x.shape}, procedure=name))
+
     # What the text recognizers have besides: numbers taken from a tensor's shape, and the layers of their attention.
 
     def test_whole_numbers_from_a_shape(self):

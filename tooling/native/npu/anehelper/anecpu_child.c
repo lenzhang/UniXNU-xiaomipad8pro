@@ -58,6 +58,7 @@ enum { kE5MaskCPU = 1, kE5UInt8 = 0, kE5Float = 4 };
     X(int, e5rt_e5_compiler_release, (E5 *)) \
     X(int, e5rt_e5_compiler_options_create, (E5 *)) \
     X(int, e5rt_e5_compiler_options_set_compute_device_types_mask, (E5, uint64_t)) \
+    X(int, e5rt_e5_compiler_options_set_mil_entry_points, (E5, const char *const *, size_t)) \
     X(int, e5rt_e5_compiler_options_release, (E5 *)) \
     X(int, e5rt_e5_compiler_compile, (E5, const char *, E5, E5 *)) \
     X(int, e5rt_program_library_retain_program_function, (E5, const char *, E5 *)) \
@@ -270,9 +271,11 @@ static int build_mil(Slot *s, AWMessage *a)
     TRY("compiler", e5rt_e5_compiler_create_with_config(&compiler, config));
     TRY("compiler", e5rt_e5_compiler_options_create(&options));
     TRY("compiler", e5rt_e5_compiler_options_set_compute_device_types_mask(options, kE5MaskCPU));
+    const char *const entry = j->function[0] ? j->function : "main";      // the one function that is compiled: "main" by itself
+    TRY("compiler", e5rt_e5_compiler_options_set_mil_entry_points(options, &entry, 1));
     TRY("compile", e5rt_e5_compiler_compile(compiler, path, options, &library));
-    // The cut's function: "main" (its configurations are exposed as main_<configuration>).
-    snprintf(fn, sizeof fn, "%s%s%s", j->function[0] ? j->function : "main", j->config[0] ? "_" : "", j->config);
+    // Its configurations are exposed as <function>_<configuration>.
+    snprintf(fn, sizeof fn, "%s%s%s", entry, j->config[0] ? "_" : "", j->config);
     TRY("function", e5rt_program_library_retain_program_function(library, fn, &function));
     TRY("operation", e5rt_precompiled_compute_op_create_options_create_with_program_function(&create, function));
     TRY("operation", e5rt_execution_stream_operation_create_precompiled_compute_operation_with_options(&s->op, create));

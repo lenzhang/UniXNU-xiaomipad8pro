@@ -267,6 +267,20 @@ first request of a configuration is computed by the CPU child (`because=its conf
 read and built; the next ones run on the DSP. Six graphs of one program are held; the four configurations asked for last are read
 again when the program is loaded the next time. An Espresso network with several configurations stays on the CPU.
 
+**Functions and parts of an ML Program** (`W-659`, GitHub #70). A model's functions need not be named `main`: the system's text
+encoder `md10-text-encoder` has `main_ctx_512` and `main_ctx_77`. The create names `<model>_<function>__Op<N>_...`; the helper takes the
+model the client holds open whose name that is and whose `model.mil` has that function. Where the engine computes several parts of
+one function, the compiled program has a procedure for each (`main_ctx_512_ane`, `main_ctx_512_ane0`), with one create for each part
+(`Op0`, `Op2`). Each part is a function of its own in the cut, and the CPU child compiles the one it is asked for
+(`e5rt_e5_compiler_options_set_mil_entry_points`, as Core ML does). A tensor that goes into a part and is a result of it too is copied
+in the cut: the runtime leaves such a result at zero without an error.
+
+**What a refused create costs.** Core ML does not remember it. Measured on a Mac (27.2.1) with the engine's loads refused inside the
+client process and the real `md10-text-encoder`: one load of the model compiles it twice and asks for both parts twice, then
+fails; the next load does the same. There is no way on to the CPU, because Core ML's older engine takes no model with a
+function name, and no status of ours changes that (the runtime looks only at yes or no). So a refused program of this kind keeps
+`ANECompilerService` at a full core for as long as its client tries: it has to be served.
+
 A configuration's steady run time is measured on each side: the CPU child's first-load run (while its graph is read and
 built) and the DSP's first run (after the background build). When both are measured and the CPU is faster by more than 10 ms and
 by at least a quarter (`cpu_ms * 4 <= dsp_ms * 3`), its later requests go to the CPU child, and one log line says so:

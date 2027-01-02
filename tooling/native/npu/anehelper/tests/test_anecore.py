@@ -1110,6 +1110,53 @@ class Core(unittest.TestCase):
             self.assertRegex(out, r"ran=cpu procedure=0 name=other_ane ")
             self.assertEqual(self.read(d, "y", 64), [f16(v + 1) for v in x])
 
+    def split_program(self, root, source):
+        """A Core ML model of two functions, neither named main (as the system's md10-text-encoder), whose compiled program has the two parts of
+        ctx_8 that the engine computes: t = x * 2, r = t + 1 for the first; the CPU then makes k of r (not in the program); k and z = k * 3 for the second."""
+        root = Path(root)
+        bundle = root / "models" / "net-1.mlmodelc"
+        bundle.mkdir(parents=True)
+        (bundle / "coremldata.bin").write_bytes(b"x")
+        t = mil.tensor
+        one = lambda w, s: "    func main_ctx_%d<ios18>(%s) {\n%s    } -> (t, k, z);\n" % (w, t((1, 2, 4, w), "x"), "".join("        %s;\n" % q for q in (  # noqa: E731
+            t((1, 2, 4, w), "t") + " = mul(x = x, y = fp16(0x1p+1))", t((1, 2, 4, w), "r" + s) + " = add(x = t, y = fp16(0x1p+0))",
+            t((1, 2, 4, w), "k") + " = square(x = r%s)" % s, t((1, 2, 4, w), "z") + " = mul(x = k, y = fp16(0x1.8p+1))")))
+        (bundle / "model.mil").write_text("program(1.3)\n{\n" + one(8, "") + one(16, "_1") + "}\n")
+        port = lambda n, out, part: mil.descriptor(n, (1, 2, 4, 8), out, "fp16", procedure="main_ctx_8_ane" + part)  # noqa: E731
+        h1, h2 = sha(source), sha(KEY)
+        cache = root / "aned" / "27X1" / "ModelAssetsCache" / "com.example.models" / h1 / h2
+        cache.mkdir(parents=True)
+        (cache / "model.src").write_text(source)
+        (cache / "model.hwx").write_bytes(mil.program([port("x", False, ""), port("r_ane@output", True, ""), port("t@output", True, ""),
+                                                       port("k_4D454D5F4F5054_bnns", False, "0"), port("k@output", True, "0"), port("z@output", True, "0")]))
+        (root / "aned" / "tmp").mkdir()
+        (root / "out").mkdir()
+        return h1 + "_" + h2, bundle
+
+    def test_ml_program_in_several_parts_of_a_function_with_another_name(self):
+        """What the system's text encoder is (GitHub #70): found by the function its client names, both parts served, and a
+        tensor that is an input and a result of the second part comes back as it went in."""
+        x = [0.25 * i - 8 for i in range(64)]
+        with tempfile.TemporaryDirectory() as d:
+            cid, bundle = self.split_program(d, self.E5)
+            other = Path(d) / "models" / "net.mlmodelc"                            # open too, and its name is the start of the other's
+            other.mkdir()
+            (other / "coremldata.bin").write_bytes(b"x")
+            (other / "model.mil").write_text(mil.flex_model())
+            files = ":".join(str(q / "coremldata.bin") for q in (other, bundle))
+            for name in ("net_1_main__Op0_AneInference", "net_1_main_ctx__Op0_AneInference", "net_1_main_ctx_8", "net_1__Op0_AneInference"):
+                out = self.sim(d, cid, "ok", x, ANECORE_SIM_OPEN=files, ANECORE_SIM_IDENTITY=name)
+                self.assertIn("create status=0xe00002c7", out, name)
+                self.assertIn("holds no open model for net_1", out)
+            for part, op, want in ((0, 0, {"t": [2 * v for v in x], "r_ane": [2 * v + 1 for v in x]}), (1, 2, {"k": x, "z": [3 * v for v in x]})):
+                out = self.sim(d, cid, "ok", x, ANECORE_SIM_PROCEDURE=str(part), ANECORE_SIM_OPEN=files, ANECORE_SIM_IDENTITY="net_1_main_ctx_8__Op%d_AneInference" % op)
+                self.assertIn("create status=0x0 handle=set inputs=2 outputs=4 completes=1", out, out)
+                self.assertNotIn("the system runtime:", out)
+                self.assertIn("described procedure name=main_ctx_8_ane0 id=1 inputs=1 outputs=2", out)
+                self.assertRegex(out, r"ran=cpu procedure=%d name=main_ctx_8_ane%s " % (part, "0" if part else ""))
+                for name, v in want.items():
+                    self.assertEqual(self.read(d, name, 64), v, name)
+
     def test_ml_program_partial_failure(self):
         """A procedure whose proof build fails fails only its own requests; the create and the other procedure work."""
         x0 = [0.25 * i - 1 for i in range(64)]                                       # procedure 0 (width 8)

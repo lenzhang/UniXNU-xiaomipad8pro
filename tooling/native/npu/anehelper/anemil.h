@@ -19,8 +19,8 @@ int ag_mil_has_function(int fd, const char *name, size_t len);
 
 // The same part of the function each procedure selects as a MIL program of its own, for the system's runtime: the
 // statements between the procedure's tensors, unchanged, with those tensors as the function's inputs and results. Sets
-// each port's blob to the tensor's name in the model, and each procedure's configuration and function (the entry
-// function of the cut, "main"). Each weight file the statements name is handed to keep, open (rel is not NUL-terminated,
+// each port's blob to the tensor's name in the model, and each procedure's configuration, segment and function (its entry
+// function in the cut: "main" when there is only one). Each weight file the statements name is handed to keep, open (rel is not NUL-terminated,
 // relative to the model's folder and without ".."); keep returns 0, or anything else to refuse.
 typedef int (*AGKeepFile)(void *ctx, const char *rel, int rel_len, int fd);
 int ag_cut_mil(const char *model_mil, APProgram *program, const AGOpeners *openers, FILE *out, AGKeepFile keep, void *ctx, char *err, size_t errlen);
