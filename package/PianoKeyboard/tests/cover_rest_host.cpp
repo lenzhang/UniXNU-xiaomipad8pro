@@ -475,6 +475,8 @@ static const Dropped kDropped[] = {
   {91, 5, {1880, 1114}, {1878, 1074}, Begins::first},  {42, 10, {1805, 366}, {1620, 852}, Begins::mean},
   {28, 9, {577, 987}, {823, 1269}, Begins::mean},      // ours, 2026-11-12
   {57, 4, {2035, 989}, {1807, 1231}, Begins::mean},
+  {36, 4, {957, 1813}, {1081, 827}, Begins::second},   // a second user on v1.3.11, before the wait (W-661)
+  {47, 5, {925, 1198}, {922, 1031}, Begins::mean},     {29, 4, {1117, 1258}, {1096, 1186}, Begins::mean},
 };
 // What the empty report may say; the logs so far do not tell: nothing at all, no contact but the flags left, one contact that lifted.
 static const TouchReport kEmpty[] = {kLift, contacts(0, 0, {{1, 1500, 900}}), contacts(0, 1, {{1, 1500, 900, 4}})};
