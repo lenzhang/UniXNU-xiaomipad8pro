@@ -174,3 +174,9 @@ contributors; its drivers/soc/bluetooth/LICENSE is identical to LICENSE):
   RTS not ready, TX stopped, RX stopped into the room past the stream's limit, votes withdrawn, registers written anew, RTS ready last.
   drivers/soc/bluetooth/tests/sleep_resume_host.cpp -> cases of tests/bt_sleep_host.cpp, written for Piano's simulator.
   Piano's own: the in-band sleep tried first, the RTS pad held high by its pull-up, RTS released only when the stream is below its limit again.
+
+The chip reported to bluetoothd, 2027-01-02 · yzddmr6/onepluspad-2pro-macos 88ff1231931420be9f250294fbb4124277960fe9 (BSD-2-Clause-Patent,
+Copyright (c) 2026 breezeczz and yzddmr6):
+  drivers/soc/bluetooth/ErhaiBtHciShim.h kBcm4377ChipId, tests/hci_shim.cpp expectedVsc -> StockH4.h kChip, tests/stock_h4_host.cpp:
+  0x92 (BCM4377) instead of 0xb8 in the answers to 0xfc79, 0xfc5a and 0xfdd0 01 17, for the AirPods microphone. The cause and the value
+  come from the community's analysis there.

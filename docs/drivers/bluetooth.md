@@ -127,6 +127,13 @@ route would require board-level routing and an audio integration path. Which rou
 select is open. [HFP specification](https://www.bluetooth.com/specifications/specs/hands-free-profile-1-10/) ·
 [HCI synchronous connection and data packets](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html)
 
+**AirPods microphone (2027-01-02, host tests only).** bluetoothd picks the link by the generation of the chip it is told. For BCM4388C2
+(`0xb8`, generation 0x18), which this driver reported, it asks for stereo AAC-ELD in 2-EV5 packets only; WCN7860 has no three-slot EDR
+eSCO, refuses with status 0x11, and the recording is silent. `StockH4.h` reports BCM4377 (`0x92`, generation 0x13) now, for which it asks
+for mono AAC-ELD in 2-EV3. The 48 kHz game route, which needs generation 0x17, is not offered any more. Cause and value are
+[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)'s, tried there on a tablet with the same controller. Row:
+record 10 s with AirPods in QuickTime Player or Voice Memos; the recording has sound, and playback is stereo again after it.
+
 | Check | Verdict | Evidence to close |
 | --- | --- | --- |
 | H4 ACL/SCO byte carriage | **ours-OK** | The tty and GENI worker carry the byte stream and the passive decoder understands ACL and SCO framing. The host tests cover split frames, wraps and backpressure, including SCO payloads up to the one-byte HCI length limit. Live timing and media load are still unknown. [H4 decoder](../../package/PianoBluetooth/HciH4.h) · [UART stress test](../../package/PianoBluetooth/tests/bt_nvm_uart_unit_host.cpp) |

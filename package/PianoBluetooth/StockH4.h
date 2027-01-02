@@ -793,7 +793,10 @@ class StockH4 {
 
   // ---- Vendor commands: Broadcom's and Apple's SRS (0xfdd0, two sub-opcodes first).
   static constexpr uint16_t kSrs = 0xfdd0, kReadErroneous = 0x0c5a, kWriteErroneous = 0x0c5b;
-  static constexpr uint8_t kChip = 0xb8;   // BCM4388C2, as the daemon reads it
+  // The chip the daemon takes this for. It picks AirPods' microphone link by the chip's generation: from 0x14 on (BCM4388C2, 0xb8, is
+  // 0x18) only stereo in 2-EV5 packets, which take three slots; WCN7860 has no three-slot EDR eSCO and refuses them, and the recording
+  // is silent. BCM4377, generation 0x13, gets mono in 2-EV3.
+  static constexpr uint8_t kChip = 0x92;
   // A Command Complete with up to two bytes after the status. The daemon's parser drops an error without them and then waits
   // 15 s for its time-out.
   static unsigned completion(uint8_t *dst, uint16_t op, uint8_t status, uint8_t credits, bool echo, uint8_t first, uint8_t second)
