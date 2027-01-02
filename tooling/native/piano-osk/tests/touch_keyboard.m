@@ -8,6 +8,7 @@
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
 #import <objc/runtime.h>
 #include <notify.h>
+#include "PenButtons.h"
 #define TOUCH_KEYBOARD_APP "/Library/Input Methods/PianoTouchKeyboard.app"
 #undef assert
 #define assert(e) ((e) ? (void)0 : (fprintf(stderr, "touch_keyboard.m:%d: %s\n", __LINE__, #e), exit(1)))
@@ -111,6 +112,8 @@ static unsigned emptyEvents;  // what the front application was sent to make it 
 static void (^hostMouseMonitor)(NSEvent *);
 static void (^hostScreenshotMonitor)(void);
 static void hostWatchScreenshotKeys(void (^block)(void)) { hostScreenshotMonitor = [block copy]; }
+static void (^hostPenButtons)(PenAction);
+static void hostWatchPenButtons(void (^block)(PenAction)) { hostPenButtons = [block copy]; }
 static uint64_t hostModeState, hostUserModeState, hostSetModeState, hostPageState;
 static void (^hostModeBlock)(int);
 static void (^hostPageBlock)(int);
@@ -166,6 +169,7 @@ static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relat
 #define TISEnableInputSourceWithOptions hostEnableInputSourceWithOptions
 #define TISSelectInputSource hostSelectInputSource
 #define watchScreenshotKeys hostWatchScreenshotKeys
+#define watchPenButtons hostWatchPenButtons
 #define notify_register_dispatch hostNotifyDispatch
 #define notify_get_state hostNotifyGetState
 #define CFPreferencesSetAppValue hostCFPrefsSet
@@ -557,6 +561,26 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
     assert(r0->modifiers == 0x0a && r1->modifiers == 0x0a && (r1->keys[0x20 / 8] & (1u << (0x20 % 8))) && r2->modifiers == 0x0a && r3->modifiers == 0);
     [sent removeAllObjects];
     (void)abc;
+
+    // The pen's buttons: undo, macOS's screenshot tool, the keyboard. Behind the lock screen nothing.
+    const struct { PenAction action; uint8_t modifiers, usage; } keys[] = {{kPenActionUndo, 0x08, 0x1d}, {kPenActionScreenshot, 0x0a, 0x22}};
+    const BOOL up = k.isShown;
+    hostLocked = YES;
+    for (unsigned action = 0; action < kPenActionCount; ++action) hostPenButtons(action);
+    assert(!sent.count && k.isShown == up);
+    hostLocked = NO;
+    for (int i = 0; i < 2; ++i) {
+        hostPenButtons(keys[i].action);
+        const TouchReport *report = sent[1].bytes;
+        assert(sent.count == 4 && report->modifiers == keys[i].modifiers && report->keys[keys[i].usage / 8] >> keys[i].usage % 8 & 1);
+        [sent removeAllObjects];
+    }
+    hostPenButtons(kPenActionKeyboard);
+    assert(k.isShown != up);
+    hostPenButtons(kPenActionKeyboard), hostPenButtons(kPenActionNone);
+    assert(k.isShown == up);
+    finishSlide(k);
+    [sent removeAllObjects];
 
     // Leave the keyboard raised in OSK_MANUAL for testSplit.
     sendMode(OSK_MANUAL);

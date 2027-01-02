@@ -75,7 +75,7 @@ final class Tablet {
   var sample = Sample(), power = ErhaiPowerSample(), thermal = ProcessInfo.ThermalState.nominal
   var lock: [String: Any] = ["authdbEnabled": false, "pinEnabled": false, "patternEnabled": false]
   var native = false
-  var pen = PianoPenState()
+  var pen = PianoPenState(), penActions = [kPenActionNone, kPenActionNone]
   var groupAsked = 0   // questions of the services' own window about the users' group
   let store = PianoControlCenterStore(registerNotifications: false)
   let monitor: MonitorModel
@@ -114,6 +114,8 @@ final class Tablet {
     me = self
     page.host = host
     page.pen.read = { [unowned self] in pen }
+    page.pen.readAction = { [unowned self] in penActions[Int($0.rawValue)] }
+    page.pen.writeAction = { [unowned self] in penActions[Int($0.rawValue)] = $1 }
     page.pen.tool = URL(fileURLWithPath: "/nonexistent/piano-pen-pair")
     services.host = host
     page.readPack = { $0 == .metal ? PianoPackInfo(installed: true, detail: "v1.3.4 · ABI 6") : PianoPackInfo(detail: PianoL10n.s(en: "Not installed", zh: "未安装")) }
@@ -738,6 +740,7 @@ struct PanelUITests {
     page.pen.refresh()
     says("未配对")
     check(page.pen.verb == "配对", "a pen macOS does not know")
+    check(!has("settings.pen.upper.0") && !has("settings.pen.third.0"), "no pen, no buttons of it")
     fingers(s, "touch page", atLeast: PianoSettingsSection.around + 8)
     s.press("settings.pen.pair"); says("没有安装配对程序")
     check(has("settings.pen.pair"), "it can be tried again")
@@ -764,6 +767,16 @@ struct PanelUITests {
     t.pen = PianoPenState(); page.pen.refresh()
     says("已配对，没有连接"); says("重新配对")
     check(has("settings.pen.pair"), "it can be paired again")
+    // Its buttons: as they were until something is chosen, each for itself
+    check(s.node("settings.pen.upper.0").on && s.node("settings.pen.third.0").on, "nothing was chosen yet")
+    fingers(s, "touch page with a pen", atLeast: PianoSettingsSection.around + 16)
+    s.press("settings.pen.upper.1"); s.settle()
+    check(t.penActions == [kPenActionUndo, kPenActionNone] && s.node("settings.pen.upper.1").on && !s.node("settings.pen.upper.0").on, "\(t.penActions)")
+    s.press("settings.pen.third.3"); s.settle()
+    check(t.penActions == [kPenActionUndo, kPenActionKeyboard] && s.node("settings.pen.third.3").on && s.node("settings.pen.upper.1").on, "\(t.penActions)")
+    s.press("settings.pen.third.2"); s.press("settings.pen.upper.0"); s.settle()
+    check(t.penActions == [kPenActionNone, kPenActionScreenshot] && s.node("settings.pen.upper.0").on, "\(t.penActions)")
+    says("打开截图工具"); says("笔的第三个键")
     t.pen = PianoPenState(refused: true); page.pen.refresh()
     says("macOS 已接上笔，但笔的驱动没有接手")
     check(!has("settings.pen.pair") && !text().contains("未配对"), "macOS has this pen: there is nothing to pair")

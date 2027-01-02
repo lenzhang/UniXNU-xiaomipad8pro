@@ -16,6 +16,7 @@
 #include <notify.h>
 #include "IslandStrip.h"
 #include "OskPolicy.h"
+#import "PenButtonWatch.h"
 #include "PenPolicy.h"
 #import "ScreenshotKeys.h"
 #import "TouchAssistObjc.h"
@@ -228,6 +229,7 @@ static Keyboard *keyboard;
         else if (event.type == NSEventTypeLeftMouseDown && !self->looks) osk_pressed(&self->rise, true);
     }];
     if (desktop) watchScreenshotKeys(^{ [self takeScreenshot]; });
+    if (desktop) watchPenButtons(^(PenAction action) { [self penButton:action]; });
     // Register user/PianoMonitor mode tokens before OSK_MODE_FORMAT so stand-ins without name routing still bind OSK_MODE_FORMAT last.
     if (desktop) {
         notify_register_dispatch(PIANO_OSK_SET_MODE_NOTIFY, &setModeToken, dispatch_get_main_queue(), ^(int token) {
@@ -675,6 +677,12 @@ static Keyboard *keyboard;
 // As a real keyboard would: what the shortcut does stays the user's to set.
 - (void)takeScreenshot {
     [self sendShortcutMods:0x0a usage:0x20];  // left Shift and Command, and 3
+}
+
+- (void)penButton:(PenAction)action {
+    if (action == kPenActionUndo) [self sendShortcutMods:0x08 usage:0x1d];             // Command + Z
+    else if (action == kPenActionScreenshot) [self sendShortcutMods:0x0a usage:0x22];  // Shift + Command + 5: macOS's screenshot tool
+    else if (action == kPenActionKeyboard && !focus.away && !screenIsLocked()) [self toggle];
 }
 
 - (void)letGo {

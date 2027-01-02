@@ -11,6 +11,7 @@
 #import "../../piano-torch/piano-torch-client.h"
 #import "../TouchLock/PianoTouchLockClient.h"
 #import "../../piano-pen-pair/PenPair.h"
+#import "../../piano-pen/PenButtons.h"
 #import "../../piano-island/IslandStrip.h"
 
 NS_ASSUME_NONNULL_BEGIN

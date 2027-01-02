@@ -6,13 +6,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-flags=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I../../piano-island -DPIANO_ISLAND_HOST_TEST)
+flags=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I../../piano-island -I../../piano-pen -DPIANO_ISLAND_HOST_TEST)
 for test in osk_policy touch_keys; do
   xcrun clang++ -std=c++17 "${flags[@]}" "$test.cpp" -o "$out/$test"
   "$out/$test"
 done
 xcrun clang "${flags[@]}" -fobjc-arc touch_layout.m -framework Carbon -framework Foundation -o "$out/touch_layout"
 "$out/touch_layout"
+xcrun clang "${flags[@]}" -fobjc-arc -I.. pen_buttons.m -framework Foundation -framework IOKit -o "$out/pen_buttons"
+"$out/pen_buttons"
 xcrun clang "${flags[@]}" -fobjc-arc -DPIANO_OSK_HOST_TEST -c ../TouchBoard.m -o "$out/TouchBoard.o"
 xcrun clang "${flags[@]}" -fobjc-arc -DPIANO_OSK_HOST_TEST -c ../TouchAssist.m -o "$out/TouchAssist.o"
 xcrun clang "${flags[@]}" -fobjc-arc -DPIANO_OSK_HOST_TEST -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' \
@@ -165,6 +167,7 @@ fault 'the caret that a drawing moved taken for a tap in the text' TouchKeyboard
         return;' 'return;'
 fault 'a look from before the writing goes on in it' TouchKeyboard.m 'if (contact && contact != self->contacts) return;' ''
 fault 'a tap of the pen does not know where the caret was' TouchKeyboard.m 'if (near && !focus.away && rise.mode == OSK_AUTO && !rise.up) [self readSelection];' ''
+fault "the pen's button shows the keyboard over a locked screen" TouchKeyboard.m 'kPenActionKeyboard && !focus.away && !screenIsLocked()' 'kPenActionKeyboard'
 fault 'screenshot keys type shortcut while screen is locked' TouchKeyboard.m 'if (focus.away || screenIsLocked()) return;' ''
 fault 'the login window has the selection bar and the pill' TouchKeyboard.m 'getuid() >= kTouchFirstUserId' 'true'
 fault 'the selection bar over a lock screen it was started behind' TouchKeyboard.m 'if (screenIsLocked()) [touchAssist setSessionAway:YES];' ''

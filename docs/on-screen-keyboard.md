@@ -45,7 +45,8 @@ touch driver did not see it wander 1.27 mm at any time (the end of a press that 
 longer than 0.4 s, and if no stroke ended in the second before it (the dot of an i). A stroke asks nobody and raises nothing; a tap does
 what a finger does, and the next contact ends its looks. What a tap compares the caret with is read when the pen comes near, when the focus
 comes and after each look. A stroke makes it unknown, as it may move the caret itself: the first tap after writing raises the keyboard if it
-goes to another field or an empty one, or if the pen was away from the glass in between. Nothing the pen does lowers the keyboard.
+goes to another field or an empty one, or if the pen was away from the glass in between. Nothing the pen does lowers the keyboard,
+but for a button the user gave that to ([stylus.md](drivers/stylus.md), `W-621`).
 
 When unlocked on the desktop, pressing **Power + Volume Down** (`PianoInput`'s
 `"piano-input-screenshots"`) types `⇧⌘3` through `PianoTouchKeyboard`'s HID device so the system's screenshot shortcut stays the user's

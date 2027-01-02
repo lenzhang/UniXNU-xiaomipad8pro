@@ -16,7 +16,7 @@ The Focus Pen Pro was added on 2027-01-01 (W-538), after a user's report: it pai
 | Bluetooth ID | 0x0022 / 0x4d80 (a user's pen) | 0x0022 / 0x5081 (a user's report) | 0x0022, any product |
 | Taken when | always | always | its HID report map has report 5 (force, 16 bits first) and report 2 (one byte) |
 | Force, report 5 | 0..8191 | 0..16383 (Ubuntu's driver) | 0..16383 |
-| Report 2 | 0x4e lower button, 0x4b upper; 0x6e a third key, unused | 0x6e squeezed: the lower button; 0x58 tapped twice: the upper; 0x61 and 0x5b, a finger's slide up and down: unused | both pens' |
+| Report 2 | 0x4e lower button, 0x4b upper; 0x6e a third key, which only the user's own choice uses | 0x6e squeezed: the lower button; 0x58 tapped twice: the upper; 0x61 and 0x5b, a finger's slide up and down: unused | both pens' |
 | Scan, `7b` | 1 | 3 (Xiaomi's driver, Ubuntu's) | 2, the model Xiaomi names N83P (inferred: the only one left) |
 | The vendor file's profile | vendor 1 | vendor 3; the tilt's correction differs, the electrodes are the same | the M80p's |
 | Setup over Bluetooth | none | at each connection, below | none |
@@ -54,10 +54,19 @@ flowchart LR
 | Tablet events | `PenEvents.h`, `PianoPenService` | Proximity, moves, presses and drags as a tablet driver posts them. The lower side button held at the press makes it a right one. WindowServer turns the position with the display; the driver turns the tilt |
 | The hand | `PianoTouch.cpp` `penHere` | When the pen comes near, the touches going on are cancelled and no new one begins. A hand that stays on the glass after the pen left is no touch until the glass was clear |
 | The end | `penGone`, `penPass` | The display off, sleep, the controller's restart, the pen disconnected or docked, or 100 ms without a frame: the press ends, then the pen leaves |
+| The buttons for the user's own use | `tooling/native/piano-pen/PenButtons.h`, `tooling/native/piano-osk/PenButtonWatch.h` | Undo, the screenshot tool or the on-screen keyboard on the upper and the third button, below |
 | The user's session | `tooling/native/piano-pen` | `piano-pen-agent`: no scan while the pen lies on its charger (`Docked`, the magnets; a lift counts after a second), the cursor to the panel when the pen comes near, the Pro's radio setup. `piano-pen status\|on\|off` |
 
 PianoTouch's registry entry carries `PianoPenScan` (writable by root and the console user: false keeps the scan off) and
 `PianoPenInUse` (the scan is on: what the panel's refresh rate follows; its clients get `kIOMessageServicePropertyChange`).
+
+**Buttons for the user's own use (W-621).** Piano Monitor, Touch & Keyboard, has a choice for the upper button (the Pro's double tap) and for the
+M80p's third key: nothing more (the default, as up to v1.3.10), undo (⌘Z), macOS's screenshot tool (⇧⌘5), or show and hide the on-screen
+keyboard. It is kept in `com.unixnu.piano.pen` (`UpperButton`, `ThirdButton`) and done by `PianoTouchKeyboard`, which has a keyboard to type
+with and the leave to listen. It opens the pen's HID device beside the driver and asks for its key usages only, so the force reports wake
+nobody, and not at all while nothing is chosen. The driver is unchanged: it drops the third key, and goes on passing the upper one to
+applications in the tablet events, so an application that uses it does its own beside the user's choice. Nothing happens on a locked screen.
+**Nobody has tried it with a pen yet**: that macOS hands the reports to both is from IOHIDFamily's way with other Bluetooth keyboards.
 
 **The pen needs 120 Hz or less.** With the panel at 144 Hz the controller sends no type-29 packet at all; back at 120 Hz it does, without
 a restart (#37: CSOT panel, Focus Pen M80p). No command found in Xiaomi's driver sets a pen scan rate, so `piano-panel-rate` runs the panel

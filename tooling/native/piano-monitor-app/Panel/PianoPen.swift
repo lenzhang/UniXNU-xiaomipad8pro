@@ -51,12 +51,45 @@ struct PianoPenState: Equatable {
   }
 }
 
+/// What the user wants of the pen's upper and third button (PenButtons.h); the on-screen keyboard's program does it.
+enum PianoPenButtons {
+  static func write(_ button: PenButton, _ action: PenAction) {
+    let app = "com.unixnu.piano.pen" as CFString   // PIANO_PEN_BUTTONS_APP
+    let value = action == kPenActionNone ? nil : penActionName(action)?.takeUnretainedValue()
+    CFPreferencesSetAppValue(penButtonKey(button).takeUnretainedValue(), value, app)
+    CFPreferencesAppSynchronize(app)
+    notify_post(PIANO_PEN_BUTTONS_NOTIFY)
+  }
+
+  static func title(_ action: PenAction) -> String {
+    switch action {
+    case kPenActionUndo: PianoL10n.s(en: "Undo", zh: "撤销")
+    case kPenActionScreenshot: PianoL10n.s(en: "Open the screenshot tool", zh: "打开截图工具")
+    case kPenActionKeyboard: PianoL10n.s(en: "Show or hide the on-screen keyboard", zh: "显示或收起屏幕键盘")
+    default: PianoL10n.s(en: "Nothing more", zh: "不另外设置")
+    }
+  }
+
+  static func note(_ button: PenButton, _ action: PenAction) -> String? {
+    switch action {
+    case kPenActionUndo: PianoL10n.s(en: "As ⌘Z", zh: "和 ⌘Z 一样")
+    case kPenActionScreenshot: PianoL10n.s(en: "As ⇧⌘5", zh: "和 ⇧⌘5 一样")
+    case kPenActionKeyboard: nil
+    default: button == kPenButtonUpper ? PianoL10n.s(en: "Apps that know the button use it as they like", zh: "认得这个键的应用，自己决定它做什么")
+                                       : PianoL10n.s(en: "The button does nothing", zh: "按了没有作用")
+    }
+  }
+}
+
 @MainActor @Observable
 final class PianoPenModel {
   private(set) var state = PianoPenState()
+  private(set) var actions: [PenAction] = [kPenActionNone, kPenActionNone]   // by PenButton
   private(set) var pairing = false
   private var step: PianoPenText?      // while it runs: what to do or to wait for; after a failure: what was missing
   @ObservationIgnored var read: () -> PianoPenState = PianoPenState.read
+  @ObservationIgnored var readAction: (PenButton) -> PenAction = penActionChosen
+  @ObservationIgnored var writeAction: (PenButton, PenAction) -> Void = PianoPenButtons.write
   @ObservationIgnored var tool = URL(fileURLWithPath: "/usr/local/bin/piano-pen-pair")
   @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored private var process: Process?
@@ -77,7 +110,17 @@ final class PianoPenModel {
     if now.connected || now.refused { remember() }
     if now.connected && !pairing { step = nil }
     if state != now { state = now }
+    let chosen = [kPenButtonUpper, kPenButtonThird].map(readAction)
+    if actions != chosen { actions = chosen }
   }
+
+  func choose(_ button: PenButton, _ action: PenAction) {
+    writeAction(button, action)
+    refresh()
+  }
+
+  /// A tablet that never had a pen has no use for the rows of its buttons.
+  var hasButtons: Bool { state.connected || known }
 
   private func remember() { if !known { defaults.set(true, forKey: Self.known) } }
   private var known: Bool { defaults.bool(forKey: Self.known) }
@@ -168,6 +211,23 @@ struct PianoPenGroup: View {
       PianoRowLabel(title: PianoL10n.s(en: "Stylus", zh: "触控笔"), note: pen.note) {
         if pen.pairing { PianoPill(id: "settings.pen.cancel", title: PianoL10n.s(en: "Cancel", zh: "取消")) { pen.press() } }
         else if !pen.state.connected && !pen.state.refused { PianoPill(id: "settings.pen.pair", title: pen.verb, primary: true) { pen.press() } }
+      }
+    }
+    if pen.hasButtons {
+      buttons(kPenButtonUpper, "upper", header: PianoL10n.s(en: "The pen's upper button", zh: "笔的上键"),
+              footer: PianoL10n.s(en: "On the Focus Pen Pro it is the double tap. The lower button is always the right click.", zh: "焦点触控笔 Pro 是轻点两下。下键一直是右键。"))
+      buttons(kPenButtonThird, "third", header: PianoL10n.s(en: "The pen's third button", zh: "笔的第三个键"),
+              footer: PianoL10n.s(en: "Only the Focus Pen has it, not the Pro.", zh: "只有焦点触控笔有这个键，Pro 没有。"))
+    }
+  }
+
+  private func buttons(_ button: PenButton, _ name: String, header: String, footer: String) -> some View {
+    PianoGroup(header: header, footer: footer) {
+      ForEach(0..<Int(kPenActionCount.rawValue), id: \.self) { i in
+        let action = PenAction(UInt32(i))
+        if i > 0 { PianoLine() }
+        PianoChoiceRow(id: "settings.pen.\(name).\(i)", title: PianoPenButtons.title(action), note: PianoPenButtons.note(button, action),
+                       chosen: pen.actions[Int(button.rawValue)] == action) { pen.choose(button, action) }
       }
     }
   }
