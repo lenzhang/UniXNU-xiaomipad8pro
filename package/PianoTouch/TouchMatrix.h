@@ -6,7 +6,8 @@
 //   - the reference is the per-node median of the next 32 frames of that type (or, when the controller goes quiet first, of the
 //     at least 4 sampled so far: matrixSettle);
 //   - each later frame: delta = raw - reference, then the per-column median and the per-row median removed (line noise);
-//     while no node is near the threshold the reference follows the raw values by 1/8 (drift);
+//     while no node is near the threshold the reference follows the raw values by 1/8 (drift), and when one stays near it with no
+//     finger there, the reference is taken anew (renewReference, piano-thp's updateReference);
 //   - peaks: nodes >= threshold (200) that no 3 x 3 neighbour beats (ties to the first in scan order), each the weighted centroid
 //     of the contact's own nodes (1/1024 node; contactNodes and axisPosition, new here);
 //   - the contact nearest the last one (within 400 px) while touching, else the strongest peak;
@@ -38,6 +39,10 @@ namespace pianotouch {
 
 constexpr uint32_t kMaxNodes = 4096, kRefFrames = 32, kProbeFrames = 16, kMaxPoints = 16, kMaxCandidates = 64, kBlobPoints = 4;
 constexpr uint32_t kQuietFrames = 4;   // matrixSettle: the fewest frames a type or a reference is formed from
+constexpr uint32_t kRenewFrames = 9;   // piano-thp's updateReference: kBaseRefreshDelay 8 frames without a finger, the next is the reference
+constexpr uint32_t kRenewFaintFrames = 120;   // while what is there could be a faint finger: a second of frames
+constexpr uint32_t kFaintNodes = 30;         // and that is no more than this many nodes at blobLevel (a thumb at the threshold: fewer)
+constexpr uint32_t kRaisedNodes = 4;   // so many nodes past a contact's ring still above kCoordinateReduce: not a finger's edge
 constexpr uint32_t kMaxBlobs = 254;   // blob labels 1..254; 255 collects every blob past them (counted as one, large)
 constexpr int32_t kPanelW = 3200, kPanelH = 2136;
 
@@ -162,6 +167,13 @@ struct Matrix {
   bool touching = false;
   int32_t x = 0, y = 0;            // panel pixels
   bool calibrated = false;         // cfg.cal is used
+  uint32_t freeFrames = 0;         // decoded frames in a row without a finger and off the reference (renewReference)
+  uint32_t renewed = 0, renewedFrame = 0;   // references taken anew since the reset; `decoded` at the last one
+  uint32_t decoded = 0;            // frames decoded since the reset (frames: since the reference was learned)
+  // For a problem report (machdep.piano_touch_state), no places: frames whose strongest contact peaks below 1.5, below 3 and from 3
+  // thresholds on, and those of them beside whose contact the glass stays raised past the ring (contactNodes): a rise no finger makes.
+  uint32_t signal[3] = {}, raised = 0, beyond = 0;
+  int32_t low = 0, renewedFor = 0; // the frame's deepest node against the reference; what the last one stood off by (the largest)
   uint32_t frames = 0, badChecksum = 0, skipped = 0, otherType = 0;
   uint16_t lastFrameNo = 0;
   // Every contact of the last decoded frame (strongest first), and its blobs.
@@ -203,6 +215,7 @@ inline void matrixClearReference(Matrix &m)
   m.refCount = 0;
   m.haveReference = false;
   m.maxDelta = 0;
+  m.freeFrames = 0;
   m.peaks = 0;
   m.touching = false;
   m.frames = 0;
@@ -262,9 +275,12 @@ inline void toPanel(const Matrix &m, const Point &p, int32_t *x, int32_t *y)
   *y = clampTo(v, kPanelH);
 }
 // The nodes of the contact whose peak is candidate k (number: 1.. in this frame), weighed into m.rowWeight / m.colWeight: from the
-// peak outward to every neighbour above kCoordinateReduce that is not another contact's: it does not rise by more than a quarter
-// (saddlePercent's dip inside one contact), and no other contact's peak is as near. Each weighs max(delta -
-// kCoordinateReduce, 0), so a node enters and leaves with no weight, and a finger that flattens grows on all sides of one position.
+// peak outward over the nodes at blobLevel and one ring around them (piano-thp: the domain of the nodes at 100, and
+// coordinateFringeGroups' one ring above kCoordinateReduce), none of them another contact's: it does not rise by more than a
+// quarter (saddlePercent's dip inside one contact), and no other contact's peak is as near. Each weighs max(delta -
+// kCoordinateReduce, 0), so a finger that flattens grows on all sides of one position. The ring is the end: without it a flat rise
+// of 30 to 99 beside the finger (the glass warms or cools, a stale reference) belonged to the contact as far as it reached, and
+// pulled every touch centimetres towards it (W-646).
 struct NodeBox {
   int32_t r0, r1, c0, c1;
 };
@@ -286,6 +302,11 @@ inline NodeBox contactNodes(Matrix &m, uint32_t nc, uint32_t k, uint8_t number)
       if (c < b.c0) b.c0 = c;
       if (c > b.c1) b.c1 = c;
     }
+    if (v < blobLevel(m.cfg) && head > 1) {   // the ring's nodes lead no further (the peak always does)
+      const int32_t out = (r > pr) - (r < pr), side = (c > pc) - (c < pc), rr = r + out, cc = c + side;
+      if (rr >= 0 && cc >= 0 && rr < R && cc < C && m.mine[rr * C + cc] != number) m.beyond += m.delta[rr * C + cc] > kCoordinateReduce;
+      continue;
+    }
     for (int32_t rr = r ? r - 1 : 0; rr <= r + 1 && rr < R; ++rr)
       for (int32_t cc = c ? c - 1 : 0; cc <= c + 1 && cc < C; ++cc) {
         const int32_t next = rr * C + cc;
@@ -303,6 +324,30 @@ inline NodeBox contactNodes(Matrix &m, uint32_t nc, uint32_t k, uint8_t number)
       }
   }
   return b;
+}
+// The reference follows slow drift by 1/8 a frame, but only while every node is within blobLevel of it. One node past that used to
+// hold it for good: a patch that had warmed or cooled while the controller idled, or a reference learned under a resting hand, which
+// the line medians turn into a rise of everything beside it. Every touch was then off until the glass came back by itself (W-646). piano-thp takes a
+// whole frame as the reference once 8 frames in a row had no finger (updateReference); so does this. No finger: nothing at the
+// threshold; or nothing at it before the line medians while the reference holds a touch that is gone: nodes that far below it, and
+// others where they were (all of them lower is the whole glass's offset, which the medians take). piano-thp drops a contact below its
+// threshold; one here goes on down to lowLevel, so what could be a faint finger has a second. raw: the frame's values; high: its
+// largest before the medians; near: how many nodes are within half the threshold of the reference. The blobs are the frame before's.
+inline void renewReference(Matrix &m, const uint8_t *raw, int32_t high, uint32_t near)
+{
+  const int32_t t = m.cfg.threshold;
+  const bool gone = high < t && m.low <= -t && near >= m.nodes / 8;
+  if (m.maxDelta < blobLevel(m.cfg) || (m.maxDelta >= t && !gone)) {
+    m.freeFrames = 0;
+    return;
+  }
+  const bool faint = m.maxDelta >= lowLevel(m.cfg) && m.blobNodes <= kFaintNodes;
+  if (++m.freeFrames < (faint && !gone ? kRenewFaintFrames : kRenewFrames)) return;
+  for (uint32_t n = 0; n < m.nodes; ++n) m.reference[n] = int16_t(le16(raw + n * 2));
+  m.freeFrames = 0;
+  ++m.renewed;
+  m.renewedFrame = m.decoded;
+  m.renewedFor = m.maxDelta;
 }
 }  // namespace detail
 
@@ -338,7 +383,15 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
     return Feed::learning;
   }
   if (rows != m.rows || cols != m.cols) { ++m.skipped; return Feed::skipped; }
-  for (uint32_t n = 0; n < nodes; ++n) m.delta[n] = int16_t(le16(p + 64 + n * 2)) - m.reference[n];
+  int32_t high = INT32_MIN;
+  uint32_t near = 0;   // nodes where the reference has them
+  m.low = INT32_MAX;
+  for (uint32_t n = 0; n < nodes; ++n) {
+    const int32_t v = m.delta[n] = int16_t(le16(p + 64 + n * 2)) - m.reference[n];
+    if (v > high) high = v;
+    if (v < m.low) m.low = v;
+    near += v > -m.cfg.threshold / 2 && v < m.cfg.threshold / 2;
+  }
   int32_t *const line = m.rowWeight;   // free until contactNodes, and 1 KiB less on the stack
   for (uint32_t c = 0; c < cols; ++c) {
     for (uint32_t r = 0; r < rows; ++r) line[r] = m.delta[r * cols + c];
@@ -357,6 +410,8 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
     if (m.delta[n] > m.maxDelta) m.maxDelta = m.delta[n];
   if (m.maxDelta < m.cfg.threshold / 2)
     for (uint32_t n = 0; n < nodes; ++n) m.reference[n] += (int16_t(le16(p + 64 + n * 2)) - m.reference[n]) / 8;
+  ++m.decoded;
+  renewReference(m, p + 64, high, near);
   const int32_t R = int32_t(rows), C = int32_t(cols);
   auto at = [&](int32_t r, int32_t c) { return m.delta[r * C + c]; };
   auto inside = [&](int32_t r, int32_t c) { return r >= 0 && c >= 0 && r < R && c < C; };
@@ -452,7 +507,12 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
     const uint8_t id = m.label[r * C + c];
     if (id && m.blobs[id].taken >= kBlobPoints) continue;
     if (id) ++m.blobs[id].taken;
+    m.beyond = 0;
     const NodeBox box = contactNodes(m, nc, order[k], uint8_t(count + 1));
+    if (!count && v >= m.cfg.threshold) {
+      ++m.signal[v < m.cfg.threshold * 3 / 2 ? 0 : v < m.cfg.threshold * 3 ? 1 : 2];
+      m.raised += m.beyond >= kRaisedNodes;
+    }
     auto centre = [](int32_t i) { return int64_t(i) * 1024 + 512; };
     Point pt{axisPosition(m.colWeight, box.c0, box.c1, C, centre), axisPosition(m.rowWeight, box.r0, box.r1, R, centre), v, 0, 0};
     if (m.calibrated) {

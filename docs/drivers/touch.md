@@ -695,6 +695,50 @@ of a slow movement would not show.
 frames of the first finger with the 9 x 9 nodes around its peak; only root may read it) and says in mm how far it moved, and how far
 v1.3.7 would have moved it on the same frames. The injector gives positions, so it shows the hold and not the centroid.
 
+#### 14.4 The touch beside the finger for a while (W-646)
+
+A user of v1.3.11: on some days a tap on A or S gives Caps Lock, the pointer trembles while a finger slides in trackpad mode, and jumps as
+it lets go; later it is right again. Their report has no positions and no signal, so the cause below is shown by computation, and the
+counters at the end say whether it was theirs.
+
+**Cause**, two steps of `TouchMatrix.h`, each without a counterpart in piano-thp:
+
+1. The reference follows drift by 1/8 a frame only while every node is within 100 of it. One node past that held it for good. A patch of the
+   glass that warms or cools while the controller idles (a frame every 1.5 s), or a reference learned under a resting hand, stayed
+   until the glass came back within 100 by itself, or until the next start. piano-thp (`updateReference`) takes a whole frame as the reference after 8 frames in a row without a finger.
+2. Since v1.3.8 (§14.3) a contact's nodes ran from the peak over every neighbour above 25, however far. A flat rise of 30 to 99 beside the
+   finger belonged to the contact as a whole. piano-thp's contact is the nodes from 100 on, with at most one ring above 25
+   (`coordinateFringeGroups`).
+
+**Now** the nodes below 100 lead no further (one ring), and `renewReference` takes the ninth frame without a finger as the reference. A
+contact here goes on below the threshold, where piano-thp drops it, so up to 30 nodes that could be a faint finger have 120 frames. The
+controller announces 120 frames a second after a touch until the host asks for its idle mode, which it does on a clear glass only.
+
+`tests/touch_baseline_host.cpp`, model finger and model patches (mm from the finger, the worst; no whole frame of a real finger has been
+recorded):
+
+| The glass | before | one frame's jump | now | one frame's jump |
+|---|---|---|---|---|
+| first touch after a pause, a patch of +50, 39 mm wide, to its left | 7.4 left | 0.5 | 0.8 | 0.1 |
+| the same, +95, 63 mm wide | 26.1 left | 0.3 | 2.4 | 0.1 |
+| a patch of +130, 20 frames without a finger before each touch | 13.4 | 11.4 | 0.2 | 0.2 |
+| a patch of +70 and one node of 110 anywhere else, the same | 21.6 left | 0.6 | 0.2 | 0.2 |
+| the reference learned under a hand over half the rows | 82.6 | 148 | 0.2 | 0.2 |
+| a finger that fades beside a patch of +60 | 7.8 | | 1.7 | |
+
+An offset of the whole glass, of lines, a slope and noise moved nothing before either: the line medians take them. The numbers of §14.3 are
+the same. Not covered: something on the glass that reads as strong as a finger, and the first touch beside a patch of 130 or more, which
+is up to 6 mm off until the glass has been free for 9 frames. Dark and lit again (the power key) learns the reference anew when something has
+blocked the glass for 120 frames.
+
+The host commands are not the gap. After every touch the baseline command and the idle mode are sent as the stock daemon does (§13). The
+stock kernel module also has a charger state (not sent here, §10 item 6; that report was on battery) and passes its user space
+`THP_BASE_TRACK_EN` and the temperature; that library is not among the references.
+
+For a report, in `machdep.piano_touch_state`: `off=HIGH/LOW` how far the glass is from its reference now, `renewed= renewed_for=
+renewed_frames_ago=` references taken anew, `signal=A/B/C` frames by the strongest contact's peak (below 300, below 600, more), `raised=` those
+of them with the glass raised past the contact's ring. `raised` well above 0 is step 2, `renewed` with `renewed_for` above 100 is step 1.
+
 ### 15. Attended test list (2026-11-11, the pointer gestures; historical)
 
 The steps below checked the pointer gestures of §14, which are deleted. For the native screen, the RAM checks are the
@@ -946,7 +990,7 @@ Root's words are `axes=panel|desktop` and `uuid=U` (§18.3).
 
 **For a problem report** (W-646): `sysctl machdep.piano_touch_state` (every user may read it) gives `panel=BOE|CSOT mode=touch|trackpad by="..."
 mode_s=` (who set the mode, how long ago) `switches=`, the contacts (`contacts palms no_slot most_fingers cancels longest_step_px`) and the
-controller's frames (`frames bad inconsistent watchdog read_errors gaps stale`). Piano Monitor takes it, the lines `PianoTouch: mode: ...`, and the
+controller's frames (`frames bad inconsistent watchdog read_errors gaps stale`) and whether the glass rests at its reference (§14.4). Piano Monitor takes it, the lines `PianoTouch: mode: ...`, and the
 line of each contact that lifts: `contact N up after T ms (F frames, peak up to P, area up to A nodes), D px from where it came down, S px at
 most in one frame` (13.5 px are a millimetre). Positions are in none of them: on the on-screen keyboard they would be what was typed.
 

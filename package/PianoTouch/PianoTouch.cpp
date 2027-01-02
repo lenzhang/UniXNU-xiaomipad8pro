@@ -2178,6 +2178,11 @@ void PianoTouch::touchState(char *out, size_t size) const
          fTracker.noSlot, fNative.maxFingers, fNative.cancels, __atomic_load_n(&fLongestLeap, __ATOMIC_RELAXED));
   append(out, size, used, " frames=%u bad=%u inconsistent=%u watchdog=%u read_errors=%u gaps=%u stale=%u", fGood, fBad, fInconsistent, fWdt,
          fReadErrors, fGaps, fStale);
+  // Does the glass rest at its reference (TouchMatrix.h)? How far it is off now and how often it was taken anew, with the contacts'
+  // strength and how many of their frames had a raised patch beside them.
+  const Matrix &m = *fMatrix;
+  append(out, size, used, " off=%d/%d renewed=%u renewed_for=%d renewed_frames_ago=%u signal=%u/%u/%u raised=%u", m.maxDelta, m.low, m.renewed,
+         m.renewedFor, m.renewed ? m.decoded - m.renewedFrame : 0, m.signal[0], m.signal[1], m.signal[2], m.raised);
 }
 
 // What a problem with a pen is told by: which one, what it sent over Bluetooth, and what of it the panel saw. No address and no name.
@@ -2759,7 +2764,7 @@ int sysctlTouchState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
   if (!t) return ENOENT;
-  char line[512];
+  char line[640];
   t->touchState(line, sizeof line);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
