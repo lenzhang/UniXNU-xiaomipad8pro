@@ -780,6 +780,7 @@ class PianoKeyboard : public IOService {
   void sleepPark();
   void kickServe();
   void playTouch(uint64_t now);
+  void flushTap(uint64_t now);
   static bool panelPublished(void *target, void *, IOService *, IONotifier *);
   static IOReturn displayInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
   void releaseAll();
@@ -1946,6 +1947,7 @@ void PianoKeyboard::waitForEdge(uint32_t control, PollMode mode)
   }
   due.add(fCover.deadline());
   due.add(fScriptDueMs);
+  due.add(fPointer.tapDue());
   if (fHall >= 0 && !fIrq.hall.live() && !fHallDebounce.pending()) due.add(fHallNextMs);
   if (!fIrq.status.live()) due.add(now + fPoll.config().hallMs);
   const bool recovering = fConsecutiveErrors >= 50;
@@ -1989,6 +1991,16 @@ void PianoKeyboard::playTouch(uint64_t now)
   dispatch(r);
   fScriptDueMs = last ? 0 : now + kInjectFrameMs;
   if (last) __atomic_store_n(&gTouchPlaying, 0u, __ATOMIC_RELEASE);
+}
+
+// The click of a plain one-finger tap whose hold is over (W-618): a two-finger touch within kTapHoldMs would have cancelled
+// it. The pad can send nothing after a lift, so the hold needs the loop's deadline, not only the next report.
+void PianoKeyboard::flushTap(uint64_t now)
+{
+  if (!fPointer.tapHeld() || now < fPointer.tapDue()) return;
+  uint8_t out[2][kPointerBytes];
+  const unsigned n = fPointer.takeHeldTap(out);
+  for (unsigned i = 0; i < n; ++i) send(Kind::touchpad, out[i], kPointerBytes);
 }
 
 void PianoKeyboard::serve()
@@ -2103,6 +2115,7 @@ void PianoKeyboard::serve()
       fKeepaliveMs = now + 12000;
     }
     playTouch(nowMs());
+    flushTap(nowMs());
     backlight(fBacklight.tick(nowMs()), "backlight (idle: off)");
     authTick(nowMs());
     const uint64_t elapsed = now - fStartMs;
