@@ -388,21 +388,44 @@ public:
   }
 };
 
-// The reply queue selector0 builds: exists, maps and accepts an enqueue. No test drains it;
-// the paravirt's own sendToGuest never runs (the scripted host transport answers inline).
+// The reply queue selector0 builds: an entry is its size and its bytes. It does not wrap round; it is as long as a test needs.
+// From yzddmr6/onepluspad-2pro-macos drivers/soc/video/tests/EncHostFixture.h, d9c111473e6c0b8e6e48e4376e9ce4303ae370b7,
+// BSD-2-Clause-Patent, Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+struct IODataQueueMemory { uint32_t queueSize,head,tail; uint8_t queue[1]; };
 class QueueMemoryDescriptor:public IOMemoryDescriptor {
 public:
-  QueueMemoryDescriptor(){base=1;length=256*1024;}
+  QueueMemoryDescriptor(uintptr_t at,uint64_t bytes){base=at;length=bytes;}
   IOMemoryMap *createMappingInTask(task_t,uint64_t,int,uint64_t=0,uint64_t=0) override{
     return new IOMemoryMap(base,length);
   }
 };
 class IOSharedDataQueue:public OSObject {
+  std::vector<uint32_t> words;
+protected:
+  IODataQueueMemory *dataQueue=nullptr;
+  virtual void sendDataAvailableNotification(){++notifications;}
 public:
-  static IOSharedDataQueue *withCapacity(uint64_t){return new IOSharedDataQueue;}
-  IOMemoryDescriptor *getMemoryDescriptor(){return new QueueMemoryDescriptor;}
+  inline static unsigned notifications=0;
+  bool initWithCapacity(uint32_t size){
+    words.assign((sizeof(IODataQueueMemory)+size+3)/4,0);
+    dataQueue=reinterpret_cast<IODataQueueMemory *>(words.data());
+    dataQueue->queueSize=size;
+    return true;
+  }
+  IOMemoryDescriptor *getMemoryDescriptor(){return new QueueMemoryDescriptor(uintptr_t(words.data()),words.size()*4);}
   void setNotificationPort(mach_port_t){}
-  bool enqueue(void *bytes,uint32_t size){(void)bytes;(void)size;return true;}
+  uint8_t *at(uint32_t offset){return reinterpret_cast<uint8_t *>(dataQueue)+offsetof(IODataQueueMemory,queue)+offset;}
+  bool enqueue(void *bytes,uint32_t size){
+    IODataQueueMemory &q=*dataQueue;
+    if(size>q.queueSize-q.tail||sizeof size>q.queueSize-q.tail-size)return false;
+    std::memcpy(at(q.tail),&size,sizeof size);
+    std::memcpy(at(q.tail)+sizeof size,bytes,size);
+    const bool empty=q.head==q.tail;
+    q.tail+=uint32_t(sizeof size)+size;
+    if(empty)sendDataAvailableNotification();   // IOSharedDataQueue.cpp: no notification while anything is left
+    return true;
+  }
+  const void *peek(){return dataQueue->head==dataQueue->tail?nullptr:at(dataQueue->head);}
 };
 
 #include "VTSurfaceModel.h"

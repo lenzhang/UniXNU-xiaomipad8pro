@@ -161,17 +161,18 @@ struct Guest {
   void cancel(){clear();stopped=true;}
 };
 // Exclusivity is independent of per-picture credits. Quiesce failure is sticky.
+constexpr uint32_t nextSerial(uint32_t serial) { return serial%0xffffu+1u; }
 struct Owner {
   enum Phase { Idle, Reserved, Running, Closing, Poisoned } phase = Idle;
   uint32_t id=0, serial=0;
   bool owns(uint32_t s) const {return s&&s==id&&(phase==Reserved||phase==Running);}
-  // The id is 0x56360000 | serial. A lone Owner counts on its own; the native slots below share ONE serial per boot
-  // (idSerial), so two live sessions never draw the same id.
+  // The id is 0x56360000 | serial, which counts up and starts over after 0xffff. A lone Owner counts on its own; the native
+  // slots below share ONE serial (idSerial) that they have moved past every id a slot still holds.
   int acquire(uint32_t *s, uint32_t *idSerial = nullptr) {
     if(!s)return -22;
     uint32_t &counter=idSerial?*idSerial:serial;
-    if(phase!=Idle||counter==0xffff)return -16;
-    *s=id=0x56360000u|++counter;serial=counter;__atomic_store_n(&phase,Reserved,__ATOMIC_RELEASE);return 0;
+    if(phase!=Idle)return -16;
+    *s=id=0x56360000u|(counter=nextSerial(counter));serial=counter;__atomic_store_n(&phase,Reserved,__ATOMIC_RELEASE);return 0;
   }
   bool start(uint32_t s) {if(!owns(s)||phase!=Reserved)return false;__atomic_store_n(&phase,Running,__ATOMIC_RELEASE);return true;}
   int closing(uint32_t s,bool loans) {if(!owns(s))return -22;if(loans)return -16;__atomic_store_n(&phase,Closing,__ATOMIC_RELEASE);return 0;}
@@ -200,15 +201,17 @@ template <class SessionOwner> struct NativeSlots {
     for(unsigned i=0;i<kMaxNativeSessions;++i)if(lease[i].owns(sid)&&kind[i]==type)return int(i);
     return -1;
   }
+  // Whether any slot, of either kind and in any phase, still has the id.
+  bool held(uint32_t sid) const { for(const auto &s:lease)if(s.id==sid)return true;return false; }
   SessionOwner *ownerOf(uint32_t sid) const { const int i=find(sid);return i<0?nullptr:owner[i]; }
-  // -16 means every available slot is occupied. Exhausting the boot's id serial does not free up on a close.
+  // -16 means every available slot is occupied.
   int acquire(uint32_t *sid, unsigned *phase, Kind type = Kind::Decode) {
     *phase=0;
     if(quarantined())return -45;
     if(!sid)return -22;
-    if(serial==0xffff)return -16;
     for(const auto &s:lease)if(s.phase!=Owner::Idle){*phase=unsigned(s.phase);break;}
     if(live()>=limit)return -16;
+    while(held(0x56360000u|nextSerial(serial)))serial=nextSerial(serial);
     for(unsigned i=0;i<kMaxNativeSessions;++i)if(lease[i].phase==Owner::Idle){
       const int rc=lease[i].acquire(sid,&serial);
       if(!rc)kind[i]=type;

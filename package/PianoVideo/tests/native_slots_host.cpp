@@ -61,11 +61,28 @@ static void idTests()
   CHECK(s.acquire(&second, &phase) == 0 && second == 0x56360002u && second != first && s.find(second) == 0 && s.find(first) == -1);
   CHECK(s.closing(second, false) == 0);
   s.closed(0, false);
-  // A spent serial refuses (-16, no refuser) without touching a slot.
+  // After the last serial the count starts over.
   s.serial = 0xffffu;
-  second = 7;
-  CHECK(s.acquire(&second, &phase) == -16 && phase == 0 && second == 7 && s.live() == 0 && s.lease[0].phase == Phase::Idle);
-  s.serial = 2;
+  CHECK(s.acquire(&second, &phase) == 0 && second == 0x56360001u && s.live() == 1);
+}
+
+// Twice as many sessions as ids beside one decoder and one encoder that stay open: none is refused and no two share an id.
+// From yzddmr6/onepluspad-2pro-macos drivers/soc/video/tests/load_host.cpp, 0def6f37f80f9d4f1cf8fd4619f84d6318e880bb.
+static void idsStartOverTests()
+{
+  Slots s;
+  unsigned phase = 0, refused = 0, shared = 0;
+  uint32_t decoder = 0, encoder = 0;
+  CHECK(s.acquire(&decoder, &phase) == 0 && s.lease[0].start(decoder));
+  CHECK(s.acquire(&encoder, &phase, stream::Kind::Encode) == 0 && s.lease[1].start(encoder));
+  for (unsigned i = 0; i < 2 * 0xffffu; ++i) {
+    uint32_t id = 0;
+    if (s.acquire(&id, &phase)) { ++refused; continue; }
+    shared += id == decoder || id == encoder || !(id & 0xffffu) || (id & 0xffff0000u) != 0x56360000u;
+    CHECK(s.closing(id, false) == 0);
+    s.closed(2, false);
+  }
+  CHECK(!refused && !shared && s.find(decoder) == 0 && s.find(encoder, stream::Kind::Encode) == 1 && s.live() == 2);
 }
 
 static void twoSlotTests()
@@ -304,6 +321,7 @@ int main()
 {
   testram::bind();
   idTests();
+  idsStartOverTests();
   twoSlotTests();
   encoderTests();
   arenaTests();

@@ -596,9 +596,14 @@ static std::atomic<int> stubHostRc{0};   // every message's transport answer, ch
 // one round at a barrier.
 struct TransportScript { virtual ~TransportScript() = default; virtual int answer() = 0; };
 static std::atomic<TransportScript *> transportScript{nullptr};
+static void *stubTransport;   // the client opened last, and its way back to the guest
+static bool (*stubSend)(void *, const uint8_t *, uint32_t);
 extern "C" {
 bool droidvm_vthost_available() {return true;}
-void *droidvm_vthost_client_open(void *, bool (*)(void *, const uint8_t *, uint32_t), void *, int, vtclient::Identity) {
+void *droidvm_vthost_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), void *, int,
+                                 vtclient::Identity) {
+  stubTransport = transport;
+  stubSend = send;
   return new pianovideo::SamplePool;
 }
 void droidvm_vthost_client_close(void *host) {delete static_cast<pianovideo::SamplePool *>(host);}
@@ -620,6 +625,7 @@ static const uint8_t kSession[16] = {0x5e,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}; 
 struct ParavirtClient {
   AppleVideoToolboxParavirtualizationUserClient *uc = nullptr;
   IOBufferMemoryDescriptor *send = nullptr;
+  IODataQueueMemory *queue = nullptr;   // as the guest maps it
   StubTask task;
   explicit ParavirtClient(int pid) : task{pid} {
     proc_pid_hook = stubTaskPid;
@@ -631,6 +637,7 @@ struct ParavirtClient {
     a.scalarInputCount = 1; a.scalarInput = &bytes; a.scalarOutputCount = 4; a.scalarOutput = out;
     CHECK(uc->externalMethod(0, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess && a.scalarOutputCount == 3);
     send = IOBufferMemoryDescriptor::allocated.back();
+    queue = reinterpret_cast<IODataQueueMemory *>(uintptr_t(out[2]));
     CHECK(send && send->data.size() >= vtwire::HeaderBytes);
     IOExternalMethodArguments u{};
     u.structureInput = kSession; u.structureInputSize = sizeof kSession;
@@ -1061,9 +1068,51 @@ static void guestBusTests() {
   OSSafeReleaseNULL(IORegistryEntry::bus);
 }
 
+// VideoToolbox's reader (VTParavirtualizationSupport 27.3.1): one notification, then messages until the queue is empty or a handler
+// refuses one, then selector 4. From yzddmr6/onepluspad-2pro-macos drivers/soc/video/tests/vt_client_host.cpp, d9c11147.
+static void readerStopsAtARefusedMessage() {
+  ParavirtClient c(77);
+  IODataQueueMemory &queue = *c.queue;
+  auto *entries = reinterpret_cast<uint8_t *>(&queue) + offsetof(IODataQueueMemory, queue);
+  unsigned &posted = IOSharedDataQueue::notifications, taken = 0, placed = 0;
+  posted = 0;
+  const auto ready = [&] {
+    IOExternalMethodArguments none{};
+    CHECK(c.uc->externalMethod(4, &none, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+  };
+  const auto read = [&] {
+    for (bool refused = false; !refused && queue.head != queue.tail;) {
+      uint32_t size;
+      memcpy(&size, entries + queue.head, sizeof size);
+      refused = entries[queue.head + sizeof size] == 'x';
+      queue.head += uint32_t(sizeof size) + size;
+      placed += !refused;
+    }
+    ready();
+  };
+  const uint8_t message[] = {'a'}, refused[] = {'x'};
+  for (const uint8_t *m : {refused, refused, message, message}) CHECK(stubSend(stubTransport, m, 1));
+  while (taken != posted) { ++taken; read(); }
+  CHECK(placed == 2 && posted == 3);
+  CHECK(stubSend(stubTransport, message, 1));   // empty again: the queue's own notification
+  while (taken != posted) { ++taken; read(); }
+  CHECK(placed == 3 && posted == 4);
+  // A reader without memory for the next message leaves it there: it is told once more, and once for each message sent after that.
+  CHECK(stubSend(stubTransport, message, 1) && posted == 5);
+  while (taken != posted && taken < 20) { ++taken; ready(); }
+  CHECK(posted == 6);
+  CHECK(stubSend(stubTransport, message, 1) && posted == 6);
+  ready();
+  ready();
+  CHECK(posted == 7);
+  while (taken != posted) { ++taken; read(); }
+  CHECK(placed == 5 && posted == 7);
+}
+
 int main() {
   guestBusTests();
   attachTests();
+  readerStopsAtARefusedMessage();
   gridWriterTests();
   grantListTests();
   refusedNoteTests();

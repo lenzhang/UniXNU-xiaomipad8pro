@@ -5,7 +5,7 @@
 // publishGuestBus: Copyright (c) 2026 OPPO Pad Mini (OPD2515) Native macOS Port contributors (UPSTREAM-low-latency-0102).
 // Apple's 27.3 PV support opens this exact service/type0. Selectors:0 shared
 // send/queue buffers,1/2 UUID register/deregister,3 copied vtpv message plus up
-// to5 IOSurface IDs,4 queue-drained; notification type0. Replies are enqueued
+// to5 IOSurface IDs,4 ready for messages again; notification type0. Replies are enqueued
 // asynchronously; no guest-dependent wait is allowed inside selector3.
 // The kernel API surface. The host test (tests/vt_contract_host.cpp) defines
 // PIANO_VIDEO_VT_PARAVIRT_HOST_TEST and includes tests/vt_cancel_kernel_shim.h first, exactly as
@@ -228,6 +228,28 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationDriver, IOService)
 
+// The framework takes a message out of the queue, stops when it cannot place it, such as a reply nobody waits for any more, and
+// says it is ready again (selector 4). enqueue() notifies only into an empty queue, so what is left has to be announced.
+// Origin: https://github.com/yzddmr6/onepluspad-2pro-macos commit d9c111473e6c0b8e6e48e4376e9ce4303ae370b7 (UPSTREAM).
+class PianoVideoVTQueue : public IOSharedDataQueue {
+    OSDeclareDefaultStructors(PianoVideoVTQueue)
+    const void *announced;   // the entry announceRest() told of last; null once more was sent
+public:
+    bool add(const uint8_t *bytes, uint32_t size) {
+        announced = nullptr;
+        return enqueue(const_cast<uint8_t *>(bytes), size);
+    }
+    // Once for each entry: a reader that could not take it, having no memory for it, would come back for it without end.
+    bool announceRest() {
+        const void *next = peek();
+        const bool again = next && next != announced;
+        if (again) sendDataAvailableNotification();
+        announced = next;
+        return again;
+    }
+};
+OSDefineMetaClassAndStructors(PianoVideoVTQueue, IOSharedDataQueue)
+
 class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationUserClient)
     typedef IOUserClient super;
@@ -238,7 +260,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOLock *lock;
     IOBufferMemoryDescriptor *send;
     IOMemoryMap *sendMap;
-    IOSharedDataQueue *queue;
+    PianoVideoVTQueue *queue;
     IOMemoryMap *queueMap;
     uint64_t capacity;
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
@@ -336,8 +358,12 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
     if (size > MaxSendBytes + page_size) { droidvm_vtpv_buffer_fail = 5; return kIOReturnNoMemory; }
     if (!queue) {
-        IOSharedDataQueue *candidate = IOSharedDataQueue::withCapacity(QueueBytes);
-        if (!candidate) { droidvm_vtpv_buffer_fail = 1; return kIOReturnNoMemory; }
+        PianoVideoVTQueue *candidate = OSTypeAlloc(PianoVideoVTQueue);
+        if (!candidate || !candidate->initWithCapacity(QueueBytes)) {
+            OSSafeReleaseNULL(candidate);
+            droidvm_vtpv_buffer_fail = 1;
+            return kIOReturnNoMemory;
+        }
         IOMemoryDescriptor *memory = candidate->getMemoryDescriptor();
         queueMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
         OSSafeReleaseNULL(memory);
@@ -450,7 +476,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
     const bool trace = frameLogging();
     if (trace) captureMessage(bytes, size, 1);
     IOLockLock(self->sendLock);
-    const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+    const bool sent = self->queue && self->queue->add(bytes, size);
     IOLockUnlock(self->sendLock);
     if (!sent || trace) {
         vtwire::Header h;const bool valid=vtwire::header(bytes,size,h);
@@ -512,8 +538,12 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
             result = kIOReturnBadArgument;
             break;
         }
-        if (frameLogging())
-          IOLog("PianoVideoVT V5c: reply-queue event drained-ack status 0\n");
+        {
+            IOLockLock(sendLock);
+            const bool again = queue && queue->announceRest();
+            IOLockUnlock(sendLock);
+            if (frameLogging()) IOLog("PianoVideoVT V5c: reply-queue event reader-ready announced-again %d\n", again);
+        }
         result = kIOReturnSuccess;
         break;
     }

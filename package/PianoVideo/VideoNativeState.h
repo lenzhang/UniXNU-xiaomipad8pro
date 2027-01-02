@@ -15,8 +15,9 @@ struct State {
   int acquire(uint32_t *s)
   {
     if (!s) return -22;
-    if (phase != Phase::Idle || serial == 0xffff) return -16;
-    id = 0x56350000u | ++serial; error = 0; token = 0; phase = Phase::Reserved; *s = id; return 0;
+    if (phase != Phase::Idle) return -16;
+    serial = serial % 0xffffu + 1u;   // starts over after the last one
+    id = 0x56350000u | serial; error = 0; token = 0; phase = Phase::Reserved; *s = id; return 0;
   }
   int begin(uint32_t s, uint64_t t)
   {
