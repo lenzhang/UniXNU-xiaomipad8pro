@@ -1574,6 +1574,8 @@ int PianoBluetooth::flushRx()
     memmove(gSplit, gSplit + taken, gSplitHave - taken);
     gSplitHave -= taken;
     fSplitSeen -= taken;
+    // Links and waits begin and end with an event to the host.
+    qbt_transport_devices(fAudio.bredrLinks() + fAudio.syncLinks() + gStock.leLinks(), gStock.awaited());
   }
   // Compact only what the scan filter took. Keep its backlog and any partial
   // event in order.

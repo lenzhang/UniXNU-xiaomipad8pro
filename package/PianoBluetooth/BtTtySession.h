@@ -36,6 +36,10 @@ typedef struct {
      * it right after kIOMessageSystemWillPowerOn, which only works if its
      * first write succeeds on the very file it already holds. */
     bool held;
+    /* Links the controller has, and devices it waits for (its accept list, a
+     * connection being made), for this file. A power cut ends them without an
+     * event and bluetoothd sets none of them up again while its file lives. */
+    uint32_t links, awaited;
     BtTtyWake wake;
     BtTtyPower power;
     BtH4Boundary tx,rx;
@@ -72,8 +76,18 @@ static inline int bt_tty_session_attach(BtTtySession *s)
     if (s->boot) return s->boot < 0 ? EAGAIN : s->boot;
     s->tx.have = s->rx.have = 0;
     s->tx.left = s->rx.left = 0;
+    s->links = s->awaited = 0;
     s->attached = true;
     return 0;
+}
+
+/* From the UART owner. A session that is fenced for a power cut keeps what it
+ * had at that moment. */
+static inline void bt_tty_session_devices(BtTtySession *s, uint32_t links, uint32_t awaited)
+{
+    if (!s->attached || s->held || s->power != kBtTtyRunning) return;
+    s->links = links;
+    s->awaited = awaited;
 }
 
 static inline bool bt_tty_session_close(BtTtySession *s)
@@ -146,9 +160,12 @@ static inline bool bt_tty_session_off(BtTtySession *s, int error, BtTtyPower pow
         (power == kBtTtyRunning && (s->power != kBtTtyRunning || s->user_off))) return false;
     /* The cold climb drops both rings and worker staging. A partial H4
      * packet at the file boundary would splice a payload into a fresh stream.
-     * Retire just that file through the existing wake-reopen path. */
+     * Retire just that file through the existing wake-reopen path. The same
+     * for a session with devices: bluetoothd would go on with links that are
+     * gone and wait for devices the controller no longer looks for. */
     const bool split = s->tx.have || s->tx.left || s->rx.have || s->rx.left;
-    if (power == kBtTtySuspended && s->open && s->attached && !split) {
+    const bool devices = s->links || s->awaited;
+    if (power == kBtTtySuspended && s->open && s->attached && !split && !devices) {
         /* A plain system sleep does NOT retire the open file: the wake climb
          * brings the controller back underneath the same generation. Shutdown,
          * restart, faults and files nobody attached still retire as before. */

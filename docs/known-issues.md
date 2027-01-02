@@ -35,6 +35,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   94.3 % of the time asleep, verified on a tablet in sleeps of 30 to 710 seconds; a whole night is not measured yet (`W-522`).
 - **After a sleep, AirDrop, Handoff and Find My may no longer see the tablet, and Bluetooth uses power for nothing**, until you restart,
   up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-534`).
+- **After a sleep a Bluetooth mouse or keyboard may not connect again**, until you restart. The tablet also sleeps about 15 seconds after
+  its display goes off. Changed after v1.3.11; not verified on a tablet yet (`W-630`).
 - **Connecting USB does not wake a sleeping tablet.** Press the power key or a key on the keyboard.
 - **After a sleep Wi-Fi needs about 4 seconds to connect again** up to v1.3.7. Since v1.3.8 it is 2.26 to 2.43 seconds, verified on a
   tablet with 5 wakes (`W-020`).

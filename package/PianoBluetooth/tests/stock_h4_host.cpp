@@ -708,6 +708,74 @@ static void interruptedFile()
   }
 }
 
+// A sleep cuts the controller's power under the daemon's open file. The daemon is told of no link that ended and adds no device to
+// the accept list again, so its file may outlive the sleep only when there was neither (W-630: a mouse and a keyboard stayed away).
+static void sleepWithDevices()
+{
+  const Bytes device{1, 1,2,3,4,5,0xc6};
+  const auto status = [](uint16_t op, uint8_t result = 0) { return Bytes{4,15,4,result,1,uint8_t(op),uint8_t(op >> 8)}; };
+  const auto failed = [](uint8_t sub) { Bytes b = connection(0, sub); b[4] = 2; return b; };   // cancelled
+  const Bytes classic{4,3,11,0,0x50,0,1,2,3,4,5,6,1,0};
+  struct Case { const char *name; std::vector<Bytes> events; unsigned links, awaited; };
+  const Case cases[] = {
+    {"nothing", {}, 0, 0},
+    {"LE mouse", {connection(0x40)}, 1, 0},
+    {"LE mouse, enhanced", {connection(0x40, 0x0a)}, 1, 0},
+    {"classic keyboard", {classic}, 1, 0},
+    {"mouse and keyboard", {connection(0x40), classic}, 2, 0},
+    {"mouse gone", {connection(0x40), gone(0x40)}, 0, 0},
+    {"mouse switched off, waited for", {connection(0x40), gone(0x40), answer(0x2011)}, 0, 1},
+    {"no room in the list", {answer(0x2011, 7)}, 0, 0},
+    {"two waited for, one removed", {answer(0x2011), answer(0x2011), answer(0x2012)}, 0, 1},
+    {"all removed", {answer(0x2011), answer(0x2012), answer(0x2012)}, 0, 0},
+    {"list cleared", {answer(0x2011), answer(0x2011), answer(0x2010)}, 0, 0},
+    {"connecting", {status(0x200d)}, 0, 1},
+    {"connecting, extended", {status(0x2043)}, 0, 1},
+    {"connecting refused", {status(0x2043, 0x0c)}, 0, 0},
+    {"connecting cancelled", {status(0x2043), failed(0x0a)}, 0, 0},
+    {"connected from the list", {answer(0x2011), status(0x2043), connection(0x40, 0x29)}, 1, 1},
+    {"reset", {answer(0x2011), status(0x2043), connection(0x40), classic, answer(0x0c03)}, 0, 0},
+  };
+  for (const Case &c : cases) {
+    Port p;
+    H4AudioStats audio;
+    BtTtySession s{};
+    s.open = true;
+    CHECK(!bt_tty_session_attach(&s));
+    const auto publish = [&] {
+      bt_tty_session_devices(&s, audio.bredrLinks() + audio.syncLinks() + p.endpoint.leLinks(), p.endpoint.awaited());
+    };
+    for (const Bytes &e : c.events) {
+      audio.onController(e[0], e.data() + 1, e.size() - 1);
+      p.reply(e);
+      publish();
+    }
+    const bool keep = !c.links && !c.awaited;
+    if (s.links != c.links || s.awaited != c.awaited) std::fprintf(stderr, "%s: links=%u awaited=%u\n", c.name, s.links, s.awaited);
+    CHECK(s.links == c.links && s.awaited == c.awaited);
+    CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended));
+    if (s.held != keep) std::fprintf(stderr, "%s: the file was %s\n", c.name, s.held ? "kept" : "retired");
+    CHECK(s.held == keep);
+    // The worker's teardown empties the endpoint; what the sleep cut off stays readable.
+    p.reset();
+    audio.reset();
+    CHECK(!p.endpoint.awaited() && !p.endpoint.leLinks() && !audio.bredrLinks());
+    publish();
+    CHECK(s.links == c.links && s.awaited == c.awaited);
+    // The wake: a kept file goes on; a retired one ends the daemon's first write and its reader, and the next open starts clean.
+    CHECK(bt_tty_session_resume(&s));
+    CHECK(bt_tty_session_status(&s, s.generation) == (keep ? EAGAIN : EIO));
+    CHECK(bt_tty_session_result(&s, 0));
+    CHECK(bt_tty_session_status(&s, s.generation) == (keep ? 0 : EIO));
+    CHECK(bt_tty_session_read_status(&s, s.generation, false) == (keep ? EAGAIN : ESTALE));
+    if (keep) continue;
+    CHECK(!bt_tty_session_close(&s) && !s.user_off);   // Bluetooth stays on, and the controller is ready
+    s.open = true;
+    CHECK(!bt_tty_session_attach(&s) && !s.links && !s.awaited);
+    CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended) && s.held);
+  }
+}
+
 // Multi-advertising (0xFD48..0xFD4E) on a controller model with one legacy advertiser (sqlsec/Snapdragon-Hackintosh PR #120).
 static void madv()
 {
@@ -1026,7 +1094,8 @@ int main()
   codec();
   sessions();
   interruptedFile();
+  sleepWithDevices();
   madv();
   workerSleep();
-  std::puts("stock_h4_host: 12 groups passed");
+  std::puts("stock_h4_host: 13 groups passed");
 }

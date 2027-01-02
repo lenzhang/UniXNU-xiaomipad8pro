@@ -84,6 +84,8 @@ static struct {
      * machdep.piano_bt_poll_state line. */
     unsigned hold_writes,hold_sleeps,hold_writes_total,hold_expires;
     uint64_t hold_since_ms,hold_deadline_ms;
+    /* Sleeps that retired the file, and what the last sleep with an open file cut off. */
+    unsigned retired_sleeps,cut_links,cut_awaited;
     char firmware[64];
     uint64_t rx_dropped;
 } bt_tty={.major=-1,.session={.boot=-1},.speed=115200};
@@ -655,16 +657,17 @@ static int bt_poll_state_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)
     char copy[sizeof bt_poll_line];
-    unsigned holds,held,expires;
+    unsigned holds,held,expires,retired,links,awaited;
     lck_mtx_lock(&bt_tty_lock);
     strlcpy(copy, bt_poll_line, sizeof copy);
     holds=bt_tty.hold_sleeps;held=bt_tty.hold_writes_total;expires=bt_tty.hold_expires;
+    retired=bt_tty.retired_sleeps;links=bt_tty.cut_links;awaited=bt_tty.cut_awaited;
     lck_mtx_unlock(&bt_tty_lock);
     if (req->newptr) return EPERM;
     /* The worker's poll counters, plus this front end's sleep-hold counters. */
-    char line[sizeof copy + 64];
-    if(copy[0])snprintf(line,sizeof line,"%s holds=%u held-writes=%u hold-expires=%u",copy,holds,held,expires);
-    else snprintf(line,sizeof line,"holds=%u held-writes=%u hold-expires=%u",holds,held,expires);
+    char line[sizeof copy + 160];
+    snprintf(line,sizeof line,"%s%sholds=%u held-writes=%u hold-expires=%u retired=%u cut-links=%u cut-awaited=%u",
+             copy,copy[0]?" ":"",holds,held,expires,retired,links,awaited);
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -784,6 +787,7 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
     lck_mtx_lock(&bt_tty_lock);
     const bool wake_result=enabled && bt_tty.session.wake==kBtTtyWakePending;
     const bool held_result=enabled && bt_tty.session.held;
+    const bool sleeps=!enabled && power==kBtTtySuspended && bt_tty.session.attached && !bt_tty.session.held;
     bool accepted;
     if(enabled) accepted=bt_tty_session_result(&bt_tty.session,boot);
     else if(power==kBtTtyRunning) accepted=bt_tty_session_fault(&bt_tty.session,boot);
@@ -791,6 +795,15 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
     if(!accepted) {
         lck_mtx_unlock(&bt_tty_lock);
         return false;
+    }
+    if(sleeps) {
+        bt_tty.cut_links=bt_tty.session.links;
+        bt_tty.cut_awaited=bt_tty.session.awaited;
+        if(!bt_tty.session.held) {
+            ++bt_tty.retired_sleeps;
+            BT_LOG("[bluetooth tty] sleep: file retired (links=%u awaited=%u), bluetoothd starts again at the wake",
+                   bt_tty.cut_links,bt_tty.cut_awaited);
+        }
     }
     if(!enabled && power==kBtTtySuspended && bt_tty.session.held) {
         /* The sleep kept the open file: writes block until the wake climb reports (30 s from the wake). */
@@ -819,6 +832,12 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
     lck_mtx_unlock(&bt_tty_lock);
     bt_kick();
     return true;
+}
+void qbt_transport_devices(uint32_t links,uint32_t awaited)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    bt_tty_session_devices(&bt_tty.session,links,awaited);
+    lck_mtx_unlock(&bt_tty_lock);
 }
 bool qbt_transport_boot_result(int error,const char *firmware,uint32_t speed)
 {

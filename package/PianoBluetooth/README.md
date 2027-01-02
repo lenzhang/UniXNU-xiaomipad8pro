@@ -43,7 +43,10 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
 - From level 2 the driver joins the power tree. System sleep and the POSIX H4 close use the same teardown (BT_EN low, UART
   stopped, Bluetooth's clock and rail ownership dropped). Wi-Fi keeps its own enable line and rail ownership. Wake brings an
   enabled controller back with its held file at an H4 boundary. If a partial packet crosses the file boundary
-  at suspend, the old file must reopen to avoid splicing a payload into a new session. A user-disabled controller stays off until the next startup request.
+  at suspend, the old file must reopen to avoid splicing a payload into a new session. The same when the controller has a link or
+  waits for a device (its LE filter accept list, a connection being made): the power cut ends both without an event, and bluetoothd
+  sets up neither again while its file lives, so it starts anew after the wake (W-630; host tests only). `machdep.piano_bt_poll_state`
+  counts both kinds of sleep (`holds=`, `retired=`) and says what the last one cut off (`cut-links=`, `cut-awaited=`). A user-disabled controller stays off until the next startup request.
 
 Design, hardware facts, the shared-power helper and the change PianoWifi makes to use it, the macOS-side verdict, the ladder, the
 batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.

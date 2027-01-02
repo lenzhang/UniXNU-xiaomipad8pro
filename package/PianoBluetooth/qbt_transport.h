@@ -47,6 +47,8 @@ bool qbt_transport_request_on(bool restart);
 bool qbt_transport_attached(void);
 uint32_t qbt_transport_receive(const uint8_t *, uint32_t);
 void qbt_transport_tx_done(void);
+/* The links the controller has and the devices it waits for (BtTtySession.h): they decide whether a sleep keeps the file. */
+void qbt_transport_devices(uint32_t links, uint32_t awaited);
 uint32_t qbt_transport_tx_pending(void);
 uint32_t qbt_transport_tx_take(uint8_t *, uint32_t);
 #ifdef __cplusplus

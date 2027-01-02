@@ -59,6 +59,8 @@ class StockH4 {
   bool wideVoice() const { return wideVoice_; }
   // LE links the controller holds now.
   unsigned leLinks() const { return leLinks_; }
+  // What the controller waits for on the host's behalf: the devices in its filter accept list, and a connection being made.
+  unsigned awaited() const { return accept_ + connecting_; }
   // Time for the multi-advertising rotation: the worker's monotonic milliseconds.
   void setNowMs(uint64_t ms) { nowMs_ = ms; }
   void setMadvEnabled(bool on) { madvEnabled_ = on; }
@@ -398,6 +400,7 @@ class StockH4 {
   void leEvent()
   {
     const uint8_t sub = rx_[3];
+    if (sub == 0x01 || sub == 0x0a || sub == 0x29) connecting_ = false;   // made, failed or cancelled
     if ((sub == 0x01 || sub == 0x0a || sub == 0x29) && buffered_ >= 7 && !rx_[4]) {   // LE (Enhanced) Connection Complete
       const uint16_t h = le16(rx_ + 5);
       leLinks_ += le_.set(h);
@@ -899,7 +902,8 @@ class StockH4 {
   {
     for (auto &v : links_) v = {};
     le_ = length_ = phy_ = {};
-    leLinks_ = 0;
+    leLinks_ = accept_ = 0;
+    connecting_ = false;
     for (auto &e : early_) e = {};
     madvReset();
     step_ = then_ = Idle;
@@ -915,6 +919,7 @@ class StockH4 {
     if (buffered_ < 7 || (!complete && rx_[1] != kEvCommandStatus)) return;
     const uint16_t op = le16(rx_ + (complete ? 4 : 5));
     const uint8_t status = rx_[complete ? 6 : 3], credits = rx_[complete ? 3 : 4];
+    if (!complete && !status && (op == 0x200d || op == 0x2043)) connecting_ = true;   // LE (Extended) Create Connection
     if (complete && !status) {
       switch (op) {
       case 0x0c03:
@@ -922,6 +927,9 @@ class StockH4 {
         restart();
         addressKnown_ = false;
         return;
+      case 0x2010: accept_ = 0; break;                 // LE Clear Filter Accept List
+      case 0x2011: ++accept_; break;                   // LE Add Device To Filter Accept List
+      case 0x2012: if (accept_) --accept_; break;      // LE Remove Device From Filter Accept List
       case 0x1002:
         // The daemon's start needs both commands for erroneous data reporting. They are answered here.
         if (buffered_ > 25) rx_[25] |= 0x0c;
@@ -969,7 +977,8 @@ class StockH4 {
 
   Voice links_[16] = {};
   Handles le_ = {}, length_ = {}, phy_ = {};
-  unsigned leLinks_ = 0;
+  unsigned leLinks_ = 0, accept_ = 0;
+  bool connecting_ = false;
   Stats stats_ = {};
   bool wideVoice_ = false;
   enum Codec : uint8_t { Unasked, NoMsbc, Msbc } codec_ = Unasked;
