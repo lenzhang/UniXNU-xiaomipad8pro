@@ -772,6 +772,28 @@ static int open_port(void)
   return s;
 }
 
+static bool link_is_open(const struct piano_wifi_8021x_link *l)
+{
+  return l && l->security == PianoWifiSecOpen && !l->pairwise && !l->group && !l->akm;
+}
+
+static bool handshake_is_open(const struct handshake *h)
+{
+  return h && !h->pairwise && !h->group && !h->akm;
+}
+
+static bool handshake_m1_timed_out(const struct handshake *h, time_t associated_at, time_t now)
+{
+  return h && !handshake_is_open(h) && h->state == 0 && associated_at && now - associated_at > 10;
+}
+
+static void on_link_authorized(struct handshake *h, time_t *associated_at, uint32_t generation)
+{
+  if (!h || generation != h->generation) return;
+  if (associated_at) *associated_at = 0;
+  if (h->managed.ready) h->managed.deadline_ms = 0;
+}
+
 static void process_key(struct handshake *h, const uint8_t *pmk, const uint8_t *pdu, size_t size, time_t *started)
 {
   int rc = on_eapol(pmk, h, pdu, size, sock_send, NULL);
@@ -820,7 +842,7 @@ static int run(const char *profile_path, bool once)
     }
     errno = receive_error;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (h.state == 0 && associated_at && time(NULL) - associated_at > 10) {
+      if (handshake_m1_timed_out(&h, associated_at, time(NULL))) {
         say("no four-way message 1 within 10 s of the association: leaving (reason 15)");
         sock_send(NULL, PIANO_WIFI_8021X_LEAVE, &(struct piano_wifi_8021x_request){ .generation = h.generation, .reason = 15 },
                   sizeof(struct piano_wifi_8021x_request), NULL, 0);
@@ -866,6 +888,13 @@ static int run(const char *profile_path, bool once)
         memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
         h.pairwise = l.pairwise; h.group = l.group;
+        if (link_is_open(&l)) {
+          associated_at = 0;
+          say("associated (generation %u, AID %u, %u MHz, open): no handshake needed",
+              l.generation, l.aid, l.freq);
+          wipe(msg, sizeof msg);
+          continue;
+        }
         associated_at = time(NULL);
         if (managed_akm(h.akm)) {
           associated_at = 0;
@@ -912,7 +941,7 @@ static int run(const char *profile_path, bool once)
           say("the association's RSN elements refreshed (%zu and %zu bytes)", ap, own);
         }
       } else if (l.state == PIANO_WIFI_8021X_STATE_AUTHORIZED) {
-        if (h.managed.ready && l.generation == h.generation) h.managed.deadline_ms = 0;
+        on_link_authorized(&h, &associated_at, l.generation);
         say("the port is open (generation %u)", l.generation);
       } else if (l.state == PIANO_WIFI_8021X_STATE_IDLE) {
         if (h.generation && h.generation != l.generation) { wipe(msg, sizeof msg); continue; }
@@ -941,6 +970,10 @@ static int run(const char *profile_path, bool once)
         continue;
       }
       const uint8_t *pdu = body + sizeof e;
+      if (handshake_is_open(&h)) {
+        wipe(msg, sizeof msg);
+        continue;
+      }
       if (managed_akm(h.akm)) {
         if (managed_receive(&h.managed, e.generation, h.akm, e.peer, h.aa, pdu, e.pdu_len, now) == ManagedProcess)
           process_key(&h, h.system_pmk, pdu, 4u + be16(pdu + 2), &associated_at);
@@ -1713,6 +1746,42 @@ static int self_test(void)
   n = build_key(f, 0, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wk8, (uint16_t)wkl8, a8.ptk, 1);
   f[K_MIC] ^= 1;
   check(on_eapol(pmk8, &h8b, f, n, model_send, &m8) == 0 && h8b.state == 1, "an AKM 8 message 3 with a wrong MIC is ignored");
+  // Open associations authorize in the kext without a four-way handshake: never arm or trigger the 10 s M1 timeout,
+  // and clear any pending handshake deadline once the kext reports the port authorized for the current generation.
+  {
+    const struct piano_wifi_8021x_link open_l = {
+      .state = PIANO_WIFI_8021X_STATE_ASSOCIATED, .generation = 31, .security = PianoWifiSecOpen,
+    };
+    const struct piano_wifi_8021x_link wpa2_l = {
+      .state = PIANO_WIFI_8021X_STATE_ASSOCIATED, .generation = 32, .security = PianoWifiSecWpa2Psk,
+      .pairwise = 4, .group = 4, .akm = 2,
+    };
+    const struct piano_wifi_8021x_link sae_l = {
+      .state = PIANO_WIFI_8021X_STATE_ASSOCIATED, .generation = 33, .security = PianoWifiSecSae,
+      .pairwise = 4, .group = 4, .akm = 8,
+    };
+    const struct piano_wifi_8021x_link eap_l = {
+      .state = PIANO_WIFI_8021X_STATE_ASSOCIATED, .generation = 34, .security = 3,
+      .pairwise = 4, .group = 4, .akm = 1,
+    };
+    check(link_is_open(&open_l) && !link_is_open(&wpa2_l) && !link_is_open(&sae_l) && !link_is_open(&eap_l),
+          "open LINK detection matches open associations only");
+    struct handshake ho = { .generation = 31 };
+    check(handshake_is_open(&ho) && !handshake_m1_timed_out(&ho, 100, 120),
+          "an open association never triggers the 10 s four-way message 1 timeout");
+    struct handshake hw = { .generation = 32, .pairwise = 4, .group = 4, .akm = 2 };
+    check(!handshake_is_open(&hw) && !handshake_m1_timed_out(&hw, 100, 110) && handshake_m1_timed_out(&hw, 100, 111),
+          "a WPA2 association still times out after 10 s without message 1");
+    time_t started = 100;
+    hw.managed.ready = true;
+    hw.managed.deadline_ms = 5000;
+    on_link_authorized(&hw, &started, 31);
+    check(started == 100 && hw.managed.deadline_ms == 5000,
+          "a stale AUTHORIZED generation does not clear the active deadline");
+    on_link_authorized(&hw, &started, 32);
+    check(started == 0 && hw.managed.deadline_ms == 0 && !handshake_m1_timed_out(&hw, started, 120),
+          "AUTHORIZED for the current generation clears the handshake timeout");
+  }
   printf("%s: %d failure(s)\n", gFails ? "FAIL" : "PASS", gFails);
   return gFails ? 1 : 0;
 }
