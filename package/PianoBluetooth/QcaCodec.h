@@ -373,13 +373,14 @@ struct SetupIo {
   int (*fwSize)(void *ctx, const char *name, uint32_t *bytes) = nullptr;       // 0, or negative when the file is not there
   int (*fwRead)(void *ctx, const char *name, uint32_t offset, uint8_t *to, uint32_t n) = nullptr;
   void (*step)(void *ctx, int step, const char *what) = nullptr;
+  int (*inBand)(void *ctx) = nullptr;   // optional: the in-band sleep is on from here. 0 when the controller answered WAKE_IND
 };
 struct SetupOptions {
   uint32_t operBaud = 3200000;          // 0 or 115200: stay at the initial speed
   bool peri = true;                     // the WCN7860 peripheral baud frame
   bool resetFirst = true;               // HCI_Reset at 115200 before the version (no answer is not fatal)
   bool verifyBaud = true;               // read the version again at the new speed
-  int ibs = 0, deepSleep = 0;           // NVM bits: 1 set (Linux), 0 clear (the first bring-up: no in-band sleep to serve), -1 keep
+  int ibs = 0, deepSleep = 0;           // NVM bits: 1 set (Linux, and PianoBluetooth.cpp), 0 clear, -1 keep
   const uint8_t *address = nullptr;     // the unit's public address, display order, from a private source; never logged
   unsigned commandMs = 3000, finalSegmentMs = 10000;
   int stopAfter = 0;                    // return after this step (debugging)
@@ -430,6 +431,7 @@ struct SetupResult {
   NvmInfo nvmInfo;
   LocalVersion local;
   bool addressRead = false, addressIsNvmDefault = false, addressSet = false, addressKept = false, addressRewritten = false;
+  int inBand = 0;                     // the in-band sleep: 1 the controller answered WAKE_IND, -1 it did not, 0 not on
   int reset0 = 0;                     // the first HCI_Reset: 0 answered (status in reset0Status), else the SetupError it met
   uint8_t reset0Status = 0xff;
   uint16_t lastOpcode = 0;
@@ -632,6 +634,8 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
     r.lastStatus = cc.retLen ? cc.ret[0] : 0xff;
     return s.fail(kStepReset, kSetupStatus);
   }
+  // The NVM's bits count from this reset. Linux's host is asleep to the controller at first and so wakes it before its next packet.
+  if (o.ibs == 1 && io.inBand) r.inBand = io.inBand(io.ctx) ? -1 : 1;
   if (s.stopHere(kStepReset)) return r.error = kSetupStopped;
 
   s.announce(kStepBuildInfo, "the firmware's build information");

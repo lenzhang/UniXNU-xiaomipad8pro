@@ -17,7 +17,7 @@ def function(name):
     return re.search(rf'^[^\n]+\b{name}\([^\n]*\n.*?^}}', tty, re.M | re.S)[0]
 
 
-names = ('bt_tty_wake_readers', 'bt_tty_flush_input', 'qbt_transport_receive', 'bt_tty_read', 'bt_tty_ioctl')
+names = ('bt_tty_wake_readers', 'qbt_transport_receive', 'bt_tty_read', 'bt_tty_ioctl')
 with tempfile.TemporaryDirectory(prefix='bt-tty-host-') as tmp:
     out = Path(tmp)
     (out / 'tty.inc').write_text('\n'.join(re.findall(r'^#define BT_(?:TIOC|FIO|IOSS)\w+ .*$', tty, re.M)) + '\n\n' +

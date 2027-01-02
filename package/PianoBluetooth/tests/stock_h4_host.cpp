@@ -660,8 +660,7 @@ static void sessions()
     CHECK(p.send(command(0xfe29, {1,2,1})) == command(0x2042, {1,1,0,0,0,0}));
     p.reply(answer(0x2042));
     CHECK(p.host == answer(0xfe29));
-    CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended) && tty.held);
-    p.reset();
+    CHECK(bt_tty_session_park(&tty) && tty.held);
     CHECK(bt_tty_session_resume(&tty) && bt_tty_session_result(&tty, 0));
     CHECK(!bt_tty_session_status(&tty, tty.generation));
   }
@@ -686,96 +685,33 @@ static void interruptedFile()
   Port port;
   CHECK(port.send({4, 0xff, 4, 1, 3, 12, 0}).empty());
   CHECK(port.send(reset) == reset);
-  for (const Bytes &frame : {reset, answer(0x0c03), Bytes{2,1,0,4,0,1,3,12,0},
-                             Bytes{3,1,0,2,0,0}, Bytes{5,1,0,1,192,0}}) {
-    for (size_t cut = 0; cut <= frame.size(); ++cut) {
-      BtTtySession s{};
-      s.open = true;
-      CHECK(!bt_tty_session_attach(&s));
-      auto &cursor = frame.front() == 4 ? s.rx : s.tx;
-      bt_h4_track(&cursor, frame.data(), frame.size());
-      for (size_t i = 0; i < cut; ++i) bt_h4_track(&cursor, &frame[i], 1);
-      const bool split = cut && cut < frame.size();
-      CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended) && s.held != split);
-      CHECK(bt_tty_session_resume(&s) && bt_tty_session_result(&s, 0));
-      CHECK(bt_tty_session_status(&s, s.generation) == (split ? EIO : 0));
-      if (split) {
-        CHECK(bt_tty_session_read_status(&s, s.generation, false) == ESTALE);
-        CHECK(!bt_tty_session_close(&s));
-        s.open = true;
-        CHECK(!bt_tty_session_attach(&s));
-        CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended) && s.held);
-      }
-    }
-  }
 }
 
-// A sleep cuts the controller's power under the daemon's open file. The daemon is told of no link that ended and adds no device to
-// the accept list again, so its file may outlive the sleep only when there was neither (W-630: a mouse and a keyboard stayed away).
-static void sleepWithDevices()
+// bluetoothd sets up no link and no accept list again while its file lives (W-630). So the file goes on over a sleep only with a
+// controller that kept its power, and with it both; a cut always ends it, whatever the controller had.
+static void sleeps()
 {
-  const Bytes device{1, 1,2,3,4,5,0xc6};
-  const auto status = [](uint16_t op, uint8_t result = 0) { return Bytes{4,15,4,result,1,uint8_t(op),uint8_t(op >> 8)}; };
-  const auto failed = [](uint8_t sub) { Bytes b = connection(0, sub); b[4] = 2; return b; };   // cancelled
-  const Bytes classic{4,3,11,0,0x50,0,1,2,3,4,5,6,1,0};
-  struct Case { const char *name; std::vector<Bytes> events; unsigned links, awaited; };
-  const Case cases[] = {
-    {"nothing", {}, 0, 0},
-    {"LE mouse", {connection(0x40)}, 1, 0},
-    {"LE mouse, enhanced", {connection(0x40, 0x0a)}, 1, 0},
-    {"classic keyboard", {classic}, 1, 0},
-    {"mouse and keyboard", {connection(0x40), classic}, 2, 0},
-    {"mouse gone", {connection(0x40), gone(0x40)}, 0, 0},
-    {"mouse switched off, waited for", {connection(0x40), gone(0x40), answer(0x2011)}, 0, 1},
-    {"no room in the list", {answer(0x2011, 7)}, 0, 0},
-    {"two waited for, one removed", {answer(0x2011), answer(0x2011), answer(0x2012)}, 0, 1},
-    {"all removed", {answer(0x2011), answer(0x2012), answer(0x2012)}, 0, 0},
-    {"list cleared", {answer(0x2011), answer(0x2011), answer(0x2010)}, 0, 0},
-    {"connecting", {status(0x200d)}, 0, 1},
-    {"connecting, extended", {status(0x2043)}, 0, 1},
-    {"connecting refused", {status(0x2043, 0x0c)}, 0, 0},
-    {"connecting cancelled", {status(0x2043), failed(0x0a)}, 0, 0},
-    {"connected from the list", {answer(0x2011), status(0x2043), connection(0x40, 0x29)}, 1, 1},
-    {"reset", {answer(0x2011), status(0x2043), connection(0x40), classic, answer(0x0c03)}, 0, 0},
-  };
-  for (const Case &c : cases) {
-    Port p;
-    H4AudioStats audio;
+  for (const bool kept : {true, false}) {
     BtTtySession s{};
+    CHECK(!bt_tty_session_park(&s));   // no file: nothing to keep
     s.open = true;
     CHECK(!bt_tty_session_attach(&s));
-    const auto publish = [&] {
-      bt_tty_session_devices(&s, audio.bredrLinks() + audio.syncLinks() + p.endpoint.leLinks(), p.endpoint.awaited());
-    };
-    for (const Bytes &e : c.events) {
-      audio.onController(e[0], e.data() + 1, e.size() - 1);
-      p.reply(e);
-      publish();
-    }
-    const bool keep = !c.links && !c.awaited;
-    if (s.links != c.links || s.awaited != c.awaited) std::fprintf(stderr, "%s: links=%u awaited=%u\n", c.name, s.links, s.awaited);
-    CHECK(s.links == c.links && s.awaited == c.awaited);
-    CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended));
-    if (s.held != keep) std::fprintf(stderr, "%s: the file was %s\n", c.name, s.held ? "kept" : "retired");
-    CHECK(s.held == keep);
-    // The worker's teardown empties the endpoint; what the sleep cut off stays readable.
-    p.reset();
-    audio.reset();
-    CHECK(!p.endpoint.awaited() && !p.endpoint.leLinks() && !audio.bredrLinks());
-    publish();
-    CHECK(s.links == c.links && s.awaited == c.awaited);
-    // The wake: a kept file goes on; a retired one ends the daemon's first write and its reader, and the next open starts clean.
+    const auto file = s.generation;
+    if (kept) CHECK(bt_tty_session_park(&s) && s.held && s.attached);
+    else CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended) && !s.held && !s.attached);
     CHECK(bt_tty_session_resume(&s));
-    CHECK(bt_tty_session_status(&s, s.generation) == (keep ? EAGAIN : EIO));
+    CHECK(bt_tty_session_status(&s, file) == (kept ? EAGAIN : EIO));
     CHECK(bt_tty_session_result(&s, 0));
-    CHECK(bt_tty_session_status(&s, s.generation) == (keep ? 0 : EIO));
-    CHECK(bt_tty_session_read_status(&s, s.generation, false) == (keep ? EAGAIN : ESTALE));
-    if (keep) continue;
+    CHECK(bt_tty_session_status(&s, file) == (kept ? 0 : EIO));
+    CHECK(bt_tty_session_read_status(&s, file, false) == (kept ? EAGAIN : ESTALE));
+    if (kept) continue;
     CHECK(!bt_tty_session_close(&s) && !s.user_off);   // Bluetooth stays on, and the controller is ready
     s.open = true;
-    CHECK(!bt_tty_session_attach(&s) && !s.links && !s.awaited);
-    CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended) && s.held);
+    CHECK(!bt_tty_session_attach(&s));
   }
+  BtTtySession closed{};
+  closed.open = true;
+  CHECK(!bt_tty_session_attach(&closed) && bt_tty_session_close(&closed) && !bt_tty_session_park(&closed));
 }
 
 // Multi-advertising (0xFD48..0xFD4E) on a controller model with one legacy advertiser (sqlsec/Snapdragon-Hackintosh PR #120).
@@ -1208,7 +1144,7 @@ int main()
   codec();
   sessions();
   interruptedFile();
-  sleepWithDevices();
+  sleeps();
   madv();
   workerSleep();
   audioWatch();

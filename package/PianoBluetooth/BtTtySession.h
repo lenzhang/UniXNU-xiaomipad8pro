@@ -3,7 +3,6 @@
 #define PIANO_BT_TTY_SESSION_H
 
 #include <stdbool.h>
-#include "BtH4Boundary.h"
 #include <stdint.h>
 #if KERNEL
 #include <sys/errno.h>
@@ -30,19 +29,12 @@ typedef struct {
     int boot;  /* -1 pending, 0 ready, else errno */
     bool open, attached, closing;
     bool user_off;  /* Keep the controller off across PM transitions until startup is requested. */
-    /* Down for a plain system sleep: the open file is KEPT (attached and its
-     * generation unchanged) and I/O blocks until the wake climb reports. The
-     * controller resets underneath the same file, and bluetoothd re-initialises
-     * it right after kIOMessageSystemWillPowerOn, which only works if its
-     * first write succeeds on the very file it already holds. */
+    /* Parked for a system sleep (W-639): the controller sleeps with its power
+     * on, so the file, its queues, its links and its configuration all go on.
+     * I/O blocks until the UART is back. */
     bool held;
-    /* Links the controller has, and devices it waits for (its accept list, a
-     * connection being made), for this file. A power cut ends them without an
-     * event and bluetoothd sets none of them up again while its file lives. */
-    uint32_t links, awaited;
     BtTtyWake wake;
     BtTtyPower power;
-    BtH4Boundary tx,rx;
 } BtTtySession;
 
 static inline int bt_tty_session_status(const BtTtySession *s, uint64_t generation)
@@ -54,7 +46,7 @@ static inline int bt_tty_session_status(const BtTtySession *s, uint64_t generati
     return s->attached && s->generation == generation ? 0 : EIO;
 }
 
-/* Park the old receive loop until wake setup or fault teardown finishes.
+/* Stop the old receive loop until wake setup or fault teardown finishes.
  * ESTALE signals that a new HCI session is required. */
 static inline int bt_tty_session_read_status(const BtTtySession *s, uint64_t generation, bool has_data)
 {
@@ -74,20 +66,8 @@ static inline bool bt_tty_session_read_ready(const BtTtySession *s, bool has_dat
 static inline int bt_tty_session_attach(BtTtySession *s)
 {
     if (s->boot) return s->boot < 0 ? EAGAIN : s->boot;
-    s->tx.have = s->rx.have = 0;
-    s->tx.left = s->rx.left = 0;
-    s->links = s->awaited = 0;
     s->attached = true;
     return 0;
-}
-
-/* From the UART owner. A session that is fenced for a power cut keeps what it
- * had at that moment. */
-static inline void bt_tty_session_devices(BtTtySession *s, uint32_t links, uint32_t awaited)
-{
-    if (!s->attached || s->held || s->power != kBtTtyRunning) return;
-    s->links = links;
-    s->awaited = awaited;
 }
 
 static inline bool bt_tty_session_close(BtTtySession *s)
@@ -97,6 +77,7 @@ static inline bool bt_tty_session_close(BtTtySession *s)
     if (stop) {
         s->user_off = s->closing = true;
         if (s->power == kBtTtyRunning) s->boot = -1;
+        else s->boot = ENETDOWN;  /* parked: the UART owner cuts its power now */
     }
     ++s->generation;
     s->open = s->attached = s->held = false;
@@ -125,14 +106,11 @@ static inline bool bt_tty_session_result(BtTtySession *s, int boot)
     if (s->held) {
         s->held = false;
         if (boot > 0) {
-            /* The wake climb failed: retire the held file exactly as a sleep
-             * retire did (EIO on write, ESTALE on read once this result is
-             * seen), so the daemon's restart path stays the fallback. */
+            /* The controller is not back: EIO on write, ESTALE on read, and
+             * the daemon starts again. */
             s->attached = false;
             s->wake = kBtTtyWakeFinished;
         }
-        /* boot == 0: the controller is back underneath the SAME open file —
-         * no retire, no ESTALE, no reopen; the held write proceeds. */
     } else {
         if (boot > 0) s->attached = false;
         if (s->wake == kBtTtyWakePending) s->wake = kBtTtyWakeFinished;
@@ -141,9 +119,8 @@ static inline bool bt_tty_session_result(BtTtySession *s, int boot)
     return true;
 }
 
-/* The wake deadline passed with no climb result: retire the held file exactly
- * as a failed climb would. A late result lands as today's wake retire
- * (wake Pending until that result, then Finished with its reopen line). */
+/* The wake deadline passed with no result: the file retires as after a power
+ * cut (wake Pending until a late result, then Finished). */
 static inline bool bt_tty_session_hold_expire(BtTtySession *s, int error)
 {
     if (!s->held) return false;
@@ -154,26 +131,23 @@ static inline bool bt_tty_session_hold_expire(BtTtySession *s, int error)
     return true;
 }
 
+/* The controller sleeps with its power on. Only a file with a running
+ * controller underneath can wait for it. */
+static inline bool bt_tty_session_park(BtTtySession *s)
+{
+    if (s->power != kBtTtyRunning || !s->open || !s->attached || s->held || s->boot) return false;
+    s->held = true;
+    s->power = kBtTtySuspended;
+    return true;
+}
+
+/* The controller loses its power: links, accept list and configuration are
+ * gone without an event, and bluetoothd sets none of them up again while its
+ * file lives (W-630). So the file retires, and the daemon starts again. */
 static inline bool bt_tty_session_off(BtTtySession *s, int error, BtTtyPower power)
 {
     if (s->power == kBtTtyShuttingDown ||
         (power == kBtTtyRunning && (s->power != kBtTtyRunning || s->user_off))) return false;
-    /* The cold climb drops both rings and worker staging. A partial H4
-     * packet at the file boundary would splice a payload into a fresh stream.
-     * Retire just that file through the existing wake-reopen path. The same
-     * for a session with devices: bluetoothd would go on with links that are
-     * gone and wait for devices the controller no longer looks for. */
-    const bool split = s->tx.have || s->tx.left || s->rx.have || s->rx.left;
-    const bool devices = s->links || s->awaited;
-    if (power == kBtTtySuspended && s->open && s->attached && !split && !devices) {
-        /* A plain system sleep does NOT retire the open file: the wake climb
-         * brings the controller back underneath the same generation. Shutdown,
-         * restart, faults and files nobody attached still retire as before. */
-        s->held = true;
-        s->boot = error;
-        s->power = power;
-        return true;
-    }
     const bool retire_reader = s->attached || s->wake != kBtTtyWakeNone;
     s->attached = s->held = false;
     s->wake = kBtTtyWakeNone;

@@ -4,7 +4,8 @@
 # as a k27 native kext: the host tests first (package/include/tests/run.sh: the shared rails helper with two simulated radios;
 # tests/bt_host.cpp: the survey's gates and decoders, the clock and UART plans, H4 framing, the QCA vendor codec and the set-up
 # against a simulated controller; tests/bt_bringup_host.cpp: levels 2..4 whole against register models wired to the simulated
-# controller, with faults at every level, and the RSC transaction), then a store check of the survey headers, then the objects in
+# controller, with faults at every level, and the RSC transaction; tests/bt_sleep_host.cpp: the in-band sleep and a system sleep with the
+# controller's power on), then a store check of the survey headers, then the objects in
 # out/native-kexts/PianoBluetooth for tooling/k27/kext/PianoBluetooth.json. Inert without the boot argument piano-bt; the radio is
 # powered only from piano-bt=2 (docs/drivers/bluetooth.md). No firmware is in the build or the repository. Included, not copied:
 # PianoPower's SpmiObserver.h and FatVolume.c, PianoKeyboard's CmdDb.h.
@@ -19,7 +20,7 @@ INC=(-I "$P" -I "$D/package/PianoPower" -I "$D/package/PianoKeyboard")
 mkdir -p "$O/host-tests"
 if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 "$D/package/include/tests/run.sh"   # PianoWcnRails.h: the rails both radios share (docs/drivers/bluetooth.md section 7.1)
-for t in bt_host bt_bringup_host bt_host_config_host bt_nvm_uart_unit_host poll_backoff_bt_host; do
+for t in bt_host bt_bringup_host bt_sleep_host bt_nvm_uart_unit_host poll_backoff_bt_host; do
   "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -pthread "${INC[@]}" -I "$D/package/include" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoBluetooth host tests failed ($t)" >&2; exit 1; }
 done

@@ -29,6 +29,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "BtH4Boundary.h"
 #include "BtHw.h"
 #include "GeniUart.h"
 #include "HciH4.h"
@@ -52,6 +53,7 @@ enum BringupError : int {
   kBtOk = 0, kBtStopped = -1, kBtArgument = -2, kBtRails = -3, kBtNoBtEn = -4, kBtBtEnOwner = -5, kBtBtEnKind = -6,
   kBtBtEnWrite = -7, kBtBranch = -8, kBtProtocol = -9, kBtFifo = -10, kBtRcg = -11, kBtClock = -12, kBtLoopback = -13,
   kBtCancelled = -14, kBtTx = -15, kBtSetup = -16, kBtPmuLock = -17, kBtVoteLock = -18, kBtRxOverrun = -19, kBtRxFault = -20,
+  kBtNoWake = -21, kBtNoSleep = -22,
 };
 inline const char *bringupErrorName(int e)
 {
@@ -73,6 +75,8 @@ inline const char *bringupErrorName(int e)
   case kBtCancelled: return "a system sleep or stop is pending";
   case kBtTx: return "the UART did not send (CTS never asserted?)";
   case kBtRxFault: return "controller failure or lost H4 framing";
+  case kBtNoWake: return "the controller did not answer WAKE_IND";
+  case kBtNoSleep: return "the controller did not go into its in-band sleep";
   case kBtRxOverrun: return "UART RX FIFO overrun";
   case kBtSetup: return "the controller set-up failed";
   case kBtPmuLock: return "the PMU lock stayed held by the other radio";
@@ -120,6 +124,7 @@ struct Options {
   bool sampleBtEn = false;             // opt-in sleep release requires a sampled low before relinquishing ownership
   unsigned btEnLowMs = kBtEnLowMs, pmuMs = kPmuPowerUpMs;
   int stopAfter = 0;                   // piano-bt-stop=N: return after step N (2xx/3xx here, 4xx in setup)
+  uint32_t uartBaud = kInitBaud;       // the controller's speed when the UART comes up: btResume's is the operating one
   int32_t maxClockErrorPpm = 25000;    // a serial clock further than 2.5 % from the baud rate is refused
   SetupOptions setup;                  // level 4
 };
@@ -195,6 +200,14 @@ struct Port {
   unsigned evHead = 0, evCount = 0;
   uint8_t *raw = nullptr;              // the loopback test's capture: raw bytes instead of the decoder
   size_t rawCap = 0, rawHave = 0;
+  // The in-band sleep (HCI_IBS, W-639): one byte between two packets, as Linux's hci_qca.c serves it. Each direction sleeps by
+  // itself. This side stays awake while the tablet is and sleeps in portPark only; the controller's WAKE_IND is always answered.
+  bool inBand = false;                  // the controller's NVM has it on: the bytes are taken out of both streams
+  bool ackDue = false;                  // a WAKE_IND without its WAKE_ACK yet
+  bool acked = false;                   // a WAKE_ACK came
+  bool chipAsleep = false;              // its last word was SLEEP_IND
+  uint32_t wakeInds = 0, sleepInds = 0;
+  BtH4Boundary txAt = {}, rxAt = {};    // where the wire is: inside a packet, or between two (rxAt: the raw stream only)
   bool rxOverrun = false;               // a raw byte stream cannot continue after a lost byte
   uint64_t backpressurePolls = 0;
 };
@@ -214,16 +227,45 @@ inline bool sePoll(const Port &p, uint32_t off, uint32_t mask, bool set, unsigne
 }
 }  // namespace detail
 
-// Hands each decoded event to the queue (oldest dropped when full), counts IBS bytes and other packets.
+inline bool atBoundary(const BtH4Boundary &at) { return !at.have && !at.left; }
+
+inline void portInBand(Port &p, uint8_t byte)
+{
+  ++p.ibs;
+  if (!p.inBand) return;
+  if (byte == kIbsWakeInd) {
+    ++p.wakeInds;
+    p.chipAsleep = false;
+    p.ackDue = true;
+  } else if (byte == kIbsSleepInd) {
+    ++p.sleepInds;
+    p.chipAsleep = true;
+  } else {
+    p.acked = true;
+  }
+}
+
+// Hands each decoded event to the queue (oldest dropped when full), takes the in-band sleep's bytes, counts other packets.
 inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
 {
+  if (p.raw && p.inBand) {
+    for (size_t i = 0; i < n; ++i) {
+      if (atBoundary(p.rxAt) && isIbs(bytes[i])) {
+        portInBand(p, bytes[i]);
+        continue;
+      }
+      bt_h4_track(&p.rxAt, bytes + i, 1);
+      if (p.rawHave < p.rawCap) p.raw[p.rawHave++] = bytes[i];
+    }
+    return;
+  }
   if (p.raw) {
     for (size_t i = 0; i < n && p.rawHave < p.rawCap; ++i) p.raw[p.rawHave++] = bytes[i];
     return;
   }
   p.dec.feed(bytes, n, [&p](uint8_t type, const uint8_t *pkt, size_t len) {
     if (!pkt) {
-      ++p.ibs;
+      portInBand(p, type);
       return;
     }
     if (type != kH4Event || len > sizeof p.ev[0]) {
@@ -348,8 +390,8 @@ inline void portStopTx(Port &p)
 
 // Sends n bytes as one TX command. The command stops if the deadline passes,
 // cancellation is requested, or RX fails. The callback may report a fault,
-// but must leave the UART clocked until portSend has stopped the command.
-inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs,
+// but must leave the UART clocked until portSendBytes has stopped the command.
+inline int portSendBytes(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs,
                     int (*receive)(void *) = nullptr, void *context = nullptr)
 {
   using namespace detail;
@@ -423,6 +465,50 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs,
   return kBtOk;
 }
 
+// The WAKE_ACK a WAKE_IND waits for. Never inside a packet of ours: the next portSend that ends one sends it.
+inline int portAck(Port &p, int (*receive)(void *) = nullptr, void *context = nullptr)
+{
+  if (!p.ackDue || !atBoundary(p.txAt)) return kBtOk;
+  p.ackDue = false;
+  const uint8_t ack = kIbsWakeAck;
+  return portSendBytes(p, &ack, 1, 100, receive, context);
+}
+
+// Packets, or parts of them, of the H4 stream.
+inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs,
+                    int (*receive)(void *) = nullptr, void *context = nullptr)
+{
+  if (const int error = portAck(p, receive, context)) return error;
+  if (const int error = portSendBytes(p, b, n, timeoutMs, receive, context)) return error;
+  if (p.inBand) bt_h4_track(&p.txAt, b, unsigned(n));
+  return portAck(p, receive, context);
+}
+
+// WAKE_IND until the controller answers, as Linux: again every 100 ms. It must have answered before it is sent a packet.
+constexpr unsigned kIbsWakeMs = 100, kIbsWakeTries = 10;
+inline int portWake(Port &p)
+{
+  const Hw &hw = *p.hw;
+  p.acked = false;
+  for (unsigned i = 0; i < kIbsWakeTries; ++i) {
+    const uint64_t until = hw.nowUs(hw.ctx) + kIbsWakeMs * 1000;
+    const uint8_t wake = kIbsWakeInd;
+    const int error = portSendBytes(p, &wake, 1, kIbsWakeMs);
+    if (error && error != kBtTx) return error;   // kBtTx: its CTS held the byte back, so the next one wakes it
+    do {
+      (void)portPoll(p);
+      if (const int failed = portAck(p)) {
+        if (failed != kBtTx) return failed;
+      }
+      if (p.raw && p.rxOverrun) return kBtRxOverrun;
+      if (p.acked) return kBtOk;
+      if (cancelled(hw)) return kBtCancelled;
+      hw.udelay(hw.ctx, 50);
+    } while (hw.nowUs(hw.ctx) < until);
+  }
+  return kBtNoWake;
+}
+
 // The next HCI event: its length, 0 at the timeout, negative when cancelled.
 inline int portEvent(Port &p, uint8_t *out, size_t cap, unsigned timeoutMs)
 {
@@ -441,6 +527,7 @@ inline int portEvent(Port &p, uint8_t *out, size_t cap, unsigned timeoutMs)
     }
     if (hw.nowUs(hw.ctx) >= deadline) return 0;
     if (!portPoll(p)) hw.udelay(hw.ctx, 20);
+    if (portAck(p)) return -1;
   }
 }
 
@@ -538,6 +625,12 @@ inline SetupIo portSetupIo(PortSetup &ps)
     const int n = portEvent(*static_cast<PortSetup *>(c)->port, ev, cap, ms);
     return n < 0 ? -1 : n;
   };
+  io.inBand = [](void *c) {
+    Port &p = *static_cast<PortSetup *>(c)->port;
+    p.inBand = true;
+    p.txAt = p.rxAt = {};
+    return portWake(p);
+  };
   io.hostBaud = [](void *c, uint32_t baud) { return portSetBaud(*static_cast<PortSetup *>(c)->port, baud) ? -1 : 0; };
   io.hostFlow = [](void *c, bool on) { return portSetFlow(*static_cast<PortSetup *>(c)->port, on) ? -1 : 0; };
   io.sleepMs = [](void *c, unsigned ms) {
@@ -567,6 +660,7 @@ struct Bringup {
   UartState uart;
   SetupResult setup;
   int step = 0, error = 0;
+  bool parked = false;                   // btPark: the controller sleeps with its power on, the UART is stopped
   bool up = false;                       // the ladder reached the asked level
   bool waitBtEnLow = false;
   uint64_t btEnLowSince = 0;
@@ -620,6 +714,8 @@ inline void safeOff(Bringup &b, const Hw &hw, const Options &o, PowerOff reason 
   }
   p.evHead = p.evCount = 0;
   p.dec.reset();
+  p.inBand = p.ackDue = p.chipAsleep = false;
+  b.parked = false;
   if (u.pinsMuxed) {
     for (unsigned i = kPinCts; i <= kPinRx; ++i)
       hw.write(hw.ctx, kWinTlmm, kPins[i].gpio * kTlmmStride, pinConfig(-1, 0, kUartDriveMa, false), "UART pin: GPIO input, pull-down (off)");
@@ -828,7 +924,7 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   } else {
     for (unsigned i = 0; i < kS6RateCount; ++i) p.levels[p.levelCount++] = kS6Rates[i];
   }
-  u.clock = planClock(kInitBaud, u.qupVersion, p.levels, p.levelCount);
+  u.clock = planClock(o.uartBaud, u.qupVersion, p.levels, p.levelCount);
   if (!u.clock.ok || u.clock.errorPpm > o.maxClockErrorPpm || u.clock.errorPpm < -o.maxClockErrorPpm)
     return failed(kStepSource, kBtClock);
   p.rcgHz = u.rcgHzBefore;
@@ -845,7 +941,7 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   // runs (the pins are not the engine's yet, so nothing reaches the controller).
   announce(hw, kStepSeInit, "SE6: FIFO mode, packing, 115200 8N1, hardware flow control, polled; the receiver started");
   UartOptions uo;
-  uo.baud = kInitBaud;
+  uo.baud = o.uartBaud;
   uo.hwFlow = true;
   uo.loopback = o.loopback;
   uo.interrupts = false;

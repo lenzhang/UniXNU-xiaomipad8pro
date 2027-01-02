@@ -50,8 +50,9 @@ bool qbt_transport_request_on(bool restart);
 bool qbt_transport_attached(void);
 uint32_t qbt_transport_receive(const uint8_t *, uint32_t);
 void qbt_transport_tx_done(void);
-/* The links the controller has and the devices it waits for (BtTtySession.h): they decide whether a sleep keeps the file. */
-void qbt_transport_devices(uint32_t links, uint32_t awaited);
+/* The controller sleeps with its power on and the UART is stopped: the open file waits for it. False without such a file. The next
+ * qbt_transport_resume and boot result end the wait; qbt_transport_suspend instead says that the power is cut. */
+bool qbt_transport_park(void);
 uint32_t qbt_transport_tx_pending(void);
 uint32_t qbt_transport_tx_take(uint8_t *, uint32_t);
 #ifdef __cplusplus

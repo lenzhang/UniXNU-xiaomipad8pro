@@ -37,7 +37,11 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-534`).
 - **After a sleep a Bluetooth mouse or keyboard may not connect again**, until you restart. The tablet also sleeps about 15 seconds after
   its display goes off. Changed since v1.3.12; not verified with a real mouse or keyboard yet (`W-630`).
-- **Connecting USB does not wake a sleeping tablet.** Press the power key or a key on the keyboard.
+- **A Bluetooth keyboard or mouse does not wake a sleeping tablet** up to v1.3.12. Changed in the next version; not verified on a tablet
+  yet (`W-639`).
+- **Connecting USB does not wake a sleeping tablet, and neither does a USB keyboard or mouse.** Press the power key or a key on the keyboard
+  cover. With a USB device connected the tablet does not fall asleep by itself, and there its keys and movements light the display; only
+  after a sleep you asked for do they do nothing (`W-639`).
 - **After a sleep Wi-Fi needs about 4 seconds to connect again** up to v1.3.7. Since v1.3.8 it is 2.26 to 2.43 seconds, verified on a
   tablet with 5 wakes (`W-020`).
 - **Near 100 %, or at the 80 % limit, the percentage can fall a little and "charging" can flip** up to v1.3.7. Changed since v1.3.8

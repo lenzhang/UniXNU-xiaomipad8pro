@@ -30,7 +30,7 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
   HCI_Reset again, Read Local Version. The controller then idles (no host stack yet).
   The NVM is the board's (`gngbtnv20.bXX` by the reported board id); this unit reports 0x0000, so `piano-bt-nvm-bid` (default
   0x2e) picks `gngbtnv20.b2e` instead of the generic `.bin` (`=0` restores it; docs/drivers/bluetooth.md §8.8).
-- `piano-bt=5`: the level-4 controller at fixed 3.2 Mbit/s, IBS disabled, followed by a persistent byte-stream worker and
+- `piano-bt=5`: the level-4 controller at fixed 3.2 Mbit/s with the in-band sleep (HCI_IBS) on, followed by a persistent byte-stream worker and
   `/dev/cu.BLTH` (root:wheel 0600, one open). The daemon's termios/IOSSIOSPEED calls record line settings; the worker owns the
   actual hardware configuration. RX backpressure retains bytes and leaves the hardware FIFO untouched when full. The controller worker registers
   the radio and releases the stack resource when the initial climb has ended, also after a failure: the daemon's open then starts
@@ -40,13 +40,12 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
   properties (encoding 3) and the same valid address written to HCI,
   and releases the `PianoBluetoothStack` resource for the separately gated Apple consumer. Only level 5 derives a stable locally
   administered address from the chosen chip identifier when no private ADT address was supplied. Addresses are never logged.
-- From level 2 the driver joins the power tree. System sleep and the POSIX H4 close use the same teardown (BT_EN low, UART
-  stopped, Bluetooth's clock and rail ownership dropped). Wi-Fi keeps its own enable line and rail ownership. Wake brings an
-  enabled controller back with its held file at an H4 boundary. If a partial packet crosses the file boundary
-  at suspend, the old file must reopen to avoid splicing a payload into a new session. The same when the controller has a link or
-  waits for a device (its LE filter accept list, a connection being made): the power cut ends both without an event, and bluetoothd
-  sets up neither again while its file lives, so it starts anew after the wake (W-630; host tests only). `machdep.piano_bt_poll_state`
-  counts both kinds of sleep (`holds=`, `retired=`) and says what the last one cut off (`cut-links=`, `cut-awaited=`). A user-disabled controller stays off until the next startup request.
+- From level 2 the driver joins the power tree. At level 5 a system sleep leaves the controller its power, links and accept list and
+  puts it to its in-band sleep; a keyboard or mouse then wakes the tablet through gpio27 (kernel patch 0238), and the held file goes on
+  (W-639, `BtSleep.h`; host tests only). Where that is not possible, and at the daemon's POSIX H4 close, the teardown is BT_EN low,
+  UART stopped, Bluetooth's clock and rail ownership dropped; Wi-Fi keeps its own. A sleep that cut the power retires the daemon's
+  file, and bluetoothd starts anew. `machdep.piano_bt_poll_state` counts both (`holds=`, `retired=`); the property
+  `piano-bt-sleep` has the wakes and the last reason. A user-disabled controller stays off until the next startup request.
 
 Design, hardware facts, the shared-power helper and the change PianoWifi makes to use it, the macOS-side verdict, the ladder, the
 batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.
@@ -57,6 +56,7 @@ batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.
 | `BtHw.h` | the facts, each with its source |
 | `GeniUart.h` | portable: the GENI/UART registers and decoders; level 1's survey and its gates (no store); the pure plans: the serial clock for a baud rate, the UART set-up writes, the SE6 RCG entry, FIFO word packing, the RX status |
 | `BtBringup.h` | portable: levels 2..4 over callbacks (powerOn, uartUp, controllerUp, bringUp), the polled GENI UART, safeOff |
+| `BtSleep.h` | portable: the system sleep with the controller's power on, the way back, and the limit on wakes |
 | `BtRpmh.h` | portable: one VRM transaction on apps DRV-2 (the rails when Bluetooth comes first) |
 | `QbtTty.c`, `qbt_transport.h` | BSD POSIX H4 frontend from UniXNU QcaBluetooth; see `NOTICE.md` |
 | `Address.h` | private-address validation and the domain-separated stable local fallback for level 5 |
@@ -68,6 +68,7 @@ batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.
 | `tests/bt_host.cpp` | host tests: the survey against register models, the plans, the RCG table, H4, the codec, the set-up against a simulated controller with faults |
 | `tests/bt_bringup_host.cpp` | host tests: levels 2..4 whole against a board model (GCC, TLMM, SE6 as a GENI UART, BT_EN over SPMI, the rails through the real shared helper) wired to the simulated controller, with faults at every level, sleep and wake, Wi-Fi first; the RSC transaction |
 | `tests/bt_nvm_uart_unit_host.cpp` | host tests: Bluetooth power toggles and H4 lifecycle with the controller and board models, including an active connection, sleep while off and Wi-Fi rail ownership |
+| `tests/bt_sleep_host.cpp` | host tests: the in-band sleep and the system sleep with power on against the board model, a controller that does not answer, sends late or wakes again and again |
 | `tests/stock_h4_host.cpp`, `tests/tty_host.c` | host tests: the stock endpoint with invented packets split at every byte; the serial device's own read and ioctl code against a sleep, a fault and a flush |
 | `tests/QcaSim.h` | the simulated controller both host tests use |
 

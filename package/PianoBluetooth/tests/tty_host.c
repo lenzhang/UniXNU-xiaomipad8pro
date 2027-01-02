@@ -168,7 +168,7 @@ int main(void)
 
     /* A system sleep between select and read. */
     start();
-    assert(bt_tty_session_off(&bt_tty.session, ENETDOWN, kBtTtySuspended) && bt_tty.session.held);
+    assert(bt_tty_session_park(&bt_tty.session));
     asleep = sleep_then_data;
     assert(!get(sizeof got, 0, &n) && n == sizeof complete && sleeps == 2);
 
@@ -183,7 +183,7 @@ int main(void)
     asleep = closed;
     assert(get(sizeof got, 0, &n) == ENXIO);
 
-    /* Every flush of the input, at every position, keeps count of the packets; TCSANOW and TCSADRAIN keep the input. */
+    /* Every flush of the input, at every position; TCSANOW and TCSADRAIN keep the input. */
     const struct { u_long command; int what; bool flushes; } calls[] = {
         {BT_TIOCFLUSH, 0, true}, {BT_TIOCFLUSH, FREAD, true}, {BT_TIOCFLUSH, FWRITE, false},
         {BT_TIOCSETAF, 0, true}, {BT_TIOCSETA, 0, false}, {BT_TIOCSETAW, 0, false},
@@ -198,9 +198,6 @@ int main(void)
                 struct bt_termios64 termios = {.cflag = 5};
                 assert(!bt_tty_ioctl(0, calls[c].command, calls[c].command == BT_TIOCFLUSH ? (caddr_t)&calls[c].what : (caddr_t)&termios, 0, NULL));
                 assert(bt_tty.rx_len == (calls[c].flushes ? 0 : come - read));
-                const unsigned at = calls[c].flushes ? come : read;
-                const bool split = at && at < sizeof complete;
-                assert(bt_tty_session_off(&bt_tty.session, ENETDOWN, kBtTtySuspended) && bt_tty.session.held != split);
             }
 
     /* A drain that takes longer than its second is no error. */
@@ -208,5 +205,11 @@ int main(void)
     bt_tty.tx_len = 1;
     asleep = timed_out;
     assert(!bt_tty_ioctl(0, BT_TIOCDRAIN, NULL, 0, NULL) && sleeps == 1 && !bt_tty_lock);
-    puts("PASS Bluetooth tty: waiting reads, sleep, faults, flushes at every packet position, drain");
+    /* Nor is a system sleep in the middle of it: the bytes go out after the wake. */
+    start();
+    bt_tty.tx_len = 1;
+    assert(bt_tty_session_park(&bt_tty.session));
+    asleep = timed_out;
+    assert(!bt_tty_ioctl(0, BT_TIOCDRAIN, NULL, 0, NULL) && sleeps == 1 && !bt_tty_lock);
+    puts("PASS Bluetooth tty: waiting reads, sleep, faults, flushes at every position, drain");
 }

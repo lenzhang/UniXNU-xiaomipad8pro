@@ -537,7 +537,7 @@ static void testRuntimeRecovery()
 
       if (race == Race::suspendFirst) {
         b.sleepPending = true;
-        CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended) && tty.held);
+        CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended) && !tty.attached);
         CHECK(!bt_tty_session_fault(&tty, EIO));
       } else {
         CHECK(bt_tty_session_fault(&tty, EIO));

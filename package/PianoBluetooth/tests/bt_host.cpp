@@ -505,6 +505,12 @@ static void testCodec()
 static SetupIo simIo(Sim &s)
 {
   SetupIo io;
+  io.inBand = [](void *c) {
+    const uint8_t wake = kIbsWakeInd;
+    Sim &sim = *static_cast<Sim *>(c);
+    sim.send(&wake, 1);
+    return sim.hostAwake ? 0 : -1;
+  };
   io.ctx = &s;
   io.send = [](void *c, const uint8_t *b, size_t n) { return static_cast<Sim *>(c)->send(b, n); };
   io.drain = [](void *, unsigned) { return 0; };

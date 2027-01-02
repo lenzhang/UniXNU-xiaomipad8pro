@@ -55,6 +55,33 @@ For the image that carries this driver, PianoXhciHost, PianoDwc3, PianoPower and
 | 7 | A USB sound card, 10 min of playback | no stop | sound ends after about a second (isochronous completion) | a USB audio class device |
 | 8 | Nothing on the port, asleep for an hour | the battery loses no more than before this change | - | a baseline of the same image without a cable |
 
+
+### A USB keyboard or mouse and the sleep (W-639, 2027-01-02: the plan, not built)
+
+Today: with an external USB device attached `piano-sleepd` never asks for a sleep, so the tablet stays awake with its display off, and a
+key, and since W-639 a movement, lights the display ([policy.md](../policy.md) §15). Only after a sleep somebody asked for (the power
+key, the Apple menu, the cover) does a USB keyboard do nothing.
+
+The stock system is the same in the first case: its `dwc3-msm` refuses the system's suspend while the bus is in use
+(`Abort PM suspend!! (USB is outside LPM)`). In the second case it suspends the bus, keeps VBUS and wakes by the PHY's lines in the PDC:
+DP pin 14, DM pin 15, SuperSpeed pin 17 (device tree `ssusb@a600000`, `qcom,use-pdc-interrupts`; read from the device tree, the
+module's strings and the known source of the driver).
+
+Steps, in this order:
+
+1. Measure on a tablet whether VBUS stays during our sleep (the DSP's firmware sources it and our driver never withdraws it: read, not
+   measured). Without VBUS the rest is for nothing.
+2. PianoXhciHost: instead of a fresh controller at each wake, suspend every port with a device to U3/L2 with remote wakeup on, save the
+   controller's state, and at the wake restore it and resume the ports.
+3. PianoDwc3: in a sleep with a host session leave the eUSB2 PHY, its repeater and their supplies on and gate only the core's clocks. No
+   QSCRATCH write with the clocks off: that resets the chip.
+4. Kernel, as 0238 does for gpio27: arm pins 14 and 15, INTIDs 791 and 792, by the speed of the device (low speed: DM falling; full and high
+   speed: DP falling; nothing attached: both rising), and pin 17, INTID 794, for SuperSpeed. Reason `usb`, a dark wake.
+5. The same limit on wakes as Bluetooth's (`WakeBudget` in PianoBluetooth's `BtSleep.h`).
+
+Cost: the PHY, the repeater and the keyboard itself (up to 2.5 mA each while suspended, the USB limit), so perhaps 0.1 % an hour with a hub
+(inferred). Steps 2 and 3 change how every wake with a dock works, which is why they are not in the same change.
+
 ## Ports suspended under their devices: the port power hold (2026-12-13; host-tested, not yet run with a device)
 
 **Symptom (a dock with a mouse, 2026-12-13, and every device since 2026-12-06).** The root ports connect and are reset, Address

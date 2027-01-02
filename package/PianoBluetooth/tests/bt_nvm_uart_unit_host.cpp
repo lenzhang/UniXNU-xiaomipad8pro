@@ -622,8 +622,8 @@ void testConnectedSleepAndCoexistence()
   board.rxFifo.insert(board.rxFifo.end(), {0x3e, 0, 0x07});
   CHECK(!portPoll(port) && board.rxFifo.size() == 3);
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
-  CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);   // The reader parks; the file is held, not retired.
-  CHECK(bt_tty_session_status(&tty, oldFile) == EAGAIN);               // A held write blocks here (it used to fail with EIO).
+  CHECK(!tty.held && bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);   // The reader waits for the end of the climb.
+  CHECK(bt_tty_session_status(&tty, oldFile) == EIO);                  // The power is cut: nothing of the session is left to write to.
   board.gccVoteBusy = true;
   safeOff(bt, hw, options);
   CHECK(link.powerOff(oldLink));
@@ -641,14 +641,13 @@ void testConnectedSleepAndCoexistence()
   };
   board.gccVoteBusy = false;
   CHECK(bt_tty_session_resume(&tty));
-  CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);   // Still held until the climb reports.
+  CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);
   bringOnline();
   CHECK(board.poweredAt >= lowAt + options.btEnLowMs * 1000 && !board.unclocked);
   CHECK(board.rails.txs == 6 && board.pmuOwner == 0 && !board.chip.junk);
-  CHECK(!tty.held && tty.attached && tty.generation == oldFile);       // The wake climb succeeded under the SAME file.
-  CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);   // No ESTALE: no reopen; data parks until it arrives.
-  CHECK(!bt_tty_session_read_status(&tty, oldFile, true));             // The same reader gets the wake's first event.
-  CHECK(!bt_tty_session_status(&tty, oldFile));                        // The held write proceeds on the same generation.
+  CHECK(bt_tty_session_read_status(&tty, oldFile, true) == ESTALE);    // The daemon starts again, on a file of its own.
+  CHECK(!bt_tty_session_close(&tty) && !tty.user_off);
+  (void)open();
   // Off while connected. Late On results cannot admit a new file during teardown.
   const uint64_t awakeLink = connectLink(link);
   board.rxFifo.insert(board.rxFifo.end(), {kH4Acl, 0x2a});
@@ -709,33 +708,31 @@ void testWakeReadHandoff()
     CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);
     CHECK(!bt_tty_session_read_status(&tty, oldFile, true));
 
-    // A second sleep can arrive while the first wake is loading firmware.
-    CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
-    CHECK(bt_tty_session_resume(&tty));
-    CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+    // The controller sleeps with its power on.
+    CHECK(bt_tty_session_park(&tty) && !bt_tty_session_park(&tty));
     CHECK(!bt_tty_session_result(&tty, 0) && !bt_tty_session_result(&tty, EIO));
     CHECK(!bt_tty_session_fault(&tty, EIO));
-    CHECK(tty.boot == ENETDOWN && bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);
+    CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);
     CHECK(!bt_tty_session_read_ready(&tty, true) && !bt_tty_session_read_ready(&tty, false));
-    CHECK(bt_tty_session_status(&tty, oldFile) == EAGAIN);   // A held write blocks (EAGAIN); it does not fail (that was the EIO bug).
+    CHECK(bt_tty_session_status(&tty, oldFile) == EAGAIN);   // A held write blocks; it does not fail.
     CHECK(tty.held && tty.attached && tty.generation == oldFile && tty.wake == kBtTtyWakeNone);
     CHECK(bt_tty_session_resume(&tty) && tty.boot == -1 && tty.held);
     CHECK(bt_tty_session_result(&tty, wakeResult));
     if (wakeResult == 0) {
-      // The climb succeeded: the SAME open file continues (no retire, no ESTALE, no reopen).
+      // It answered: the same open file goes on.
       CHECK(!tty.held && tty.attached && tty.generation == oldFile && tty.wake == kBtTtyWakeNone);
       CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);   // Parks for data, it does not fail.
       CHECK(!bt_tty_session_read_ready(&tty, false) && bt_tty_session_read_ready(&tty, true));
       CHECK(!bt_tty_session_status(&tty, oldFile));                        // The held write proceeds.
       CHECK(!tty.closing && !tty.user_off);
       // Repeated sleep with the same file must park it again and release it again.
-      CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+      CHECK(bt_tty_session_park(&tty));
       CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN && tty.held);
       CHECK(bt_tty_session_resume(&tty));
       CHECK(bt_tty_session_result(&tty, 0));
       CHECK(!tty.held && !bt_tty_session_status(&tty, oldFile));
     } else {
-      // A failed climb retires the held file exactly as the old sleep retire did.
+      // It did not: the file retires.
       CHECK(!tty.held && !tty.attached && tty.wake == kBtTtyWakeFinished && tty.boot == EIO);
       CHECK(bt_tty_session_read_status(&tty, oldFile, false) == ESTALE);
       CHECK(bt_tty_session_read_ready(&tty, false));
@@ -769,7 +766,14 @@ void testWakeReadHandoff()
   BtTtySession tty{};
   tty.open = true;
   CHECK(!bt_tty_session_attach(&tty));
-  CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+  // The next sleep comes while the worker still waits for the controller's answer, and cuts its power.
+  CHECK(bt_tty_session_park(&tty) && bt_tty_session_resume(&tty) && !bt_tty_session_park(&tty));
+  CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended) && !tty.held && !tty.attached);
+  CHECK(bt_tty_session_resume(&tty) && bt_tty_session_result(&tty, 0));
+  CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == ESTALE && !bt_tty_session_close(&tty));
+  tty.open = true;
+  CHECK(!bt_tty_session_attach(&tty));
+  CHECK(bt_tty_session_park(&tty));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtyShuttingDown));  // Shutdown during sleep retires the held file as before.
   CHECK(!bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
   CHECK(!bt_tty_session_resume(&tty) && !bt_tty_session_result(&tty, 0));
@@ -794,7 +798,7 @@ void testCloseDuringSleepEntry()
     tty.open = true;
     CHECK(!bt_tty_session_attach(&tty));
     const uint64_t file = tty.generation;
-    CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+    CHECK(bt_tty_session_park(&tty));
     CHECK(tty.held && tty.attached);
 
     // PM has fenced the tty and has yet to park the radio. A true return
@@ -835,7 +839,7 @@ void testCloseDuringWakeDownload()
   CHECK(bringUp(bt, hw, options, fw, scratch.data(), scratch.size()) == kBtOk);
   tty.open = true;
   CHECK(!bt_tty_session_attach(&tty));
-  CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+  CHECK(bt_tty_session_park(&tty));
   safeOff(bt, hw, options, PowerOff::sleep);
   CHECK(bt_tty_session_resume(&tty) && tty.held && !tty.user_off);
 
@@ -862,22 +866,22 @@ void testCloseDuringWakeDownload()
 
 void testSleepHoldsFile()
 {
-  // WAKE-EIO2 ONE change (c): a plain system sleep does NOT retire the open file — the wake climb brings the controller back
-  // underneath the SAME file, so bluetoothd's first write after kIOMessageSystemWillPowerOn succeeds instead of ending EIO.
+  // The controller sleeps with its power on, and the file goes on: bluetoothd's first write after kIOMessageSystemWillPowerOn waits
+  // for the controller's answer instead of ending with EIO.
   BtTtySession tty{};
   tty.open = true;
   const uint64_t file = tty.generation;
   CHECK(!bt_tty_session_attach(&tty));
   CHECK(!bt_tty_session_status(&tty, file) && tty.attached);
   // Sleep entry: the file is kept (attached, same generation, no wake churn), I/O reports EAGAIN while held.
-  CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+  CHECK(bt_tty_session_park(&tty));
   CHECK(tty.held && tty.attached && tty.generation == file && !tty.closing && !tty.user_off);
-  CHECK(tty.boot == ENETDOWN && tty.power == kBtTtySuspended && tty.wake == kBtTtyWakeNone);
+  CHECK(!tty.boot && tty.power == kBtTtySuspended && tty.wake == kBtTtyWakeNone);
   CHECK(bt_tty_session_status(&tty, file) == EAGAIN);                 // a write blocks here; it does not fail
   CHECK(bt_tty_session_read_status(&tty, file, false) == EAGAIN);     // the reader parks across the sleep
-  CHECK(bt_tty_session_read_status(&tty, file, true) == EAGAIN);      // ... even with data offered (the FIFOs were cleared)
+  CHECK(bt_tty_session_read_status(&tty, file, true) == EAGAIN);      // ... even with data offered
   CHECK(!bt_tty_session_read_ready(&tty, true) && !bt_tty_session_read_ready(&tty, false));
-  // A write issued before the sleep completes holds through it; the wake re-arms the climb (boot pending, still held).
+  // A write issued before the sleep completes holds through it; the wake waits for the controller (boot pending, still held).
   CHECK(bt_tty_session_resume(&tty));
   CHECK(tty.held && tty.boot == -1 && tty.power == kBtTtyRunning);
   CHECK(bt_tty_session_status(&tty, file) == EAGAIN);
@@ -887,27 +891,27 @@ void testSleepHoldsFile()
   CHECK(!bt_tty_session_status(&tty, file));
   CHECK(!bt_tty_session_read_status(&tty, file, true));
 
-  // Climb failure: retire exactly as today (EIO; the daemon's restart path stays the fallback).
-  CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended) && tty.held);
+  // The controller does not answer: EIO, and the daemon starts again.
+  CHECK(bt_tty_session_park(&tty) && tty.held);
   CHECK(bt_tty_session_resume(&tty));
   CHECK(bt_tty_session_result(&tty, EIO));
   CHECK(!tty.held && !tty.attached && tty.wake == kBtTtyWakeFinished && tty.boot == EIO);
   CHECK(bt_tty_session_status(&tty, file) == EIO);
   CHECK(bt_tty_session_read_status(&tty, file, true) == ESTALE);
 
-  // Deadline: 30 s past the wake with no result retires too; a late result lands as today's wake retire.
+  // Deadline: 30 s past the wake with no result retires too; a late result ends the wait of the reader.
   BtTtySession slow{};
   slow.open = true;
   const uint64_t slowFile = slow.generation;
   CHECK(!bt_tty_session_attach(&slow));
-  CHECK(bt_tty_session_off(&slow, ENETDOWN, kBtTtySuspended) && slow.held);
+  CHECK(bt_tty_session_park(&slow) && slow.held);
   CHECK(bt_tty_session_resume(&slow));
   CHECK(bt_tty_session_hold_expire(&slow, EIO));
   CHECK(!slow.held && !slow.attached && slow.wake == kBtTtyWakePending && slow.boot == EIO);
   CHECK(!bt_tty_session_hold_expire(&slow, EIO));                      // only once
   CHECK(bt_tty_session_status(&slow, slowFile) == EIO);                // the held write ends EIO
   CHECK(bt_tty_session_read_status(&slow, slowFile, false) == EAGAIN); // the reader stays parked until the result
-  CHECK(bt_tty_session_result(&slow, 0));                              // the late climb result finishes the retire
+  CHECK(bt_tty_session_result(&slow, 0));                              // the late result
   CHECK(slow.wake == kBtTtyWakeFinished);
   CHECK(bt_tty_session_read_status(&slow, slowFile, true) == ESTALE);
 
@@ -916,7 +920,7 @@ void testSleepHoldsFile()
   flaky.open = true;
   CHECK(!bt_tty_session_attach(&flaky));
   const uint64_t flakyFile = flaky.generation;
-  CHECK(bt_tty_session_off(&flaky, ENETDOWN, kBtTtySuspended) && flaky.held);
+  CHECK(bt_tty_session_park(&flaky) && flaky.held);
   CHECK(bt_tty_session_resume(&flaky));
   CHECK(bt_tty_session_fault(&flaky, EIO));
   CHECK(!flaky.held && !flaky.attached && flaky.wake == kBtTtyWakePending && flaky.boot == EIO);
@@ -929,7 +933,7 @@ void testSleepHoldsFile()
   off.open = true;
   CHECK(!bt_tty_session_attach(&off));
   const uint64_t offFile = off.generation;
-  CHECK(bt_tty_session_off(&off, ENETDOWN, kBtTtySuspended) && off.held);
+  CHECK(bt_tty_session_park(&off) && off.held);
   CHECK(bt_tty_session_off(&off, ENETDOWN, kBtTtyShuttingDown));
   CHECK(!off.held && !off.attached && off.wake == kBtTtyWakeNone && off.power == kBtTtyShuttingDown);
   CHECK(bt_tty_session_status(&off, offFile) == EIO);

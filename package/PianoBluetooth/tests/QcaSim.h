@@ -75,6 +75,23 @@ struct Sim {
   size_t need = 0;
   unsigned junk = 0;
 
+  // The in-band sleep, on from the reset after an NVM that asks for it. Each direction by itself: a packet to a controller whose host
+  // sleeps is lost; its own packets wait for the host's WAKE_ACK, and WAKE_IND goes out again every 100 ms until then.
+  bool inBand = false, hostAwake = false, asleep = false, waiting = false;
+  std::deque<uint8_t> inBandOut;
+  uint64_t indAt = 0;
+  unsigned lostAsleep = 0, acks = 0, inds = 0;
+  bool mute = false;              // it hears nothing and says nothing any more
+  bool neverSleeps = false;
+  bool eager = false;             // it sleeps after each of its packets
+  void sleepNow()
+  {
+    if (!inBand || asleep || neverSleeps) return;
+    asleep = true;
+    waiting = false;
+    inBandOut.push_back(kIbsSleepInd);
+  }
+
   void reply(uint16_t opcode, std::vector<uint8_t> ret)
   {
     std::vector<uint8_t> e = {kEvCommandComplete, uint8_t(3 + ret.size()), 0x01, uint8_t(opcode), uint8_t(opcode >> 8)};
@@ -86,8 +103,24 @@ struct Sim {
   // One whole frame from the host (an H4 command, an IBS byte or the WCN7860 peripheral baud frame), at the right speed.
   int handle(const uint8_t *b, size_t n)
   {
-    if (n == 1 && b[0] == kIbsWakeInd) {
-      ++wakeInds;
+    if (mute) return 0;
+    if (n == 1 && isIbs(b[0])) {
+      if (b[0] == kIbsWakeInd) {
+        ++wakeInds;
+        if (!inBand) return 0;
+        hostAwake = true;
+        inBandOut.push_back(kIbsWakeAck);
+      } else if (b[0] == kIbsWakeAck) {
+        ++acks;
+        if (waiting) asleep = waiting = false;
+      } else {
+        hostAwake = false;
+        sleepNow();
+      }
+      return 0;
+    }
+    if (inBand && !hostAwake) {
+      ++lostAsleep;
       return 0;
     }
     if (n == kPeriFrameBytes && b[0] == 0x31) {
@@ -151,6 +184,11 @@ struct Sim {
       if (forgetsAddress && addressWritten) {
         std::memcpy(address, nvmDefault, 6);
         forgetsAddress = false;
+      }
+      if (!received[kNvm].empty() && !inBand) {
+        std::vector<uint8_t> f = received[kNvm];
+        const NvmInfo i = patchNvm(f.data(), f.size(), 0, -1, -1);
+        inBand = i.ok && (i.hciBefore & 0x80);
       }
       reply(op, {uint8_t(resetFails && segments[kPatch] ? 0x03 : 0x00)});
       break;

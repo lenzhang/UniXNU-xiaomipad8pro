@@ -222,6 +222,23 @@ struct Board {
     if (runtimeTx) runtimeTx->push_back(b);
     else chip.rxByte(b);
   }
+  // The controller's in-band bytes. With RX a plain input (the system sleep) a byte of its own is an edge of gpio27, and it sends
+  // only while the host's RTS pad is low.
+  unsigned rxEdges = 0;
+  void inBand()
+  {
+    if (!chipReady() || chip.mute) return;
+    if (chip.inBand && chip.asleep && !chip.events.empty() && (!chip.waiting || us - chip.indAt >= 100000)) {
+      chip.waiting = true;
+      chip.indAt = us;
+      ++chip.inds;
+      chip.inBandOut.push_back(kIbsWakeInd);
+    }
+    for (; !chip.inBandOut.empty(); chip.inBandOut.pop_front()) {
+      if (pinIsEngine(27)) chipTx.push_back(chip.inBandOut.front());
+      else if (tlmm[25 * kTlmmStride] == pinConfig(-1, 0, 2, false)) ++rxEdges;
+    }
+  }
   void tick()
   {
     power();
@@ -236,10 +253,11 @@ struct Board {
         mIrq |= kMCmdDone;
       }
     }
+    inBand();
     if (!sActive || !pinIsEngine(27) || loopback()) return;
     for (;;) {
       if (chipTx.empty()) {
-        if (chip.events.empty()) break;
+        if (chip.events.empty() || (chip.inBand && chip.asleep)) break;
         auto e = chip.events.front();
         chip.events.pop_front();
         if (e.first != hostBaud()) {
@@ -248,6 +266,10 @@ struct Board {
         }
         chipTx.insert(chipTx.end(), e.second.begin(), e.second.end());
         chipTx.push_front(kH4Event);
+        if ((chip.eager || !chip.hostAwake) && chip.inBand && !chip.asleep && !chip.neverSleeps) {
+          chip.asleep = true;
+          chipTx.push_back(kIbsSleepInd);
+        }
       }
       if (!rfrReady()) break;
       rxFifo.push_back(chipTx.front());

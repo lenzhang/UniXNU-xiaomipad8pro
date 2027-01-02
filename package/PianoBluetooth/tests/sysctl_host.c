@@ -126,14 +126,14 @@ int main(void)
     BtTtySession shutdown = on;
     assert(bt_tty_session_off(&shutdown, ENETDOWN, kBtTtyShuttingDown));
     BtTtySession held = on;
-    assert(bt_tty_session_off(&held, ENETDOWN, kBtTtySuspended));
+    assert(bt_tty_session_park(&held));
     BtTtySession waking = held;
     assert(bt_tty_session_resume(&waking));
 
     check_read("user off", off, false, false);
     check_read("on", on, true, false);
     check_read("shutting down", shutdown, false, false);
-    check_read("sleep hold", held, false, false);
+    check_read("sleep hold", held, true, false);
     check_read("closing", closing, true, false);
     check_read("wake pending", waking, false, true);
 

@@ -1477,6 +1477,14 @@ class H4LeScanClamp {
     return {i, w};
   }
 
+  // A system sleep with the controller awake to its devices (W-639). A scan that reports every advertiser would end it at once, so it
+  // stops for the sleep, as Linux pauses it. One that reports only the accept list waits for the host's own devices and stays.
+  bool scanWakes() const { return scanning_ && !(savedLen_ && (scanPolicy() & 1u)); }
+  bool scanPaused() const { return paused_; }
+  // The host's scan off, or on again as it was; 0 when that cannot be sent now. The answer never reaches the host.
+  size_t pauseScan(uint8_t *out, size_t cap) { return scanWakes() && enableLen_ ? scanEnable(false, out, cap) : 0; }
+  size_t resumeScan(uint8_t *out, size_t cap) { return paused_ ? scanEnable(true, out, cap) : 0; }
+
   bool txIdle() const { return tType_ == 0; }
   bool rxIdle() const { return rType_ == 0 && !rHold_ && !rFlushing_ && !rEndAfterFlush_; }
   bool hasSaved() const { return savedLen_ != 0; }
@@ -1495,6 +1503,8 @@ class H4LeScanClamp {
     rHold_ = rFlushing_ = rDrop_ = rEndAfterFlush_ = false;
     suppressPending_ = 0;
     suppressOpcode_ = 0;
+    enableLen_ = 0;
+    paused_ = false;
     hostCount_ = 0;
     credits_ = 1;
     awaitCredit_ = false;
@@ -1509,6 +1519,20 @@ class H4LeScanClamp {
     // command per credit so PianoBluetooth fits XNU's 16 KiB class limit.
     uint8_t original[4 + 3 + 2 * 5];
   };
+
+  // The filter policy: bit 0 is "only devices of the accept list" in both commands.
+  uint8_t scanPolicy() const { return savedOpcode_ == kOpSetScanParams ? saved_[4 + 6] : saved_[4 + 1]; }
+  size_t scanEnable(bool on, uint8_t *out, size_t cap)
+  {
+    if (cap < enableLen_ || !txIdle() || !rxIdle() || hostCount_ || !credits_ || suppressPending_) return 0;
+    for (size_t k = 0; k < enableLen_; ++k) out[k] = enable_[k];
+    if (!on) out[4] = 0;
+    paused_ = !on;
+    --credits_;
+    suppressPending_ = 1;
+    suppressOpcode_ = le16(enable_ + 1);
+    return enableLen_;
+  }
 
   HostCommand *recordHost(uint16_t op)
   {
@@ -1532,14 +1556,17 @@ class H4LeScanClamp {
     const bool success = cc && plen == 4 && p[3] == 0;
     if (op == kOpReset && success) {
       hostCount_ = suppressPending_ = 0;
-      savedLen_ = 0;
-      controllerClamped_ = scanning_ = waitForDisable_ = false;
+      savedLen_ = enableLen_ = 0;
+      controllerClamped_ = scanning_ = waitForDisable_ = paused_ = false;
       return false;
     }
     if (suppressPending_ && op == suppressOpcode_ && plen == 4) {
       suppressPending_ = 0;
       awaitCredit_ = !credits_;
-      if (success) controllerClamped_ = replayClamped_;
+      if (op == kOpSetScanEnable || op == kOpSetExtScanEnable) {
+        if (success) scanning_ = !paused_;
+        else paused_ = false;   // refused: the scan is as it was
+      } else if (success) controllerClamped_ = replayClamped_;
       else waitForDisable_ = true;
       ++stats_.suppressed;
       return true;
@@ -1553,6 +1580,11 @@ class H4LeScanClamp {
       if (success && cmd.len) {
         if (op == kOpSetScanEnable || op == kOpSetExtScanEnable) {
           scanning_ = cmd.original[4] != 0;
+          paused_ = false;
+          if (scanning_ && cmd.len <= sizeof enable_) {
+            enableLen_ = cmd.len;
+            for (size_t k = 0; k < enableLen_; ++k) enable_[k] = cmd.original[k];
+          }
         } else {
           savedOpcode_ = op;
           savedLen_ = cmd.len;
@@ -1642,6 +1674,9 @@ class H4LeScanClamp {
   uint8_t tType_ = 0;
   size_t tHeader_ = 0, tHave_ = 0, tRemain_ = 0, tCapLen_ = 0, savedLen_ = 0;
   uint16_t savedOpcode_ = 0;
+  uint8_t enable_[4 + 6] = {};   // the last scan enable that took effect
+  size_t enableLen_ = 0;
+  bool paused_ = false;          // the scan is off for a system sleep
   HostCommand hostOps_[255] = {}; // Num_HCI_Command_Packets is one byte
   unsigned hostCount_ = 0;
   uint8_t credits_ = 1;   // one initial HCI command before the first controller reply

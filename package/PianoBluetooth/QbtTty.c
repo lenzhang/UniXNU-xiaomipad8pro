@@ -78,14 +78,13 @@ static struct {
     BtTtySession session;
     bool power_busy,power_pending;
     int power_result;
-    /* Writes held across a plain system sleep: armed at the sleep entry, the
+    /* Writes held while the controller is parked for a system sleep: armed at the sleep entry, the
      * 30 s deadline starts at the wake (a write issued before the sleep
      * completes may wait through the sleep), and the counters feed the
      * machdep.piano_bt_poll_state line. */
     unsigned hold_writes,hold_sleeps,hold_writes_total,hold_expires;
     uint64_t hold_since_ms,hold_deadline_ms;
-    /* Sleeps that retired the file, and what the last sleep with an open file cut off. */
-    unsigned retired_sleeps,cut_links,cut_awaited;
+    unsigned retired_sleeps;  /* sleeps that cut the power under an open file */
     char firmware[64];
     uint64_t rx_dropped;
 } bt_tty={.major=-1,.session={.boot=-1},.speed=115200};
@@ -112,15 +111,6 @@ static void bt_tty_wake_readers(void)
 {
     wakeup(&bt_tty.rx_len);
     if(bt_tty.rsel_used){bt_tty.rsel_used=false;selwakeup(&bt_tty.rsel);}
-}
-/* Input the client throws away. It still counts for the position in the H4 stream, whose next byte may be inside a packet. */
-static void bt_tty_flush_input(void)
-{
-    while(bt_tty.rx_len) {
-        uint8_t byte;
-        bt_tty_fifo_get(bt_tty.rx,&bt_tty.rx_head,&bt_tty.rx_len,&byte,1);
-        bt_h4_track(&bt_tty.session.rx,&byte,1);
-    }
 }
 static void bt_tty_wake_writers(void)
 {
@@ -185,7 +175,7 @@ bool qbt_transport_resume(bool *enabled)
     const bool resumed=bt_tty_session_resume(&bt_tty.session);
     *enabled=!bt_tty.session.user_off;
     if(resumed && bt_tty.session.held) {
-        /* Held writes get 30 s from the WAKE, not from the sleep entry. */
+        /* Held writes get 30 s from the wake, not from the sleep entry. */
         bt_tty.hold_deadline_ms=qbt_bt_uptime_ms()+30000;
     }
     lck_mtx_unlock(&bt_tty_lock);
@@ -315,7 +305,6 @@ static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag)
     while(bt_tty.rx_len && uio_resid(uio)>0 && !bt_tty_session_status(&bt_tty.session,generation)) {
         uint32_t n=(uint32_t)MIN((user_ssize_t)MIN(bt_tty.rx_len,sizeof(chunk)),uio_resid(uio));
         bt_tty_fifo_get(bt_tty.rx,&bt_tty.rx_head,&bt_tty.rx_len,chunk,n);
-        bt_h4_track(&bt_tty.session.rx,chunk,n);
         taken=true;
         lck_mtx_unlock(&bt_tty_lock);
         error=uiomove((const char *)chunk,(int)n,uio);
@@ -327,7 +316,7 @@ static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag)
     if(taken) bt_kick();
     return error;
 }
-/* A write held across a plain system sleep waits for the wake climb's result on the writer channel (every accepted power result,
+/* A write held across a system sleep waits for the controller's return on the writer channel (every accepted power result,
  * a close and an owner drain wake it); 30 s from the WAKE, then the file retires with EIO (the daemon's restart path stays the
  * fallback). A signal reports as today; IO_NDELAY keeps EAGAIN while held. */
 static int bt_tty_hold_wait(int ioflag,uint64_t generation)
@@ -402,7 +391,6 @@ static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
         if(!error)error=bt_tty_session_status(&bt_tty.session,generation);
         if(error==EAGAIN && bt_tty.session.held)error=bt_tty_hold_wait(ioflag,generation);   /* the sleep won the race */
         if(!error) {
-            bt_h4_track(&bt_tty.session.tx,chunk,n);
             bt_tty_fifo_put(bt_tty.tx,bt_tty.tx_head,&bt_tty.tx_len,chunk,n);
             queued=true;
         }
@@ -440,7 +428,7 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     case BT_TIOCSETA: case BT_TIOCSETAW: case BT_TIOCSETAF:
         /* Recorded for the next TIOCGETA. The line is fixed at 8N1 with RTS/CTS at the speed of the bring-up. */
         memcpy(&bt_tty.termios,data,sizeof(bt_tty.termios));
-        if((uint32_t)cmd==BT_TIOCSETAF)bt_tty_flush_input();
+        if((uint32_t)cmd==BT_TIOCSETAF)bt_tty.rx_head=bt_tty.rx_len=0;
         break;
     case BT_IOSSIOSPEED: {
         uint64_t speed;memcpy(&speed,data,sizeof(speed));
@@ -451,7 +439,7 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     }
     case BT_TIOCFLUSH: {
         int what;memcpy(&what,data,sizeof(what));
-        if(!what || (what&FREAD)) bt_tty_flush_input();
+        if(!what || (what&FREAD)) bt_tty.rx_head=bt_tty.rx_len=0;
         break;
     }
     case BT_TIOCOUTQ: {int n=(int)bt_tty.tx_len;memcpy(data,&n,sizeof(n));break;}
@@ -460,8 +448,11 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     case BT_TIOCDRAIN: {
         struct timespec timeout={1,0};
         const uint64_t generation=bt_tty.session.generation;
-        while((bt_tty.tx_len || bt_tty.tx_busy) && !error && !(error=bt_tty_session_status(&bt_tty.session,generation)))
+        while((bt_tty.tx_len || bt_tty.tx_busy) && !error) {
+            error=bt_tty_session_status(&bt_tty.session,generation);
+            if(error && !bt_tty.session.held)break;   /* parked for a sleep: what is queued goes out after the wake */
             error=msleep(&bt_tty.tx_len,&bt_tty_lock,PZERO|PCATCH,"btdrain",&timeout);
+        }
         if(error==EWOULDBLOCK) error=0;   /* the rest goes out later; the stock transport gives up on an error here */
         break;
     }
@@ -657,17 +648,17 @@ static int bt_poll_state_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)
     char copy[sizeof bt_poll_line];
-    unsigned holds,held,expires,retired,links,awaited;
+    unsigned holds,held,expires,retired;
     lck_mtx_lock(&bt_tty_lock);
     strlcpy(copy, bt_poll_line, sizeof copy);
     holds=bt_tty.hold_sleeps;held=bt_tty.hold_writes_total;expires=bt_tty.hold_expires;
-    retired=bt_tty.retired_sleeps;links=bt_tty.cut_links;awaited=bt_tty.cut_awaited;
+    retired=bt_tty.retired_sleeps;
     lck_mtx_unlock(&bt_tty_lock);
     if (req->newptr) return EPERM;
     /* The worker's poll counters, plus this front end's sleep-hold counters. */
     char line[sizeof copy + 160];
-    snprintf(line,sizeof line,"%s%sholds=%u held-writes=%u hold-expires=%u retired=%u cut-links=%u cut-awaited=%u",
-             copy,copy[0]?" ":"",holds,held,expires,retired,links,awaited);
+    snprintf(line,sizeof line,"%s%sholds=%u held-writes=%u hold-expires=%u retired=%u",
+             copy,copy[0]?" ":"",holds,held,expires,retired);
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -810,7 +801,7 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
     lck_mtx_lock(&bt_tty_lock);
     const bool wake_result=enabled && bt_tty.session.wake==kBtTtyWakePending;
     const bool held_result=enabled && bt_tty.session.held;
-    const bool sleeps=!enabled && power==kBtTtySuspended && bt_tty.session.attached && !bt_tty.session.held;
+    const bool sleeps=!enabled && power==kBtTtySuspended && bt_tty.session.attached;
     bool accepted;
     if(enabled) accepted=bt_tty_session_result(&bt_tty.session,boot);
     else if(power==kBtTtyRunning) accepted=bt_tty_session_fault(&bt_tty.session,boot);
@@ -820,20 +811,8 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
         return false;
     }
     if(sleeps) {
-        bt_tty.cut_links=bt_tty.session.links;
-        bt_tty.cut_awaited=bt_tty.session.awaited;
-        if(!bt_tty.session.held) {
-            ++bt_tty.retired_sleeps;
-            BT_LOG("[bluetooth tty] sleep: file retired (links=%u awaited=%u), bluetoothd starts again at the wake",
-                   bt_tty.cut_links,bt_tty.cut_awaited);
-        }
-    }
-    if(!enabled && power==kBtTtySuspended && bt_tty.session.held) {
-        /* The sleep kept the open file: writes block until the wake climb reports (30 s from the wake). */
-        bt_tty.hold_since_ms=qbt_bt_uptime_ms();
-        bt_tty.hold_deadline_ms=0;
-        ++bt_tty.hold_sleeps;
-        BT_LOG("[bluetooth tty] sleep: file kept (generation %llu), writes held",(unsigned long long)bt_tty.session.generation);
+        ++bt_tty.retired_sleeps;
+        BT_LOG("[bluetooth tty] sleep: the controller loses its power; file retired, bluetoothd starts again at the wake");
     }
     if(firmware) strlcpy(bt_tty.firmware,firmware,sizeof(bt_tty.firmware));
     if(!boot){bt_tty.speed=speed;if(!bt_tty.session.open)bt_tty_termios_default();}
@@ -856,11 +835,18 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
     bt_kick();
     return true;
 }
-void qbt_transport_devices(uint32_t links,uint32_t awaited)
+bool qbt_transport_park(void)
 {
     lck_mtx_lock(&bt_tty_lock);
-    bt_tty_session_devices(&bt_tty.session,links,awaited);
+    const bool parked=bt_tty_session_park(&bt_tty.session);
+    if(parked) {
+        bt_tty.hold_since_ms=qbt_bt_uptime_ms();
+        bt_tty.hold_deadline_ms=0;
+        ++bt_tty.hold_sleeps;
+        BT_LOG("[bluetooth tty] sleep: file kept (generation %llu), writes held",(unsigned long long)bt_tty.session.generation);
+    }
     lck_mtx_unlock(&bt_tty_lock);
+    return parked;
 }
 bool qbt_transport_boot_result(int error,const char *firmware,uint32_t speed)
 {
