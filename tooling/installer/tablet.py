@@ -22,7 +22,7 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import runpy
 import shlex
@@ -286,6 +286,7 @@ class TabletInstaller(Environment):
         self.outputs = {}
         self.state = {}
         self.resumed = False
+        self.esp_stays = False
         self.esp_checked = False
         self.finished = False
         # record() writes from another thread. ESP_TURN is held while the ESP is mounted, unmounted and written by it.
@@ -1754,6 +1755,7 @@ class TabletInstaller(Environment):
         esp = self.read_esp()
         self.state = self.start(esp)
         resumed = self.resumed = self.state is not None
+        returns = False
         if keep and not resumed:
             need(self.installed_layout() is not None and esp.get('identity'),
                  '没有找到可重装的 macOS（未写入任何数据）：请选择“安装” / macOS is not installed here; choose install (nothing was written)',
@@ -1793,6 +1795,12 @@ class TabletInstaller(Environment):
             record = self.backup(esp)
             if 'android' in LAYOUT_SYSTEMS[self.args.layout] and record['android_source']:
                 self.check_aux_boot(record)
+            # An ESP with a backup stays as it is where the table leaves it in its place. Where it does not, the original boot_a goes back to
+            # its partition before, but not where another init_boot_a or vendor_boot_a is beside it: it would be no way back alone.
+            place = lambda table: [(p.first, p.last) for p in table.parts if p.name == ESP_NAME]
+            self.esp_stays = bool(esp.get('android')) and place(self.table) == place(new)
+            returns = bool(esp.get('android')) and not self.esp_stays and \
+                [name for name in TRIPLET if record['android'][name]['sha256'] != record['current'][name]['sha256']] == ['boot_a']
             self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
                               account=bool(self.account), table=asdict(new), completed=[], esp=False)
         actions = [('partition', 'table', 'gpt')] if cmd else []
@@ -1813,7 +1821,7 @@ class TabletInstaller(Environment):
                     ('boot', 'boot', 'boot_a')]
         original = self.table
         handlers = dict(
-            table=lambda name: self.write_table(original, new, cmd),
+            table=lambda name: self.repartition(original, new, cmd, returns),
             grow_linux=lambda name: self.resize_linux_after_merge(merge_info if not resumed else None),
             format=lambda name: self.format_esp(new, keep),
             erase=self.fb.erase,
@@ -1903,10 +1911,29 @@ class TabletInstaller(Environment):
         if self.state.get('table'):
             self.state['table']['last'] = actual.last
 
+    def repartition(self, original, new, cmd, returns):
+        """The GPT. With RETURNS, what it takes away holds the only original boot_a for certain: that goes back to its partition first, where
+        the next start finds it if this one stops before the new ESP has it."""
+        if returns:
+            self.fb.flash('boot_a', self.work / 'backup/android/boot_a.img')
+        self.write_table(original, new, cmd)
+
+    @staticmethod
+    def empty_esp(root):
+        """Remove all but the backup of the original Android."""
+        kept = PurePosixPath(BACKUP.casefold())   # FAT ignores case
+        for path in sorted(root.rglob('*'), reverse=True):
+            rel = PurePosixPath(path.relative_to(root).as_posix().casefold())
+            if rel != kept and kept not in rel.parents and rel not in kept.parents:
+                path.rmdir() if path.is_dir() else path.unlink()
+
     def format_esp(self, table, keep):
         """A fresh FAT32 ESP, or the installed one, with the backup, what a resumed installation needs and the state in
         EFI/UniXNU/Installer/."""
-        if not keep and not self.resumed:
+        if self.esp_stays and not keep and not self.resumed:
+            with self.esp(write=True, table=table) as root:
+                self.empty_esp(root)
+        elif not keep and not self.resumed:
             self.channel.run('blockdev --setrw ' + CFG['disk'])
             self.channel.run(shlex.join(mkfs_esp(table.part(ESP_NAME).first, self.device(ESP_NAME, table))))
         with self.esp(write=True, table=table) as root:

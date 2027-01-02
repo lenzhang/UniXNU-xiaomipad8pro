@@ -236,7 +236,7 @@ class Shell(LocalSerial):
                 assert self.writable and self.checked[-1] == words[-2]
                 assert words[3:6] == ['-w', '-o', 'dirsync']
             store, point = self.path(words[-2]).resolve(), self.path(words[-1])
-            kind = store / '.kind'
+            kind = store.with_name(store.name + '.kind')
             if not kind.is_file() or kind.read_text() != words[2]:
                 raise RuntimeError(f'mount: {words[-2]}: wrong fs type')
             assert self.writable or 'rw' not in words[4].split(','), 'mounted for writing on a read-only disk'
@@ -254,14 +254,14 @@ class Shell(LocalSerial):
                 shutil.rmtree(store)
             store.unlink(missing_ok=True)
             store.mkdir()
-            (store / '.kind').write_text('vfat' if name == 'mkfs.fat' else 'hfsplus')
+            store.with_name(store.name + '.kind').write_text('vfat' if name == 'mkfs.fat' else 'hfsplus')
             t.log.append((name, words))
             t.change(name)
         elif name == 'fsck.hfsplus' or words == ['||', ':'] or name == ':':
             pass
         elif name == 'blkid':
             store = self.path(words[-1]).resolve()
-            kind = store / '.kind'
+            kind = store.with_name(store.name + '.kind')
             return kind.read_text().strip() if kind.is_file() else ''
         elif name in ('e2fsck', 'resize2fs', 'fatlabel'):
             assert self.writable
@@ -273,6 +273,7 @@ class Shell(LocalSerial):
             if store.is_dir():
                 shutil.rmtree(store)
             store.write_bytes(b'')
+            store.with_name(store.name + '.kind').unlink(missing_ok=True)
             t.log.append(('erase', partition))
             t.change('erase')
         elif name == 'sgdisk' and words[1] == '-i':

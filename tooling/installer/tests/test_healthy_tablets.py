@@ -260,7 +260,7 @@ class Healthy(Case):
         store = t.data('linux_rootfs')
         store.unlink()
         store.mkdir()
-        (store / '.kind').write_text('ext4')
+        store.with_name(store.name + '.kind').write_text('ext4')
         app = self.app(t, 'update', release=Release(t, version='0.3.0'), keep_shared=False)
         with self.failing(app, 'e2fsck', RuntimeError('UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.')):
             app.run()

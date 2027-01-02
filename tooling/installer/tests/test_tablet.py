@@ -74,15 +74,16 @@ class Transactions(Case):
             self.assertEqual(shared['default']['version'], esp_update['default']['version'])
         return esp
 
-    def cuts(self, prepare, run, check, every=1):
+    def cuts(self, prepare, run, check, every=1, until=None):
         """RUN(tablet) with the power gone at each change of the storage in turn, then again to the end after being cut a second time at the
-        first change it makes; CHECK(tablet) after each. PREPARE() makes the tablet before. Returns the number of changes."""
+        first change it makes; CHECK(tablet) after each. UNTIL: only the first so many changes. PREPARE() makes the tablet before. Returns the
+        number of changes."""
         t = prepare()
         t.changes = 0
         run(t).run()
         count = t.changes
         check(t)
-        for cut in range(0, count, every):
+        for cut in range(0, min(count, until or count), every):
             with self.subTest(cut=cut, of=count):
                 t = prepare()
                 t.changes = 0
@@ -197,6 +198,46 @@ class Transactions(Case):
             if id(t) in kept:   # one identity from the first write on
                 self.assertEqual(esp[identity.FILE], kept.pop(id(t)))
         self.assertGreater(self.cuts(self.tablet, again, check), 60)
+
+    def over_an_earlier_one(self, layout, sizes=None, stays=False):
+        """The ESP of the earlier installation holds the only copy of Android's own boot images: boot_a is ours, and this tablet has no
+        boot_b and no archive of Ubuntu's."""
+        def run(t):
+            return self.app(t, 'install', layout, sizes=sizes)
+
+        def check(t):
+            esp = self.check(t, layout)
+            self.assertEqual({name: esp.get(f'{tablet.BACKUP}/android/{name}.img') for name in tablet.TRIPLET}, t.triplet)
+            self.assertNotIn('EFI/UniXNU/left', esp)
+            if stays:
+                self.assertEqual(sum(entry[0] == 'mkfs.fat' for entry in t.log), 1)
+            self.app(t, 'restore-android').run()
+            self.assertEqual({name: t.boot(name) for name in tablet.TRIPLET}, t.triplet)
+
+        def prepare():
+            t = self.installed()
+            (t.data('esp') / 'EFI/UniXNU/left').write_bytes(b'of the earlier one')
+            return t
+        self.cuts(prepare, run, check, until=36)   # until the backup is on the new ESP; everything after is test_a_cut_installation_goes_on
+
+    def test_a_cut_over_an_earlier_installation_leaves_androids_own_boot_images(self):
+        self.over_an_earlier_one('android-linux-macos', stays=True)
+
+    def test_a_cut_while_the_esp_moves_leaves_androids_own_boot_images(self):
+        self.over_an_earlier_one('android-linux-macos', dict(android=40))
+
+    def test_a_cut_while_android_goes_leaves_its_own_boot_images(self):
+        self.over_an_earlier_one('macos')
+
+    def test_another_init_boot_stays_beside_ours(self):
+        """The original boot_a goes back only where the partitions beside it are the original ones too."""
+        t = self.installed()
+        place = t.root / 'dev/disk/by-partlabel/init_boot_a'
+        place.write_bytes(b'rooted'.ljust(len(t.triplet['init_boot_a']), b'.'))
+        t.log.clear()
+        self.app(t, 'install', 'macos').run()
+        self.assertEqual([entry[1] for entry in t.log if entry[0] == 'flash'], ['macos_nvram', 'boot_a'])
+        self.assertEqual(t.files()[f'{tablet.BACKUP}/android/boot_a.img'], t.triplet['boot_a'])
 
     def test_reinstalling_macos_keeps_android_linux_and_the_menu(self):
         mine = ('[[entry]]\nid = "ubuntu"\ntitle = "Ubuntu"\ntype = "linux"\npath = "Ubuntu/Image"\n')
@@ -890,7 +931,7 @@ class Transactions(Case):
         linux_store.unlink()
         archive_dir = linux_store / tablet.LINUX_SWITCH_ARCHIVE
         archive_dir.mkdir(parents=True)
-        (linux_store / '.kind').write_text('ext4')
+        linux_store.with_name(linux_store.name + '.kind').write_text('ext4')
         for name, raw in t4.triplet.items():
             (archive_dir / f'{name}.img').write_bytes(raw)
         self.app(t4, 'install', 'android-macos').run()
@@ -979,7 +1020,7 @@ class Transactions(Case):
         linux_store = t_large.data('linux_rootfs')
         linux_store.unlink()
         linux_store.mkdir()
-        (linux_store / '.kind').write_text('ext4')
+        linux_store.with_name(linux_store.name + '.kind').write_text('ext4')
         large_gpt = dict(t_large.parts)
         self.app(t_large, 'update', release=Release(t_large, **NEW)).run()
         self.assertIn('shared_data', t_large.parts)
