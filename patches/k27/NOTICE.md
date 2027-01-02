@@ -127,6 +127,7 @@ POSSIBILITY OF SUCH DAMAGE.
 - 0242 What a program writes past a mapped file's end is clean once synced. yzddmr6/onepluspad-2pro-macos [`7382ae60`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/7382ae606027326489fbb870d8b1f0056b5e12bf), the change to its patch of 16 KiB pages for programs; `tooling/k27/user-pages/test_page_ends.c` as of that commit (BSD-2-Clause-Patent). APSL-2.0, 2026 yzddmr6 and contributors.
 - 0243 A compressed file that could not be read is asked again. GuangYiDing/OPPO-Pad-Mini-macOS-Release [pull request 522](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/522) (APSL-2.0, 2026-2027 GuangYiDing and contributors), open when it was read; the comments are ours.
 - 0244 External power ends the low battery condition. yzddmr6/onepluspad-2pro-macos [`fb8f5aa1`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/fb8f5aa1b41fcd0dc588c422f5bfd74ee7369a8f), `pmrd-external-power-ends-the-low-battery-condition.patch`. APSL-2.0, 2026 yzddmr6 and contributors.
+- 0245 A question who holds a queue names no owner. GuangYiDing/OPPO-Pad-Mini-macOS-Release [pull request 282](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/282), its patch 0054 (APSL-2.0, 2026-2027 GuangYiDing and contributors), origin yzddmr6/onepluspad-2pro-macos `529fb4024`. Takes out the part of 0156 for `bsd/kern/kern_event.c`.
 
 yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 

@@ -171,6 +171,18 @@ class Upstream(unittest.TestCase):
         self.assertFalse(self.run_c(program % once(part, '(lowBatteryCondition || lastSleepReason == kIOPMSleepReasonLowPower)',
                                                    'lowBatteryCondition')))
 
+    def test_who_holds_a_queue(self):
+        source = self.source(EVENT)
+        look = between(source, '#define NOTE_WL_DISCOVER_ONLY', 'static inline void\nfilt_wllock(')
+        attach, touch = self.function(EVENT, 'filt_wlattach'), self.function(EVENT, 'filt_wltouch')
+        passes = lambda *parts: self.run_c('workloop_question.c', {'workloop.h': '\n'.join(parts)})
+        self.assertTrue(passes(look, attach, touch))
+        self.assertFalse(passes(look, once(attach, 'if (filt_wlonly_look(kev)) {', 'if (0) {'), touch))
+        self.assertFalse(passes(look, attach, once(touch, 'if (filt_wlonly_look(kev)) {', 'if (0) {')))
+        # no thread is noted as an owner that does not know of it
+        self.assertNotIn('TENTATIVE', source)
+        self.assertNotIn('DISCOVER_ONLY', self.function(EVENT, 'filt_wlupdate'))
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

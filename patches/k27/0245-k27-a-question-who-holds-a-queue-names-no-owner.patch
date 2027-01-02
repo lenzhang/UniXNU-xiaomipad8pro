@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 23:55:00 +0800
+Subject: [PATCH] k27 0245: a question who holds a queue names no owner
+
+SPDX-License-Identifier: APSL-2.0
+
+macOS 27's libdispatch asks who holds a queue before it waits for it:
+NOTE_WL_SYNC_WAKE and NOTE_WL_DISCOVER_OWNER with the bit 0x200. 0156 answered by
+noting the thread in the debounce word as a tentative owner of the workloop.
+That thread need not be the owner and is not told that it was named, and while a
+workloop has an owner no thread is asked for: work could wait for ever.
+
+The question changes nothing now. As a new knote it fails without an error, so
+the caller gets its receipt and no knote stays behind as a wake-up; on a knote
+that waits already it is no wake-up either. 0156's tentative owner is gone.
+
+From GuangYiDing/OPPO-Pad-Mini-macOS-Release pull request 282, its patch 0054, whose
+origin is yzddmr6/onepluspad-2pro-macos 529fb4024 (APSL-2.0, 2026 yzddmr6 and
+contributors). They measured 39.7 million operations without an error with it,
+and whole programs that hung with the tentative owner.
+tooling/k27/test-k27-upstream-0102.py,
+test_who_holds_a_queue.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/kern/kern_event.c | 86 +++++++++++++++++----------------------------------
+ 1 file changed, 29 insertions(+), 57 deletions(-)
+
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a643b1c..fafd412 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1998,15 +1998,24 @@ SECURITY_READ_ONLY_EARLY(static struct filterops) user_filtops = {
+ #pragma mark workloop_filtops
+ 
+ #define EPREEMPTDISABLED (-1)
+-#define EDISCOVERONLY    (-2)
+ 
+ /*
+- * EVFILT_WORKLOOP modifier (discover-only owner probe): populate kqwl_owner
+- * tentatively from the debounce word without leaving a knote or waking waiters.
++ * Before a thread waits for a queue in front of a workloop, macOS 27's
++ * libdispatch asks who holds that queue: NOTE_WL_SYNC_WAKE and
++ * NOTE_WL_DISCOVER_OWNER with this bit, which we read as "only look".
++ *
++ * The thread that holds the queue is not noted as the owner of the workloop. It
++ * need not be the owner, nothing tells it that it was named, and as long as
++ * there is an owner no thread is asked for.
+  */
+-#define NOTE_WL_DISCOVER_ONLY   0x00000200
+-#define NOTE_WL_UPDATES_MASK_V2 (NOTE_WL_UPDATES_MASK | NOTE_WL_DISCOVER_ONLY)
+-#define KQ_WL_OWNER_TENTATIVE   ((kq_state_t)0x4000)
++#define NOTE_WL_DISCOVER_ONLY    0x00000200
++
++static inline bool
++filt_wlonly_look(const struct kevent_qos_s *kev)
++{
++	return (kev->fflags & (NOTE_WL_COMMANDS_MASK | NOTE_WL_DISCOVER_ONLY)) ==
++	       (NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_ONLY);
++}
+ 
+ static inline void
+ filt_wllock(struct kqworkloop *kqwl)
+@@ -2174,7 +2183,7 @@ again:
+ 			 * But only keep the last round of "update" bits we acted on which helps
+ 			 * debugging a lot.
+ 			 */
+-			kn->kn_sfflags &= ~NOTE_WL_UPDATES_MASK_V2;
++			kn->kn_sfflags &= ~NOTE_WL_UPDATES_MASK;
+ 			kn->kn_sfflags |= kev->fflags;
+ 			if (kev->fflags & NOTE_WL_SYNC_WAKE) {
+ 				needs_wake = (kn->kn_thread != THREAD_NULL);
+@@ -2198,37 +2207,19 @@ again:
+ 	 * Commit ownership and QoS changes if any, possibly wake up waiters
+ 	 */
+ 
+-	/* Even an unchanged owner may need to be confirmed or relinquished. */
+-	bool owner_update = error == 0 && cur_owner != THREAD_NULL &&
+-	    (kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER));
+-	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake && !owner_update) {
++	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake) {
+ 		goto out;
+ 	}
+ 
+ 	kqlock(kqwl);
+-	if ((kev->fflags & NOTE_WL_DISCOVER_ONLY) &&
+-	    (cur_owner != THREAD_NULL || kqr_thread(kqr) != THREAD_NULL || new_owner == THREAD_NULL)) {
+-		new_owner = cur_owner;
+-		kqunlock(kqwl);
+-		goto out;
+-	}
+ 
+ 	/* If already tracked as servicer, don't track as owner */
+ 	if (new_owner == kqr_thread(kqr)) {
+ 		new_owner = THREAD_NULL;
+ 	}
+-	if (owner_update && (kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER)) ==
+-	    NOTE_WL_THREAD_REQUEST && (kqwl->kqwl_state & KQ_WL_OWNER_TENTATIVE)) {
+-		new_owner = THREAD_NULL;
+-	}
+ 
+ 	if (cur_owner != new_owner) {
+ 		kqwl->kqwl_owner = new_owner;
+-		if (new_owner && (kev->fflags & NOTE_WL_DISCOVER_ONLY)) {
+-			kqwl->kqwl_state |= KQ_WL_OWNER_TENTATIVE;
+-		} else {
+-			kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
+-		}
+ 		if (new_owner == extra_thread_ref) {
+ 			/* we just transfered this ref to kqwl_owner */
+ 			extra_thread_ref = THREAD_NULL;
+@@ -2250,10 +2241,6 @@ again:
+ 		    kqwl->kqwl_wakeup_qos) {
+ 			action = KQWL_UTQ_REDRIVE_EVENTS;
+ 		}
+-	} else if (owner_update && extra_thread_ref &&
+-	    (kev->fflags & (NOTE_WL_DISCOVER_ONLY | NOTE_WL_DISCOVER_OWNER)) ==
+-	    NOTE_WL_DISCOVER_OWNER && (kqwl->kqwl_state & KQ_WL_OWNER_TENTATIVE)) {
+-		kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
+ 	}
+ 
+ 	if (action != KQWL_UTQ_NONE) {
+@@ -2348,9 +2335,6 @@ out:
+ 	if (extra_thread_ref) {
+ 		thread_deallocate_safe(extra_thread_ref);
+ 	}
+-	if (error == 0 && (kev->fflags & NOTE_WL_DISCOVER_ONLY)) {
+-		return EDISCOVERONLY;
+-	}
+ 	return error;
+ }
+ 
+@@ -2463,10 +2447,6 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+ 	case NOTE_WL_THREAD_REQUEST:
+-		if (kn->kn_sfflags & NOTE_WL_DISCOVER_ONLY) {
+-			error = EINVAL;
+-			goto out;
+-		}
+ 		if (kn->kn_id != kqwl->kqwl_dynamicid) {
+ 			error = EINVAL;
+ 			goto out;
+@@ -2499,15 +2479,6 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+-		if ((kn->kn_sfflags & (NOTE_WL_DISCOVER_ONLY | NOTE_WL_DISCOVER_OWNER)) ==
+-		    NOTE_WL_DISCOVER_ONLY) {
+-			error = EINVAL;
+-			goto out;
+-		}
+-		if ((kn->kn_sfflags & NOTE_WL_DISCOVER_ONLY) && kn->kn_qos != 0) {
+-			error = EINVAL;
+-			goto out;
+-		}
+ 		break;
+ 
+ 	case NOTE_WL_SYNC_IPC:
+@@ -2515,8 +2486,7 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER |
+-		    NOTE_WL_DISCOVER_ONLY)) {
++		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2526,6 +2496,12 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 		goto out;
+ 	}
+ 
++	if (filt_wlonly_look(kev)) {
++		/* a knote would stay as a wake-up for the thread: fail the attach without an error */
++		knote_set_error(kn, 0);
++		return 0;
++	}
++
+ 	if (command == NOTE_WL_SYNC_IPC) {
+ 		error = filt_wlupdate_sync_ipc(kqwl, kn, kev, FILT_WLATTACH);
+ 	} else {
+@@ -2539,8 +2515,7 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ out:
+ 	if (error) {
+ 		/* If userland wants ESTALE to be hidden, fail the attach anyway */
+-		if ((error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE)) ||
+-		    error == EDISCOVERONLY) {
++		if (error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE)) {
+ 			error = 0;
+ 		}
+ 		knote_set_error(kn, error);
+@@ -2702,8 +2677,7 @@ filt_wlvalidate_kev_flags(struct knote *kn, struct kevent_qos_s *kev,
+ 	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
+ 
+-	if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_ONLY)) &&
+-	    (kev->flags & EV_DELETE)) {
++	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
+ 		return EINVAL;
+ 	}
+ 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
+@@ -2769,8 +2743,8 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
+ 		goto out;
+ 	}
+ 
+-	/* Leave the waiter's saved state and debug record untouched. */
+-	if (kev->fflags & NOTE_WL_DISCOVER_ONLY) {
++	if (filt_wlonly_look(kev)) {
++		/* the thread may be waiting, or about to: this is no wake-up */
+ 		return result;
+ 	}
+ 
+@@ -2826,7 +2800,7 @@ filt_wlallow_drop(struct knote *kn, struct kevent_qos_s *kev)
+ 		error = filt_wlupdate(kqwl, kn, kev, 0, FILT_WLDROP);
+ 		filt_wlremember_last_update(kn, kev, error);
+ 	}
+-	assert(error != EPREEMPTDISABLED && error != EDISCOVERONLY);
++	assert(error != EPREEMPTDISABLED);
+ 
+ out:
+ 	if (error) {
+@@ -3456,7 +3430,6 @@ kqworkloop_dealloc(struct kqworkloop *kqwl, bool hash_remove)
+ 		}
+ 		thread_deallocate(cur_owner);
+ 		kqwl->kqwl_owner = THREAD_NULL;
+-		kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
+ 	}
+ 
+ 	if (kqwl->kqwl_state & KQ_HAS_TURNSTILE) {
+@@ -5701,7 +5674,6 @@ kqueue_threadreq_bind(struct proc *p, workq_threadreq_t kqr, thread_t thread,
+ 			 * owners and everything would basically go downhill from here.
+ 			 */
+ 			kqu.kqwl->kqwl_owner = THREAD_NULL;
+-			kqu.kqwl->kqwl_state &= ~KQ_WL_OWNER_TENTATIVE;
+ 			if (kqworkloop_override(kqu.kqwl)) {
+ 				thread_drop_kevent_override(thread);
+ 			}
+-- 
+2.50.1
+
