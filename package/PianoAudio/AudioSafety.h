@@ -2,7 +2,7 @@
 /* The speaker-safety half of PianoAudio's output path (docs/drivers/audio.md 10.2): no speaker protection runs on piano, so every
  * period the kernel hands the DSP goes through this chain, below whatever the HAL does:
  *   stereo (or mono) S16 -> the four slots FL FR LS RS (top left, top right, bottom left, bottom right in landscape)
- *   -> DC blocker (one-pole high-pass, -3 dB near 38 Hz) -> digital gain (<= 0 dB) -> fade in/out -> clamp to +-ceiling
+ *   -> DC blocker (one-pole high-pass, -3 dB near 38 Hz) -> digital gain (<= 0 dB) -> fade in/out -> soft knee at +-ceiling
  * with the ceiling at most -1 dBFS (AUDIO_CEILING_MAX, compile time) and -20 dBFS (AUDIO_CEILING_TEST) until level 8; the test tone
  * (1 kHz, <= -20 dBFS, <= 3 s, 20 ms ramps); the stream guard (a 5 s watchdog for tests, a DSP error, a late period or an amplifier
  * status change stops the stream: zeros, graph stop, amplifiers powered down); and the PCM ring between the macOS engine and the DSP.
