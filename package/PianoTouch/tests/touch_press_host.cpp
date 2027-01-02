@@ -304,12 +304,12 @@ struct Recorded {
   static constexpr int kFrames = int(sizeof kRestingFinger / sizeof kRestingFinger[0]);
   static constexpr double kFrameMs = 1000.0 / 120;
   Tracker tr;
-  int frame = 0;
+  int count = 0;
   Recorded() { trackerReset(tr, TrackConfig()); }
-  // The next recorded frame, moved on by (x, y) mm.
+  // The next recorded frame, moved on by (x, y) mm; past the last one the recording runs back.
   const Track &next(double x = 0, double y = 0)
   {
-    const RestingFrame &f = kRestingFinger[frame];
+    const RestingFrame &f = kRestingFinger[count < kFrames ? count : 2 * kFrames - 2 - count];
     MatrixPoint p{};
     p.x = 1600 + f.x + int32_t(std::lround(x / kMmPerPx));
     p.y = 1000 + f.y + int32_t(std::lround(y / kMmPerPx));
@@ -318,7 +318,7 @@ struct Recorded {
     p.area = 20;
     p.blobPeaks = 1;
     p.strong = true;
-    trackerUpdate(tr, &p, 1, uint64_t(1000 + frame++ * kFrameMs));
+    trackerUpdate(tr, &p, 1, uint64_t(1000 + count++ * kFrameMs));
     return tr.t[0];
   }
 };
@@ -331,7 +331,7 @@ void testRecordedRest()
   r.next();
   double longest = 0, decoded = 0;
   int steps = 0, back = 0, large = 0, hops = 0, dx = 0, dy = 0;
-  while (r.frame < Recorded::kFrames) {
+  while (r.count < Recorded::kFrames) {
     const int32_t x = r.tr.t[0].x, y = r.tr.t[0].y, rawX = r.tr.t[0].rawX, rawY = r.tr.t[0].rawY;
     const Track &t = r.next();
     const double own = std::hypot(t.rawX - rawX, t.rawY - rawY);
@@ -348,6 +348,35 @@ void testRecordedRest()
   std::printf("    a recorded finger holds a place: %d steps, %d of them back, %d of 3 px or more (%d not the finger's), the longest %.2f mm (decoded %.2f)\n",
               steps, back, large, hops, longest, decoded);
   CHECK(back == 0 && hops == 0 && longest <= decoded);
+}
+
+// It sets off out of its rest, in eight directions from seven moments: how much later than the finger the touch has gone 0.25 mm. v1.3.8
+// (a hold of 5 px, a filter that did not trail) is the measure: less than half a frame later than it at any speed.
+void testRecordedStart()
+{
+  struct Start { double speed, before; };
+  for (const Start &s : {Start{5, 76.5}, {10, 40.6}, {20, 22.0}, {50, 11.8}, {100, 5.8}, {200, 7.1}}) {
+    double late = 0;
+    int n = 0;
+    for (int from = 230; from <= 290; from += 10)
+      for (int way = 0; way < 8; ++way) {
+        const double ux = std::cos(way * M_PI / 4), uy = std::sin(way * M_PI / 4);
+        Recorded r;
+        while (r.count <= from) r.next();
+        CHECK(r.tr.hold[0].still);
+        const int32_t x = r.tr.t[0].x, y = r.tr.t[0].y;
+        for (int i = 1; i <= 60; ++i) {
+          const double d = s.speed * i / 120;
+          const Track &t = r.next(d * ux, d * uy);
+          if (((t.x - x) * ux + (t.y - y) * uy) * kMmPerPx < 0.25) continue;
+          late += i * Recorded::kFrameMs - 250 / s.speed;
+          ++n;
+          break;
+        }
+      }
+    std::printf("    the recorded finger sets off at %3.0f mm/s: the touch is at 0.25 mm %.1f ms after it (v1.3.8: %.1f)\n", s.speed, late / n, s.before);
+    CHECK(n == 7 * 8 && late / n < s.before + Recorded::kFrameMs / 2);
+  }
 }
 
 // The script of tooling/native/piano-touch-press/README.md: the injected finger rolls 0.95 mm as it presses, and the touch stays.
@@ -403,6 +432,7 @@ int main()
   testStill();
   testMoving();
   testRecordedRest();
+  testRecordedStart();
   testTrace();
   testInjected();
   std::printf("touch_press_host: %u checks, %u failed\n", gChecks, gFailed);

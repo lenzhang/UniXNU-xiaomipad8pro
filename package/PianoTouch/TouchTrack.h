@@ -38,7 +38,7 @@ struct TrackConfig {
   int32_t jitterPx = 2;          // its position changes only past this, and by what is past it
   uint32_t stillMs = 250;        // a finger that stayed within stillPx this long is still (0: never)
   int32_t stillPx = 3;           // 0.22 mm in 250 ms: slower than any stroke
-  int32_t holdPx = 5;            // a still finger moves past this: 0.37 mm, the noise
+  int32_t holdPx = 4;            // a still finger moves past this (piano-thp's axis lock: 4 px), 0.30 mm; jitterPx comes on top
   int32_t pressPx = 20;          // and this much more, by the share its load changed: 1.5 mm
   uint32_t palmNodes = 48;       // a blob this large is a palm (0: no palm by size)
   uint32_t palmPeaks = 3;        // a blob with this many peaks is a palm (0: no palm by peaks)
