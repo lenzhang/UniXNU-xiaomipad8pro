@@ -746,6 +746,8 @@ class PianoKeyboard : public IOService {
   void serve();
   bool readFrame();
   void dispatch(const Report &r);
+  void touched(const uint8_t *report, uint64_t now);
+  void liftTick(uint64_t now);
   void coverAttached(uint8_t state);
   bool sendAttachCommands(int light, uint8_t state, const char **attachQuery = nullptr);
   bool sendCommand(const Command &cmd, bool log = false);
@@ -1784,6 +1786,61 @@ IOReturn PianoKeyboard::sendKeys()
   return result;
 }
 
+// A touchpad report, or the lift that waited (null: Pointer::lift), to both HID devices.
+void PianoKeyboard::touched(const uint8_t *report, uint64_t now)
+{
+  uint8_t out[2][kPointerBytes];
+  CoverMtOut mo;
+  CoverMtOut *const mt = gArgs.mt ? &mo : nullptr;
+  const unsigned n = report ? fPointer.touch(report, now, out, mt) : fPointer.lift(out, mt);
+  // Before either HID route: the first sample of a touch gives no report at all.
+  if (fPointer.gpuBoost(now) && fCover.display() != 0 && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE))
+    piano_gpu_contact_begin();
+  for (unsigned i = 0; i < n; ++i) {
+    const IOReturn rc = send(Kind::touchpad, out[i], kPointerBytes);
+    if (fHid[1] && ++fPointerSent <= 3) note("pointer report %u to macOS: %s", fPointerSent, rc ? "handleReport FAILED" : "handleReport ok");
+  }
+  // The claimed frames (two or more counted fingers, through the end sequences) to the multitouch device.
+  if (mo.frameCount) fMtClock.paced(mtElapsedMs(now));
+  for (unsigned i = 0; i < mo.frameCount; ++i) {
+    sendMt(mo.frames[i], now);
+    if (fDelivery.resync) break;
+  }
+  // A three-finger swipe (piano-keyboard-gestures=1): Control + the arrow through the keyboard device.
+  const Swipe swipe = fPointer.takeSwipe();
+  if (swipe != Swipe::none) {
+    uint8_t keys[4][kKeyboardBytes];
+    const unsigned k = fKeyFilter.shortcut(swipeUsage(swipe), keys);
+    IOReturn rc = kIOReturnSuccess;
+    for (unsigned i = 0; i < k; ++i) {
+      const IOReturn one = send(Kind::keyboard, keys[i], kKeyboardBytes);
+      if (one != kIOReturnSuccess) rc = one;
+    }
+    if (++fSwipesSent <= 50 || fSwipesSent % 20 == 0)
+      note("gesture %u: three-finger swipe %s: %s", fSwipesSent, swipeName(swipe), rc ? "handleReport FAILED" : "sent");
+  }
+  Gesture g;
+  if (fPointer.takeGesture(&g)) {   // every one: a problem report carries these lines, and a false click is one touch among hundreds (W-618)
+    char gap[80] = "";
+    if (g.gaps)
+      snprintf(gap, sizeof gap, ", %u empty report%s bridged (%u ms, count %u, flags %02x %02x %02x)", g.gaps, g.gaps == 1 ? "" : "s",
+               g.gapMs, g.gapCount, g.gapFlags[0], g.gapFlags[1], g.gapFlags[2]);
+    note("touch gesture %u: %u finger%s, %u ms, (%d,%d) -> (%d,%d), travel %u, %u moves, %u scrolls%s%s%s%s%s%s%s%s%s",
+         fPointer.gestures(), g.most, g.most == 1 ? "" : "s", g.ms, g.x0, g.y0, g.x1, g.y1, g.travel, g.moves, g.scrolls,
+         !g.pressed ? "" : g.pressButton == 2 ? ", pressed (right)" : ", pressed (left)",
+         g.tap == 1 ? ", TAP (left click)" : g.tap == 2 ? ", TAP (right click)" : g.tap == 4 ? ", TAP (middle click)" : "",
+         g.dragged ? ", a drag after a tap" : "", g.vetoed ? ", tap dropped (a finger on the screen)" : "",
+         g.rested ? ", a resting thumb left out" : "", g.typing ? ", ignored (typing)" : "",
+         g.swipe != Swipe::none ? ", three-finger swipe " : "", g.swipe != Swipe::none ? swipeName(g.swipe) : "", gap);
+  }
+}
+
+// The fingers have been away long enough: that was the lift.
+void PianoKeyboard::liftTick(uint64_t now)
+{
+  if (fPointer.liftDue() && now >= fPointer.liftDue()) touched(nullptr, now);
+}
+
 void PianoKeyboard::dispatch(const Report &r)
 {
   char line[220];
@@ -1825,9 +1882,8 @@ void PianoKeyboard::dispatch(const Report &r)
     if (!fScriptDueMs && (!fGate.pass() || fSession.pad.userDisabled)) return;   // a test's script needs no cover
     if (!fTouchSeen) note("touchpad detected (first report 0x19): a cover with a touchpad");
     fTouchSeen = true;
-    uint8_t out[2][kPointerBytes];
-    CoverMtOut mo;
     const uint64_t now = nowMs();
+    liftTick(now);
     // A pause within a touch is either quiet on the line or a worker that was away from it.
     if (fLastTouchMs && fPointer.occupied()) {
       const uint64_t gap = now - fLastTouchMs;
@@ -1845,42 +1901,7 @@ void PianoKeyboard::dispatch(const Report &r)
       fPointer.mtRestart();
     }
     backlight(fBacklight.input(now), "backlight (a touch after idle)");
-    const unsigned n = fPointer.touch(r.bytes, now, out, gArgs.mt ? &mo : nullptr);
-    // Before either HID route: the first sample of a touch gives no report at all.
-    if (fPointer.gpuBoost(now) && fCover.display() != 0 && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE))
-      piano_gpu_contact_begin();
-    for (unsigned i = 0; i < n; ++i) {
-      const IOReturn rc = send(Kind::touchpad, out[i], kPointerBytes);
-      if (fHid[1] && ++fPointerSent <= 3) note("pointer report %u to macOS: %s", fPointerSent, rc ? "handleReport FAILED" : "handleReport ok");
-    }
-    // The claimed frames (two or more counted fingers, through the end sequences) to the multitouch device.
-    if (mo.frameCount) fMtClock.paced(mtElapsedMs(now));
-    for (unsigned i = 0; i < mo.frameCount; ++i) {
-      sendMt(mo.frames[i], now);
-      if (fDelivery.resync) break;
-    }
-    // A three-finger swipe (piano-keyboard-gestures=1): Control + the arrow through the keyboard device.
-    const Swipe swipe = fPointer.takeSwipe();
-    if (swipe != Swipe::none) {
-      uint8_t keys[4][kKeyboardBytes];
-      const unsigned k = fKeyFilter.shortcut(swipeUsage(swipe), keys);
-      IOReturn rc = kIOReturnSuccess;
-      for (unsigned i = 0; i < k; ++i) {
-        const IOReturn one = send(Kind::keyboard, keys[i], kKeyboardBytes);
-        if (one != kIOReturnSuccess) rc = one;
-      }
-      if (++fSwipesSent <= 50 || fSwipesSent % 20 == 0)
-        note("gesture %u: three-finger swipe %s: %s", fSwipesSent, swipeName(swipe), rc ? "handleReport FAILED" : "sent");
-    }
-    Gesture g;
-    if (fPointer.takeGesture(&g))   // every one: a problem report carries these lines, and a false click is one touch among hundreds (W-618)
-      note("touch gesture %u: %u finger%s, %u ms, (%d,%d) -> (%d,%d), travel %u, %u moves, %u scrolls%s%s%s%s%s%s%s%s",
-           fPointer.gestures(), g.most, g.most == 1 ? "" : "s", g.ms, g.x0, g.y0, g.x1, g.y1, g.travel, g.moves, g.scrolls,
-           !g.pressed ? "" : g.pressButton == 2 ? ", pressed (right)" : ", pressed (left)",
-           g.tap == 1 ? ", TAP (left click)" : g.tap == 2 ? ", TAP (right click)" : g.tap == 4 ? ", TAP (middle click)" : "",
-           g.dragged ? ", a drag after a tap" : "", g.vetoed ? ", tap dropped (a finger on the screen)" : "",
-           g.rested ? ", a resting thumb left out" : "", g.typing ? ", ignored (typing)" : "",
-           g.swipe != Swipe::none ? ", three-finger swipe " : "", g.swipe != Swipe::none ? swipeName(g.swipe) : "");
+    touched(r.bytes, now);
     return;
   }
   case kIdMouse: {
@@ -1946,6 +1967,7 @@ void PianoKeyboard::waitForEdge(uint32_t control, PollMode mode)
   }
   due.add(fCover.deadline());
   due.add(fScriptDueMs);
+  due.add(fPointer.liftDue());
   if (fHall >= 0 && !fIrq.hall.live() && !fHallDebounce.pending()) due.add(fHallNextMs);
   if (!fIrq.status.live()) due.add(now + fPoll.config().hallMs);
   const bool recovering = fConsecutiveErrors >= 50;
@@ -2103,6 +2125,7 @@ void PianoKeyboard::serve()
       fKeepaliveMs = now + 12000;
     }
     playTouch(nowMs());
+    liftTick(nowMs());
     backlight(fBacklight.tick(nowMs()), "backlight (idle: off)");
     authTick(nowMs());
     const uint64_t elapsed = now - fStartMs;

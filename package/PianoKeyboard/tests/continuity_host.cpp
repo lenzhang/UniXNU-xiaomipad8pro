@@ -400,7 +400,9 @@ int main() {
     if (contactBoosts != 1) return false;
     input(d,{two,move});                // inside the 64 ms after the landing
     if (contactBoosts != 1) return false;
-    input(d,{kLift,two});               // a new touch, at once
+    input(d,{kLift});
+    now += kLiftWaitMs;
+    input(d,{two});                     // a new touch, as soon as the lift is one
     if (contactBoosts != 2) return false;
     now += 150;
     input(d,{two,two});                 // it rests
@@ -438,6 +440,8 @@ int main() {
     if (contactBoosts != 2) return false;
     // A palm cancellation ends ContactBoost without asking for a boost, and the next finger asks immediately.
     input(d,{kKeysUp,kLift});
+    now += kLiftWaitMs;
+    d.liftTick(now);                    // the worker's deadline
     now += 400;
     contactBoosts = 0;
     input(d,{one});
@@ -453,6 +457,44 @@ int main() {
     now += 10;
     input(d,{one});   // within 64 ms of the palm cancel, still treated as a fresh first contact
     return contactBoosts == 2;
+  });
+  runCase("a tap is sent when its lift has lasted, not for a report without a contact (W-618)", [&](auto &d) {
+    attach(d);
+    now += 1000;
+    auto &clicks = d.fHid[1]->reports;
+    auto &frames = d.fMtHid->reports;
+    const size_t clicked = clicks.size(), framed = frames.size();
+    const auto one = contacts(0,1,{{1,500,500}});
+    input(d,{one});
+    now += 57;
+    input(d,{kLift});
+    if (d.fPointer.liftDue() != now + kLiftWaitMs) return false;
+    now += 11;
+    d.liftTick(now);
+    input(d,{two});                     // back, with the second finger
+    now += 8;
+    input(d,{move});
+    d.liftTick(now);
+    if (clicks.size() != clicked || frames.size() != framed + 2 || d.fPointer.liftDue()) return false;
+    now += 400;
+    input(d,{kLift});                   // a scroll's lift waits for nothing
+    if (clicks.size() != clicked || d.fPointer.liftDue()) return false;
+    now += 1000;
+    input(d,{one});
+    now += 57;
+    input(d,{kLift});
+    now += kLiftWaitMs - 1;
+    d.liftTick(now);
+    if (clicks.size() != clicked) return false;
+    d.liftTick(++now);
+    if (clicks.size() != clicked + 2 || clicks[clicked][0] != 1 || clicks[clicked + 1][0]) return false;
+    now += 1000;
+    input(d,{one});
+    now += 57;
+    input(d,{kLift});
+    now += 30;                          // the worker came late: the next report finds the lift first
+    input(d,{two});
+    return clicks.size() == clicked + 4 && frames.size() > framed + 2;
   });
   runCase("relative mouse GPU hints: movement, wheel and button pre-wake at 64 ms cadence before touchpad reports", [&](auto &d) {
     attach(d);

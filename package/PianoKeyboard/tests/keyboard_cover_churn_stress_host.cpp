@@ -103,6 +103,7 @@ static void interruptChord(CoverFixture &cover, unsigned round, uint64_t ms, con
   // A fresh tap needs no idle wait even if the interrupted chord had just started the typing guard.
   const auto fresh = contacts(0, 1, {{1, 800, 900}});
   send(cover, ms + 45, {fresh, kLift});
+  cover.settle();
   CHECK(cover.pointer.size() == released.pointer + 2 && cover.pointer[released.pointer][0] == kPress);
   CHECK(cover.pointer.back() == kPointerUp && cover.gestures.back().tap == kPress);
 }
@@ -191,6 +192,7 @@ static void testFiveContactGestures()
     sendScan(cover, t + 250, fiveContacts(0, 90)); // the original typing guard has expired
     sendScan(cover, t + 251, fiveContacts(0, 85));
     send(cover, t + 260, {kLift});
+    cover.settle();
     CHECK(cover.pointer.size() == baseline.pointer + 2);
     CHECK((cover.pointer[baseline.pointer] == PointerReport{kMiddle}) && cover.pointer.back() == kPointerUp);
     CHECK(!cover.gestures.back().typing && cover.gestures.back().tap == kMiddle && cover.gestures.back().most == kFingers);

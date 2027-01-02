@@ -82,6 +82,7 @@ static void testMoveTapDragScrollAndPalm()
   const auto one = contacts(0, 1, {{1, 1000, 700}});
   CHECK(cover.i2cRead(packet({contacts(0, 1, {{1, 2000, 700}})}), 0) && cover.pointer.empty());   // not where the next touch is: no drag
   CHECK(cover.i2cRead(packet({kLift}), 30));
+  cover.settle();
   CHECK((cover.pointer == std::vector<PointerReport>{{1}, kPointerUp}));
   CHECK(cover.gestures.back().most == 1 && cover.gestures.back().tap == 1);
 
@@ -109,6 +110,7 @@ static void testMoveTapDragScrollAndPalm()
   CHECK(cover.i2cRead(packet({kLift}), 280) && cover.pointer.back() == kPointerUp);
   CHECK(cover.gestures.back().most == 2 && cover.gestures.back().pressButton == 2);
   CHECK(cover.i2cRead(packet({two, kLift}), 350));
+  cover.settle();
   CHECK(cover.gestures.back().tap == 2 && cover.pointer[cover.pointer.size() - 2][0] == 2);
 
   const auto palm = contacts(0, 2, {{1, 1000, 700, 3}, {2, 65535, 65535, 3}});
@@ -328,6 +330,7 @@ static void testCoverBounceHallAndSleep()
     expectRelease(sleeping);
     CHECK(sleeping.gestures.empty() && sleeping.continuations() == 0);
     CHECK(sleeping.i2cRead(packet({finger, kLift}), 309));
+    sleeping.settle();
     CHECK(sleeping.gestures.size() == 1 && sleeping.gestures.back().tap == 1);
     CHECK(sleeping.i2cRead(packet({finger}), 310));
     sleeping.sleep(true, 311);

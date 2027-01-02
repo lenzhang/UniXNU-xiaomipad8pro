@@ -132,7 +132,7 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
   axis locks after 1.2 mm when one is at least twice the other (straight vertical scrolling, no sideways drift); a diagonal start
   stays free. No inertia (the risk of a runaway scroll without a way to stop it).
 - **Clicks.** Taps on: one finger left, two right, three middle; a press is left, or right when it starts with two fingers; the
-  pad's second button right. A tap and the same finger down again drags (below). No drag lock. 50 ms without motion after a press changes (a clickpad moves under the press).
+  pad's second button right. A tap is sent 16 ms after its lift (below). A tap and the same finger down again drags (below). No drag lock. 50 ms without motion after a press changes (a clickpad moves under the press).
 - **A resting thumb** (2026-11-12; decided once per contact since W-582, 2027-01-01, host-tested, not run on a tablet). A thumb that lies
   in the pad's bottom fifth (Y past 1708 of 2135, 8.4 of 42 mm, the edge nearest the user) beside a finger is not counted: a press with
   it is a left click, one finger moving above it moves the pointer, and it does not move the fingers' mean. Two fingers pressing more
@@ -195,10 +195,32 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
   - Cost: the driver does not know the setting, so everybody has it: who taps and points on from the same place within 0.3 s drags.
   - **Tablet row** (a person, no boot argument): on the desktop, tap, put the finger down again at once and move: a selection frame that ends
     with the lift. Then a double tap on a folder opens it, and a tap followed by a two-finger scroll only scrolls. Kernel log: `a drag after a tap`.
-- **Clicks at the start of a scroll** (W-618, open). In the same report three clicks came from the plain pointer device, without a movement, 132, 82
-  and 5 ms before the multitouch device had two fingers. Slides of two fingers made up of steady contacts do not do that here (400,000 random ones,
-  way over 2 mm: about 15 left clicks), so one contact ended or pressed first: a finger that bounced, a new contact number, or a light press. Every touch
-  is logged now (it was one in twenty after the first hundred) and a problem report has the lines: read the one before the `2 fingers` line.
+- **Clicks at the start of a scroll** (W-618, GitHub #49, 2027-01-02; host-tested, pending user verification). In 24 of a user's 55 two-finger
+  touches on v1.3.11 a left click came first: `1 finger, 29 to 144 ms, travel 0, 0 moves, TAP (left click)`, and 4 to 11 ms later the scroll.
+  - *Where the touch ended*: in one report without any contact (*measured*, the log). A new contact number would not do it: the driver then ends
+    the old touch and begins the new one within one report, without a gap. In two of the touches whose places the user gave, the next one began with
+    the first finger 0.8 and 0.2 mm from where it had been, 5 and 11 ms later (gestures 106 and 142), which no hand does; in 106 another
+    contact, in the bottom fifth, had already been there, and both were gone. So the pad leaves a report out around the second landing (*inferred*: no raw report was
+    kept). Our tablet did it too: 2026-11-12, 28 ms, 9 ms before the scroll. Our part was to click at that report.
+  - *Elsewhere*: Linux passes the report on: hid-multitouch's 100 ms release timer is for contacts that are never lifted, not for this. A contact
+    count of 0 it reads differently from us (without a scan time, as here, the count before it stays, and the tip flags decide). libinput 1.29.0
+    (`tp_tap_touch_handle_event`) and Android's gesture library (`ImmediateInterpreter::UpdateTapState`, tap drag off) click at the lift too,
+    without a wait. The recording of stock Android (2026-11-20) has one pair of fingers that landed in turn, 15 ms apart, without a gap: too few to
+    say that stock never has one.
+  - *Now*: a report without a contact that would end a tap waits 16 ms (`kLiftWaitMs`), two of the pad's scans (6 to 8 ms): that report, and the one
+    that must have the contacts again. If they are back, the touch goes on, whatever their numbers, without a jump and without a click. Otherwise that
+    was the lift, and the click goes out, with the time of the lift. One contact more than 4.4 mm from where a finger was is another finger: the
+    tap before it counts. The end of anything that cannot be a tap (a scroll, a drag, a stroke) waits for nothing.
+  - Cost: a click by tapping comes 16 ms later. Two taps or fingers more than 16 ms apart are as before.
+  - *The start that sticks* (29 to 144 ms without movement before the scroll): mostly not this. It is the time until the pad reports the second finger,
+    and until then there is nothing to scroll with; the pad reports a finger that has just landed at one place (on stock Android too: taps of 70 to
+    120 ms without one changed count). The change takes away the click and the 4 to 11 ms.
+  - The gesture line says it: `1 empty report bridged (9 ms, count 0, flags 00 00 00)`: how long, and the contact count and the three slots' flags of
+    the empty report. Flags with bit 0 set there would mean that the fingers were reported and the count alone was 0.
+  - *Test*: `tests/cover_rest_host.cpp` (the user's times and places; taps, double taps, a tap 30 ms before a scroll), `continuity_host` (the driver's wait).
+  - **Row** (a person, the cover on, no boot argument): 30 two-finger scrolls in System Settings' sidebar or on a page full of links, one finger a
+    little before the other. Nothing opens. Then ten taps, five double taps on a folder, tap-and-drag, a two-finger tap: as before. Kernel log:
+    `2 fingers, ... 1 empty report bridged (...)` in some of the lines, and no `1 finger, ... TAP (left click)` right before a `2 fingers` line.
 - **After a three-finger drag** (W-539, 2027-01-01; host-tested, not run on a tablet). With Accessibility's three-finger drag on, macOS keeps the
   button down after the lift so that the hand can be set down again, and a one-finger move in that time dragged the window on
   (*user report*: three of five one-finger starts came 390, 438 and 489 ms after the lift).

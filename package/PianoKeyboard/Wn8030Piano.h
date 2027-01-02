@@ -833,6 +833,9 @@ struct MtFrameClock {
 //   - one finger within kTapDragMs of a one-finger tap, where the tap was (W-618), holds the left button until every finger is up, once it
 //     is no tap any more; until then the pointer waits, so a drag begins where the tap was. A second tap is a second click. macOS's own
 //     drag ("Use trackpad for dragging") cannot do it here: its plug-in never sees one finger.
+//   - a tap is one only when the fingers have really left (W-618, GitHub #49): about when a second finger lands the pad sends one report
+//     without any contact, and the next has them again 4 to 11 ms later. The report that would end a tap therefore waits kLiftWaitMs (the
+//     caller asks liftDue and calls lift); contacts that come back first go on with the touch, and the pointer does not jump to them.
 constexpr unsigned kPointerBytes = 7;
 constexpr int32_t kYNum = 2, kYDen = 3;
 constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb comes down
@@ -989,9 +992,12 @@ struct Gesture {
   uint8_t pressButton;                   // the press's button (1 left, 2 right; 0 no press)
   bool vetoed, rested;                   // a tap dropped by tapVeto; a resting thumb was left out
   bool dragged;                          // it held the button after a tap
-
+  uint8_t gaps, gapCount, gapFlags[kFingers];   // reports without a contact it went on over; the last one's contact count and flags
+  uint32_t gapMs;                        // and how long until the contacts were back
   Swipe swipe;                           // a three-finger swipe recognised (sent only with gestures on)
 };
+// Two of the pad's scans (6 to 8 ms, MtFrameClock): the report without a contact and the one that must have them again.
+constexpr uint32_t kLiftWaitMs = 16;
 constexpr uint32_t kTapDragMs = 300;   // the glass trackpad's (TouchTrackpad.h kDragGapMs)
 class Pointer {
  public:
@@ -1035,6 +1041,17 @@ class Pointer {
   bool occupied() const { return fingers_ != 0 || pressing_ || second_ || mt_.active(); }
   // A key went down (not a modifier alone): touches starting within typingMs are ignored.
   void keyTyped(uint64_t ms) { lastKeyMs_ = ms; typed_ = true; }
+  // When the lift that waits is one (0: none waits). The caller then calls lift, which gives what touch gives; also before a later report.
+  uint64_t liftDue() const { return liftMs_ ? liftMs_ + kLiftWaitMs : 0; }
+  unsigned lift(uint8_t out[2][kPointerBytes], CoverMtOut *mt = nullptr)
+  {
+    const uint8_t up[kTouchpadBytes] = {kIdTouchpad};
+    const uint64_t ms = liftMs_;
+    left_ = true;
+    const unsigned n = touch(up, ms, out, mt);
+    left_ = false;
+    return n;
+  }
   // A touchpad report: up to two pointer reports (a tap: press, then release) into out; returns how many. A recognised
   // three-finger swipe (gestures on) is left for takeSwipe(). With `mt` (and mt on in the config) the multitouch path's
   // frames of this frame are put there: a claimed frame (two or more counted fingers, until the end sequence is done)
@@ -1093,6 +1110,21 @@ class Pointer {
       palmBlocked_ = true;
     }
     const uint8_t switches = palmBlocked_ ? 0 : tp[1];
+    if (!occupied && !left_ && touching_ && (liftMs_ || tapStill(ms))) {
+      if (!liftMs_) {
+        liftMs_ = ms;
+        gapCount_ = count;
+        for (unsigned f = 0; f < kFingers; ++f) gapFlags_[f] = tp[2 + 8 * f];
+      }
+      if (mt) *mt = mo;
+      return 0;
+    }
+    // Back after such a report: more than one contact, or one where a finger was. One alone elsewhere is another finger, and that was a tap.
+    const uint64_t gapMs = left_ ? 0 : liftMs_;
+    liftMs_ = 0;
+    const bool back = gapMs && (seen > 1 || (seen && wasNear(xs[0], ys[0]))), other = gapMs && seen && !back;
+    const uint64_t upMs = gapMs && !back ? gapMs : ms;   // when the fingers of a touch that ends here left
+    const uint32_t lateMs = left_ ? kLiftWaitMs : uint32_t(ms - upMs);
     // A resting thumb is left out of everything below.
     if (cfg_.restingThumb) rest_.frame(ids, xs, ys, seen, (switches & 3) != 0, ms);
     const bool held = rest_.hold();
@@ -1118,12 +1150,13 @@ class Pointer {
       ++fingers;
     }
     if (fingers) { x /= int32_t(fingers); y /= int32_t(fingers); }
-    const bool replaced = continued < fingers && continued < fingers_;
+    if (other) continued = 0;
+    const bool replaced = back || (continued < fingers && continued < fingers_);
     uint8_t tapButton = 0;
     // A new set starts its own gesture. An explicit lift can also finish the outgoing tap.
-    if (fingers && !continued) {
-      if (touching_ && !palmFollowed && lifted == (1u << fingers_) - 1) {
-        tapButton = finishTouch(ms, switches & 3);
+    if (fingers && !continued && !back) {
+      if (touching_ && !palmFollowed && (other || lifted == (1u << fingers_) - 1)) {
+        tapButton = finishTouch(upMs, switches & 3, lateMs);
         if (tapButton && claimedBefore) claimedTap = true;   // the outgoing touch was claimed: the MT header pulses its tap
       }
       touching_ = true;
@@ -1144,8 +1177,14 @@ class Pointer {
       g_.y0 = y;
       g_.pressButton = pressing_ ? pressButton_ : 0;
       g_.typing = ignored_;
-    } else if (palmFollowed || replaced) {
+    } else if (palmFollowed || (replaced && !back)) {
       tapDisqualified_ = true;
+    }
+    if (back) {
+      ++g_.gaps;
+      g_.gapMs = uint32_t(ms - gapMs);
+      g_.gapCount = gapCount_;
+      for (unsigned f = 0; f < kFingers; ++f) g_.gapFlags[f] = gapFlags_[f];
     }
     if (fingers && fingers == fingers_ && !replaced) {
       const int32_t dx = x - x_, dy = y - y_;
@@ -1214,7 +1253,7 @@ class Pointer {
       }
     }
     if (!fingers && touching_) {
-      tapButton = finishTouch(ms, buttons != 0);
+      tapButton = finishTouch(upMs, buttons != 0, lateMs);
       if (tapButton && claimedTouch_) claimedTap = true;   // a claimed touch's tap: the MT header pulses it
     }
     fingers_ = uint8_t(fingers);
@@ -1320,11 +1359,21 @@ class Pointer {
     const int64_t dx = x - finished_.x1, dy = int64_t(y - finished_.y1) * kYNum / kYDen, far = 2 * int64_t(cfg_.tapTravel);
     return dx * dx + dy * dy <= far * far;
   }
-  uint8_t finishTouch(uint64_t ms, bool buttonsDown)
+  // Within a tap's travel of a counted finger of the last report.
+  bool wasNear(int32_t x, int32_t y) const
+  {
+    for (unsigned i = 0; i < fingers_; ++i) {
+      const int64_t dx = x - contactX_[i], dy = int64_t(y - contactY_[i]) * kYNum / kYDen, far = cfg_.tapTravel;
+      if (dx * dx + dy * dy <= far * far) return true;
+    }
+    return false;
+  }
+  // `ms`: when the fingers left, `lateMs` ago (the veto looks back from now).
+  uint8_t finishTouch(uint64_t ms, bool buttonsDown, uint32_t lateMs)
   {
     const uint64_t duration = ms - downMs_;
     bool tapped = !buttonsDown && tapStill(ms);
-    if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(duration))) {
+    if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(duration) + lateMs)) {
       tapped = false;
       g_.vetoed = true;
       ++vetoes_;
@@ -1398,6 +1447,9 @@ class Pointer {
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;
   bool palmBlocked_ = false;
   bool tapped_ = false;      // the last touch was a one-finger tap, at tapMs_ (finished_ has where)
+  uint64_t liftMs_ = 0;      // the report without a contact that waits to be a lift (0: none), and what it said
+  uint8_t gapCount_ = 0, gapFlags_[kFingers] = {};
+  bool left_ = false;        // lift() is running: that report is one
   bool afterTap_ = false, dragging_ = false;   // this touch follows it; it holds the left button
   uint64_t tapMs_ = 0;
   bool afterDrag_ = false;   // the touch began while macOS might hold a three-finger drag's button

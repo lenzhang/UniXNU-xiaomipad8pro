@@ -126,8 +126,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   tablet 1 with a program acting as the lifting finger, not with a real one yet.
 - **The screen goes black about 2 seconds after the start and the power key does not light it; only a restart helps** up to v1.3.11, seldom.
   Repaired since v1.3.12 (`W-627`, GitHub #62); verified on tablet 1 with a change made to fail.
-- **With two fingers on the keyboard cover's trackpad, a slide sometimes clicks** (`W-618`). Open; the cause is not known. Reports of v1.3.11 carry
-  a line for every touch: please send one when it happens.
+- **With two fingers on the keyboard cover's trackpad, a slide sometimes clicks** up to v1.3.12 (`W-618`, GitHub #49). Changed since then: the
+  pad leaves out one report when the second finger lands, and the driver took that for a tap. Pending user verification.
 - **The sound stops for about 1.6 s when a charger is connected** up to v1.3.11. Changed since v1.3.12 (`W-629`); not verified on a tablet yet.
 - **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
 - **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Repaired since v1.3.10 (`W-609`); verified on tablet 1.

@@ -85,6 +85,7 @@ static void testLegacyFallbackByteIdentical()
   const auto one = contacts(0, 1, {{1, 1600, 800}});
   CHECK(taps.i2cRead(packet({one}), 3000));
   CHECK(taps.i2cRead(packet({kLift}), 3120));   // 120 ms, no travel: a tap
+  taps.settle();
   CHECK((taps.pointer == std::vector<PointerReport>{{1, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0}}));
   CHECK(taps.mt.empty());
 }
@@ -170,6 +171,7 @@ static void testMtTapPulseAndPressBit()
   CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 100));
   CHECK(cover.mt.back().frameCount == 1);   // the start frame
   CHECK(cover.i2cRead(packet({kLift}), 200));   // 100 ms, no travel: a two-finger tap
+  cover.settle();
   expectEndSequence(cover.mt.back(), 4, 1);   // pulse (button 1), lift, gone, empty
   CHECK(cover.mt.back().frames[1].button == 0);   // the pulse releases on the lift frame
   const CoverMtFrame &pulse = cover.mt.back().frames[0];
@@ -399,6 +401,7 @@ static void testMtStaggeredTwoFingerTap()
   CHECK(cover.pointer.empty());   // the remaining finger's hold keeps the plain engine silent
 
   CHECK(cover.i2cRead(packet({kLift}), 1090));   // finger 2 follows 10 ms later: 90 ms, no travel - a two-finger tap
+  cover.settle();
   CHECK((cover.pointer == std::vector<PointerReport>{{2, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0}}));   // the right click
   CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 0);   // the MT device is done: no second tap there
 
@@ -407,6 +410,7 @@ static void testMtStaggeredTwoFingerTap()
   CHECK(together.i2cRead(packet({coverState(0x23)}), 0));
   CHECK(together.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 2000));
   CHECK(together.i2cRead(packet({kLift}), 2100));   // both up at once, 100 ms: a two-finger tap
+  together.settle();
   expectEndSequence(together.mt.back(), 4, 1);   // the header's pulse, then lift, gone, empty
   CHECK(together.pointer.empty());
 }

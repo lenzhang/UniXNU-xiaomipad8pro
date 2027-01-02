@@ -39,7 +39,7 @@ parts = [irq, between('struct Args {', 'uint32_t bootArg('), method('readArgs'),
          between('  fGate.configure(', '  note("power: piano-keyboard-blank'), '}',
          '~PianoKeyboard() { delete fHid[0]; delete fHid[1]; delete fMtHid; }', '};']
 names = ('romWrite romRead powerOn loadFirmware step run hallOnly publish send sendMt acceptHall applyCover releaseAll blank unblank '
-         'sendCommand sendAttachCommands coverAttached backlight readFrame dispatch authMessage authDo authTick').split()
+         'sendCommand sendAttachCommands coverAttached backlight readFrame touched liftTick dispatch authMessage authDo authTick').split()
 for name in ['releaseTouch', 'releaseMt', 'sendKeys']:
     if 'PianoKeyboard::' + name + '(' in source:
         names.append(name)

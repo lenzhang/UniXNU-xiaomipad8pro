@@ -70,6 +70,12 @@ zone's lines, what frees a lone touch, THUMB_TIMEOUT 100 ms, a verdict that stay
 src/evdev-mt-touchpad-gestures.c (sha256 321be5c7b238e443375787a148fce24ac9b2a727a2ca19ec5a7157be6ae821cf,
 tp_gesture_detect_motion_gestures: 1.5 and 4.0 mm). docs/drivers/keyboard.md 6a says what differs and why.
 
+W-618, 2027-01-02, the wait at a tap's lift (Wn8030Piano.h kLiftWaitMs) · read as references, nothing copied; neither waits there:
+libinput 1.29.0 (MIT), src/evdev-mt-touchpad-tap.c (sha256 7646d4c766641060a67d652ea515ccea466ec90179790c4174d5f215dff6f224); Android's
+platform/external/libchrome-gestures, main (BSD-3-Clause), src/immediate_interpreter.cc; Linux v6.12 drivers/hid/hid-multitouch.c
+(GPL-2.0-or-later, sha256 afb88854b5905f905eb0a6d148c66a89654b86600bd1e5273bb40f61feed08f5): the contact count and the release timer.
+The length is the pad's own scan interval, twice. docs/drivers/keyboard.md 6a.
+
 The MCU image (MCU_Upgrade.bin, stock OS3.0.303.0 odm_a, 83,436 bytes, sha256
 c03d6b650cb85a983359c6686d831875df10ee1206fd31afc1403baefeb7e407) is Xiaomi/Nanosic's and is never committed: the build copies the
 pinned file into the ignored out/native-kexts/PianoKeyboard/firmware and embeds it from there.

@@ -102,7 +102,6 @@ struct Run {
     clock_ = base + ms + 400;
   }
 
- private:
   void take(int t)
   {
     for (; reports_ < cover.pointer.size(); ++reports_) {
@@ -138,6 +137,7 @@ struct Run {
         ends += !f.n;
       }
   }
+ private:
   size_t reports_ = 0, frames_ = 0;
   uint8_t buttons_ = 0;
   int clock_ = 1000;
@@ -462,6 +462,176 @@ static void testDragAfterTap()
   }
 }
 
+// W-618, GitHub #49: about when the second finger of a scroll lands, the pad sends one report without a contact. The first finger had been
+// down for `ms`, still; the next report came `gap` ms after the empty one. `to`: where the scroll's log line begins, which is the mean of
+// both fingers, the second finger alone (the first one lies in the bottom fifth), or the first one, back before the second.
+enum class Begins { mean, second, first };
+struct Dropped { int ms, gap; P at, to; Begins begins; };
+static const Dropped kDropped[] = {
+  {89, 5, {1156, 1760}, {1433, 1368}, Begins::second}, {28, 9, {1644, 123}, {1373, 613}, Begins::mean},
+  {102, 5, {898, 2135}, {1267, 1261}, Begins::second}, {107, 10, {2044, 974}, {1850, 1148}, Begins::mean},
+  {66, 6, {2035, 989}, {1807, 1231}, Begins::mean},    {57, 11, {1993, 1049}, {1994, 1039}, Begins::first},
+  {29, 10, {1584, 1561}, {1815, 1173}, Begins::mean},  {144, 5, {1352, 1933}, {1828, 1051}, Begins::second},
+  {91, 5, {1880, 1114}, {1878, 1074}, Begins::first},  {42, 10, {1805, 366}, {1620, 852}, Begins::mean},
+  {28, 9, {577, 987}, {823, 1269}, Begins::mean},      // ours, 2026-11-12
+  {57, 4, {2035, 989}, {1807, 1231}, Begins::mean},
+};
+// What the empty report may say; the logs so far do not tell: nothing at all, no contact but the flags left, one contact that lifted.
+static const TouchReport kEmpty[] = {kLift, contacts(0, 0, {{1, 1500, 900}}), contacts(0, 1, {{1, 1500, 900, 4}})};
+
+struct Hand {   // reports at the times the test says, and the driver's wait between them
+  Run r;
+  uint64_t ms = 2000;
+  explicit Hand(bool mt) : r(mt) {}
+  void at(uint64_t t, const TouchReport &report)
+  {
+    wait(t);
+    CHECK(r.cover.i2cRead(packet({report}), t));
+    r.take(int(t));
+  }
+  void wait(uint64_t until)
+  {
+    for (; ms < until; ++ms) r.cover.tick(ms);
+    r.take(int(until));
+  }
+};
+static Finger finger(int id, P p) { return {uint8_t(id), uint16_t(std::lround(p.x)), uint16_t(std::lround(p.y))}; }
+
+static void testSecondFingerLands()
+{
+  for (const bool mt : {true, false})
+    for (const Dropped &d : kDropped)
+      for (const TouchReport &empty : kEmpty)
+        for (const bool renumbered : {false, true}) {
+          Hand h(mt);
+          const int a = renumbered ? 3 : 1, b = 2;
+          const P second = d.begins == Begins::mean ? P{2 * d.to.x - d.at.x, 2 * d.to.y - d.at.y}
+                           : d.begins == Begins::second ? d.to : P{d.at.x + 400, d.at.y - 200};
+          const uint64_t start = h.ms, gone = start + uint64_t(d.ms), back = gone + uint64_t(d.gap);
+          h.at(start, contacts(0, 1, {finger(1, d.at)}));
+          h.at(start + uint64_t(d.ms) / 2, contacts(0, 1, {finger(1, d.at)}));
+          h.at(gone, empty);
+          EXPECT(h.r.cover.pointer.empty());
+          uint64_t t = back;
+          if (d.begins == Begins::first) {
+            h.at(t, contacts(0, 1, {finger(a, d.to)}));
+            t += 8;
+          }
+          const P first = d.begins == Begins::first ? d.to : d.at;
+          for (int i = 0; i < 50; ++i, t += 8) {   // 10 mm up or down, and it lifts
+            const double way = (first.y > 900 ? -1 : 1) * std::max(0, i - 2) * 10 * kMmY / 47;
+            h.at(t, contacts(0, 2, {finger(a, {first.x, first.y + way}), finger(b, {second.x, second.y + way})}));
+          }
+          h.at(t, kLift);
+          h.wait(t + 100);
+          EXPECT(h.r.clicks.empty());
+          // Landing 0.1 s after the first, a finger beside one in the bottom fifth points for up to 1.5 mm, as before (W-582).
+          EXPECT(d.begins == Begins::second ? std::abs(h.r.pointerY) * 1.5 / kMmY <= 1.9 : h.r.pointerReports == 0);
+          if (mt) EXPECT(h.r.starts == 2 && h.r.lifts == 2 && h.r.ends == 1 && h.r.mtTravelMm > 8);
+          else EXPECT(h.r.wheel != 0);
+          EXPECT(h.r.cover.gestures.size() == 1);   // one touch, from the first finger on
+          const Gesture &g = h.r.cover.gestures.back();
+          EXPECT(g.most == 2 && !g.tap && g.gaps == 1 && g.gapMs == uint32_t(d.gap) && g.ms == uint32_t(t - start));
+          EXPECT(g.gapCount == empty.back() && g.gapFlags[0] == empty[2]);
+        }
+}
+
+static void testTapsWithTheWait()
+{
+  const P at{1500, 900};
+  using Clicks = std::vector<uint8_t>;
+  const auto one = [](P p, int id = 1) { return contacts(0, 1, {finger(id, p)}); };
+  const auto two = [](P p, int id = 1) { return contacts(0, 2, {finger(id, p), finger(id + 1, {p.x + 500, p.y - 100})}); };
+  for (const bool mt : {true, false}) {
+    for (const int ms : {29, 57, 66, 89, 102, 107, 144, 200, 220}) {   // an ordinary tap: one click, two scans after the lift
+      Hand h(mt);
+      h.at(2000, one(at));
+      h.at(2000 + uint64_t(ms), kLift);
+      h.wait(2000 + uint64_t(ms) + kLiftWaitMs);
+      EXPECT(h.r.clicks.empty());
+      h.wait(2000 + uint64_t(ms) + kLiftWaitMs + 1);
+      EXPECT((h.r.clicks == Clicks{1}) && h.r.cover.pointer.size() == 2 && h.r.cover.pointer.back()[0] == 0);
+      const Gesture &g = h.r.cover.gestures.back();
+      EXPECT(g.tap == 1 && g.ms == uint32_t(ms) && !g.gaps);
+    }
+    for (const int gap : {16, 24, 50, 130, 250}) {   // a double tap: two clicks
+      Hand h(mt);
+      h.at(2000, one(at));
+      h.at(2060, kLift);
+      h.at(2060 + uint64_t(gap), one({1510, 905}));
+      h.at(2120 + uint64_t(gap), kLift);
+      h.wait(2400 + uint64_t(gap));
+      EXPECT((h.r.clicks == Clicks{1, 1}) && h.r.pointerReports == 0 && h.r.cover.gestures.size() == 2);
+    }
+    for (const int id : {1, 2})   // two fingers in turn, the second one down within the wait: both tapped, and the pointer stays
+      for (const int gap : {4, 11, 15}) {
+        Hand h(mt);
+        h.at(2000, one(at));
+        h.at(2060, kLift);
+        h.at(2060 + uint64_t(gap), one({2000, 900}, id));
+        h.at(2068 + uint64_t(gap), one({2000, 900}, id));
+        h.at(2120 + uint64_t(gap), kLift);
+        h.wait(2400);
+        EXPECT((h.r.clicks == Clicks{1, 1}) && h.r.pointerReports == 0 && h.r.cover.gestures.size() == 2);
+        EXPECT(h.r.cover.gestures[0].tap == 1 && h.r.cover.gestures[0].ms == 60);
+      }
+    {   // a real quick tap 30 ms before a scroll: the click, and the scroll
+      Hand h(mt);
+      h.at(2000, one(at));
+      h.at(2050, kLift);
+      for (int i = 0; i < 40; ++i) h.at(2080 + 8 * uint64_t(i), two({1500, 900 + 12.0 * i}));
+      h.at(2400, kLift);
+      h.wait(2500);
+      EXPECT((h.r.clicks == Clicks{1}) && h.r.pointerReports == 0 && h.r.cover.gestures.size() == 2);
+      EXPECT(h.r.cover.gestures[0].tap == 1 && !h.r.cover.gestures[1].gaps);
+      EXPECT(mt ? h.r.starts == 2 && h.r.ends == 1 : h.r.wheel != 0);
+    }
+    for (const int id : {1, 3}) {   // a two-finger tap that lands in turn: the right click, once
+      Hand h(mt);
+      h.at(2000, one(at));
+      h.at(2040, kLift);
+      h.at(2048, two(at, id));
+      h.at(2120, kLift);
+      h.wait(2200);
+      if (mt) EXPECT(h.r.clicks.empty() && h.r.starts == 2 && h.r.ends == 1 && h.r.cover.mt.back().frames[0].button == 1);
+      else EXPECT((h.r.clicks == Clicks{2}));
+      EXPECT(h.r.cover.gestures.size() == 1 && h.r.cover.gestures[0].tap == 2 && h.r.cover.gestures[0].ms == 120);
+    }
+    {   // the empty report when the third finger lands: one touch of three, no right click
+      Hand h(mt);
+      h.at(2000, two(at));
+      h.at(2060, kLift);
+      for (int i = 0; i < 40; ++i) {
+        const P p{1500, 1300 - 15.0 * i};
+        h.at(2068 + 8 * uint64_t(i), contacts(0, 3, {finger(1, p), finger(2, {p.x + 500, p.y - 100}), finger(3, {p.x - 500, p.y})}));
+      }
+      h.at(2400, kLift);
+      h.wait(2500);
+      EXPECT(h.r.clicks.empty() && h.r.pointerReports == 0 && h.r.cover.gestures.size() == 1);
+      EXPECT(h.r.cover.gestures[0].most == 3 && h.r.cover.gestures[0].swipe == Swipe::up);
+      if (mt) EXPECT(h.r.starts == 3 && h.r.ends == 1);
+    }
+    for (const int id : {1, 2}) {   // in the touch after a tap: still a drag when it stays one finger, a scroll when it becomes two
+      Hand h(mt), s(mt);
+      for (Hand *x : {&h, &s}) {
+        x->at(2000, one(at));
+        x->at(2060, kLift);
+        x->at(2200, one(at));
+        x->at(2230, kLift);
+        x->at(2238, x == &h ? one(at, id) : two(at, id));
+        for (int i = 1; i < 60; ++i) {
+          const P p{1500, 900 + 10.0 * i};
+          x->at(2238 + 8 * uint64_t(i), x == &h ? one(p, id) : two(p, id));
+        }
+      }
+      EXPECT((h.r.clicks == Clicks{1, 1}) && h.r.cover.pointer.back()[0] == 1 && h.r.pointerY > 200);
+      EXPECT((s.r.clicks == Clicks{1}) && s.r.pointerReports == 0);
+      h.at(2800, kLift);
+      EXPECT(h.r.cover.pointer.back()[0] == 0);
+    }
+  }
+}
+
 int main(int argc, char **argv)
 {
   gVerbose = argc > 1 && std::string_view(argv[1]) == "-v";
@@ -478,6 +648,8 @@ int main(int argc, char **argv)
   run("presses and taps", testPressesAndTaps);
   run("three fingers, and what comes later", testThreeFingersAndLater);
   run("a drag after a tap", testDragAfterTap);
+  run("the second finger lands: a report without a contact", testSecondFingerLands);
+  run("taps, and the wait for their lift", testTapsWithTheWait);
   std::printf("cover_rest_host: %u failure(s)\n", gFailed);
   return gFailed != 0;
 }

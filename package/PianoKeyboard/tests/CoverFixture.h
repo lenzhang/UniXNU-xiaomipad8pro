@@ -63,6 +63,14 @@ class CoverFixture {
     return true;
   }
 
+  // The serving loop's liftTick: a lift that waited is one. Every later touch report asks first, as the driver does.
+  void tick(uint64_t ms)
+  {
+    if (pointer_.liftDue() && ms >= pointer_.liftDue()) touched(nullptr, ms);
+  }
+
+  void settle() { tick(pointer_.liftDue()); }   // nothing followed the lift
+
   // Replay the same WN8030 bytes across arbitrary stream chunks. Keep a possible sync byte after a failed candidate.
   unsigned streamRead(Bytes bytes, uint64_t ms)
   {
@@ -209,9 +217,15 @@ class CoverFixture {
       putLe16(contact + 4, std::min<unsigned>(le16(contact + 4), kTouchXMax));
       putLe16(contact + 6, std::min<unsigned>(le16(contact + 6), kTouchYMax));
     }
+    tick(ms);
+    touched(report.data(), ms);
+  }
+
+  void touched(const uint8_t *report, uint64_t ms)
+  {
     uint8_t out[2][kPointerBytes];
     CoverMtOut mo;
-    const unsigned n = pointer_.touch(report.data(), ms, out, mt_ ? &mo : nullptr);
+    const unsigned n = report ? pointer_.touch(report, ms, out, mt_ ? &mo : nullptr) : pointer_.lift(out, mt_ ? &mo : nullptr);
     CHECK(n <= std::size(out));
     if (mt_) mt.push_back(mo);
     for (unsigned i = 0; i < n; ++i) std::copy_n(out[i], kPointerBytes, pointer.emplace_back().begin());

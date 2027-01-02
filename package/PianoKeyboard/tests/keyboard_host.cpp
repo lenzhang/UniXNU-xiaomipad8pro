@@ -25,6 +25,13 @@
 #include <vector>
 
 using namespace pianokeyboard;
+
+// The report that ends a tap, and the driver's liftTick when nothing follows it.
+static unsigned tapEnd(Pointer &p, const uint8_t *tp, uint64_t ms, uint8_t out[2][kPointerBytes])
+{
+  const unsigned n = p.touch(tp, ms, out);
+  return !n && p.liftDue() == ms + kLiftWaitMs ? p.lift(out) : n;
+}
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
@@ -344,7 +351,7 @@ static void testPointer()
   touchpad(tp, 0, {{kTouch, 5, 510, 505}});
   p.touch(tp, 1040, out);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 1090, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+  CHECK(tapEnd(p, tp, 1090, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
   // A palm (touching, no confidence) is ignored.
   touchpad(tp, 0, {{1 | 2, 6, 500, 500}});
   CHECK(p.touch(tp, 2000, out) == 0);
@@ -725,7 +732,7 @@ static void testSwipes()
   report(tp, 0, {{kTouch, 1, 1000, 1000}, {kTouch, 2, 1400, 1000}});
   t.touch(tp, 0, out);
   report(tp, 0, {}, 0);
-  CHECK(t.touch(tp, 90, out) == 2 && out[0][0] == 2 && out[1][0] == 0 && t.takeGesture(&g) && g.tap && g.most == 2);
+  CHECK(tapEnd(t, tp, 90, out) == 2 && out[0][0] == 2 && out[1][0] == 0 && t.takeGesture(&g) && g.tap && g.most == 2);
   report(tp, 0, {{kTouch, 1, 1000, 1000}});
   t.touch(tp, 200, out);
   t.reset();
@@ -995,7 +1002,7 @@ static void testSameCountContactReplacement()
   touchpad(tp, 0, {{kTouch, 5, 700, 500}});
   CHECK(p.touch(tp, 1110, out) == 0);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 1120, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+  CHECK(tapEnd(p, tp, 1120, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
 
   PointerConfig config;
   config.gestures = true;
@@ -1028,7 +1035,7 @@ static void testFreshTouchAfterReplacement()
   touchpad(tp, 0, {{kTouch, 3, 2000, 500}});
   CHECK(p.touch(tp, 1340, out) == 0);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 1350, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+  CHECK(tapEnd(p, tp, 1350, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
 
   // The new finger can track as soon as the typing guard expires, and a followed palm ends its drag immediately.
   p.keyTyped(1400);
@@ -1074,7 +1081,7 @@ static void testFreshTouchAfterReplacement()
   Gesture ended;
   CHECK(p.takeGesture(&ended) && ended.tap == 1 && ended.ms == 30 && ended.x0 == 500);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 2250, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 3);
+  CHECK(tapEnd(p, tp, 2250, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 3);
   CHECK(p.takeGesture(&ended) && ended.tap == 1 && ended.ms == 20 && ended.x0 == 1300);
 }
 
@@ -1128,7 +1135,7 @@ static void testGestures()
   touchpad(tp, 0, {{kTouch, 1, 1000, 1000}, {kTouch, 2, 1300, 1000}, {kTouch, 3, 1600, 1000}});
   t.touch(tp, 0, out);
   touchpad(tp, 0, {});
-  CHECK(t.touch(tp, 100, out) == 2 && out[0][0] == 4 && out[1][0] == 0);
+  CHECK(tapEnd(t, tp, 100, out) == 2 && out[0][0] == 4 && out[1][0] == 0);
   // The shortcut through the keyboard: Control, Control + the arrow, Control, nothing, over whatever is held (Shift + a here).
   Keys k;
   uint8_t in[kKeyboardBytes] = {kIdKeyboard, 0x02, 0, 0x04}, sent[kKeyboardBytes], r[4][kKeyboardBytes];
@@ -1150,7 +1157,7 @@ static void testTapsAndTyping()
   touchpad(tp, 0, {{kTouch, 1, 1000, 1000}});
   p.touch(tp, 0, out);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 90, out) == 2 && out[0][0] == 1 && out[1][0] == 0);
+  CHECK(tapEnd(p, tp, 90, out) == 2 && out[0][0] == 1 && out[1][0] == 0);
   // tap=0: no click.
   PointerConfig noTap;
   noTap.tap = false;
@@ -1273,7 +1280,7 @@ static void testRestingThumb()
     touchpad(tp, 0, {{kTouch, 1, 1000, 1000}});
     p.touch(tp, 0, out);
     touchpad(tp, 0, {});
-    CHECK(p.touch(tp, 200, out) == 2 && out[0][0] == 1);
+    CHECK(tapEnd(p, tp, 200, out) == 2 && out[0][0] == 1);
     touchpad(tp, 0, {{kTouch, 2, 1000, 1000}});
     p.touch(tp, 1000, out);
     touchpad(tp, 0, {});
@@ -1283,7 +1290,7 @@ static void testRestingThumb()
     touchpad(tp, 0, {{kTouch, 3, 1120, 1000}});
     p.touch(tp, 2050, out);
     touchpad(tp, 0, {});
-    CHECK(p.touch(tp, 2110, out) == 2 && out[0][0] == 1 && p.taps() == 2);
+    CHECK(tapEnd(p, tp, 2110, out) == 2 && out[0][0] == 1 && p.taps() == 2);
   }
   {   // the veto: asked with the tap's duration; true drops the tap (nothing sent, the gesture says so), false lets it through
     PointerConfig c;
@@ -1293,13 +1300,13 @@ static void testRestingThumb()
     touchpad(tp, 0, {{kTouch, 1, 1000, 1000}});
     p.touch(tp, 0, out);
     touchpad(tp, 0, {});
-    CHECK(p.touch(tp, 45, out) == 0 && gVetoAsked == 1 && gVetoMs == 45 && p.vetoes() == 1 && p.taps() == 0);
+    CHECK(tapEnd(p, tp, 45, out) == 0 && gVetoAsked == 1 && gVetoMs == 45 + kLiftWaitMs && p.vetoes() == 1 && p.taps() == 0);
     CHECK(p.takeGesture(&g) && g.vetoed && !g.tap);
     gVetoAnswer = false;
     touchpad(tp, 0, {{kTouch, 1, 1000, 1000}});
     p.touch(tp, 1000, out);
     touchpad(tp, 0, {});
-    CHECK(p.touch(tp, 1100, out) == 2 && out[0][0] == 1 && gVetoAsked == 2 && p.taps() == 1);
+    CHECK(tapEnd(p, tp, 1100, out) == 2 && out[0][0] == 1 && gVetoAsked == 2 && p.taps() == 1);
     CHECK(p.takeGesture(&g) && !g.vetoed && g.tap == 1);
     // a press is never asked about: it is not a tap
     touchpad(tp, 1, {{kTouch, 1, 1000, 1000}});
