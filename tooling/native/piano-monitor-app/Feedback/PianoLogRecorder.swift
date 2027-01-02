@@ -180,7 +180,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     "piano_bt_poll_state", "piano_bt_audio_link", "piano_bt_firmware",
     "piano_audio_play", "piano_audio_owner_stats", "piano_audio_amps", "piano_audio_spk_state", "piano_audio_mic_route_state", "piano_power_crit_state",
     "piano_power_charge", "piano_keyboard_auth",
-    "piano_touch_pen", "piano_camera_af_state", "piano_camera_rate",
+    "piano_touch_state", "piano_touch_pen", "piano_camera_af_state", "piano_camera_rate",
     "piano_sleep", "piano_sleep_sched", "piano_boot_guard", "piano_last_halt", "piano_mem",
   ].map { "machdep." + $0 }
   private static let systemSysctls = ["kern.version", "kern.osversion", "kern.osproductversion", "kern.bootargs", "hw.model"]
@@ -194,6 +194,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
   private var lastRecoveries: Int?
   private var keyboardFailed = false
   private var baseline: PianoReproBaseline?
+  private var atStop: [(name: String, value: String)]?   // the states when the recording ended: the report is sent minutes later (W-646)
   private let pictures: PianoPictureLog   // it has a queue of its own
 
   init(sources: PianoDiagSources = PianoDiagSources(), sanitizer: @escaping () -> PianoLogSanitizer = { PianoLogSanitizer(identity: .current()) }) {
@@ -286,19 +287,26 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
 
   func startRepro(_ done: @escaping @MainActor @Sendable (Date) -> Void) {
     queue.async {
-      let start = PianoReproBaseline(startedAt: Date(), sysctls: self.readSysctls(), reports: Set(self.reportFiles().map(\.lastPathComponent)))
+      let start = PianoReproBaseline(startedAt: Date(), sysctls: self.readStates(), reports: Set(self.reportFiles().map(\.lastPathComponent)))
       self.baseline = start
+      self.atStop = nil
       self.pictures.start()
       Task { @MainActor in done(start.startedAt) }
     }
   }
 
-  func stopRepro() { queue.async { self.pictures.stop() } }
+  func stopRepro() {
+    queue.async {
+      self.pictures.stop()
+      if self.baseline != nil { self.atStop = self.readStates() }
+    }
+  }
 
   func cancelRepro() {
     queue.async {
       self.pictures.stop()
       self.baseline = nil
+      self.atStop = nil
     }
   }
 
@@ -327,8 +335,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
       if !text.isEmpty { files.append((clean.sanitize(name), clean.sanitize(text))) }
     }
 
-    let touch = sources.touchMode().map { [(name: PianoTouchModeBridge.sysctlName, value: $0 == 1 ? "1 (触控板模式)" : "\($0) (直接触摸)")] } ?? []
-    let states = readSysctls() + touch
+    let states = readStates()
     let menu = sources.menuInput().map { [("piano-menu", $0)] } ?? []
     let torch = sources.torch().map { [("PianoTorch", $0)] } ?? []
     add("sysctls.txt", Self.render(Self.systemSysctls.compactMap { name in sources.sysctl(name).map { (name, $0) } } + menu + torch + states))
@@ -370,7 +377,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
       let new = Set(texts.keys).subtracting(start.reports).sorted()
       var text = "T0 \(Self.logTime(start.startedAt))\nT1 \(Self.logTime(end))\n\(seconds) s\nnew reports: \(new.isEmpty ? "none" : new.joined(separator: ", "))\n"
       let before = Dictionary(start.sysctls.map { ($0.name, $0.value) }, uniquingKeysWith: { $1 })
-      for (name, value) in states where before[name] != value { text += "\n=== \(name) ===\n--- T0\n\(before[name] ?? "-")\n--- T1\n\(value)\n" }
+      for (name, value) in atStop ?? states where before[name] != value { text += "\n=== \(name) ===\n--- T0\n\(before[name] ?? "-")\n--- T1\n\(value)\n" }
       add("repro.txt", text)
       pictures.stop()
       add("pictures.txt", pictures.recorded)
@@ -394,7 +401,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
       hyperos_base: "",   // Android's partitions are not readable here; the installer knows it
       panic_count: ips.panicCount, crash_headlines: (ips.titles + hang.titles).prefix(12).map { String(clean.sanitize($0).prefix(200)) },
       repro_duration_sec: seconds)
-    return Self.pack(files, meta: meta, category: category, states: (states + [("pen-dock", Self.penDock(pen))]).map { ($0.name, clean.sanitize($0.value)) })
+    return Self.pack(files, meta: meta, category: category, states: (states + [("pen-dock", Self.penDock(pen)), ("touch-fingers", Self.touchMode(start: baseline?.sysctls, stop: atStop, now: states))]).map { ($0.name, clean.sanitize($0.value)) })
   }
 
   /// SUMMARY.md and meta.json always go in; the largest file leaves until the rest fits.
@@ -424,7 +431,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     if !meta.contact.isEmpty { text += "- 联系昵称：\(meta.contact)\n" }
     text += "- 版本：UniXNU \(meta.piano_version.isEmpty ? "-" : meta.piano_version) · macOS \(meta.macos_build) · 内存 \(meta.ram_tier) · \(meta.storage_tier)\n"
     if meta.repro_duration_sec > 0 { text += "- 复现录制：\(meta.repro_duration_sec) 秒\n" }
-    text += "- 内核崩溃：\(meta.panic_count)\n- GPU：\(firstLine("piano_gpu_state"))\n- GPU 恢复：\(firstLine("piano_gpu_recovery"))\n- 播放：\(firstLine("piano_audio_play"))\n- 屏幕手指：\(firstLine("piano_touch_mode"))\n- 上次关机：\(firstLine("piano_last_halt"))\n"
+    text += "- 内核崩溃：\(meta.panic_count)\n- GPU：\(firstLine("piano_gpu_state"))\n- GPU 恢复：\(firstLine("piano_gpu_recovery"))\n- 播放：\(firstLine("piano_audio_play"))\n- 屏幕手指：\(value["touch-fingers"] ?? "-")\n- 上次关机：\(firstLine("piano_last_halt"))\n"
     if let dock = value["pen-dock"], !dock.isEmpty { text += "- 触控笔充电位：\(dock)\n" }
     if !meta.crash_headlines.isEmpty { text += "\n## 崩溃与卡死\n" + meta.crash_headlines.map { "- \($0)\n" }.joined() }
     if !dropped.isEmpty { text += "\n因大小限制未附上：\(dropped.joined(separator: "、"))\n" }
@@ -432,6 +439,18 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
   }
 
   // MARK: Reading.
+
+  private func readStates() -> [(name: String, value: String)] {
+    readSysctls() + (sources.touchMode().map { [(name: PianoTouchModeBridge.sysctlName, value: $0 == 1 ? "1 (触控板模式)" : "\($0) (直接触摸)")] } ?? [])
+  }
+
+  /// What a finger on the glass does. A recording made in trackpad mode was sent after the user had left that mode, and the summary told the
+  /// mode of that moment as if it were the recording's (W-646).
+  private static func touchMode(start: [(name: String, value: String)]?, stop: [(name: String, value: String)]?, now: [(name: String, value: String)]) -> String {
+    func mode(_ states: [(name: String, value: String)]) -> String { states.last { $0.name == PianoTouchModeBridge.sysctlName }?.value ?? "-" }
+    guard let start, mode(start) != mode(now) || mode(stop ?? now) != mode(now) else { return mode(now) }
+    return "录制开始时 \(mode(start))，录制结束时 \(mode(stop ?? now))，现在 \(mode(now))"
+  }
 
   private func readSysctls() -> [(name: String, value: String)] {
     Self.sysctls.compactMap { name in

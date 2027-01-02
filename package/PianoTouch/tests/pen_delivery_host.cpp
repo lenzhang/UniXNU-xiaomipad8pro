@@ -272,6 +272,9 @@ struct PianoTouch : IOService {
   VirtualTrackpadDelivery fMtDelivery;
   FourFingerDoubleTap fFourTap;
   volatile uint8_t fTouchMode = kTouchModeDirect;
+  volatile uint64_t fTouchModeMs = 0;
+  const char *volatile fTouchModeBy = "start";
+  volatile uint16_t fLongestLeap = 0;
   volatile uint32_t fTouchModeSwitches = 0, fMtSent = 0;
   bool fSwitchWaitClear = false, fGlassTouched = false;
   TrackpadBuffers mtBuffers, *fMtBuffers = &mtBuffers;
@@ -1111,6 +1114,7 @@ static void testVirtualTrackpadSwitch()
   for (int i = 0; i < 6; ++i) r.fingers(four);
   for (int i = 0; i < 6; ++i) r.fingers({});
   CHECK(r.t.touchMode() == kTouchModeTrackpad && r.t.fTouchModeSwitches == 1);
+  CHECK(r.t.fTouchModeMs && !strcmp(r.t.fTouchModeBy, "4-finger double-tap"));
   CHECK(r.t.properties[kTouchModeProperty] == kTouchModeTrackpad);
   CHECK(nativeIdle(r.t.fNative) && nativeBalanced(r.t.fNative) && r.t.fTrackpad.idle());
 
@@ -1121,6 +1125,9 @@ static void testVirtualTrackpadSwitch()
   CHECK(!r.t.fTrackpad.idle() && r.t.fMtSent == tapBefore && contactBoosts == tapBoosts + 1);
   for (int i = 0; i < 6; ++i) r.fingers({});
   CHECK(r.t.fTrackpad.idle() && r.t.fMtSent == tapBefore + 2);
+  // The line a problem report has of each contact (W-646): how far it went and its longest step; no position.
+  CHECK(gLastNote.find("contact ") == 0 && gLastNote.find(" up after ") != std::string::npos && gLastNote.find("nodes), 0 px from where it came down, 0 px at most in one frame") != std::string::npos);
+  CHECK(gLastNote.find(" at (") == std::string::npos);
   for (int i = 0; i < 50; ++i) r.fingers({});   // past the time in which the next touch would drag
 
   // 1-finger stroke and drag in Virtual Trackpad mode delivers to fMt without opening direct touch contacts,

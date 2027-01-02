@@ -193,7 +193,7 @@ struct FeedbackTests {
     sources.sysctl = { tablet[$0] }
     sources.menuInput = { kMenuInput }
     sources.torch = { kTorch }
-    sources.touchMode = { 1 }
+    sources.touchMode = { tablet["touch-mode"] == "0" ? 0 : 1 }
     sources.backlight = { tablet["backlight"] }
     sources.run = { tool, arguments, _, _ in tablet.run(tool, arguments) }
     sources.version = "1.3.1"
@@ -303,7 +303,12 @@ struct FeedbackTests {
     tablet[PianoPictureLog.trace] = flips(8...9)
     tablet["backlight"] = "backlight-code=400"
     recorder.stopRepro()
-    _ = await collect(recorder)
+    let still = await collect(recorder)
+    // W-615: "the pointer jumps about" came from a tablet in trackpad mode, and only the name of a device in the log told.
+    check(still.summary.contains("\n- 屏幕手指：1 (触控板模式)\n"), "what a finger on the glass does is in the summary")
+    // Between the recording and the sending.
+    tablet["touch-mode"] = "0"
+    tablet["machdep.piano_power_charge"] = "after-the-recording"
     tablet[PianoPictureLog.trace] = flips(10...12)
     let bundle = await collect(recorder, note: "  在 Lab 连不上 z@example.com, 198.51.100.7 ", contact: "小王 zhangsan", until: start.addingTimeInterval(42))
     check(bundle.meta.repro_duration_sec == 42, "42 s: \(bundle.meta.repro_duration_sec)")
@@ -316,8 +321,9 @@ struct FeedbackTests {
     check(bundle.summary.contains("\n- 播放：speaker running; hal-late 783 frames 178448\n"), "playback's counters are in the summary")
     // W-614: a pen without power at the dock.
     check(bundle.summary.contains("\n- 触控笔充电位：driver=1 phase=stopped docked=1 attached=0 address=none stop=bus error=-6 chip_answer_ms=none supply_errors=0 bus_errors=4\n"), "why the pen's charger stopped is in the summary: \(bundle.summary)")
-    // W-615: "the pointer jumps about" came from a tablet in trackpad mode, and only the name of a device in the log told.
-    check(bundle.summary.contains("\n- 屏幕手指：1 (触控板模式)\n"), "what a finger on the glass does is in the summary")
+    // W-646: recorded in trackpad mode and sent after leaving it: the summary told the mode of the sending alone.
+    check(bundle.summary.contains("\n- 屏幕手指：录制开始时 1 (触控板模式)，录制结束时 1 (触控板模式)，现在 0 (直接触摸)\n"), "a finger's mode during the recording: \(bundle.summary)")
+    check(!files["repro.txt"]!.contains("after-the-recording") && files["sysctls.txt"]!.contains("after-the-recording"), "T1 is the recording's end, not the sending")
     for name in ["meta.json", "sysctls.txt", "ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl", "last-console.txt", "pen-pair.txt", "crash-summary.txt", "processes.txt",
                  "repro.txt", "pictures.txt", "log-repro.txt", "reports/WeChat-2026-12-21-0609.ips"] { check(files[name] != nil, "\(name) is there") }
     check(files["repro.txt"]!.contains("recoveries 1") && files["repro.txt"]!.contains("recoveries 2") && files["repro.txt"]!.contains("WeChat-2026"), "what the recording changed")
@@ -346,6 +352,9 @@ struct FeedbackTests {
     check(display[0].contains("BEGINSWITH \"PianoTorch:\""), "the flashlight's lines")
     // W-618: a report of false clicks on the keyboard cover's trackpad had none of its touches.
     check(display[0].contains("BEGINSWITH \"PianoKeyboard: touch gesture \""), "the cover trackpad's touches, and no key")
+    // W-646: pointer jumps could not be told from a finger's own way: each contact's line, and who changed the mode when.
+    check(display[0].contains("BEGINSWITH \"PianoTouch: contact \"") && display[0].contains("BEGINSWITH \"PianoTouch: mode: \""), "the glass's contacts and mode")
+    check(PianoLogRecorder.sysctls.contains("machdep.piano_touch_state"), "the glass's panel, mode and counters are asked for")
     for name in ["play", "owner_stats", "amps"] { check(PianoLogRecorder.sysctls.contains("machdep.piano_audio_" + name), "piano_audio_\(name) is asked for") }
     check(display.contains { $0.hasPrefix("eventMessage BEGINSWITH \"NativeGopDisplay: set_block\"") }, "not a line per refused colour block")
     // W-637: 130 of these a second left 24 s of the last five minutes in a report of a video that stood still.

@@ -61,6 +61,8 @@ struct Track {
   uint32_t frames = 0;             // frames it was matched in
   uint64_t downMs = 0;             // when it became active
   uint64_t seenMs = 0;             // when it was last matched
+  uint16_t landX = 0, landY = 0;   // where it was first seen, and its longest way from one frame to the next, both as decoded: a finger
+  uint16_t leap = 0;               // that is taken for another one, or a noise for a finger, is a leap no finger makes (W-646)
 };
 // The hold of a still finger (detail::steady), one a slot: beside the track, for every note carries a copy of that.
 struct Hold {
@@ -316,6 +318,8 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
     const int32_t steps = int32_t(k.missed) + 1;
     k.vx = (p.x - k.rawX) / steps;
     k.vy = (p.y - k.rawY) / steps;
+    const int32_t leap = length(p.x - k.rawX, p.y - k.rawY);
+    if (leap > k.leap) k.leap = uint16_t(leap);
     k.rawX = p.x;
     k.rawY = p.y;
     steady(k, tr.hold[pairs[q].slot], tr.cfg, p.x, p.y, p.load, now);
@@ -367,6 +371,8 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
     if (k.palm) ++tr.palms;
     k.seen = 1;
     settle(k, tr.hold[s], pts[j].x, pts[j].y, now);
+    k.landX = uint16_t(pts[j].x < 0 ? 0 : pts[j].x);
+    k.landY = uint16_t(pts[j].y < 0 ? 0 : pts[j].y);
     tr.hold[s].recentLoad = pts[j].load;
     k.peak = k.maxPeak = pts[j].peak;
     k.area = k.maxArea = pts[j].area;

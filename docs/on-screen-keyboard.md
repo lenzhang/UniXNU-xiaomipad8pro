@@ -38,7 +38,7 @@ focus or not. Without one it tells no length, and the system gives an input meth
 v1.3.9 the keyboard came up when such a program was opened, and again after every tap in it (`W-607`). Now such a window counts as a text
 only with text, a selection or a caret, and a finger in it looks again, as UIKit does not tell when one of its fields gets the focus.
 
-An empty field that already has the focus is told by no caret that moves, so up to v1.3.12 a finger anywhere in the program raised the
+An empty field that already has the focus is told by no caret that moves, so up to v1.3.11 a finger anywhere in the program raised the
 keyboard again as long as, say, an empty search field had the focus (`W-647`). On an iPad and on Android only a finger in the field does
 (Android: `TextView.onTouchEvent`). Now the program in front is asked, by accessibility, where the element in the focus is, and a finger
 more than 8 points beside it raises nothing (Android's touch slop, `View.pointInView`). It is asked only when nothing but the empty field

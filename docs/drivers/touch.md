@@ -263,6 +263,13 @@ finger, so macOS cannot tell it from a movement.
 - Open: a finger that lands at most two empty frames (17 ms) after another lifted, within 88 mm of it, is taken for the same contact
   (`gatePx` grows with each frame missed), and the pointer would fly that far. No recording shows it: the shortest gap is 342 ms.
 
+**"The pointer wanders", a second report** (W-646, 2027-01-02, v1.3.11: with the change above). All 105 activity lines of its 14 s came from
+`PianoTouchMT`: trackpad mode again, without a pen, a cover, a charger or a second display. Its summary said direct touch, for the mode was read
+when the report was made, 88 s after the recording's end. Nothing in the report tells a pointer that follows a slow finger from one that jumps,
+so the cause is open and the driver's behaviour is as it was. The next report tells (§17.3): the mode at the recording's start and end, who set
+it, and for each contact how far from its landing it ended and its longest step in one frame. Another finger taken for the same contact (the
+open item above) is a step of hundreds of pixels. A finger at 1 m/s makes 110 px (8 mm) in a frame.
+
 ### 6. Boot args
 
 | Argument | Default | Meaning |
@@ -933,6 +940,12 @@ Root's words are `axes=panel|desktop` and `uuid=U` (§18.3).
   `native: INVARIANT broken after a ...`.
 - `palms` counts palm events.
 - Two fingers used normally leave `cancels` at 0 and `maxfingers` at 2 or more.
+
+**For a problem report** (W-646): `sysctl machdep.piano_touch_state` (every user may read it) gives `panel=BOE|CSOT mode=touch|trackpad by="..."
+mode_s=` (who set the mode, how long ago) `switches=`, the contacts (`contacts palms no_slot most_fingers cancels longest_step_px`) and the
+controller's frames (`frames bad inconsistent watchdog read_errors gaps stale`). Piano Monitor takes it, the lines `PianoTouch: mode: ...`, and the
+line of each contact that lifts: `contact N up after T ms (F frames, peak up to P, area up to A nodes), D px from where it came down, S px at
+most in one frame` (13.5 px are a millimetre). Positions are in none of them: on the on-screen keyboard they would be what was typed.
 
 #### 17.4 Injection for tests (`TouchInject.h`)
 The sysctl is always there at `piano-touch=2` (until 2026-12-31 only with `piano-touch-inject=1`); only root can write it. Root writes a keyframe script to `machdep.piano_touch_inject`: segments `MS:x,y[,area];x,y ...` in panel pixels. The area is in sensor

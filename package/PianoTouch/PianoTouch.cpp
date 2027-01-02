@@ -662,6 +662,9 @@ class PianoTouch : public IOService {
   FourFingerDoubleTap fFourTap;
   volatile uint8_t fTouchMode = kTouchModeDirect;
   volatile uint32_t fTouchModeSwitches = 0, fMtSent = 0, fMtErrors = 0;
+  volatile uint64_t fTouchModeMs = 0;       // when it was last switched, 0: never
+  const char *volatile fTouchModeBy = "start";
+  volatile uint16_t fLongestLeap = 0;       // of every contact that lifted, panel pixels (TouchTrack.h leap)
   bool fSwitchWaitClear = false;
   bool fGlassTouched = false;   // contacts in the last frame touches() handled, under fScreenLock (fTracker is the frame thread's alone)
   touch_spi fGpio = {};
@@ -845,6 +848,7 @@ public:
   int nativeWrite(const char *text, unsigned len);
   void nativeStatus(char *out, size_t size);
   void penStatus(char *out, size_t size);
+  void touchState(char *out, size_t size) const;
   size_t traceText(char *out, size_t size) const;
   using IOService::callPlatformFunction;
   IOService *probe(IOService *provider, SInt32 *score) override;
@@ -1717,16 +1721,19 @@ IOReturn PianoTouch::numbersFrom(OSData *data)
 
 static pianogpuboost::InputBoostSender gGpuBoost;   // zero-initialised: PianoA830's piano-gpu-boost (PianoGpuBoost.h)
 
-// The tracker's notes of this frame (TouchTrack.h): the first 200 lines, then about every 20th contact. Positions only at level 1
-// or with piano-touch-trace=1.
+// The tracker's notes of this frame (TouchTrack.h). Every contact has its line when it lifts: a problem report carries them, and the one that
+// jumped is one among hundreds (W-646). Where it came down only for the first 200 lines, then about every 20th contact. Positions only at
+// level 1 or with piano-touch-trace=1: on the on-screen keyboard they would be what was typed; how far a contact went is not.
 void PianoTouch::contacts(uint64_t now)
 {
   const bool show = gArgs.level < 2 || gArgs.trace;
   for (unsigned i = 0; i < fTracker.noteCount; ++i) {
     const TrackNote &n = fTracker.notes[i];
     const Track &t = n.track;
-    if (fContactLines >= 200 && t.id % 20) continue;
-    ++fContactLines;
+    if (n.kind == TrackNoteKind::down) {
+      if (fContactLines >= 200 && t.id % 20) continue;
+      ++fContactLines;
+    }
     const char *palm = t.palm ? " (a palm's)" : "";
     switch (n.kind) {
     case TrackNoteKind::down:
@@ -1738,8 +1745,10 @@ void PianoTouch::contacts(uint64_t now)
         note("contact %u up at (%d, %d) px after %llu ms (%u frames, peak up to %d, area up to %u nodes)%s", t.id, t.x, t.y,
              (unsigned long long)(now - t.downMs), t.frames, t.maxPeak, t.maxArea, palm);
       else
-        note("contact %u up after %llu ms (%u frames, peak up to %d, area up to %u nodes)%s", t.id, (unsigned long long)(now - t.downMs),
-             t.frames, t.maxPeak, t.maxArea, palm);
+        note("contact %u up after %llu ms (%u frames, peak up to %d, area up to %u nodes), %u px from where it came down, %u px at most in one "
+             "frame%s", t.id, (unsigned long long)(now - t.downMs), t.frames, t.maxPeak, t.maxArea,
+             unsigned(detail::length(t.rawX - t.landX, t.rawY - t.landY)), t.leap, palm);
+      if (t.leap > fLongestLeap) __atomic_store_n(&fLongestLeap, t.leap, __ATOMIC_RELAXED);
       break;
     case TrackNoteKind::palm:
       note("contact %u is a palm (area %u nodes, %u peaks in its blob): no touch from it", t.id, t.area, t.blobPeaks);
@@ -1925,6 +1934,8 @@ bool PianoTouch::switchTouchModeLocked(uint32_t nextMode, const char *why)
   fFourTap.reset();
   // Not fTracker: a write of the sysctl comes on its own thread, while the frame thread may be updating the contacts.
   fSwitchWaitClear = fGlassTouched;
+  __atomic_store_n(&fTouchModeBy, why, __ATOMIC_RELAXED);   // a literal
+  __atomic_store_n(&fTouchModeMs, now, __ATOMIC_RELAXED);
   __atomic_store_n(&fTouchMode, uint8_t(nextMode), __ATOMIC_RELEASE);
   const uint32_t count = __atomic_add_fetch(&fTouchModeSwitches, 1, __ATOMIC_RELAXED);
   note("mode: %s -> %s (%s, switch #%u%s)", prev == kTouchModeTrackpad ? "virtual-trackpad" : "direct-touch",
@@ -2152,6 +2163,22 @@ void PianoTouch::nativeStatus(char *out, size_t size)
   append(out, size, used, " touch_mode=%u mode_switches=%u mt_published=%u mt_reports=%u mt_errors=%u",
          touchMode(), __atomic_load_n(&fTouchModeSwitches, __ATOMIC_RELAXED), fMt ? 1u : 0u,
          __atomic_load_n(&fMtSent, __ATOMIC_RELAXED), __atomic_load_n(&fMtErrors, __ATOMIC_RELAXED));
+}
+
+// What a problem with the glass is told by: which panel, what a finger is now and who made it so, and what of the controller's frames and of
+// the contacts was not as it should be. No position.
+void PianoTouch::touchState(char *out, size_t size) const
+{
+  size_t used = 0;
+  out[0] = 0;
+  const uint64_t at = __atomic_load_n(&fTouchModeMs, __ATOMIC_RELAXED);
+  append(out, size, used, "panel=%s mode=%s by=\"%s\" mode_s=%llu switches=%u", fPanel == kPanelBoe ? "BOE" : fPanel == kPanelCsot ? "CSOT" : "unknown",
+         touchMode() == kTouchModeTrackpad ? "trackpad" : "touch", __atomic_load_n(&fTouchModeBy, __ATOMIC_RELAXED),
+         (unsigned long long)((nowMs() - (at ? at : fStartMs)) / 1000), __atomic_load_n(&fTouchModeSwitches, __ATOMIC_RELAXED));
+  append(out, size, used, " contacts=%u palms=%u no_slot=%u most_fingers=%u cancels=%u longest_step_px=%u", fTracker.downs, fTracker.palms,
+         fTracker.noSlot, fNative.maxFingers, fNative.cancels, __atomic_load_n(&fLongestLeap, __ATOMIC_RELAXED));
+  append(out, size, used, " frames=%u bad=%u inconsistent=%u watchdog=%u read_errors=%u gaps=%u stale=%u", fGood, fBad, fInconsistent, fWdt,
+         fReadErrors, fGaps, fStale);
 }
 
 // What a problem with a pen is told by: which one, what it sent over Bluetooth, and what of it the panel saw. No address and no name.
@@ -2695,7 +2722,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
 namespace {
 PianoTouch *gTouch = nullptr;
 pianoperf::InputNotifier gInjectReport;   // the sysctl's own: gPerfInput belongs to the frame thread
-struct sysctl_oid gOidTouchInject, gOidTouchNative, gOidTouchPen, gOidTouchMode, gOidTouchTrace;
+struct sysctl_oid gOidTouchInject, gOidTouchNative, gOidTouchPen, gOidTouchMode, gOidTouchState, gOidTouchTrace;
 
 // machdep.piano_touch_mode: 0 = Direct Touch (boot default), 1 = Virtual Trackpad (readable/writable by userland / PianoMonitor).
 int sysctlTouchMode(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -2727,6 +2754,15 @@ int sysctlTouchInject(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   else if (!e) e = t->injectWrite(text, unsigned(len));
   IOFreeData(text, kInjectMaxText);
   return e;
+}
+
+int sysctlTouchState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
+  if (!t) return ENOENT;
+  char line[512];
+  t->touchState(line, sizeof line);
+  return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
 int sysctlTouchPen(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -2803,14 +2839,16 @@ void registerTouchSysctls(PianoTouch *t)
   gOidTouchMode.oid_descr = "PianoTouch input mode: 0 = Direct Touch (default), 1 = Virtual Multitouch Trackpad";
   gOidTouchMode.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gOidTouchMode);
+  registerOid(gOidTouchState, "piano_touch_state", int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchState,
+              "the glass: its panel, touch screen or trackpad and since when, contacts and frames that were not as they should be");
   registerOid(gOidTouchPen, "piano_touch_pen", int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchPen,
               "the pen: its kind, its Bluetooth reports by ID, its frames");
   registerOid(gOidTouchInject, "piano_touch_inject", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchInject,
               "for tests: root writes a script of touch frames (TouchInject.h) or the word report; reads the status");
   registerOid(gOidTouchTrace, "piano_touch_trace", int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchTrace,
               "for tests, root alone: the first finger's last frames (TouchTrace.h)");
-  note("sysctl: machdep.piano_touch_mode (0=direct, 1=trackpad), machdep.piano_touch_native (root: axes=panel|desktop, uuid=U), machdep.piano_touch_pen, "
-       "machdep.piano_touch_inject (root: a script, a frame every %u ms)", gArgs.injectMs);
+  note("sysctl: machdep.piano_touch_mode (0=direct, 1=trackpad), machdep.piano_touch_native (root: axes=panel|desktop, uuid=U), "
+       "machdep.piano_touch_state, machdep.piano_touch_pen, machdep.piano_touch_inject (root: a script, a frame every %u ms)", gArgs.injectMs);
 }
 }  // namespace
 

@@ -1144,6 +1144,28 @@ static void testTracker()
     trackerUpdate(tr, points, kMaxPoints, 40);
     CHECK(trackerLive(tr) == kMaxTracks && tr.t[0].id != ids[0]);
   }
+  {   // where a contact came down and its longest way in one frame, for a problem report (W-646): a finger that lands beside one that just
+      // lifted is taken for it, and that leap is what tells
+    Tracker tr;
+    TrackConfig cfg;
+    trackerReset(tr, cfg);
+    MatrixPoint at{};
+    at.x = 1000, at.y = 800, at.peak = 600, at.area = 9, at.strong = true;
+    uint64_t ms = 0;
+    for (; ms < 40; ms += 8, at.x += 10) trackerUpdate(tr, &at, 1, ms);
+    const Track &k = tr.t[0];
+    CHECK(trackerLive(tr) == 1 && k.landX == 1000 && k.landY == 800 && k.leap == 10);
+    const uint8_t id = k.id;
+    at.y += 300;
+    trackerUpdate(tr, &at, 1, ms);
+    CHECK(k.id == id && k.landX == 1000 && k.landY == 800 && k.leap >= 300 && k.leap <= 310);
+    trackerUpdate(tr, &at, 1, ms + 8);
+    CHECK(k.leap >= 300 && k.rawX - k.landX == 50 && k.rawY - k.landY == 300);   // kept to the lift
+    trackerCancel(tr);
+    at.x = 200, at.y = 100;
+    trackerUpdate(tr, &at, 1, ms + 500);
+    CHECK(trackerLive(tr) == 1 && tr.t[0].landX == 200 && tr.t[0].landY == 100 && tr.t[0].leap == 0);   // a new contact starts anew
+  }
   {   // two fingers crossing in X on rows 200 px apart: each keeps its ID
     Pipeline p;
     p.step({finger(800, 900), finger(2400, 1100)});
