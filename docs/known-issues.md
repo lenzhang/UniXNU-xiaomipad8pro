@@ -15,6 +15,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   the memory and could stop again. Since v1.3.10 the page says so, and the memory runs one step slower after each such stop (`W-605`, GitHub
   #56); not verified on a tablet yet.
 - **In the installer, one tap can type several characters** (GitHub #55). Open; the fix comes with the next version (`W-606`).
+- **A tablet with replaced memory crashes about 33 s after the installed system starts** and ends in Fastboot (one 24 GB / 1 TB tablet, GitHub #58). Open (`W-613`).
+- **A Focus Pen Pro gets no power at the side of a tablet with HyperOS 4**, so it cannot be paired (GitHub #57). Open (`W-614`).
 - **8 GB / 128 GB tablets**: the storage errors of earlier installers are addressed in `v1.3.7`, but nobody has told us yet that an
   installation on this model succeeded.
 - **Touch may not react on the installer's pages.** Choose with the volume keys and hold the power key for 2 seconds; a USB mouse works too.
@@ -83,11 +85,11 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 ## Display, touch and pen
 
 - **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
-- **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Changed since v1.3.10 (`W-609`); not verified on a tablet
-  yet.
+- **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Repaired since v1.3.10 (`W-609`); verified on tablet 1.
 - **The on-screen keyboard comes up by itself in Maps, Weather and other programs made with UIKit** up to v1.3.9. Changed since v1.3.10
   (`W-607`); not verified on a tablet yet.
-- **The picture trembles while a finger is held still** up to v1.3.9. Changed since v1.3.10 (`W-598`); not verified on a tablet yet.
+- **The picture trembles while a finger is held still** up to v1.3.9. Smaller since v1.3.10 (`W-598`): with
+  a simulated finger on tablet 1 the longest step went from 0.37 to 0.22 mm. Not checked with a real finger yet.
 - **An external display stays black while it mirrors** up to v1.3.9. Changed since v1.3.10 (`W-593`, GitHub #45); not verified on a tablet yet.
 - **With some display sizes ("More Space" and others) moving windows is less smooth** than with the default size. Being worked on.
 - **An external display at 60 Hz may show fewer than 60 pictures a second** up to v1.3.7. Changed since v1.3.8 (`W-511`); not verified on

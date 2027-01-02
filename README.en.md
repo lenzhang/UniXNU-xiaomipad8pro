@@ -30,9 +30,9 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 
 > [!IMPORTANT]
 > **v1.3.10 (2027-01-02 · macOS 27.3.1 / 26C91). Every user should update:**
-> - **What you reported is repaired**: solid patches in the App Store icon, the battery icon and others, the on-screen keyboard that came up by itself in Maps and Weather, a picture that trembled under a resting finger, and an external display that stayed black while mirroring.
+> - **What you reported is repaired**: solid patches in the App Store icon, the battery icon and others, the on-screen keyboard that came up by itself in Maps and Weather, a picture that trembled under a resting finger (now less), and an external display that stayed black while mirroring.
 > - **Charging and Wi-Fi**: on the official HyperOS 4 the original Xiaomi charger no longer stops at about 21 W. Wi-Fi without a password, or with a login page, no longer drops about every 11 seconds (public PR #54, a community contribution).
-> - Please update once with the installer: it reads the keys for the Xiaomi charger from the tablet's own HyperOS. These changes are checked on a computer, not completely on a tablet yet; please tell us how it goes. See the [v1.3.10](docs/release-notes/v1.3.10.en.md) release notes; earlier versions: [v1.3.9](docs/release-notes/v1.3.9.en.md), [v1.3.8](docs/release-notes/v1.3.8.en.md), [v1.3.7](docs/release-notes/v1.3.7.en.md), [v1.3.6](docs/release-notes/v1.3.6.en.md), [v1.3.5](docs/release-notes/v1.3.5.en.md), [v1.3.4](docs/release-notes/v1.3.4.en.md), [v1.3.3](docs/release-notes/v1.3.3.en.md), [v1.3.2](docs/release-notes/v1.3.2.en.md), [v1.3.1](docs/release-notes/v1.3.1.en.md), [v1.3.0](docs/release-notes/v1.3.0.en.md).
+> - Please update once with the installer: it reads the keys for the Xiaomi charger from the tablet's own HyperOS. The icons and the update itself are verified on a tablet; most of the rest is checked on a computer only. Please tell us how it goes. See the [v1.3.10](docs/release-notes/v1.3.10.en.md) release notes; earlier versions: [v1.3.9](docs/release-notes/v1.3.9.en.md), [v1.3.8](docs/release-notes/v1.3.8.en.md), [v1.3.7](docs/release-notes/v1.3.7.en.md), [v1.3.6](docs/release-notes/v1.3.6.en.md), [v1.3.5](docs/release-notes/v1.3.5.en.md), [v1.3.4](docs/release-notes/v1.3.4.en.md), [v1.3.3](docs/release-notes/v1.3.3.en.md), [v1.3.2](docs/release-notes/v1.3.2.en.md), [v1.3.1](docs/release-notes/v1.3.1.en.md), [v1.3.0](docs/release-notes/v1.3.0.en.md).
 
 ## Install and upgrade
 
@@ -45,9 +45,9 @@ Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS 
 
 | Host OS | Direct Download (includes pre-packaged `cache/`) | Size |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.10-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-windows.zip) | 194.6 MiB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.10-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-macos.zip) | 194.6 MiB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.10-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-linux.zip) | 194.6 MiB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.10-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-windows.zip) | 194.9 MiB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.10-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-macos.zip) | 194.9 MiB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.10-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-linux.zip) | 194.9 MiB |
 
 Release bundles contain zero Apple payloads, vendor firmware blobs or unit-specific calibration data (the small UEFI boot modules, about 8 MB, are fetched by the install script on the computer before the tablet starts, through mirrors when GitHub cannot be reached, the script also fetches the 31 MiB of Apple's kernel files an update needs, from Apple's own server, so that an update with a computer needs no network on the tablet; for a clean install or a reinstall the tablet pulls macOS directly from Apple's official CDN; you can also run `./install.sh --prefetch-apple` beforehand to cache Apple's OS payload onto a USB drive for a 100% offline install).
 

@@ -30,9 +30,9 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 > [!IMPORTANT]
 > **v1.3.10 正式版（2027-01-02 · macOS 27.3.1 / 26C91），建议所有用户升级：**
-> - **修好了大家反馈的问题**：App Store、电池等图标上的色块，“地图”“天气”里自己弹出来的屏幕键盘，按住不动时画面抖动，镜像时外接显示器黑屏。
+> - **修好了大家反馈的问题**：App Store、电池等图标上的色块，“地图”“天气”里自己弹出来的屏幕键盘，按住不动时的画面抖动（变小了），镜像时外接显示器黑屏。
 > - **充电和 Wi-Fi**：正式版澎湃 OS 4 上，小米原装充电头不再停在约 21 W；没有密码、要网页登录的 Wi-Fi 不再每隔约 11 秒断开（公开 PR #54，社区贡献）。
-> - 请用安装器更新一次，小米充电头的密钥由它从平板自己的澎湃 OS 里读取。这些改动在电脑上检查过，还没有在平板上完整试过，欢迎反馈。详见 [v1.3.10](docs/release-notes/v1.3.10.md) 发布说明；之前的版本见 [v1.3.9](docs/release-notes/v1.3.9.md)、[v1.3.8](docs/release-notes/v1.3.8.md)、[v1.3.7](docs/release-notes/v1.3.7.md)、[v1.3.6](docs/release-notes/v1.3.6.md)、[v1.3.5](docs/release-notes/v1.3.5.md)、[v1.3.4](docs/release-notes/v1.3.4.md)、[v1.3.3](docs/release-notes/v1.3.3.md)、[v1.3.2](docs/release-notes/v1.3.2.md)、[v1.3.1](docs/release-notes/v1.3.1.md)、[v1.3.0](docs/release-notes/v1.3.0.md) 发布说明。
+> - 请用安装器更新一次，小米充电头的密钥由它从平板自己的澎湃 OS 里读取。图标和整机更新已在平板上确认；其余的主要在电脑上检查过，欢迎反馈。详见 [v1.3.10](docs/release-notes/v1.3.10.md) 发布说明；之前的版本见 [v1.3.9](docs/release-notes/v1.3.9.md)、[v1.3.8](docs/release-notes/v1.3.8.md)、[v1.3.7](docs/release-notes/v1.3.7.md)、[v1.3.6](docs/release-notes/v1.3.6.md)、[v1.3.5](docs/release-notes/v1.3.5.md)、[v1.3.4](docs/release-notes/v1.3.4.md)、[v1.3.3](docs/release-notes/v1.3.3.md)、[v1.3.2](docs/release-notes/v1.3.2.md)、[v1.3.1](docs/release-notes/v1.3.1.md)、[v1.3.0](docs/release-notes/v1.3.0.md) 发布说明。
 
 ## 安装与升级
 
@@ -45,9 +45,9 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 | 电脑系统 | 一键离线整包直链（内置 `cache/` 离线依赖） | 体积 |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.10-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-windows.zip) | 194.6 MiB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.10-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-macos.zip) | 194.6 MiB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.10-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-linux.zip) | 194.6 MiB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.10-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-windows.zip) | 194.9 MiB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.10-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-macos.zip) | 194.9 MiB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.10-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-linux.zip) | 194.9 MiB |
 
 全部发布包均不含任何 Apple 系统镜像、厂商私有固件或单机校准数据（小体积 UEFI 引导模块约 8 MB，由安装脚本在启动平板之前先在电脑上取好，GitHub 连不上时自动改用镜像，更新要用的 Apple 内核文件约 31 MiB 也由脚本先从 Apple 官方服务器取好，所以用电脑更新时平板不用联网；全新安装和重装的 macOS 镜像由平板从国内 Apple 官方 CDN 满速直连下载；也可执行 `./install.sh --prefetch-apple` 提前在电脑预下好 Apple 镜像拷入 U 盘全离线安装）。
 

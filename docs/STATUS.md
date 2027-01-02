@@ -3,7 +3,7 @@ English | [简体中文](STATUS.zh-CN.md)
 # Support status (v1.3.10, 2027-01-02)
 
 **New in v1.3.10**: repairs of what users reported: icons, the on-screen keyboard, a resting finger, mirroring, the camera, the Xiaomi charger on
-HyperOS 4 and open Wi-Fi. None of them is verified on a tablet yet; see the [release notes](release-notes/v1.3.10.en.md).
+HyperOS 4 and open Wi-Fi. The icons are verified on a tablet, a resting finger with a simulated one; the others are not yet. See the [release notes](release-notes/v1.3.10.en.md).
 
 One row per feature. ✅ works, measured on a tablet · 🟡 works, with the gap named · ❌ does not work. "Tablet 1" has 16 GB, "tablet 2" 24 GB.
 Older builds and their tables are in Git's history and in the `results-*.md` pages. Open problems in plain words: [Known issues](known-issues.md).
@@ -27,7 +27,7 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 | ✅ | 60, 90, 120 and 144 Hz | 59, 89, 118 and 143 pictures a second while a window is dragged (tablet 1, 01-01) | with "More Space" the panel uses 120 Hz instead of 144 |
 | ✅ | Display off and on | 80 of 80 (tablet 1, 12-31); no failure in users' reports | |
 | 🟡 | Display sizes | sizes from 5/8 to 9/8 | some are less smooth than the default |
-| ✅ | GPU (DirectMetal) | 1100 MHz kept after 7.5 hours of sleep and after 94 °C; no GPU recovery in any of 23 users' reports | threadgroup memory in tile shaders and ray tracing in render passes do not work; solid patches in some icons are changed in v1.3.10, not verified on a tablet yet |
+| ✅ | GPU (DirectMetal) | 1100 MHz kept after 7.5 hours of sleep and after 94 °C; no GPU recovery in any of 23 users' reports | threadgroup memory in tile shaders and ray tracing in render passes do not work |
 | ✅ | Computing with OpenCL | 5 of 5 parts of the check program (tablet 2, 01-01) | its speed is not measured |
 | 🟡 | External display (USB-C) | picture, touch and extended desktop | frame timing at 60 Hz (v1.3.8) and the black picture while mirroring (v1.3.10) are changed, not verified on a tablet yet |
 | ✅ | Brightness, automatic brightness, rotation | confirmed by hand (12-31) | |
@@ -36,7 +36,7 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 
 | | Feature | Measured | Gap |
 | :---: | --- | --- | --- |
-| ✅ | Touch | 15 to 17 ms from touch to picture at 120 Hz (tablet 1, 01-01) | the trembling under a resting finger is changed in v1.3.10, not verified on a tablet yet |
+| ✅ | Touch | 15 to 17 ms from touch to picture at 120 Hz (tablet 1, 01-01) | the trembling under a resting finger is smaller in v1.3.10 (simulated finger, tablet 1, 01-02: longest step 0.37 → 0.22 mm), not gone; not checked with a real finger yet |
 | ✅ | Keyboard cover and trackpad | daily use; users' reports | |
 | ✅ | On-screen keyboard, touch lock (PIN, pattern) | tablet 1, 12-31 and 01-01 | its new place on the password page, and that it stays down in Maps and Weather (v1.3.10), are not verified on a tablet yet |
 | 🟡 | Face unlock | since `v1.3.4` | a photo can fool it |
@@ -70,5 +70,5 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 
 | | Feature | Measured | Gap |
 | :---: | --- | --- | --- |
-| 🟡 | NPU | Live Text and subject lifting run on it (both tablets, 12-27) | not for every Core ML model; one read-only import for all connections of a program (v1.3.10) has passed host tests only |
+| 🟡 | NPU | Live Text and subject lifting run on it (both tablets, 12-27) | not for every Core ML model; one read-only import for all connections of a program (v1.3.10) works with two connections and 2 GiB (tablet 1, 01-02), not tried with a real model yet |
 | ✅ | Language models on the GPU | see [DirectMetal and DirectInfer](directmetal-directinfer.md) | |
