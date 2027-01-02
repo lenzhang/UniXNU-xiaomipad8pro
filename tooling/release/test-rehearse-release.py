@@ -159,6 +159,8 @@ def make_userland_package(
         ('piano-update', 'files/piano-update/stage_system.py',
          '/usr/local/libexec/piano-update/stage_system.py', '0644',
          (REPO / 'tooling/update/stage_system.py').read_bytes()),
+        ('piano-update', 'files/piano-update/python3', '/usr/local/libexec/piano-update/python/bin/python3', '0755',
+         f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n'.encode()),
     ]
     if not omit_v130_units and rehearse_mod._version_tuple(version) >= (1, 3, 0):
         staged_entries.extend([
