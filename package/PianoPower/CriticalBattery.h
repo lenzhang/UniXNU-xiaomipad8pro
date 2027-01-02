@@ -159,6 +159,19 @@ inline uint32_t critCheckPeriod(bool on, bool external, uint32_t period)
   return on && !external ? period : 0;
 }
 
+// How long the battery may go unread in a sleep at PCT: until a drain of kAsleepDrainPctPerHour could have brought it to the limit's band,
+// PERIOD at least, a day at most (the kernel's bound, k27 0088). At 80 % that is 15 h and no wake of a night is ours; at 20 % it is 3 h.
+// The rate is the fastest drain in the users' reports over a dark stretch on battery, 4.9 %/h, of which the tablet was awake half the
+// time (W-649, docs/drivers/sleep-wake-audit.md); asleep it was never above 3.2 %/h.
+constexpr uint32_t kAsleepDrainPctPerHour = 5, kAsleepCheckMaxS = 86400;
+inline uint32_t critAsleepPeriod(uint32_t period, unsigned pct, const CritLimits &l)
+{
+  if (!period) return 0;
+  const uint32_t floorPct = l.pct + l.bandPct;
+  const uint32_t s = pct > floorPct ? (pct - floorPct) * 3600u / kAsleepDrainPctPerHour : 0;
+  return s < period ? period : s > kAsleepCheckMaxS ? kAsleepCheckMaxS : s;
+}
+
 // Live limits: the values a root write may set (EINVAL otherwise).
 inline bool critPctValid(int v) { return v >= 0 && uint32_t(v) <= kCritPctMax; }
 inline bool critMvValid(int v) { return v == 0 || (v >= int(kCritMvMin) && v <= int(kCritMvMax)); }

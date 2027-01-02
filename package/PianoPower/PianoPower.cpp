@@ -283,7 +283,7 @@ void readArgs()
   if (!pianopower::critPctValid(int(gArgs.critPct))) gArgs.critPct = 3;
   gArgs.critMv = bootArg("piano-power-crit-mv", 3350);
   if (!pianopower::critMvValid(int(gArgs.critMv))) gArgs.critMv = 3350;
-  gArgs.critPeriod = bootArg("piano-power-crit-period", 1800);   // the battery check while asleep (k27 0088), 0 none
+  gArgs.critPeriod = bootArg("piano-power-crit-period", 1800);   // the battery check while asleep (k27 0088) at the soonest (critAsleepPeriod), 0 none
   if (gArgs.critPeriod && (gArgs.critPeriod < 60 || gArgs.critPeriod > 86400)) gArgs.critPeriod = 1800;
   gArgs.critGrace = bootArg("piano-power-crit-grace", 60);       // before the kernel's own halt (powerd's shutdown first)
   if (gArgs.critGrace < 10 || gArgs.critGrace > 600) gArgs.critGrace = 60;
@@ -3602,7 +3602,7 @@ void PianoPower::critStep(const BatteryValues *v)
   gCritLastMv = r.mv;
   gCritLastWhy = why;
   // The battery check while asleep: the kernel's BATTERY kind (k27 0088), on battery only; told when it changes.
-  const BatteryEmergency emergency(r.known ? v : nullptr, mode, gCrit.phase(), gArgs.critPeriod);
+  const BatteryEmergency emergency(r.known ? v : nullptr, mode, gCrit.phase(), critAsleepPeriod(gArgs.critPeriod, r.pct, l));
   if (!emergency.request) emergency.notify();
   const uint32_t period = emergency.period;
   if (r.known && !(period == 0 && gCritPeriodSent == ~0u)) {   // (off from boot: the kernel is never asked)
@@ -3611,7 +3611,9 @@ void PianoPower::critStep(const BatteryValues *v)
       const IOReturn rr = root ? static_cast<IOService *>(root)->callPlatformFunction("piano-sleep-sched", false, reinterpret_cast<void *>(uintptr_t(5)),
                                                             reinterpret_cast<void *>(uintptr_t(period)), nullptr, nullptr)
                                : kIOReturnNotReady;
-      note("crit: battery check while asleep: %s%u s: %s (%#x)", period ? "every " : "off, was ",
+      // Said when it goes on, off or wrong; on battery it follows the charge, a line for each percent says nothing.
+      if (gCritPeriodSent == ~0u || !period != !gCritPeriodSent || rr != gCritSchedAnswer)
+        note("crit: battery check while asleep: %s%u s: %s (%#x)", period ? "every " : "off, was ",
            period ? period : (gCritPeriodSent == ~0u ? 0u : gCritPeriodSent),
            rr == kIOReturnSuccess ? (period ? "armed in the kernel's table" : "cleared")
            : rr == kIOReturnUnsupported ? "the kernel has no scheduled wakes (piano-sleep-sched=1, k27 0088): asleep the battery is "

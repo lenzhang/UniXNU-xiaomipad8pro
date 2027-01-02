@@ -444,8 +444,9 @@ watch running. Sleep requires an armed check. A failed or cancelled sleep does n
 
 The confirmed trip takes priority. Raw charge at or below 3% or the lower pack at or below 3350 mV for 60 seconds
 and at least three readings requests 0088 orderly shutdown. At 3% this can happen before the 2% sleep threshold.
-The existing hysteresis, CPU hold, live limits, normal 1800 second check on battery, powerd request and 60 second
-kernel grace remain. A missing sample resets confirmation. After delivery it preserves cancellation on supply
+The existing hysteresis, CPU hold, live limits, powerd request and 60 second kernel grace remain. Above critical the check on battery comes as late as the charge
+allows (`critAsleepPeriod`, W-649): when a drain of 5 %/h could have reached 5 %, at the soonest after 1800 seconds. At 80 % that is
+15 hours, so a night has no wake for it. A missing sample resets confirmation. After delivery it preserves cancellation on supply
 recovery during grace. A shutdown already started by powerd remains its own. Host checks cannot establish
 remaining energy or successful suspend and resume on the tablet.
 

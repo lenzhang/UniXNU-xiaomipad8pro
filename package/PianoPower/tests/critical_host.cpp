@@ -189,6 +189,19 @@ static void testPeriodAndBounds()
   CHECK(critCheckPeriod(true, false, 1800) == 1800, "battery: 1800");
   CHECK(critCheckPeriod(true, true, 1800) == 0, "external: none");
   CHECK(critCheckPeriod(false, false, 1800) == 0, "off: none");
+  // The check asleep comes before the limit's band at 5 %/h, from any charge, and never sooner than the boot argument's.
+  const CritLimits d;
+  CHECK(critAsleepPeriod(1800, 100, d) == 68400 && critAsleepPeriod(1800, 80, d) == 54000 && critAsleepPeriod(1800, 20, d) == 10800, "by the charge");
+  CHECK(critAsleepPeriod(1800, 8, d) == 2160 && critAsleepPeriod(1800, 7, d) == 1800 && critAsleepPeriod(1800, 3, d) == 1800, "near the limit: 1800");
+  CHECK(critAsleepPeriod(0, 80, d) == 0 && critAsleepPeriod(7200, 8, d) == 7200, "none asked for, and a longer one");
+  for (unsigned pct = 0; pct <= 100; ++pct) {
+    const uint32_t s = critAsleepPeriod(1800, pct, d);
+    CHECK(s >= 1800 && s <= 86400, "the kernel takes %u s", s);
+    if (s > 1800) CHECK(pct * 3600u >= s * kAsleepDrainPctPerHour + (d.pct + d.bandPct) * 3600u, "%u %%: %u s is before the band", pct, s);
+  }
+  CritLimits high;
+  high.pct = 20;
+  CHECK(critAsleepPeriod(1800, 80, high) == 41760, "a limit set at run time counts");
   CHECK(critPctValid(0) && critPctValid(3) && critPctValid(20) && !critPctValid(21) && !critPctValid(-1), "pct bounds");
   CHECK(critMvValid(0) && critMvValid(3000) && critMvValid(3350) && critMvValid(3700) && !critMvValid(2999) &&
         !critMvValid(3701), "mv bounds");
