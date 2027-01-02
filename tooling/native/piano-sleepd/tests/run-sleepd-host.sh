@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Host unit & build verification tests for piano-sleepd:
-#   1. SleepPolicy.h pure policy unit tests (ASan + UBSan)
+#   1. SleepPolicy.h and SleepHolders.h pure policy unit tests (ASan + UBSan)
 #   2. piano-sleepd.c daemon state-machine & plist integration tests (ASan + UBSan)
 #   3. The installed daemon's display callbacks with a kernel address as the message argument (ASan + UBSan)
 #   4. Installed arm64e binary compiles warning-free, carries zero test hooks or forbidden strings,
@@ -13,9 +13,11 @@ trap 'rm -rf "$out"' EXIT
 
 flags=(-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
 
-echo "1. SleepPolicy.h unit tests"
+echo "1. SleepPolicy.h and SleepHolders.h unit tests"
 xcrun clang "${flags[@]}" sleep_policy_host.c -o "$out/sleep_policy_host"
 "$out/sleep_policy_host"
+xcrun clang "${flags[@]}" sleep_holders_host.c -o "$out/sleep_holders_host"
+"$out/sleep_holders_host"
 
 echo "2. piano-sleepd daemon state-machine & plist host tests"
 xcrun clang "${flags[@]}" -DPIANO_SLEEPD_HOST_TEST ../piano-sleepd.c sleepd_daemon_host.c \

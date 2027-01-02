@@ -4,8 +4,10 @@
 //
 // piano-sleepd: zero-polling LaunchDaemon that puts the Xiaomi Pad 8 Pro (piano, SM8750) into deep
 // sleep after its built-in screen turns off on battery power (e.g. Power key short press with
-// PowerKeyShortPress=displayOff without closing a cover), unless active audio/music, downloads,
-// caffeinate, piano-update, or an external IOUSBHostDevice still needs the system awake.
+// PowerKeyShortPress=displayOff without closing a cover), unless active audio/music, caffeinate,
+// Keep Awake, Internet Sharing, piano-update, or an external IOUSBHostDevice still needs the system
+// awake. Any other program (a download, a chat program, a remote desktop) gets ten minutes of dark
+// screen on battery for that (SleepHolders.h).
 //
 // Adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release tools/tablet/opd-sleepd/opd-sleepd.c
 // (BSD-2-Clause-Patent; see NOTICE and LICENSE).
@@ -25,6 +27,7 @@
 // Usage:
 //   piano-sleepd [-g grace_seconds] [-r retry_seconds] [-a] [-n] [--check]
 
+#include "SleepHolders.h"
 #include "SleepPolicy.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -66,6 +69,13 @@ static int gGopDisplayPower = -1;
 static int gDpuDisplayPower = -1;
 static int gWranglerDisplayPower = -1;
 static bool gDisplayOff = false;
+
+// Whose minutes run (SleepHolders.h), and since when: the seconds awake at which the screen was dark and no charger fed the tablet,
+// < 0 while that is not so.
+static struct piano_sleep_holders gHolders;
+static double gDarkSince = -1;
+static dispatch_source_t gLitLook;       // a look while the screen is lit or a charger is in: who has let go?
+static bool gLitLookArmed = false;
 
 static dispatch_source_t gTimer;
 static bool gTimerArmed = false;
@@ -187,9 +197,20 @@ static char gFakeBusyReason[224] = "";
 static bool gFakeExternalUsb = false;
 static bool gFakeExternalDisplay = false;
 static int gFakeScanned = 0;
+static double gFakeUp = 1000;
+static struct { int pid; const char *proc; } gFakeHolders[4];
 static IOReturn gFakeSleepReturn = kIOReturnSuccess;
 static unsigned gFakeSleepCalls = 0;
 #endif
+
+static double up_seconds(void)   // stands still in a sleep
+{
+#ifdef PIANO_SLEEPD_HOST_TEST
+  return gFakeUp;
+#else
+  return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+#endif
+}
 
 static bool query_on_battery(void)
 {
@@ -238,10 +259,45 @@ static bool update_running(char *who, size_t size)
   return false;
 }
 
-static bool query_blocking_activity(char *who, size_t size)
+// What one look at the assertions found: who holds the tablet awake, and who has used up its minutes. The first of each, as text.
+struct activity {
+  char who[224];
+  char tired[224];
+  bool holds;
+};
+
+// pid asks, for itself or (whose) for another program: every program has minutes of its own. All of them are asked, so that their
+// minutes run side by side.
+static void weigh_holder(struct activity *a, const char *proc, int pid, int whose, const char *text, double limit)
 {
-  if (size > 0) who[0] = '\0';
+  const bool counts = piano_holder_no_limit(proc) || piano_holder_counts(&gHolders, whose, limit);
+  char *out = counts ? a->who : a->tired;
+  if (!out[0]) {
+    char real[64] = "?";
+    if (whose != pid) {
+      proc_name(whose, real, sizeof(real));
+      snprintf(out, sizeof(a->who), "%s (%d) by %s: %s", real, whose, proc, text);
+    } else {
+      snprintf(out, sizeof(a->who), "%s (%d) %s", proc, pid, text);
+    }
+  }
+  if (counts) a->holds = true;
+}
+
+// limit: how many seconds a program may hold, 0 = as long as it likes.
+static bool query_blocking_activity(struct activity *act, double limit)
+{
+  char *const who = act->who;
+  const size_t size = sizeof(act->who);
+  memset(act, 0, sizeof(*act));
+  const double now = up_seconds();
+  piano_holders_look(&gHolders, now, gDarkSince >= 0 ? gDarkSince : now);
 #ifdef PIANO_SLEEPD_HOST_TEST
+  for (size_t i = 0; i < sizeof(gFakeHolders) / sizeof(gFakeHolders[0]); ++i) {
+    if (gFakeHolders[i].pid) weigh_holder(act, gFakeHolders[i].proc, gFakeHolders[i].pid, gFakeHolders[i].pid, "test", limit);
+  }
+  piano_holders_looked(&gHolders);
+  if (act->holds) return true;
   if (gFakeBusy) {
     strlcpy(who, gFakeBusyReason[0] ? gFakeBusyReason : "test assertion", size);
     return true;
@@ -257,16 +313,14 @@ static bool query_blocking_activity(char *who, size_t size)
     strlcpy(who, "no answer from powerd", size);
     return true;
   }
-  if (!all) return false;
 
-  bool found = false;
-  const CFIndex n = CFDictionaryGetCount(all);
+  const CFIndex n = all ? CFDictionaryGetCount(all) : 0;
   const void **pids = (const void **)calloc((size_t)n + 1, sizeof(*pids));
   const void **lists = (const void **)calloc((size_t)n + 1, sizeof(*lists));
-  if (pids && lists) {
+  if (all && pids && lists) {
     CFDictionaryGetKeysAndValues(all, pids, lists);
   }
-  for (CFIndex i = 0; pids && lists && i < n && !found; ++i) {
+  for (CFIndex i = 0; pids && lists && i < n; ++i) {
     int pid = 0;
     if (CFGetTypeID(pids[i]) == CFNumberGetTypeID()) {
       CFNumberGetValue((CFNumberRef)pids[i], kCFNumberIntType, &pid);
@@ -274,7 +328,7 @@ static bool query_blocking_activity(char *who, size_t size)
     if (CFGetTypeID(lists[i]) != CFArrayGetTypeID()) continue;
     CFArrayRef arr = (CFArrayRef)lists[i];
     const CFIndex count = CFArrayGetCount(arr);
-    for (CFIndex k = 0; k < count && !found; ++k) {
+    for (CFIndex k = 0; k < count; ++k) {
       CFTypeRef item = CFArrayGetValueAtIndex(arr, k);
       if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
       CFDictionaryRef a = (CFDictionaryRef)item;
@@ -296,14 +350,17 @@ static bool query_blocking_activity(char *who, size_t size)
         CFStringGetCString(name_cf, name_str, sizeof(name_str), kCFStringEncodingUTF8);
       }
       if (!piano_sleep_assertion_blocks(type_str, level, proc_str, name_str)) continue;
-      snprintf(who, size, "%s (%d) %s", proc_str, pid, name_str);
-      found = true;
+      int whose = pid;
+      CFTypeRef other = CFDictionaryGetValue(a, CFSTR("AssertionOnBehalfOfPID"));
+      if (other && CFGetTypeID(other) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)other, kCFNumberIntType, &whose);
+      weigh_holder(act, proc_str, pid, whose, name_str, limit);
     }
   }
+  piano_holders_looked(&gHolders);
   free(pids);
   free(lists);
-  CFRelease(all);
-  return found;
+  if (all) CFRelease(all);
+  return act->holds;
 #endif
 }
 
@@ -468,6 +525,49 @@ static void arm_sleep_timer(uint32_t seconds)
 #endif
 }
 
+// Nobody's minutes run while the screen is lit or a charger feeds the tablet, but a program that lets go then has let go, and gets new
+// minutes for its next job. Looked at once a minute, and only as long as a program is still listed.
+static void look_who_let_go(void);
+
+static void arm_lit_look(bool on)
+{
+  if (gLitLook) {
+    dispatch_source_cancel(gLitLook);
+    gLitLook = NULL;
+  }
+  gLitLookArmed = on && piano_holders_any(&gHolders);
+#ifndef PIANO_SLEEPD_HOST_TEST
+  if (!gLitLookArmed) return;
+  dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
+  if (!t) return;
+  dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)PIANO_HOLDER_LIT_LOOK_SEC * (int64_t)NSEC_PER_SEC),
+                            DISPATCH_TIME_FOREVER, 10 * NSEC_PER_SEC);
+  dispatch_source_set_event_handler(t, ^{
+    look_who_let_go();
+  });
+  gLitLook = t;
+  dispatch_resume(t);
+#endif
+}
+
+static void look_who_let_go(void)
+{
+  struct activity act;
+  (void)query_blocking_activity(&act, 0);
+  arm_lit_look(true);
+}
+
+// The minutes of SleepHolders.h run with the screen dark and no charger in.
+static void note_dark_on_battery(bool dark)
+{
+  if (!dark) {
+    gDarkSince = -1;
+  } else if (gDarkSince < 0) {
+    gDarkSince = up_seconds();
+  }
+  if (dark ? gLitLookArmed : !gLitLookArmed) arm_lit_look(!dark);
+}
+
 static void refresh_display_properties_from_iokit(void)
 {
 #ifndef PIANO_SLEEPD_HOST_TEST
@@ -490,6 +590,8 @@ static void evaluate_state_change(const char *reason, bool force_reset_grace)
     .has_external_usb = false,
     .dry_run = gDryRun,
   };
+
+  note_dark_on_battery(facts.display_off && facts.on_battery);
 
   if (force_reset_grace && gTimerArmed) {
     cancel_sleep_timer();
@@ -526,12 +628,13 @@ static void on_timer_fired(void)
   // Re-sample live display power immediately so a last-moment wake aborts sleep cleanly.
   refresh_display_properties_from_iokit();
 
-  char busy_who[224] = "";
+  struct activity act_found = {0};
   const bool on_batt = query_on_battery();
+  note_dark_on_battery(gDisplayOff && on_batt);
   const bool has_usb = (gEnabled && gDisplayOff && (gAllowAC || on_batt)) ? query_external_usb() : false;
   const bool has_display = (gEnabled && gDisplayOff && (gAllowAC || on_batt)) ? query_external_display() : false;
   const bool is_busy = (gEnabled && gDisplayOff && (gAllowAC || on_batt) && !has_usb && !has_display)
-                           ? query_blocking_activity(busy_who, sizeof(busy_who))
+                           ? query_blocking_activity(&act_found, on_batt ? PIANO_HOLDER_MINUTES * 60.0 : 0)
                            : false;
 
   struct piano_sleep_facts facts = {
@@ -558,11 +661,11 @@ static void on_timer_fired(void)
       return;
     case PIANO_SLEEP_RETRY_BUSY:
       say("stays awake", has_usb ? "an external USB device is connected"
-                            : has_display ? "an external display is in use" : busy_who);
+                            : has_display ? "an external display is in use" : act_found.who);
       arm_sleep_timer(gRetrySec);
       return;
     case PIANO_SLEEP_WOULD_SLEEP:
-      say("would sleep", "dry run");
+      say("would sleep", act_found.tired[0] ? act_found.tired : "dry run");
       arm_sleep_timer(gRetrySec);
       return;
     case PIANO_SLEEP_NOW: {
@@ -576,6 +679,7 @@ static void on_timer_fired(void)
         say("stays awake", "external power");
         return;
       }
+      if (act_found.tired[0]) say("has had its ten minutes", act_found.tired);
       say("sleep", "entering IOPMSleepSystem");
       const IOReturn rc = trigger_system_sleep();
       if (rc != kIOReturnSuccess) {
@@ -851,8 +955,8 @@ static int cmd_check(void)
     IOObjectRelease(wr);
   }
   const bool off = compute_effective_display_off();
-  char busy[224] = "";
-  const bool active = query_blocking_activity(busy, sizeof(busy));
+  struct activity busy;
+  const bool active = query_blocking_activity(&busy, 0);
   const bool usb = query_external_usb();
   const bool monitor = query_external_display();
   const bool batt = query_on_battery();
@@ -864,7 +968,7 @@ static int cmd_check(void)
   printf("on_battery=%s\n", batt ? "yes" : "no");
   printf("external_usb=%s\n", usb ? "yes" : "no");
   printf("external_display=%s\n", monitor ? "yes" : "no");
-  printf("blocking_activity=%s\n", active ? busy : "none");
+  printf("blocking_activity=%s\n", active ? busy.who : "none");
   return 0;
 }
 
@@ -892,6 +996,11 @@ void sleepd_test_reset(const char *plist_path, uint32_t grace_sec, uint32_t retr
   gFakeOnBattery = true;
   gFakeBusy = false;
   gFakeBusyReason[0] = '\0';
+  gFakeUp = 1000;
+  memset(gFakeHolders, 0, sizeof(gFakeHolders));
+  memset(&gHolders, 0, sizeof(gHolders));
+  gDarkSince = -1;
+  gLitLookArmed = false;
   gFakeExternalUsb = false;
   gFakeExternalDisplay = false;
   gFakeSleepReturn = kIOReturnSuccess;
@@ -917,6 +1026,24 @@ void sleepd_test_set_busy(bool busy, const char *reason)
 {
   gFakeBusy = busy;
   strlcpy(gFakeBusyReason, reason ? reason : "", sizeof(gFakeBusyReason));
+}
+
+void sleepd_test_set_holder(int slot, int pid, const char *proc)
+{
+  gFakeHolders[slot].pid = pid;
+  gFakeHolders[slot].proc = proc;
+}
+
+void sleepd_test_advance(double seconds)
+{
+  gFakeUp += seconds;
+}
+
+bool sleepd_test_lit_look(void)   // is a look due while lit? It happens here.
+{
+  if (!gLitLookArmed) return false;
+  look_who_let_go();
+  return true;
 }
 
 void sleepd_test_set_usb(bool attached)

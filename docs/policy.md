@@ -322,6 +322,20 @@ battery sleep and display timers, standby, hibernate mode, Power Nap and TCP kee
 applied battery values remain until changed. `piano-pmset-defaults` seeds only the AC idle timers
 (`sleep 0 displaysleep 15`) unless the owner set either timer first (`userland.md` §6).
 
+With the screen dark on battery `piano-sleepd` asks for the sleep itself, 15 s after the display went off, because the power key
+turns the panel off without a lid that macOS could see (`tooling/native/piano-sleepd/`). It looks at the power assertions first and,
+while something holds, again every 30 s:
+
+| Holds the tablet awake | For how long |
+|---|---|
+| sound that plays or is recorded (coreaudiod), `caffeinate`, Keep Awake and debug sessions (`piano-keepawake`), Internet Sharing | as long as it holds |
+| `piano-update` at work, an external USB device, a monitor that shows a picture | as long as it is there |
+| any other program with an assertion against sleep | ten minutes of dark screen on battery, until it lets go (`SleepHolders.h`, W-649) |
+| a charger | the daemon does nothing |
+
+A MacBook needs no such limit, its lid puts it to sleep whoever asks. `/var/log/piano-sleepd.log` names who held the tablet and who
+has had its ten minutes.
+
 A listed preference establishes neither a sleep transition nor resume support. Display blanking,
 lid sleep (§13), timer wake (§14), dark maintenance work and hibernate resume need separate evidence.
 The AC lid default turns the display off. Giving back AC Power Nap does not select lid sleep.

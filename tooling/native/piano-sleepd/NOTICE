@@ -18,3 +18,8 @@ Adapted from `GuangYiDing/OPPO-Pad-Mini-macOS-Release`,
   `AutoDeepSleepOnDisplayOff` (default `on`, 15 s default grace period) live
   vnode + notify watching (`com.unixnu.piano.power-settings.changed` and
   `com.unixnu.piano-sleepd.prefs`) and `piano-update` active-run protection.
+- `SleepHolders.h` and `tests/sleep_holders_host.c`: from `tools/tablet/opd-sleepd/sleep-holders.h` and
+  `tests/sleep_holders_host_test.cpp` of pull request 520 at
+  `ded8fdcedb42da4f08984f01e6fee4c8c8ad7c85`. Here the programs without a
+  limit are this project's (Keep Awake, Internet Sharing), and the look at a
+  lit screen is a timer that runs only while a program is listed.

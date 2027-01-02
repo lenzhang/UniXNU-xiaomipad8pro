@@ -497,12 +497,12 @@ mode = "0755"
 
 [[unit]]
 name = "piano-sleepd"
-about = "zero-polling screen-off auto-sleep LaunchDaemon (W-403 / P1, adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release opd-sleepd, BSD-2-Clause-Patent): listens via IOKit NativeGopDisplay / PianoDpu piano-display-power and IODisplayWrangler notifications; on battery power when the screen turns off, waits a 15 s grace period, verifies IOPMCopyAssertionsByProcess (ignoring powerd's 'display is on' assertion while staying awake for audio, downloads, caffeinate, piano-update, an external IOUSBHostDevice or a lit DisplayPort monitor), and calls IOPMSleepSystem; toggleable via /Library/Preferences/com.unixnu.piano.plist AutoDeepSleepOnDisplayOff (default on)"
+about = "zero-polling screen-off auto-sleep LaunchDaemon (W-403 / P1, adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release opd-sleepd, BSD-2-Clause-Patent): listens via IOKit NativeGopDisplay / PianoDpu piano-display-power and IODisplayWrangler notifications; on battery power when the screen turns off, waits a 15 s grace period, verifies IOPMCopyAssertionsByProcess (ignoring powerd's 'display is on' assertion while staying awake for audio, caffeinate, Keep Awake, Internet Sharing, piano-update, an external IOUSBHostDevice or a lit DisplayPort monitor, and ten minutes of dark screen for any other program), and calls IOPMSleepSystem; toggleable via /Library/Preferences/com.unixnu.piano.plist AutoDeepSleepOnDisplayOff (default on)"
 default_on = true
 
 [[unit.file]]
 source = "tooling/native/piano-sleepd/piano-sleepd.c"
-inputs = ["tooling/native/piano-sleepd/SleepPolicy.h"]
+inputs = ["tooling/native/piano-sleepd/SleepHolders.h", "tooling/native/piano-sleepd/SleepPolicy.h"]
 build = "cc"
 arch = "arm64e"
 frameworks = ["CoreFoundation", "IOKit"]

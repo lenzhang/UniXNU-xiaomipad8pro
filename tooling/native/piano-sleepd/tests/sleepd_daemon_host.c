@@ -22,6 +22,9 @@ extern void sleepd_test_reset(const char *plist_path, uint32_t grace_sec, uint32
 extern void sleepd_test_set_display(int gop_power, int dpu_power, int wrangler_power);
 extern void sleepd_test_set_power(bool on_battery);
 extern void sleepd_test_set_busy(bool busy, const char *reason);
+extern void sleepd_test_set_holder(int slot, int pid, const char *proc);
+extern void sleepd_test_advance(double seconds);
+extern bool sleepd_test_lit_look(void);
 extern void sleepd_test_set_usb(bool attached);
 extern void sleepd_test_reload_prefs(void);
 extern void sleepd_test_set_external_display(bool lit);
@@ -51,6 +54,79 @@ static void write_plist(const char *path, const char *xml)
   assert(f != NULL);
   fputs(xml, f);
   fclose(f);
+}
+
+// The timer fires when it is due; true if the daemon asked for a sleep then.
+static bool fire(void)
+{
+  uint32_t sec = 0;
+  const unsigned before = sleepd_test_sleep_calls();
+  if (!sleepd_test_timer_armed(&sec)) return false;
+  sleepd_test_advance(sec);
+  sleepd_test_fire_timer();
+  return sleepd_test_sleep_calls() != before;
+}
+
+// Seconds from now until the daemon asks for a sleep; -1: not within two hours.
+static int seconds_to_sleep(void)
+{
+  int at = 0;
+  uint32_t sec = 0;
+  while (at < 7200 && sleepd_test_timer_armed(&sec)) {
+    at += (int)sec;
+    if (fire()) return at;
+  }
+  return -1;
+}
+
+// A program that holds an assertion as long as it runs: ten minutes of dark screen on battery, then the tablet sleeps (SleepHolders.h).
+static void holders(const char *plist)
+{
+  sleepd_test_reset(plist, 15, 30, false, false);
+  sleepd_test_set_holder(0, 90001, "ChatProgram");
+  sleepd_test_set_display(0, -1, 0);
+  CHECK(seconds_to_sleep() == 15 + 600);
+  // Later wakes with it still asking: no new minutes.
+  sleepd_test_dark_wake();
+  CHECK(seconds_to_sleep() == 15);
+  // It lets go while the screen is lit, and asks again for a new job: new minutes.
+  sleepd_test_set_display(1, -1, 1);
+  CHECK(sleepd_test_lit_look());
+  sleepd_test_set_holder(0, 0, NULL);
+  CHECK(sleepd_test_lit_look());
+  CHECK(!sleepd_test_lit_look());   // nobody is left to look at: no timer while lit
+  sleepd_test_set_holder(0, 90001, "ChatProgram");
+  sleepd_test_set_display(0, -1, 0);
+  CHECK(seconds_to_sleep() == 15 + 600);
+
+  // On a charger no minutes run, and after it the count goes on from the dark time on battery alone.
+  sleepd_test_reset(plist, 15, 30, false, false);
+  sleepd_test_set_holder(0, 90001, "ChatProgram");
+  sleepd_test_set_display(0, -1, 0);
+  for (int i = 0; i < 11; ++i) CHECK(!fire());   // met at 15 s, 300 s of its minutes gone
+  sleepd_test_set_power(false);
+  sleepd_test_advance(7200);
+  CHECK(sleepd_test_lit_look());
+  sleepd_test_set_power(true);
+  CHECK(seconds_to_sleep() == 15 + 300);   // 300 s and the grace are 315 s, and a look comes every 30 s
+
+  // Sound, and what the user switched on for it, hold as long as they like, also beside one whose minutes are over.
+  static const char *const free_ones[] = {"coreaudiod", "caffeinate", "piano-keepawake", "InternetSharing"};
+  for (unsigned i = 0; i < 4; ++i) {
+    sleepd_test_reset(plist, 15, 30, false, false);
+    sleepd_test_set_holder(0, 90001, "ChatProgram");
+    sleepd_test_set_holder(1, 90002, free_ones[i]);
+    sleepd_test_set_display(0, -1, 0);
+    CHECK(seconds_to_sleep() == -1);
+    sleepd_test_set_holder(1, 0, NULL);
+    CHECK(seconds_to_sleep() == 30);
+  }
+
+  // So does an update.
+  sleepd_test_reset(plist, 15, 30, false, false);
+  sleepd_test_set_busy(true, "piano-update (1) active update");
+  sleepd_test_set_display(0, -1, 0);
+  CHECK(seconds_to_sleep() == -1);
 }
 
 int main(void)
@@ -193,6 +269,7 @@ int main(void)
   CHECK(sleepd_test_sleep_calls() == 5);
 
   unlink(plist);
+  holders(plist);
   rmdir(dir);
 
   if (gFailures) {
