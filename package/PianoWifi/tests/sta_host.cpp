@@ -2294,7 +2294,7 @@ static void testPeerAssocConfirmation()
     CHECK(std::memcmp(m.upBssid, kAp24, 6) == 0 &&
           std::strcmp(staErrorName(m.sta.candResult[0]), "the firmware refused the peer's association") == 0);
   }
-  {   // A different peer's event, a different VDEV, or a truncated event is not this confirmation.
+  {   // A different peer's event, a different VDEV, or an event cut short is not this confirmation.
     Model m;
     start(m);
     const uint32_t vdev = m.sta.options.vdevId;
@@ -2305,10 +2305,18 @@ static void testPeerAssocConfirmation()
     CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
     auto shortEvent = Model::fixed(kWmiTagPeerAssocConfEvent, {vdev, 0, 0});
     Model::macInto(shortEvent, 1, m.bssid());
-    CHECK(!staOnEvent(m.sta, kWmiEvtPeerAssocConf, shortEvent.data(), uint32_t(shortEvent.size()), m.now));
+    // No confirmation retains the existing timeout behaviour; one without the status word counts.
+    CHECK(staOnEvent(m.sta, kWmiEvtPeerAssocConf, shortEvent.data(), uint32_t(shortEvent.size()) - 4, m.now) == false);
     CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
-    // No usable confirmation retains the existing timeout behaviour.
     CHECK(m.run() == kStaDone && m.upAid == 5 && m.hasReport(kStaRepPeerAssocConf, 0));
+  }
+  {
+    Model m;
+    start(m);
+    auto shortEvent = Model::fixed(kWmiTagPeerAssocConfEvent, {m.sta.options.vdevId, 0, 0});
+    Model::macInto(shortEvent, 1, m.bssid());
+    CHECK(staOnEvent(m.sta, kWmiEvtPeerAssocConf, shortEvent.data(), uint32_t(shortEvent.size()), m.now));
+    CHECK(m.sta.peerAssocConf && m.run() == kStaDone && m.upAid == 5);
   }
   {   // Success cannot be latched before the association command is sent.
     Model m;
