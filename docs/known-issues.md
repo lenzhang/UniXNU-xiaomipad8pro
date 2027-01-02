@@ -1,9 +1,9 @@
 # Known issues
 
-What you can run into with `v1.3.9`, and what has changed since `v1.3.7`. Checked on 2027-01-02 against the code, our two
+What you can run into with `v1.3.10`, and what has changed since `v1.3.7`. Checked on 2027-01-02 against the code, our two
 tablets and the reports users sent. Older entries are in Git's history. What works: [Support status](STATUS.md).
 
-"Since v1.3.8" or "since v1.3.9" means: the change is in that version and tested on a computer. It has run on a tablet only where it says "verified".
+"Since v1.3.8", "since v1.3.9" or "since v1.3.10" means: the change is in that version and tested on a computer. It has run on a tablet only where it says "verified".
 
 ## Installation
 
@@ -11,6 +11,10 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   files", or its page stays still for good. Since v1.3.8 the installer does only the wrong parts again, slows the memory down, takes no more
   memory for its test than there is, and starts again by itself when it was ended, with a page that says so; not verified on a tablet yet. macOS can still be affected on
   such a tablet: apps that quit, a restart, a damaged file. Keep copies of important files.
+- **The installer stops with code 132, 135 or 139**: most likely the memory returned wrong data. Up to v1.3.9 it went on at the same speed of
+  the memory and could stop again. Since v1.3.10 the page says so, and the memory runs one step slower after each such stop (`W-605`, GitHub
+  #56); not verified on a tablet yet.
+- **In the installer, one tap can type several characters** (GitHub #55). Open; the fix comes with the next version (`W-606`).
 - **8 GB / 128 GB tablets**: the storage errors of earlier installers are addressed in `v1.3.7`, but nobody has told us yet that an
   installation on this model succeeded.
 - **Touch may not react on the installer's pages.** Choose with the volume keys and hold the power key for 2 seconds; a USB mouse works too.
@@ -30,6 +34,9 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **A tablet that is switched off starts macOS when a charger is connected** instead of charging, up to v1.3.7. Changed since v1.3.8
   (`W-516`; it needs a complete HyperOS and one update with the installer); not verified on a tablet yet.
 - **Some Xiaomi chargers with a USB-A to C cable charge at only 15 W.** Being worked on.
+- **On the official HyperOS 4 the original Xiaomi charger stops at about 21 W** up to v1.3.9: the installer did not recognise the table of keys
+  in that HyperOS. Changed since v1.3.10 (`W-525`; it needs one update with the installer); checked with 17 official firmwares, not verified on
+  a tablet yet.
 - **Some PD and PPS chargers charge at 5 V only (about 5 W)** up to v1.3.7, so the battery can fall while the tablet is in use. Most likely these tablets have a newer HyperOS 4 charger firmware (seen in 4.0.6), which numbers part of its values differently; macOS read the wrong ones. Plugging in again does not help. Since v1.3.8 macOS recognizes that firmware; the numbering is verified on both tablets (`W-525`).
 - **Some third-party PPS chargers need about 20 s before fast charging begins**, and may fall back to 5 V for some seconds, up to v1.3.7. Since v1.3.8 it should begin after about 5 s (`W-556`); not verified on a tablet yet.
 - **The tablet gets warm under long heavy load** (3D, large language models, some animated backgrounds such as Weather). It lowers its
@@ -42,6 +49,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   HyperOS, and the driver plays as loud with speaker protection on ([Audio §12.2](drivers/audio.md)); not verified on a tablet yet.
 - **The Bilibili client uses much power for a video**: while its home window is open, it redraws at the display's rate all the time. Minimise
   that window and switch the comments off: about 7.5 W became about 5.5 W, measured on tablet 1 (`W-533`).
+- **Noise from the speakers in Soda Music** (`W-599`). Open; it did not happen on our tablet. If you hear it, please send a problem report while
+  the music plays: since v1.3.10 its summary shows the counters of playback.
 - **There is no Dolby processing**, so the speakers still sound different from HyperOS.
 - **GoodNotes closes when a PDF is opened** up to v1.3.7. Changed since v1.3.8 (`W-531`); not tried with GoodNotes itself yet.
 - **The wallpaper cannot be changed or downloaded, and dictation and voices do not download** up to v1.3.7. Changed since v1.3.8,
@@ -49,6 +58,10 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **Large apps such as WPS Office and System Settings take about 1 to 1.7 seconds to open again.**
 - **Microphone during a Bluetooth call, and left and right in Bluetooth headphones**, were wrong in November and were not measured
   again. Tell us what you hear.
+- **Wi-Fi without a password, or with a login page, drops about every 11 seconds** up to v1.3.9. Changed since v1.3.10 (`W-603`); not verified
+  on a tablet yet.
+- **The camera picture goes dark for a moment when a small lamp comes into view** up to v1.3.9. Changed since v1.3.10 (`W-601`); not verified
+  on a tablet yet.
 - **USB sticks are not recognised** up to v1.3.7 when the tablet was started or woken with nothing in its USB-C port: no power reaches the
   stick. Unplugging a computer or charger right before plugging the stick in may help. Changed since v1.3.8 (`W-585`); not
   verified on a tablet yet.
@@ -69,6 +82,13 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 
 ## Display, touch and pen
 
+- **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
+- **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Changed since v1.3.10 (`W-609`); not verified on a tablet
+  yet.
+- **The on-screen keyboard comes up by itself in Maps, Weather and other programs made with UIKit** up to v1.3.9. Changed since v1.3.10
+  (`W-607`); not verified on a tablet yet.
+- **The picture trembles while a finger is held still** up to v1.3.9. Changed since v1.3.10 (`W-598`); not verified on a tablet yet.
+- **An external display stays black while it mirrors** up to v1.3.9. Changed since v1.3.10 (`W-593`, GitHub #45); not verified on a tablet yet.
 - **With some display sizes ("More Space" and others) moving windows is less smooth** than with the default size. Being worked on.
 - **An external display at 60 Hz may show fewer than 60 pictures a second** up to v1.3.7. Changed since v1.3.8 (`W-511`); not verified on
   a tablet yet.
