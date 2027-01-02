@@ -213,6 +213,15 @@ class Public(unittest.TestCase):
         self.put(b'built in /build/piano, by Somebody Else, for /Users/Shared and ' + KEY[:10] + bytes(64))
         self.assertEqual(self.found(), [])
 
+    def test_only_this_macs_folders_become_build(self):
+        system = b'\0/System/Volumes/Preboot\0/System/Volumes/disk/x\0/Users/Shared\0/Volumes/disk2/x\0/Volumes/Other\0'
+        own = HOME.encode() + b'/xnu/a.c\0/Volumes/disk/kb/b.c\0"/Volumes/disk"'
+        data = build.neutral(system + own, NAMES)
+        self.assertEqual(data[:len(system)], system)
+        self.assertEqual(data[len(system):].replace(b'//', b'/').count(b'/build'), 3)
+        self.assertEqual(len(data), len(system + own))
+        self.assertFalse([name for name in NAMES if name.encode() in data[len(system):]])
+
     def test_names_are_found_everywhere(self):
         for name in (HOME.encode() + b'/x.c', b'Somebodys-Mac.local', b'/Volumes/disk/x'):
             data = b'\0' + name + b'\0'

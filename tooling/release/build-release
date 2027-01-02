@@ -178,6 +178,13 @@ def own_names():
     return sorted(names)
 
 
+def neutral(data, names=None):
+    """DATA with this Mac's own folders as /build, at the same length: every offset stays. Only a path that begins with one of them:
+    /System/Volumes/Preboot is the system's, and a kernel in which it was rewritten finds no system volume and panics."""
+    own = [re.escape(name.encode()) for name in (own_names() if names is None else names) if name.startswith(('/Users/', '/home/', '/Volumes/'))]
+    return re.sub(rb'(?<![A-Za-z0-9._/-])(?:' + b'|'.join(own) + rb')(?![A-Za-z0-9._-])', lambda m: b'/build'.ljust(len(m[0]), b'/'), data)
+
+
 def every_member(path):
     """(name, bytes) of the file PATH and of every file inside it: archives, the archives in them, and installer.img's initramfs."""
     def inside(name, data):
@@ -344,8 +351,6 @@ class Release:
             place.mkdir(parents=True)
             self.run(['strip', '-S', '-o', place / 'kernel.macho', built], 'kernel')   # no debug entries, as in every release
 
-            def neutral(data):   # this Mac's folders as /build, at the same length: every offset stays
-                return re.sub(rb'/Users/[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+', lambda m: b'/build'.ljust(len(m[0]), b'/'), data)
             (place / 'kernel.build-record.json').write_bytes(neutral(record.read_bytes()))
             (place / 'kernel.macho').write_bytes(neutral((place / 'kernel.macho').read_bytes()))
         plan = json.loads(subprocess.run(['bash', 'tooling/kernel/daily-kernel.sh', '--dry-run'], cwd=self.src, check=True, capture_output=True,
