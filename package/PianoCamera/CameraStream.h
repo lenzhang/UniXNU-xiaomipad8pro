@@ -530,8 +530,9 @@ inline uint64_t aeLiveTarget(const AeStep &s, unsigned target, bool portrait = f
   const uint64_t ev = uint64_t(s.exposure) * s.gain;
   if (!s.samples) return ev;
   if (!portrait) {
+    // Fewer clipped samples (1 % or more puts p99 at the top of the range) go through the p99 ceiling below. A fixed cut of a third
+    // here was more than most needed: the next sample took part of it back, a dark flash as a small lamp came into focus (W-601).
     if (s.satPermille > 250) return ev / 4;
-    if (s.satPermille >= 10) return ev * 2 / 3;
   } else {
     // Portrait subject metering (front selfie camera): localized overhead lamps or backlit window edges up to 15 %
     // (150 permille) of the portrait zone must not cut EV and starve a dark face. Only cut EV when a broad share of the

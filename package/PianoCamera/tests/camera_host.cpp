@@ -230,6 +230,7 @@ struct Board {
   // The pixel path (CameraPix.h): each sensor's full CSID and TFE, the TFE's power domain, PLL and clocks. The address update is
   // modelled as a shadow (one armed target, consumed by the next frame; a frame without one is not written).
   bool pixGdscStuck = false, pixPllNoLock = false, pixNoBufDone = false, pixCsidResetStuck = false, pixArmed = false, pixRupPending = false;
+  unsigned pixSpot = 0;                 // a small lamp (3 % of the picture), this many percent of the scene's light when in focus; 0: none
   bool pixCeilingLamp = false;          // overlay a Y=255 ceiling LED disc + halo at (x=62%, y=22%, r=7%) on NV12 output
   uint32_t pixArmedY = 0, pixArmedC = 0, pixActiveGain[3] = {68, 68, 68};   // the gains latched by the last register update (G, B, R)
   unsigned pixFramesWritten = 0, pixFramesDropped = 0, pixRearmed = 0;
@@ -1028,6 +1029,13 @@ struct Board {
     else
       dmaFill(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, pixLast[0], pixLast[0]);
     dmaFill(uint64_t(pixArmedC) << 8, uint64_t(stride) * (height / 2), pixLast[1], pixLast[2]);
+    if (pixSpot) {   // out of focus its light spreads: down to 300 % as the lens leaves it
+      const int64_t d = int64_t(focusDac) - pixLensPeak, w2 = int64_t(pixLensWidth) * pixLensWidth;
+      const uint64_t percent = 300 + (pixSpot - 300) * w2 / (w2 + d * d);
+      const uint8_t spot = pixEncode(std::min<uint64_t>(scene[si] * eg / 1000 * percent / 100, 959) * 1023 / 959);
+      for (unsigned row = height * 40 / 100; row < height * 60 / 100; ++row)
+        dmaFill((uint64_t(pixArmedY) << 8) + uint64_t(row) * stride + (width * 30 / 100 & ~1u), width * 15 / 100 & ~1u, spot, spot);
+    }
     if (pixCeilingLamp && width >= 128 && height >= 64) {
       const uint64_t yBase = uint64_t(pixArmedY) << 8, cBase = uint64_t(pixArmedC) << 8;
       // Round ceiling LED disc (Y=255) at (x=62%, y=22%, r=7% of width -> col ~ 55..69%, row ~ 10..34%) plus green-clipped halo.
@@ -3263,7 +3271,9 @@ static void testLiveHighlightMeter()
   CHECK(aeLiveTarget(st, 160) == ev * 832 / 879);
   st.above = 10;
   st.satPermille = 10;
-  CHECK(aeLiveTarget(st, 160) == ev * 2 / 3);
+  CHECK(aeLiveTarget(st, 160) == ev * 832 / 879);   // a few clipped samples: the same ceiling, no larger step
+  st.p99 = 1023;
+  CHECK(aeLiveTarget(st, 160) == ev * 832 / 959);
   st.satPermille = 251;
   CHECK(aeLiveTarget(st, 160) == ev / 4);
   st.satPermille = 0;
@@ -4767,6 +4777,37 @@ static void testPixCaf()
   }
 }
 
+// W-601: the lens finds another subject, one with a small lamp in it, and the lamp clips as it comes into focus. The picture goes to
+// its new brightness and stays there: it is never darker on the way than where it settles.
+static void testPixFocusLampNoDip()
+{
+  for (const unsigned lamp : {600u, 640u, 680u}) {
+    StreamOptions opt = pixOptions();
+    opt.af = opt.awbNeutral = opt.frontPortrait = true;
+    opt.antiBandingHz = 50;
+    L3Rig r;
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.b.pixLensAmp = 12;
+    r.b.pixSpot = 500;
+    r.ops.liveLimit = 420;
+    unsigned frames = 0, before = 0, darkest = 255, settled = 0;
+    r.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &) {
+      if (++frames == 200) {
+        before = r.b.pixLast[0];
+        r.b.pixLensPeak = 800;
+        r.b.pixSpot = lamp;
+      }
+      if (frames > 200) darkest = std::min<unsigned>(darkest, settled = r.b.pixLast[0]);
+    };
+    const StreamResult res = r.run(Sensor::rear, opt);
+    std::printf("  lamp %u %%: luma %u before, %u at the darkest, %u settled\n", lamp, before, darkest, settled);
+    CHECK(res.ok && res.cleanOff && r.b.violations.empty() && res.afLocks == 2 && res.afDac >= 780 && res.afDac <= 830);
+    CHECK(settled < before);        // the lamp did make the exposure go down
+    CHECK(darkest + 1 >= settled);  // (one code of rounding)
+  }
+}
+
 // piano-camera-faststart (Stream::writeTables): the front's init and mode tables in sequential writes. On the model's sensor (its
 // register address advances within a write) the registers at stream-on are those of the single writes, with a fraction of the
 // transactions and of the bus time; the mode's longest run (0x3800-0x380f) read back from 0x3808; a sensor without the auto-increment,
@@ -5259,7 +5300,7 @@ int main(int argc, char **argv)
   T(testLiveExposureSteps), T(testFocusSweep), T(testLiveFocus), T(testFocusFailSoft), T(testFocusGuards), T(testIsp),
   T(testNativeRawTargets), T(testNativeRawFence), T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testStreamDmaLifetime),
   T(testLiveReleaseTimeout), T(testLiveDmaFence), T(testPixRingGeometry), T(testPixDirectRing), T(testPixRingCopyFallback),
-  T(testAntiBanding), T(testLiveControlFailure), T(testMainsReplay), T(testMeterInvalidation), T(testPllStandbyReopen), T(testPixStream), T(testPixFrontCeilingLamp), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
+  T(testAntiBanding), T(testLiveControlFailure), T(testMainsReplay), T(testMeterInvalidation), T(testPllStandbyReopen), T(testPixStream), T(testPixFrontCeilingLamp), T(testPixAf), T(testPixCaf), T(testPixFocusLampNoDip), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
     T(testIrqLost), T(testIrqStall), T(testIrqDead), T(testIrqTeardown), T(testIrqErrors), T(testIrqLateLoop),
   };
 #undef T

@@ -749,7 +749,8 @@ output metering; `CameraStream.h` replays it behind the allowlist, in the refere
 4. per frame: the CSID's interrupt (§4.3.2) with BUF_DONE (buf-done bit 3) → **the next free slot armed at once** (two address words, address update, register
    update) → the completed slot invalidated, copied into a ring slot and published (`kPianoCameraNV12` in the frame's `bayer`
    field) → every third frame exposure (the RAW path's rule on the linearised luma: sensor exposure and gain, then the TFE's
-   digital gain up to 8×) and grey-world white balance (the TFE's red/blue gains), latched by the next register update;
+   digital gain up to 8×; highlights lower it only as far as the brightest 1 % needs, at most 13 % an update while they clip,
+   unless over a quarter of the samples clip) and grey-world white balance (the TFE's red/blue gains), latched by the next register update;
 5. stop: write masters, IPP, sensor, CSIPHY, CSID reset; then the branches, sources, PLL and GDSC in reverse before level 3's.
 
 The provider reads the registry property at launch. In this mode it publishes 1920×1080, 1280×720 and 640×480 as `420f` (full
