@@ -5,7 +5,7 @@
 /* Screens of the installer. Geometry is in units of 0.89 px of the 3200x2136 panel (239x163 mm, about
  * 15 units/mm), 2400 to its height: touch targets are at least 120 units (about 8 mm). Colours are the donor's
  * boot menu's, the face is Noto Sans CJK SC. */
-#include <glob.h>
+#include <dirent.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -605,22 +605,27 @@ static void add_model(char *out, size_t size)
     free(s);
 }
 
+/* BOE or CSOT, from the touch driver. */
 static void add_panel(char *out, size_t size)
 {
-    char path[400], *s;
-    glob_t found;
+    char path[400];
     const char *at = getenv("PIANO_UI_ROOT");
-    snprintf(path, sizeof path, "%s/sys/class/misc/nvt-thp-*/device/panel_vendor", at ? at : "");
-    if (glob(path, 0, NULL, &found) == 0) {
-        size_t n;
-        s = (char *)read_file(found.gl_pathv[0], &n);
+    snprintf(path, sizeof path, "%s/sys/class/misc", at ? at : "");
+    DIR *misc = opendir(path);
+    for (struct dirent *e; misc && (e = readdir(misc));) {
+        if (strncmp(e->d_name, "nvt-thp-", 8))
+            continue;
+        snprintf(path, sizeof path, "/sys/class/misc/%s/device/panel_vendor", e->d_name);
+        char *s = system_file(path);
         for (char *c = s; c && *c; c++)
             *c = *c >= 'a' && *c <= 'z' ? *c - 32 : (*c >= 'A' && *c <= 'Z') ? *c : 0;
         if (s && strlen(s) < 8)
             add(out, size, " · ", s);
         free(s);
+        break;
     }
-    globfree(&found);
+    if (misc)
+        closedir(misc);
 }
 
 /* Where the installer is, by the names its log has: "download 3/5", "error download", "wifi"; "start" before the server's first page. */
