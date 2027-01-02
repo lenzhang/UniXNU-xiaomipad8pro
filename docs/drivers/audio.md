@@ -210,7 +210,7 @@ into a stereo ring (4096 frames) while the speaker path runs, and otherwise note
 levels thread, after levels 4-6 passed and the session kept the hardware) brings the speaker plan up at the first period with sound,
 starts the amplifiers muted at the playing gain, unmutes them after four silent periods came back, then fills each 10 ms DSP period
 from the ring through the safety chain (L -> TL + BL, R -> TR + BR; the DC blocker; the master gain scaled so that full scale lands
-on the level's ceiling, which the clamp keeps as the last guard; the 20 ms fades). Four periods (40 ms) are queued at the DSP and the
+on the level's ceiling; the peak limiter (section 19), the clamp as the last guard; the 20 ms fades). Four periods (40 ms) are queued at the DSP and the
 ring is held near 20 ms; the published output latency is 2880 frames (60 ms) on top of the engine's own. The device and the DSP run
 on two clocks (the host's and the TDM's): the ring's slow average is held where it settled, give or take 240 frames, by dropping or
 repeating single frames (none while the clocks agree: host-tested at 0 and +-200 ppm). When the device stops, plays only silence or
@@ -301,7 +301,7 @@ is not staged, unless `--allow-missing-firmware`); `--audio-preset FILE` still s
 | Pins, SMMU, bus | `AudioPins.h`, `SmmuStream.h`, `GeniI2c.h` | TDM, reset and SE0 pin values, DSP stream bypass, hub clocks, FIFO commands, NACKs, four-amplifier start and shutdown | `audio_host.cpp`, `amp_bus_host.cpp` |
 | Kext glue | `AudioBoard.{h,cpp}`, `AudioDsp.cpp`, `PianoAudio.cpp` | the stores of AudioPins.h's values to the TLMM, the GENI FIFO, the SMMU writes through SmmuStream.h, the audio slice mapped write-combined, the VA/LPI loads, the ESP read through NativeUfs; the levels loop on level 2's channel, inbox and guard (2 ms ticks while a stream runs), bounded (an owner's stop after 180 s plus the silence, without DSP commands 30 s later) | KC link + import check |
 | FS19xx | `Fs19xx.{h,c}`, `AudioSha256.{h,c}` | 8-bit register / 16-bit big-endian I/O through the owner's bus; probe (DEVID polled 100 ms, 0x29xx only); the `fs19xx.fsm` container (size, CRC16, per-address blocks, lists) without copying it; the units (whole, field, delay capped 100 ms, wait) through the safety filter (PWDN and the DAC mute kept, gain <= 231); configure (soft reset, coefficient, common table, music scene, shut down); start (48 kHz / 6.144 MHz only, the capped gain before the unmute, shut down again on a bus error); mute; shutdown (every write tried); status reads and the group check that stops a stream; the stock preset's published size and SHA-256 | `fs19xx_host.c` (287: a four-amplifier register model flags any write that powers up, unmutes or exceeds the cap outside start; a hostile synthetic preset) |
-| Safety chain | `AudioSafety.{h,c}` | stereo/mono -> FL FR LS RS; DC blocker (-3 dB near 38 Hz); gain <= 0 dB; fade-in from silence at every start, fade-out to silence; clamp at a ceiling <= -1 dBFS (compile time), -20 dBFS by default; the 1 kHz test tone (<= -20 dBFS, <= 3 s, 20 ms ramps); level 7's walk (the tone in one slot at a time in slot order, gaps of zeros; <= 3 s of tone, <= 4 s in all); the stream guard (DSP error, late period, amplifier status, quiet, 5 s watchdog); the PCM ring | `pcm_host.c` (no random full-scale input crosses any ceiling; the walk sample by sample) |
+| Safety chain | `AudioSafety.{h,c}` | stereo/mono -> FL FR LS RS; DC blocker (-3 dB near 38 Hz); gain <= 0 dB; peak limiter at the ceiling (section 19); fade-in from silence at every start, fade-out to silence; clamp at a ceiling <= -1 dBFS (compile time), -20 dBFS by default; the 1 kHz test tone (<= -20 dBFS, <= 3 s, 20 ms ramps); level 7's walk (the tone in one slot at a time in slot order, gaps of zeros; <= 3 s of tone, <= 4 s in all); the stream guard (DSP error, late period, amplifier status, quiet, 5 s watchdog); the PCM ring | `pcm_host.c` (no random full-scale input crosses any ceiling; the walk sample by sample) |
 | macOS devices | `PianoAudioDevice.cpp`, `AudioPcm.{h,c}`, the dsp transport in `AudioDsp.cpp` | §5 | KC link + `check-audio2-family.py` |
 
 ### 8. Bring-up ladder, test plan and effort
@@ -1330,7 +1330,7 @@ that the device gave no period).
   took after the anchor.
 - **Loud music was clipped before the volume.** The DC blocker raises a limited master's flat tops (2 to 4 dB here) and cut them at 16
   bits, at every volume and uncounted: an error of -18 to -35 dB on made-up loud mixes. The chain now cuts once, at the ceiling, after the
-  volume. At full volume the ceiling still cuts them; `ceiling-cut` counts it.
+  volume. At full volume the ceiling still cut them; section 19 replaced that cut.
 
 Whether one of these is what the user heard is not known: nothing in the report shows a stall.
 
@@ -1343,7 +1343,8 @@ and after a recording). A number that grows while the noise is heard names the s
 | `hal-late` | the HAL or its app wrote after the frames were due (HAL buffers over about 2600 frames may count without a fault) |
 | `dsp-clock-gaps` without `dsp-empty` | the DSP's output stopped by itself: its clock, its memory |
 | `stops`, `starts`; the amplifiers' retries and losses | an amplifier or a DSP answer took the speaker down |
-| `ceiling-cut` | the level: peaks cut at -1 dBFS |
+| `ceiling-cut` | the level: samples cut at -1 dBFS. The limiter leaves none (section 19): growth is a fault in it |
+| `limited-ms` | no fault: the milliseconds in which loud peaks were turned down at full volume; `limited-most` is the most, in 1/1000 |
 | nothing, with clicks in the recording | after the DSP (the amplifiers' own protection), or before the HAL (the app, its rate conversion) |
 | `periods` does not grow | the sound did not go to the speakers (Bluetooth, AirPlay, a display) |
 
@@ -1368,4 +1369,69 @@ done
 Then for each on the host: `afconvert -f WAVE -d LEI16 phone.m4a rec.wav && python3 tooling/audio/tone-clicks.py find --skip 5 rec.wav`
 (`--skip`: the seconds at both ends without the tone). Pass: no click and no gap, and only `periods`, `with-sound` and `starts` grew.
 A click with a number that grew names its cause by the table; a click with none points past the DSP or at the app. Repeat on
-v1.3.7 (recording only, it has no such counters) if this build is clean. Then play one loud song at 30 % and at 100 %: `ceiling-cut` stays still at 30 %.
+v1.3.7 (recording only, it has no such counters) if this build is clean. Then play one loud song at 30 % and at 100 %: `ceiling-cut` stays still at both, `limited-ms` at 30 %.
+
+### 19. Loud music at full volume: a peak limiter instead of a cut (W-599, public pull request #66, 2027-01-02; host-tested, not yet on the tablet)
+
+**The cause**, found by the author of #66 on a tablet: at full volume `ceiling-cut` grew by about 300 samples in 5 s with `peak` at the
+ceiling, at a slightly lower volume by none. A loud master has flat tops at full scale. The DC blocker, a high-pass, tilts them, so their edges leave it
+1.7 to 4.1 dB above full scale (made-up masters, 44.1 and 48 kHz). At full volume full scale is the ceiling, and the edges were cut off.
+These speakers resonate at 573 to 658 Hz (measured, [November 27](../results-2026-11-27.md)): they play hardly any of the bass that causes
+it, but all of the harmonics the cut makes.
+
+**Five ways, measured on the host** with the driver's integer arithmetic, against the same sound without a ceiling. Error: what no gain over
+40 ms explains. "At the speaker": both through a model of it (high-pass, 615 Hz, Q 2.8). Masters: pop, electronic (45 Hz bass) and rock, 8 dB
+into a limiter, 48 kHz; at 44.1 kHz the error at the speaker differs by 1 dB or less. Travel: the membrane's, rms, against today's.
+
+| Way | Error at the speaker, pop / electronic / rock | Error above 4 kHz | Level | Travel | 1 kHz tone at -0.1 dBFS |
+| --- | --- | --- | --- | --- | --- |
+| a. cut at the ceiling (until now) | -28.7 / -10.6 / -22.3 dB | -27 / -14 / -21 dB | -0.1 to -0.2 dB | 0 | clean |
+| b. soft knee from 75 % (#66) | -25.5 / -9.9 / -17.9 dB | -23 / -12 / -16 dB | -0.4 to -0.6 dB | -0.2 to -0.3 dB | 5 % distortion |
+| c. soft knee from -1 dB | -27.8 / -10.6 / -20.7 dB | -26 / -13 / -19 dB | -0.2 to -0.3 dB | -0.1 dB | 1.9 % distortion |
+| **d. limiter, 2 ms ahead (chosen)** | **-37.2 / -28.4 / -33.5 dB** | **-36 / -30 / -33 dB** | -1.3 to -2.3 dB | -0.9 to -2.2 dB | 0.002 % |
+| e. DC blocker at 5 Hz, cut | -40.0 / -18.4 / -25.0 dB | -35 / -21 / -23 dB | 0 to -0.1 dB | **+0.3 to +2.2 dB** | clean |
+
+- A knee bends the overshoot and everything else above it, each time. It is smoother than a corner, but there is more of it.
+- A lower corner makes the overshoot smaller (1.0 to 2.5 dB) and not rarer, and sends the speakers more of the bass they cannot play. Nothing
+  says why the corner is 38 Hz (0.995 is the usual textbook value), but without the protection of section 12 it is the only thing that holds
+  deep bass back, and HyperOS goes the other way: its Dolby tuning has a high-pass on and turns the deep bass down. So it stays. The same
+  blocker after the gain changes nothing: both are linear.
+- HyperOS also uses limiters (read from its calibration): Dolby's peak limiter and 20-band regulator, one in the device's mixer, and the
+  speaker model of SP_RX. With protection running ours comes before SP_RX, which goes on holding its own limits.
+
+**What it does** (`AudioSafety.c`, `limit_block`): the sound waits two blocks of 1 ms. Each block's peak gives the gain it can have; the gain
+moves in a straight line to what the next block needs, so it is down before the peak comes and no sample passes the ceiling. It stays for
+25 ms (a period at 40 Hz) after the last peak within 0.1 dB and comes back with 64 ms. One gain for all four speakers. Sound below the
+ceiling passes bit for bit. The ceiling (-1 dBFS), its clamp and the gain caps did not change.
+
+**What it costs.** Very loud masters are 1.3 to 2.4 dB quieter at full volume, milder ones (3 dB into their limiter) 0.1 to 0.4 dB. 2 ms more
+delay, not added to the published latency (an estimate to some milliseconds). 6 to 7 us instead of 4 us per 10 ms period on the build Mac.
+
+**Open: whether the cut is all that #66 heard.** 300 samples in 5 s are few. Of the milder masters here, the rock one loses 100 to 180, and its
+cut is already 47 to 51 dB below the sound at the speaker; the limiter measures no better there (-40 to -45 dB). The electronic one loses about
+1,800 and is at -25 dB, with the limiter at -38. One volume step below full is only 0.1 dB (88 %: 0.5 dB; 50 %: 9 dB). The amplifier or the
+speaker at full level may also be heard, and no measurement of theirs exists. The check below tells them apart.
+
+**Tablet check.** Bass of 50, 150, 250 and 350 Hz, nothing above: what the microphone hears above 1 kHz was made on the way. On the host:
+
+```sh
+python3 - bass.wav <<'PY'
+import math, struct, sys, wave
+w = wave.open(sys.argv[1], 'wb'); w.setparams((2, 2, 48000, 0, 'NONE', ''))
+v = [sum(math.sin(2 * math.pi * 50 * k * i / 48000) / k for k in (1, 3, 5, 7)) for i in range(960)]
+m = max(map(abs, v)); w.writeframes(b''.join(struct.pack('<hh', *[round(32767 * x / m)] * 2) for x in v) * 500)
+PY
+```
+
+First `sudo sysctl -w machdep.piano_audio_mic_gain=84` (0 dB, from the next start of the Mic; 0 puts the default back): at the default +40 dB
+playback clips the Mic, and that makes harmonics too. Record the raw **Mic** (48 kHz, not the noise-reduced one) while `afplay bass.wav` plays
+(10 s) at volume 100 and at 50, on the release before and on this build, tablet and gain the same; a recording that peaks above -3 dBFS does not
+count. Read `sysctl machdep.piano_audio_play` before and after. Then
+`ffmpeg -ss 3 -t 5 -i rec.wav -af highpass=f=1000,highpass=f=1000,volumedetect -f null -` for each.
+
+- Counters at 100: `ceiling-cut` grows by about 150,000 in 5 s on the release before, by 0 now; `limited-ms` grows now; `peak` at most 29204.
+  At 50 both stand still in both builds.
+- Microphone: above 1 kHz the cut makes -46 dBFS in the model, the limiter -97. The speaker's own distortion covers part of that: pass is at
+  least 10 dB less than the release before at 100 (the 10 dB are a choice, not a measurement). 50 shows what the microphone's own noise
+  leaves. If it is not less, the speaker or the amplifier makes the noise, and the ceiling was not it.
+- By ear: the song of #66 at 100, no crackle, and no audible pumping of the level.
