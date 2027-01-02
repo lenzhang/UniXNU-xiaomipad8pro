@@ -2666,6 +2666,7 @@ class Stream {
     af_.begin(0, kPianoCameraFocusMax);
     af_.setContinuous(ops.cafEnabled());
     afWaitUntil_ = kAfAeFrames;
+    afAt_ = {};
     afNotes_ = 0;
     ops.note("af: continuous autofocus on sensor=1: centre third of the luma, %u steps over 0..%u, first search when exposure "
              "has settled (frame %u..%u); caf=%u (machdep.piano_camera_caf; 0 = focus once a start)", af::Continuous::kSteps,
@@ -2694,18 +2695,22 @@ class Stream {
     }
     pumpFocus(ops.nowUs());
     if (focus_.canRequest()) {
-      // The administrator's control (piano-camera-grab --focus): a DAC code holds the lens there, `scan` returns to autofocus.
+      // piano-camera-grab --focus: a DAC code holds the lens there, `scan` returns to autofocus. Piano Camera: a tapped point.
       const unsigned command = ops.takeFocusRequest();
       if (command <= kPianoCameraFocusMax) {
         af_.hold();
         focus_.request(command);
         ops.focusStatus(focus_.state, focus_.position);
         ops.note("af: held at the requested dac=%u", command);
-      } else if (command == kPianoCameraFocusScan) {
+      } else if (command == kPianoCameraFocusScan || (command >= kPianoCameraFocusPoint && command <= kPianoCameraFocusPointMax)) {
+        // A tap searches there at once (half a second for exposure at most); the point stays until the scene changes.
+        const bool tapped = command != kPianoCameraFocusScan;
+        afAt_ = {tapped, uint8_t(command >> 8), uint8_t(command)};
         af_.restart();
-        afWaitUntil_ = r_.bufDone + kAfAeFrames;
+        afWaitUntil_ = r_.bufDone + (tapped ? kAfStartFrame : kAfAeFrames);
         ops.focusStatus(focus_.state, focus_.position);
-        ops.note("af: a new search was requested");
+        if (tapped) ops.note("af: a new search at the tapped point %u,%u of 255", afAt_.x, afAt_.y);
+        else ops.note("af: a new search was requested");
       }
     }
     // The live switch (machdep.piano_camera_caf), read every frame.
@@ -2719,7 +2724,7 @@ class Stream {
     if (af_.waiting() && (r_.bufDone < kAfStartFrame || (aeOn() && !aeSettled_ && r_.bufDone < afWaitUntil_))) return;
     uint32_t mean = 0;
     af::Sample sample;
-    sample.sharp = af::sharpness(frame, g_.stride, g_.outW, g_.outH, &mean);
+    sample.sharp = af::sharpness(frame, g_.stride, g_.outW, g_.outH, &mean, afAt_);
     sample.valid = mean >= af::kDarkMean;
     sample.luma = sample.valid ? afSceneLuma(mean) : 0;
     // Exposure holds focus: a frame within kAfAeLag frames of an exposure or gain write (the sensor applies it a frame or two
@@ -2728,8 +2733,15 @@ class Stream {
     const uint32_t sharp = sample.sharp;
     const State before = af_.state;
     const unsigned scans = af_.scans, escalations = af_.escalations, recoveries = af_.recoveries, changes = af_.changes,
-                   locks = af_.locks;
+                   locks = af_.locks, relocks = af_.relocks;
     const int next = af_.feed(sample, int(focus_.position));
+    if (afAt_.tapped && af_.relocks != relocks) {   // another scene: the tapped point means nothing in it
+      afAt_ = {};
+      af_.restart();
+      afWaitUntil_ = r_.bufDone + kAfStartFrame;
+      ops.note("af: the scene changed, the tapped point is given up for the centre");
+      return;
+    }
     const bool noted = afNotes_ < kAfNotes || opt.liveDiagnostics;
     if (af_.changes != changes && noted) {
       ++afNotes_;
@@ -2862,6 +2874,7 @@ class Stream {
   // escalation and lock lines are logged kAfNotes times a stream (every one with piano-camera-live-diagnostics=1).
   static constexpr unsigned kAfStartFrame = 15, kAfAeFrames = 90, kAfLoggedScans = 3, kAfAeLag = 4, kAfNotes = 40;
   af::Continuous af_;
+  af::Window afAt_;   // the centre, or the user's tap
   bool afOn_ = false, aeSettled_ = false;
   unsigned afWaitUntil_ = 0, afScanFrame_ = 0, afNotes_ = 0, aeMovedFrame_ = 0;
   const CameraTableMode *mode_ = nullptr;

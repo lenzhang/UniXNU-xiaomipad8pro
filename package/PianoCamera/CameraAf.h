@@ -23,6 +23,13 @@ namespace af {
 
 constexpr uint32_t kDarkMean = 16;   // a centre mean luma below this is too dark to judge
 
+// Where focus is measured: the centre third of the picture, or around a point the user tapped (0..255 each way), a window half as
+// wide and high, so that what lies behind or before the tapped object counts less.
+struct Window {
+  bool tapped = false;
+  uint8_t x = 0, y = 0;
+};
+
 inline uint64_t squareRoot(uint64_t v)
 {
   uint64_t root = 0;
@@ -31,22 +38,29 @@ inline uint64_t squareRoot(uint64_t v)
   return root;
 }
 
-// Horizontal gradient energy of the centre third of the luma plane (every fourth row, every second column, two columns apart),
-// per squared mean luma, x 2^24. Differences of at most 2 codes are noise. 0 for a frame too small or too dark to judge.
+// Horizontal gradient energy of the window (every fourth row, every second column, two columns apart), per squared mean luma,
+// x 2^24. Differences of at most 2 codes are noise. 0 for a frame too small or too dark to judge.
 // Each difference is multiplied with the one two rows below, not with itself: an edge has both, the sensor's noise has not, and its
 // products cancel. Squared, the noise stayed in as a constant (98000 of 548000 on the tablet's recorded curve, flat however far the
 // lens was out); with a tenth of the light it hid a lost focus (W-635). What noise alone can leave of the sum, four standard
 // deviations, is the least answer: a bare wall in the dark has a steady value and starts no search.
-// `meanOut` (optional) receives the centre's mean luma (0 when nothing was measured).
-inline uint32_t sharpness(const uint8_t *y, uint32_t stride, uint32_t w, uint32_t h, uint32_t *meanOut = nullptr)
+// `meanOut` (optional) receives the window's mean luma (0 when nothing was measured).
+inline uint32_t sharpness(const uint8_t *y, uint32_t stride, uint32_t w, uint32_t h, uint32_t *meanOut = nullptr, Window at = {})
 {
   if (meanOut) *meanOut = 0;
   if (!y || w < 96 || h < 48 || stride < w) return 0;
+  const uint32_t ww = at.tapped ? w / 6 : w / 3, wh = at.tapped ? h / 6 : h / 3;
+  const auto start = [&](uint32_t size, uint32_t window, uint32_t point) {
+    if (!at.tapped) return size / 3;
+    const uint32_t centre = size * point / 255, first = centre > window / 2 ? centre - window / 2 : 0;
+    return first < size - window - 2 ? first : size - window - 2;   // (the gradient reads two further, each way)
+  };
+  const uint32_t left = start(w, ww, at.x), top = start(h, wh, at.y);
   int64_t grad = 0;
   uint64_t spread = 0, luma = 0, n = 0;
-  for (uint32_t r = h / 3; r < 2 * h / 3; r += 4) {
+  for (uint32_t r = top; r < top + wh; r += 4) {
     const uint8_t *p = y + size_t(r) * stride, *q = p + size_t(stride) * 2;
-    for (uint32_t x = w / 3; x < 2 * w / 3; x += 2) {
+    for (uint32_t x = left; x < left + ww; x += 2) {
       const int d = int(p[x + 2]) - int(p[x]);
       if (d > 2 || d < -2) {
         const int64_t both = d * (int(q[x + 2]) - int(q[x]));

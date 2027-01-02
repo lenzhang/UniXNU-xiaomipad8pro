@@ -104,10 +104,13 @@ typedef struct {
   uint32_t fullRange, matrix601;
 } PianoCameraLiveMode;
 
-// Administrator control of an active rear live stream, with the boot gate
-// piano-camera-rear-focus=1. It uses a separate connection from the provider.
+// Focus control of an active rear live stream, on a separate connection from the provider: an administrator's, or one of Piano
+// Camera (entitlement com.unixnu.piano-camera.focus), which can do nothing else.
 enum { kPianoCameraFocusGet = 7, kPianoCameraFocusSet = 8 };
 enum { kPianoCameraFocusMax = 1023, kPianoCameraFocusScan = 1024, kPianoCameraFocusUnknown = 1025 };
+// A point the user tapped: kPianoCameraFocusPoint | x << 8 | y, 0..255 from the picture's top left. The pixel path focuses there
+// until the scene changes.
+enum { kPianoCameraFocusPoint = 0x10000, kPianoCameraFocusPointMax = 0x1ffff };
 enum {
   kPianoCameraFocusOff, kPianoCameraFocusInitializing, kPianoCameraFocusReady,
   kPianoCameraFocusMoving, kPianoCameraFocusScanning, kPianoCameraFocusUnavailable, kPianoCameraFocusFailed
@@ -115,7 +118,7 @@ enum {
 
 typedef struct {
   uint32_t version;  // kPianoCameraLiveVersion
-  uint32_t command;  // 0..1023 DAC, or kPianoCameraFocusScan
+  uint32_t command;  // 0..1023 DAC, kPianoCameraFocusScan, or a kPianoCameraFocusPoint
 } PianoCameraFocusArgs;
 
 typedef struct {

@@ -241,6 +241,7 @@ struct Board {
   // The rear lens for autofocus: with pixLensPeak >= 0 the luma carries a 4-pixel texture whose amplitude falls off with the
   // distance of the actuator's code from it (none within 25 ms of a move: the lens is travelling).
   int pixLensPeak = -1;
+  int pixCornerPeak = -1;   // the top left ninth of the picture is in focus at this code instead
   unsigned pixLensWidth = 90, pixLensAmp = 60, pixLastAmp = 0;
   uint64_t memPa = 0x880000000ull, tablePa = 0x8f0000000ull;
   static constexpr uint64_t sharedPa = 0x890000000ull;
@@ -1018,7 +1019,6 @@ struct Board {
     pixLast[0] = uint8_t(Y);
     pixLast[1] = uint8_t(std::clamp(128 + (-173 * R - 339 * G + 512 * B) / 1024, 0, 255));
     pixLast[2] = uint8_t(std::clamp(128 + (512 * R - 429 * G - 83 * B) / 1024, 0, 255));
-    (void)width;
     pixLastAmp = 0;
     if (rear && pixLensPeak >= 0 && (focusWriteAt.empty() || now - focusWriteAt.back() >= 25000)) {
       const int64_t d = int64_t(focusDac) - pixLensPeak, w2 = int64_t(pixLensWidth) * pixLensWidth;
@@ -1028,6 +1028,12 @@ struct Board {
       dmaFill4(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, uint8_t(Y + pixLastAmp), uint8_t(Y - pixLastAmp));
     else
       dmaFill(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, pixLast[0], pixLast[0]);
+    if (pixCornerPeak >= 0) {
+      const int64_t d = int64_t(focusDac) - pixCornerPeak, w2 = int64_t(pixLensWidth) * pixLensWidth;
+      const unsigned amp = unsigned(std::min<int64_t>({int64_t(pixLensAmp) * w2 / (w2 + d * d), Y, 255 - Y}));
+      for (unsigned row = 0; row < height / 3; ++row)
+        dmaFill4((uint64_t(pixArmedY) << 8) + uint64_t(row) * stride, width / 3 & ~3u, uint8_t(Y + amp), uint8_t(Y - amp));
+    }
     dmaFill(uint64_t(pixArmedC) << 8, uint64_t(stride) * (height / 2), pixLast[1], pixLast[2]);
     if (pixSpot) {   // out of focus its light spreads: down to 300 % as the lens leaves it
       const int64_t d = int64_t(focusDac) - pixLensPeak, w2 = int64_t(pixLensWidth) * pixLensWidth;
@@ -4734,6 +4740,34 @@ static void testPixCaf()
     if (!(res.afLocals == 1 && res.afDac >= 458 && res.afDac <= 482))
       std::printf("  caf small move: scans=%u local=%u full=%u esc=%u dac=%u moves=%u\n", res.afScans, res.afLocals, res.afFulls,
                   res.afEscalations, res.afDac, atEnd - atMove);
+  }
+  // The user taps the top left at frame 150, where another thing is, at 700: the lens goes there within two seconds, although
+  // nothing changed in the picture, and stays. At frame 300 the scene changes there: back to the centre, at 420.
+  {
+    L3Rig r;
+    r.b.scene[0] = 20;
+    r.b.pixLensPeak = 420;
+    r.b.pixCornerPeak = 700;
+    r.ops.liveLimit = 480;
+    unsigned frames = 0, before = 0, tapped = 0, later = 0;
+    r.ops.pixHook = [&](const uint8_t *, const pix::Geometry &, const StreamResult &) {
+      ++frames;
+      if (frames == 150) {
+        before = r.b.focusDac;
+        r.ops.focusRequest = kPianoCameraFocusPoint | 30u << 8 | 30u;
+      }
+      if (frames == 210) tapped = r.b.focusDac;
+      if (frames == 300) {
+        later = r.b.focusDac;
+        r.b.pixCornerPeak = 100;
+      }
+    };
+    const StreamResult res = r.run(Sensor::rear, opt);
+    CHECK(res.ok && res.cleanOff && r.b.violations.empty() && before >= 400 && before <= 440);
+    CHECK(tapped >= 680 && tapped <= 720 && later == tapped && res.afDac >= 400 && res.afDac <= 440);
+    CHECK(r.ops.logIndex("af: a new search at the tapped point 30,30") >= 0 && r.ops.logIndex("af: the scene changed, the tapped point") >= 0);
+    if (!(tapped >= 680 && tapped <= 720 && later == tapped && res.afDac >= 400 && res.afDac <= 440))
+      std::printf("  tap: before=%u tapped=%u later=%u end=%u\n", before, tapped, later, res.afDac);
   }
   // the switch: off at frame 150, the subject moves at 200 (nothing happens), on again at 300 (found)
   {

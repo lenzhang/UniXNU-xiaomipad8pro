@@ -514,6 +514,19 @@ static void testManual()
   assert(!strcmp(C::name(C::changed), "changed") && !strcmp(C::name(C::local), "local") && !strcmp(C::kindName(C::kindLocal), "local"));
 }
 
+// A tapped point is measured around it alone, up to the corners of the picture (an exact buffer: the sanitizer sees a read past it).
+static void testTappedWindow()
+{
+  enum { w = 1920, h = 1080 };
+  std::vector<uint8_t> y(size_t(w) * h, 120);
+  for (unsigned r = 0; r < h / 4; ++r)
+    for (unsigned x = 0; x < w / 4; ++x) y[r * w + x] = (x & 3) < 2 ? 140 : 100;
+  assert(sharpness(y.data(), w, w, h) == 0 && sharpness(y.data(), w, w, h, nullptr, {true, 128, 128}) == 0);
+  assert(sharpness(y.data(), w, w, h, nullptr, {true, 20, 20}) > 1000000);
+  assert(sharpness(y.data(), w, w, h, nullptr, {true, 0, 0}) > 1000000);
+  assert(sharpness(y.data(), w, w, h, nullptr, {true, 255, 255}) == 0);
+}
+
 // Pictures instead of numbers: edges that blur as the lens leaves `peak`, and a sensor's noise, both set to the tablet's recorded
 // curve (548000 in focus, 254000 at 38 codes from it, 98000 far out: noise of 6 codes on a mean of 110). A tenth of the light has
 // three times the noise at the same brightness.
@@ -577,6 +590,7 @@ static void testDimLight()
 int main()
 {
   testSharpness();
+  testTappedWindow();
   testDimLight();
   testFullSearch();
   testRecordedCurve();

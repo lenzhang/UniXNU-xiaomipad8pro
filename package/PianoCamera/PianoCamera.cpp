@@ -1116,8 +1116,8 @@ class Ops {
     IOLockLock(gServeLock);
     const uint32_t command = gFocusStatus.queued;
     gFocusStatus.queued = kPianoCameraFocusUnknown;
-    if (command <= kPianoCameraFocusScan)
-      gFocusStatus.state = command == kPianoCameraFocusScan ? kPianoCameraFocusScanning : kPianoCameraFocusMoving;
+    if (command != kPianoCameraFocusUnknown)
+      gFocusStatus.state = command >= kPianoCameraFocusScan ? kPianoCameraFocusScanning : kPianoCameraFocusMoving;
     IOLockUnlock(gServeLock);
     return command;
   }
@@ -2039,6 +2039,7 @@ class PianoCameraUserClient : public IOUserClient {
   IOBufferMemoryDescriptor *ring_ = nullptr;
   uint64_t token_ = 0;
   bool admin_ = false, closed_ = false;
+  bool focusOnly_ = false;   // Piano Camera's tap: the focus calls, no stream and no picture
   bool rawMapped_ = false;   // this connection was handed memory type 0: it keeps the last frame's buffer until free()
 
  public:
@@ -2062,11 +2063,16 @@ bool PianoCameraUserClient::initWithTask(task_t owningTask, void *securityToken,
     const bool allowed = e == kOSBooleanTrue;
     if (e) e->release();
     if (!allowed) {
+      e = IOUserClient::copyClientEntitlement(owningTask, "com.unixnu.piano-camera.focus");
+      focusOnly_ = e == kOSBooleanTrue;
+      if (e) e->release();
+    }
+    if (!allowed && !focusOnly_) {
       note("camera open failed step=client-entitlement");
       return false;
     }
   }
-  if (!admin_) note("abi2 entitled role user client");
+  if (!admin_ && !focusOnly_) note("abi2 entitled role user client");
 
   const bool initialized = IOUserClient::initWithTask(owningTask, securityToken, type, properties);
   if (initialized) owningTask_ = owningTask;
@@ -2322,11 +2328,12 @@ IOReturn PianoCameraUserClient::focusMethod(uint32_t selector, IOExternalMethodA
   PianoCameraFocusArgs args;
   if (!a->structureInput || a->structureInputSize != sizeof args || a->structureOutputSize) return kIOReturnBadArgument;
   memcpy(&args, a->structureInput, sizeof args);
-  if (args.version != kPianoCameraLiveVersion || args.command > kPianoCameraFocusScan) return kIOReturnBadArgument;
+  const bool point = args.command >= kPianoCameraFocusPoint && args.command <= kPianoCameraFocusPointMax;
+  if (args.version != kPianoCameraLiveVersion || (args.command > kPianoCameraFocusScan && !point)) return kIOReturnBadArgument;
   IOLockLock(gServeLock);
   IOReturn rc = kIOReturnNotReady;
   if (closed_) rc = kIOReturnNotOpen;
-  else if (!gArgs.rearFocus && !(gArgs.af && gArgs.pix)) rc = kIOReturnUnsupported;
+  else if (!(gArgs.af && gArgs.pix && !gPixFailed) && (point || !gArgs.rearFocus)) rc = kIOReturnUnsupported;
   else if (!gLiveStop && gLiveRing.active && gLiveSensor == kPianoCameraRear &&
            gFocusStatus.state >= kPianoCameraFocusReady && gFocusStatus.state <= kPianoCameraFocusScanning) {
     gFocusStatus.queued = args.command;
@@ -2377,6 +2384,8 @@ IOReturn PianoCameraUserClient::externalMethod(uint32_t selector, IOExternalMeth
     note("camera method failed selector=%u step=method-arguments result=%#x", selector, kIOReturnBadArgument);
     return kIOReturnBadArgument;
   }
+  const bool focus = selector == kPianoCameraFocusGet || selector == kPianoCameraFocusSet;
+  if (focusOnly_ && !focus) return kIOReturnNotPrivileged;
   if (selector >= kPianoCameraLiveStart && selector <= kPianoCameraLiveRelease) return liveMethod(selector, a);
   if (selector == kPianoCameraLiveMode) {
     if (a->structureInputSize || !a->structureOutput || a->structureOutputSize != sizeof(PianoCameraLiveMode)) return kIOReturnBadArgument;
@@ -2392,8 +2401,8 @@ IOReturn PianoCameraUserClient::externalMethod(uint32_t selector, IOExternalMeth
     memcpy(a->structureOutput, &mode, sizeof mode);
     return kIOReturnSuccess;
   }
-  if (!admin_) return kIOReturnNotPrivileged;
-  if (selector == kPianoCameraFocusGet || selector == kPianoCameraFocusSet) return focusMethod(selector, a);
+  if (!admin_ && !focusOnly_) return kIOReturnNotPrivileged;
+  if (focus) return focusMethod(selector, a);
   if (!a->structureOutput || a->structureOutputSize < sizeof(PianoCameraFrameInfo)) return kIOReturnBadArgument;
   PianoCameraFrameInfo info;
   IOReturn rc = kIOReturnSuccess;
