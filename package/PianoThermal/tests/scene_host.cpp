@@ -279,6 +279,185 @@ void dramHoldSysctl()
   EXPECT(cpuMemoryKbps(0) < Sm8750BandwidthHighestPeak, true);
   gT->setPowerState(pianopower::kOn, nullptr);
 }
+
+// W-642. The CPU clock lease: what a program sees that computes for 10 ms after the NPU's 60 ms, with both clusters idle meanwhile.
+void cpuHoldSysctl()
+{
+  const auto node = [](const char *name) {
+    auto it = hostSysctls.find(name);
+    EXPECT(it != hostSysctls.end(), true);
+    return it == hostSysctls.end() ? nullptr : it->second;
+  };
+  sysctl_oid *hold = node("piano_cpufreq_hold_ms"), *level = node("piano_cpufreq_hold_mhz");
+  if (!hold || !level) return;
+  EXPECT((unsigned(hold->oid_kind) & CTLFLAG_ANYBODY) != 0, true);
+  EXPECT((unsigned(hold->oid_kind) & CTLFLAG_RW) == CTLFLAG_RW, true);
+  EXPECT((unsigned(level->oid_kind) & CTLFLAG_ANYBODY) != 0, false);
+  const auto read = [](sysctl_oid *oid) {
+    int out = -1;
+    sysctl_req r{&out, sizeof out, 0, nullptr, 0};
+    EXPECT(oid->oid_handler(oid, nullptr, 0, &r), 0);
+    return out;
+  };
+  const auto write = [](sysctl_oid *oid, int in) {
+    int out = -1;
+    sysctl_req r{&out, sizeof out, 0, &in, sizeof in};
+    return oid->oid_handler(oid, nullptr, 0, &r);
+  };
+  // A cool pass on the charger; both clusters idle, the callbacks have the clocks.
+  auto &sched = gT->sched_;
+  auto &p = gT->cpuPolicy_;
+  const auto pass = [&](bool callbacks = true) {
+    gT->cpuPauseScheduler(w.now);
+    p.now = w.now;
+    p.bk = perf::BoostKind::none;
+    p.power = gT->power_ = PowerSource::external;
+    p.pstate = perf::PowerState::acWeak;
+    p.acFloorMhz = 0;
+    p.envOn = p.highNow = false;
+    p.schedutil = callbacks;
+    for (unsigned d = 0; d < 2; ++d) {
+      gT->retry_[d].observed();
+      gT->governor_[d].setProportionalJunction(false);
+      gT->cpuPlanDomain(d, p, {});
+    }
+    gT->cpuResumeScheduler(false, false);
+  };
+  for (auto &core : sched.cores) core = {};
+  w.ctx = Ctx::setup;
+  __atomic_store_n(&gInputNs, 0ull, __ATOMIC_RELEASE);
+  gVideoFloor.request(false);
+  gStorageFloor.request(false);
+  pass();
+  w.now += 20 * kMs;
+  cpuHoldApply();
+  const auto mhz = [&](unsigned d) { return sched.domains[d].currentKhz() / 1000; };
+  const auto both = [&](unsigned c0, unsigned c1, int line) {
+    expect(mhz(0), c0, line);
+    expect(mhz(1), c1, line);
+    for (unsigned d = 0; d < 2; ++d) expect(w.fcNext[d], sched.domains[d].current, line);
+  };
+#define BOTH(c0, c1) both((c0), (c1), __LINE__)
+  BOTH(384, 1017);
+
+  // Refused values start nothing; the program's own word starts it, at once and in idle.
+  EXPECT(read(hold), 0);
+  EXPECT(read(level), 3072);
+  for (int bad : {-1, 10001, INT32_MIN, INT32_MAX}) EXPECT(write(hold, bad), EINVAL);
+  BOTH(384, 1017);
+  const unsigned taken = gCpuHold.taken();
+  EXPECT(write(hold, 200), 0);
+  BOTH(3072, 3072);
+  EXPECT(read(hold), 200);
+  EXPECT(write(hold, 10001), EINVAL);
+  EXPECT(read(hold), 200);
+  // 60 ms idle, with idle switches and a pass in them: the clock is still there when the work comes. The pass keeps no floor of its own.
+  for (unsigned i = 0; i < 6; ++i) {
+    w.now += 10 * kMs;
+    if (i == 3) pass();
+    for (unsigned cpu : {0u, 5u, 6u, 7u}) schedulerEvent(FastRequest::Demand, cpu, w.now, nullptr, nullptr, 0, false);
+    BOTH(3072, 3072);
+  }
+  EXPECT(sched.domains[0].policy.floor || sched.domains[1].policy.floor, false);
+  // A renewal is the same lease. The writer dies: 200 ms later the clocks fall, without a switch or a pass.
+  EXPECT(write(hold, 200), 0);
+  EXPECT(gCpuHold.taken() - taken, 1);
+  EXPECT(hostDelayedCalls[gCpuHoldCall] == gCpuHold.until(), true);
+  w.now += 200 * kMs;
+  gCpuHoldCall->func(nullptr, nullptr);
+  BOTH(384, 1017);
+  EXPECT(read(hold), 0);
+  EXPECT(unsigned(gCpuHold.held(w.now) / kMs), 260);
+  char text[256] = {};
+  perfStateCpuHold(text, sizeof text, 0);
+  EXPECT(std::strstr(text, "cpufreq_hold_ms=0 cpufreq_hold_mhz=3072 cpufreq_holds=1 cpufreq_held_ms=260") != nullptr, true);
+
+  // Given back within the firmware's limit between two writes: the second try takes it down, and asks for no pass.
+  w.now += 20 * kMs;
+  EXPECT(write(hold, 5000), 0);
+  w.now += kMs;
+  EXPECT(write(hold, 0), 0);
+  BOTH(3072, 3072);
+  const auto kicks = gActivityKicks;
+  EXPECT(hostDelayedCalls.count(gCpuHoldCall), 1u);
+  w.now = hostDelayedCalls[gCpuHoldCall];
+  hostDelayedCalls.erase(gCpuHoldCall);
+  gCpuHoldCall->func(nullptr, nullptr);
+  BOTH(384, 1017);
+  EXPECT(gActivityKicks, kicks);
+  EXPECT(hostDelayedCalls.count(gCpuHoldCall), 0u);
+
+  // Every ceiling stays above it, and it is back when the ceiling lifts.
+  w.now += 20 * kMs;
+  EXPECT(write(hold, 10000), 0);
+  for (unsigned d = 0; d < 2; ++d) {
+    auto &ds = sched.domains[d];
+    const unsigned top = ds.policy.ceiling;
+    ds.policy.ceiling = 2;
+    EXPECT(schedTarget(sched, ds, ds.policy, w.now), 2);
+    ds.policy.ceiling = top;
+    auto &g = gT->governor_[d];
+    g.bindZones(nullptr);   // the readings given here, not the last sweep's
+    for (bool callbacks : {true, false}) {
+      const auto plan = [&] {
+        g.setLevel(0);   // from the bottom, so that the lease is what lifts it
+        return gT->cpuPlanDomain(d, p, {});
+      };
+      gT->cpuPauseScheduler(w.now);
+      p.schedutil = callbacks;
+      p.pstate = perf::PowerState::lowPower;
+      p.lpmCapMhz = 1958;
+      auto request = plan();
+      EXPECT(request.target == request.ceiling && g.khz(request.target) < 3072000, true);   // Low Power Mode
+      p.pstate = perf::PowerState::acWeak;
+      p.battHeat = perf::BatteryHeat::critical;
+      request = plan();
+      EXPECT(request.target == request.ceiling && g.khz(request.target) < 3072000, true);   // a hot battery
+      p.battHeat = perf::BatteryHeat::normal;
+      g.thermal({true, 200, 200, true, 1150}, w.now / kMs);
+      EXPECT(plan().target, 0u);                                       // a cut
+      for (unsigned i = 0; i < 40; ++i) g.thermal({true, -400, -300, false, 500 - int(i)}, w.now / kMs + i);
+      EXPECT(g.khz(plan().target), 3072000);
+    }
+  }
+  // Without the callbacks a pass sets it, and is asked for once.
+  pass(false);
+  const auto before = gActivityKicks;
+  EXPECT(write(hold, 1000), 0);
+  w.now += 6 * kMs;
+  gCpuHoldCall->func(nullptr, nullptr);
+  EXPECT(gActivityKicks - before, 1);
+  EXPECT(hostDelayedCalls[gCpuHoldCall] == gCpuHold.until(), true);
+  pass();
+
+  // The level: the fastest at or under the word, all of the table, also in a running lease.
+  w.now += 20 * kMs;
+  const struct { int mhz; unsigned c0, c1; } levels[] = {{2745, 2745, 2649}, {2400, 2400, 2246}, {300, 384, 1017}, {0, 384, 1017}, {5000, 3532, 0}, {3072, 3072, 3072}};
+  for (const auto &l : levels) {
+    EXPECT(write(level, l.mhz), 0);
+    w.now += 6 * kMs;
+    cpuHoldApply();
+    BOTH(l.c0, l.c1 ? l.c1 : sched.domains[1].table->levels[sched.domains[1].policy.ceiling].khz / 1000);
+  }
+  for (int bad : {-1, 5001}) EXPECT(write(level, bad), EINVAL);
+  EXPECT(read(level), 3072);
+
+  // The tablet's sleep: parked clusters stay where they are, so the clocks are down before; nothing starts until it is awake.
+  w.now += 20 * kMs;
+  EXPECT(write(hold, 10000), 0);
+  BOTH(3072, 3072);
+  gT->setPowerState(pianopower::kOff, nullptr);
+  BOTH(384, 1017);
+  EXPECT(read(hold), 0);
+  EXPECT(hostDelayedCalls.count(gCpuHoldCall), 0u);
+  EXPECT(write(hold, 1000), EBUSY);
+  EXPECT(read(hold), 0);
+  gT->setPowerState(pianopower::kOn, nullptr);
+  EXPECT(read(hold), 0);
+  EXPECT(write(hold, 1000), 0);
+  EXPECT(read(hold), 1000);
+  EXPECT(write(hold, 0), 0);
+}
 }  // namespace
 
 int main()
@@ -296,6 +475,7 @@ int main()
   refusal();
   missedDeadline();
   dramHoldSysctl();
+  cpuHoldSysctl();
   if (result.failed[0]) std::printf("model failure: %s\n", result.failed);
   EXPECT(result.failed[0], 0);
   std::printf("scene: %u checks, %u failures\n", sceneChecks, failures);

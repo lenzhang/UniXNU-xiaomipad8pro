@@ -822,6 +822,11 @@ uint64_t gDramHoldDeadlineTicks;
 IOLock *gDramHoldLock;
 thread_call_t gDramHoldCall;
 struct sysctl_oid gDramHoldOid;
+IOLock *gCpuHoldLock;              // the lease's writers (gCpuHold, SchedulerCallbacks.inc)
+thread_call_t gCpuHoldCall;        // its end, and the second try
+uint64_t gCpuHoldRetry;            // when, 0: none
+uint32_t gCpuHoldMhz = CpuHoldLease::kDefaultMhz;
+struct sysctl_oid gCpuHoldOid, gCpuHoldMhzOid;
 // What a cluster needs of the memory at its clock (cpuBus::Peak), or the top peak while a hold lease is live.
 // Lock-free: called under Sm8750ClusterVotes' spin lock, including from scheduler callbacks.
 uint32_t cpuMemoryKbps(unsigned d)
@@ -1261,6 +1266,96 @@ int sysctlDramHoldMs(struct sysctl_oid *oid, void *, int, struct sysctl_req *req
   return 0;
 }
 
+// Under gCpuHoldLock, at every change of the lease. What cannot be set at once is tried again after the longest limit between two
+// writes (schedutil::kDownRateLimitUs), and then left to a pass: a program that writes all the time cannot call for one each time.
+void cpuHoldChanged(uint64_t now, bool again)
+{
+  const bool there = cpuHoldApply();
+  if (there || again) gCpuHoldRetry = 0;
+  if (!there && again && gKick) gKick();
+  if (!there && !again && !gCpuHoldRetry) {
+    uint64_t wait = 0;
+    nanoseconds_to_absolutetime((schedutil::kDownRateLimitUs + 1000) * 1000ull, &wait);
+    gCpuHoldRetry = now + wait;
+  }
+  uint64_t at = gCpuHold.live(now) ? gCpuHold.until() : 0;
+  if (gCpuHoldRetry && (!at || gCpuHoldRetry < at)) at = gCpuHoldRetry;
+  if (!gCpuHoldCall) return;
+  if (at) thread_call_enter_delayed(gCpuHoldCall, at);
+  else thread_call_cancel(gCpuHoldCall);
+}
+
+void cpuHoldCall(thread_call_param_t, thread_call_param_t)
+{
+  IOLockLock(gCpuHoldLock);
+  const uint64_t now = mach_absolute_time();
+  cpuHoldChanged(now, gCpuHoldRetry && now >= gCpuHoldRetry);
+  IOLockUnlock(gCpuHoldLock);
+}
+
+// Before the thermal thread parks: a parked cluster stays at the level it has. on: until the tablet is awake again.
+void cpuHoldBar(bool on)
+{
+  if (!gCpuHoldLock) return;
+  IOLockLock(gCpuHoldLock);
+  const uint64_t now = mach_absolute_time();
+  const bool was = gCpuHold.live(now);
+  gCpuHold.bar(on, now);
+  gCpuHoldRetry = 0;
+  if (on && gCpuHoldCall) thread_call_cancel(gCpuHoldCall);
+  if (was && on && !cpuHoldApply()) {
+    IOSleep(schedutil::kDownRateLimitUs / 1000 + 1);
+    cpuHoldApply();
+  }
+  IOLockUnlock(gCpuHoldLock);
+}
+
+uint32_t ticksToMs(uint64_t ticks)
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(ticks, &ns);
+  return uint32_t((ns + 999999ull) / 1000000ull);
+}
+uint32_t cpuHoldLeftMs()
+{
+  const uint64_t now = mach_absolute_time(), until = gCpuHold.until();
+  return until > now ? ticksToMs(until - now) : 0;
+}
+
+int sysctlCpuHoldMs(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  int value = int(cpuHoldLeftMs());
+  const int status = sysctl_handle_int(oid, &value, 0, req);
+  if (status || !req->newptr) return status;
+  if (!CpuHoldLease::valid(value)) return EINVAL;
+  uint64_t span = 0;
+  nanoseconds_to_absolutetime(uint64_t(value) * 1000000ull, &span);
+  IOLockLock(gCpuHoldLock);
+  const uint64_t now = mach_absolute_time();
+  const int error = gCpuHold.set(value, now, span);
+  if (!error) cpuHoldChanged(now, false);
+  IOLockUnlock(gCpuHoldLock);
+  return error;
+}
+
+int sysctlCpuHoldMhz(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  int value = int(__atomic_load_n(&gCpuHoldMhz, __ATOMIC_ACQUIRE));
+  const int status = sysctl_handle_int(oid, &value, 0, req);
+  if (status || !req->newptr) return status;
+  if (value < 0 || value > int(CpuHoldLease::kMaxMhz)) return EINVAL;
+  IOLockLock(gCpuHoldLock);
+  const uint64_t now = mach_absolute_time();
+  __atomic_store_n(&gCpuHoldMhz, uint32_t(value), __ATOMIC_RELEASE);
+  gCpuHold.setKhz(capKhz(uint32_t(value)));
+  if (gCpuHold.live(now)) cpuHoldChanged(now, false);
+  IOLockUnlock(gCpuHoldLock);
+  return 0;
+}
+
 int sysctlPerfInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *req)
 {
   if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
@@ -1355,10 +1450,21 @@ __attribute__((noinline)) int perfStateCpuBus(char *buf, size_t size, int at)
   at = catf(buf, size, at, " dram_hold_ms=%u", gDramHold.remainingMs(nowNs() / 1000000ull));
   return at;
 }
+[[clang::noinline]] int perfStateCpuHold(char *buf, size_t size, int at)
+{
+  if (!gCpuHoldLock) return at;
+  IOLockLock(gCpuHoldLock);
+  const uint64_t held = gCpuHold.held(mach_absolute_time());
+  IOLockUnlock(gCpuHoldLock);
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(held, &ns);
+  return catf(buf, size, at, " cpufreq_hold_ms=%u cpufreq_hold_mhz=%u cpufreq_holds=%u cpufreq_held_ms=%llu", cpuHoldLeftMs(),
+              __atomic_load_n(&gCpuHoldMhz, __ATOMIC_ACQUIRE), gCpuHold.taken(), (unsigned long long)(ns / 1000000ull));
+}
 int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  constexpr size_t size = 3840 + 512 + sizeof gBoardLine + sizeof gTransitionLine;   // allow for the later fields
+  constexpr size_t size = 3840 + 640 + sizeof gBoardLine + sizeof gTransitionLine;   // allow for the later fields
   if (!req->oldptr) return SYSCTL_OUT(req, nullptr, size);
   constexpr size_t room = size + scmi::kMaxLevels * sizeof(uint64_t);
   static_assert(size % alignof(uint64_t) == 0);
@@ -1465,6 +1571,7 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
             __atomic_load_n(&gScmiUnanswered, __ATOMIC_RELAXED), __atomic_load_n(&gScmiLastFailed, __ATOMIC_RELAXED),
             __atomic_load_n(&gScmiLastStatus, __ATOMIC_RELAXED), __atomic_load_n(&gFcLowered, __ATOMIC_RELAXED));
   at = perfStateCpuBus(buf, size, at);
+  at = perfStateCpuHold(buf, size, at);
   at = catf(buf, size, at, " | cool_recovery=%u junction_trip_dC=%d", __atomic_load_n(&gCoolRecovery, __ATOMIC_RELAXED),
             __atomic_load_n(&gJunctionTripDeci, __ATOMIC_RELAXED));
   // appended after the junction trip (its parsers keep working): the controller and, per cluster, the loop's state
@@ -1527,6 +1634,15 @@ void registerPerf()
   fill(gDramHoldOid, "piano_dram_hold_ms", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2,
        sysctlDramHoldMs, 0, "I",
        "Unprivileged DRAM and LLCC peak hold lease in ms (0 releases, 1..10000 holds, reads remaining ms)");
+  if (gCpuHoldLock) {
+    if (!gCpuHoldCall)
+      gCpuHoldCall = thread_call_allocate_with_options(cpuHoldCall, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    fill(gCpuHoldOid, "piano_cpufreq_hold_ms", rw | CTLFLAG_ANYBODY, sysctlCpuHoldMs, 0, "I",
+         "Unprivileged lease in ms: neither cluster below piano_cpufreq_hold_mhz, idle or not, every ceiling above it (0 releases, "
+         "1..10000 holds, reads remaining ms)");
+    fill(gCpuHoldMhzOid, "piano_cpufreq_hold_mhz", rw, sysctlCpuHoldMhz, 0, "I",
+         "The floor of piano_cpufreq_hold_ms in MHz, both clusters: the fastest level <= it; root writes 0..5000, default 3072");
+  }
   for (unsigned d = 0; d < kDomains; ++d)
     fill(gHispeedOid[d], d ? "piano_cpufreq_hispeed1" : "piano_cpufreq_hispeed0", rw, sysctlHispeed, int(d), "I",
          "CPU hispeed threshold in MHz; 0 restores boot/profile default; reads effective MHz; root writes");
@@ -2274,6 +2390,7 @@ bool PianoThermal::park(bool &stop)
 IOReturn PianoThermal::setPowerState(unsigned long state, IOService *)
 {
   if (!sleepLock_) return pianopower::kAckNow;
+  if (state == pianopower::kOff) cpuHoldBar(true);
   IOLockLock(sleepLock_);
   if (stopping_) {
     IOLockUnlock(sleepLock_);
@@ -2314,6 +2431,7 @@ IOReturn PianoThermal::setPowerState(unsigned long state, IOService *)
     IOLockWakeup(sleepLock_, &sleepWanted_, false);
     IOLockUnlock(sleepLock_);
   }
+  if (state != pianopower::kOff) cpuHoldBar(false);
   return pianopower::kAckNow;
 }
 
@@ -2322,6 +2440,7 @@ void PianoThermal::systemWillShutdown(IOOptionBits specifier)
   if (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) {
     gPerfMax.permit(PerfMaxLease::awake, false);
     clearDramHold();
+    cpuHoldBar(true);
   }
   IOService::systemWillShutdown(specifier);
 }
@@ -2365,6 +2484,7 @@ bool PianoThermal::start(IOService *provider)
   }
   gThermalLogLock = IOLockAlloc();
   gDramHoldLock = IOLockAlloc();
+  gCpuHoldLock = IOLockAlloc();
   sleepLock_ = IOLockAlloc();
   // The poll runs outside this lock. Knob writes release it before kicking
   // the poll or copying sysctl results to userspace.
@@ -2441,6 +2561,8 @@ void PianoThermal::stop(IOService *provider)
   }
   clearDramHold();
   if (gDramHoldCall) thread_call_cancel_wait(gDramHoldCall);
+  cpuHoldBar(true);
+  if (gCpuHoldCall) thread_call_cancel_wait(gCpuHoldCall);
   unregisterPerfcontrol(sched_);
   pressure_.stop(*this);
   IOService::stop(provider);
@@ -4002,6 +4124,9 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     // The saturation curve (Schedutil.h) is inside schedTarget, the same in the callbacks: no separate poll snap any more.
     if (topRung && target == ceiling) __atomic_fetch_add(&gSaturatedSnaps, 1ull, __ATOMIC_RELAXED);
     g.setLevel(target);
+  } else if (g.mode() == CpuMode::govern) {   // without the callbacks' demand: the same floor (CpuHoldLease.h), never in the Governor's own
+    const unsigned hold = cpuHoldLevel(domain_[d], mach_absolute_time());
+    if (target < hold && target < ceiling) g.setLevel(target = hold < ceiling ? hold : ceiling);
   }
   gPd[d].ceilKhz = g.khz(ceiling);
   gPd[d].perfKhz = g.perfKhz();

@@ -81,12 +81,20 @@ uint64_t gCswUpdates, gQuantumUpdates, gFcChanges, gSaturatedSnaps;   // gSatura
 schedutil::LoadArm gLoadArm;
 storage::Floor<kDomains> gVideoFloor;     // independent of HID and storage
 storage::Floor<kDomains> gStorageFloor;   // the clock storage asks for (StorageVote.h)
+CpuHoldLease gCpuHold;                    // the floor a program asked for (CpuHoldLease.h)
 uint32_t gLoadKicks;
 
 ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread)
 {
   return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE ?
       static_cast<ThreadLoad *>(thread->perfctl_state) : nullptr;
+}
+
+// The level a cluster is held at now, 0 none: the fastest at or under the lease's clock, as the sweep's pin.
+unsigned cpuHoldLevel(const scmi::Domain &table, uint64_t now)
+{
+  const uint32_t khz = gCpuHold.khz(now);
+  return khz ? scmi::fastestAtMost(table, khz) : 0;
 }
 
 // The poll and both callbacks see the same demand. A busy handoff may lower
@@ -110,6 +118,8 @@ unsigned schedTarget(const Scheduler &sched, const SchedDomain &ds, const schedu
   const bool active = perf::boostRemainingNs(ns, input, gArgs.inputMs) != 0;
   if (const unsigned level = gVideoFloor.level(ds.index); demand < level) demand = level;
   if (const unsigned level = gStorageFloor.level(ds.index, active); demand < level) demand = level;
+  // Idle too: here the demand of an idle cluster is 0, and nothing but these floors and the ceiling decides its clock.
+  if (const unsigned level = cpuHoldLevel(*ds.table, now); demand < level) demand = level;
   // The input boost's floor holds while its window is open; the policy clamps it under the thermal ceiling.
   if (__atomic_load_n(&ds.inputBoostUntilAbs, __ATOMIC_ACQUIRE) > now) {
     const uint32_t floorKhz = __atomic_load_n(&ds.inputBoostFloorKhz, __ATOMIC_RELAXED);
@@ -174,6 +184,26 @@ inline void raiseToBoost(bool video = false)
     });
     if (moved) cpuBus::need();
   }
+}
+
+// The lease began, ended or moved: each cluster to what it asks for now, up or down. An idle cluster has no switch of its own that
+// would do it. False when one is not there: a pass has the clocks, the callbacks do not set them, or the last write was just now.
+inline bool cpuHoldApply()
+{
+  CallbackScope scope(gGate);
+  if (!scope.admitted || !gScheduler) return false;
+  bool there = true;
+  for (auto &ds : gScheduler->domains) {
+    bool moved = false;
+    schedutil::withWriter(ds.lock, FastRequest::Demand, [&] {
+      const uint64_t now = mach_absolute_time();
+      const auto want = [&] { return schedTarget(*gScheduler, ds, ds.policy, now); };
+      moved = schedCommit(ds, FastRequest::Demand, want);
+      if (!ds.policy.enabled || (!moved && ds.current != want())) there = false;
+    });
+    if (moved) cpuBus::need();
+  }
+  return there;
 }
 
 // Immediate sub-millisecond fastchannel ramp on HID events: stamp the input-boost window and push every domain

@@ -25,6 +25,7 @@
 // PianoThermal's thermal ceiling.
 #pragma once
 #include <stdint.h>
+#include "CpuHoldLease.h"
 #include "Scmi.h"
 #include "StorageVote.h"
 

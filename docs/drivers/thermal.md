@@ -918,6 +918,38 @@ altering an active lease), and reading returns the remaining milliseconds (`0..1
 expiry so the 64 ms step-down starts even when the CPU clocks have not moved. System sleep clears any active lease, and the
 `Votes::Heat` (`cpuicc::voteAllowed` false on critical / battery 48–55 C) and `Votes::Sleep` withdrawals sit above the lease.
 
+### The clusters' clock lease: `machdep.piano_cpufreq_hold_ms` (W-642, 2027-01-02)
+
+For a program whose CPU work comes in turns with the NPU's or the GPU's. Each turn leaves both clusters idle for tens of milliseconds;
+the next piece of CPU work is shorter than the climb from the lowest level (the section on the scheduler-driven frequency). Any process may write it, by the rules of
+`piano_dram_hold_ms`: `1..10000` replaces the window from now, `0` gives it back, anything else is `EINVAL` and leaves a running lease
+alone, and reading returns what is left. Renew it while the work lasts. While it runs neither cluster's demand is below the floor,
+idle or not.
+
+- **The level**: `machdep.piano_cpufreq_hold_mhz`, root writes, one value for both clusters, default 3072, `0..5000`. It is the fastest
+  level at or under the value, as the sweep's pin; 0 or less than a cluster's lowest level is no floor.
+- **The place**: `schedTarget` (`SchedulerCallbacks.inc`), beside the video's and storage's floors and before `Policy::target`'s ceiling.
+  The callbacks and each pass both ask it. It is not in `Governor::floorLevel()`: that one stands until the next pass, after the lease
+  has ended. Without the callbacks (`piano_cpufreq_schedutil=0`, a sweep pin, PerfMax) `cpuPlanDomain` applies the same floor.
+- **Every ceiling is above it**: junction limit and cut, skin, battery temperature and charge, Low Power Mode, the stall watch. The floor
+  comes back when the ceiling lifts.
+- **Its end**: an idle cluster has no context switch that would lower its clock, so a thread call does at the deadline; nobody has to
+  notice that the writer died. A write the firmware's limit between two writes refused is tried once more 6 ms later, and then left to
+  a pass. The tablet's sleep ends it before the thermal thread parks, because a parked cluster stays at its level; a write until the
+  wake is `EBUSY`.
+- **The memory follows**: the clusters' memory vote goes by their clocks, so 3072 MHz on both asks for the 3686 MHz gear while it lasts.
+- **The state**: `cpufreq_hold_ms=` (left), `cpufreq_hold_mhz=`, `cpufreq_holds=` (times taken; a renewal in time is the same lease) and
+  `cpufreq_held_ms=` (in all), after `dram_hold_ms=` in `machdep.piano_cpufreq_state`.
+
+What it costs at rest is not measured. The sweep pins at 3532 / 3513 MHz took the idle desktop from 3792 to 4880 mW (section 17, measured
+before the memory followed the clocks). By the firmware's cost table (a level's cost goes with clock times voltage squared) 3072 MHz is
+about three quarters of that: 0.8 W, an estimate. An idle CPU does not escape it: awake, cpu0-5 wait in `WFI`, and the clusters' deep
+state `cl5` is not asked for ([power.md](../power.md) 2.2), so clock and voltage stand. A program can take more than that with one busy
+thread, so there is no further limit on battery or in Low Power Mode.
+
+Tablet check, a minute, on battery: `piano-cpu-hold turns`, then `piano-cpu-hold power` (`tooling/native/piano-cpu-hold`). Expect
+`lease=1` at 3072 MHz on both clusters from the first additions on, and `cpufreq_hold_ms=0` with the clocks down after it.
+
 ### 14. The stock-level CPU policy: `machdep.piano_cpufreq_perf` (2026-11-22)
 
 The owner's priority of 2026-11-21 (performance first: CPU clocks and DVFS behaviour at the stock Android levels, under the same
