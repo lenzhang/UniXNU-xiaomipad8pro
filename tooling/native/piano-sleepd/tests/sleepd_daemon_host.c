@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host state-machine & plist integration test for piano-sleepd.c (compiled with PIANO_SLEEPD_HOST_TEST):
-// exercises display-off -> 15s grace -> IOPMSleepSystem, early screen wake cancellation, AC -> battery
+// exercises display-off -> 10s grace -> IOPMSleepSystem, early screen wake cancellation, AC -> battery
 // unplug transition, busy assertion / piano-update / external USB 30s retry, dark wake re-arming, and
 // live AutoDeepSleepOnDisplayOff plist toggle.
 #include <assert.h>
@@ -82,13 +82,13 @@ static int seconds_to_sleep(void)
 // A program that holds an assertion as long as it runs: ten minutes of dark screen on battery, then the tablet sleeps (SleepHolders.h).
 static void holders(const char *plist)
 {
-  sleepd_test_reset(plist, 15, 30, false, false);
+  sleepd_test_reset(plist, 10, 30, false, false);
   sleepd_test_set_holder(0, 90001, "ChatProgram");
   sleepd_test_set_display(0, -1, 0);
-  CHECK(seconds_to_sleep() == 15 + 600);
+  CHECK(seconds_to_sleep() == 10 + 600);
   // Later wakes with it still asking: no new minutes.
   sleepd_test_dark_wake();
-  CHECK(seconds_to_sleep() == 15);
+  CHECK(seconds_to_sleep() == 10);
   // It lets go while the screen is lit, and asks again for a new job: new minutes.
   sleepd_test_set_display(1, -1, 1);
   CHECK(sleepd_test_lit_look());
@@ -97,23 +97,23 @@ static void holders(const char *plist)
   CHECK(!sleepd_test_lit_look());   // nobody is left to look at: no timer while lit
   sleepd_test_set_holder(0, 90001, "ChatProgram");
   sleepd_test_set_display(0, -1, 0);
-  CHECK(seconds_to_sleep() == 15 + 600);
+  CHECK(seconds_to_sleep() == 10 + 600);
 
   // On a charger no minutes run, and after it the count goes on from the dark time on battery alone.
-  sleepd_test_reset(plist, 15, 30, false, false);
+  sleepd_test_reset(plist, 10, 30, false, false);
   sleepd_test_set_holder(0, 90001, "ChatProgram");
   sleepd_test_set_display(0, -1, 0);
-  for (int i = 0; i < 11; ++i) CHECK(!fire());   // met at 15 s, 300 s of its minutes gone
+  for (int i = 0; i < 11; ++i) CHECK(!fire());   // met at 10 s, 300 s of its minutes gone
   sleepd_test_set_power(false);
   sleepd_test_advance(7200);
   CHECK(sleepd_test_lit_look());
   sleepd_test_set_power(true);
-  CHECK(seconds_to_sleep() == 15 + 300);   // 300 s and the grace are 315 s, and a look comes every 30 s
+  CHECK(seconds_to_sleep() == 10 + 300);   // 300 s and the grace are 310 s, and a look comes every 30 s
 
   // Sound, and what the user switched on for it, hold as long as they like, also beside one whose minutes are over.
   static const char *const free_ones[] = {"coreaudiod", "caffeinate", "piano-keepawake", "InternetSharing"};
   for (unsigned i = 0; i < 4; ++i) {
-    sleepd_test_reset(plist, 15, 30, false, false);
+    sleepd_test_reset(plist, 10, 30, false, false);
     sleepd_test_set_holder(0, 90001, "ChatProgram");
     sleepd_test_set_holder(1, 90002, free_ones[i]);
     sleepd_test_set_display(0, -1, 0);
@@ -123,7 +123,7 @@ static void holders(const char *plist)
   }
 
   // So does an update.
-  sleepd_test_reset(plist, 15, 30, false, false);
+  sleepd_test_reset(plist, 10, 30, false, false);
   sleepd_test_set_busy(true, "piano-update (1) active update");
   sleepd_test_set_display(0, -1, 0);
   CHECK(seconds_to_sleep() == -1);
@@ -136,23 +136,23 @@ int main(void)
   char plist[512];
   snprintf(plist, sizeof(plist), "%s/com.unixnu.piano.plist", dir);
 
-  // 1. Default absent plist -> enabled=true, grace=15s, zero timer while lit
+  // 1. Default absent plist -> enabled=true, grace=10s, zero timer while lit
   uint32_t sec = 0;
-  sleepd_test_reset(plist, 15, 30, false, false);
+  sleepd_test_reset(plist, 10, 30, false, false);
   CHECK(sleepd_test_is_enabled());
   CHECK(!sleepd_test_timer_armed(&sec));
   CHECK(sleepd_test_sleep_calls() == 0);
 
-  // 2. Display turns off on battery -> arms 15s grace timer -> fires -> IOPMSleepSystem once
+  // 2. Display turns off on battery -> arms 10s grace timer -> fires -> IOPMSleepSystem once
   sleepd_test_set_display(0, -1, 0);
-  CHECK(sleepd_test_timer_armed(&sec) && sec == 15);
+  CHECK(sleepd_test_timer_armed(&sec) && sec == 10);
   sleepd_test_fire_timer();
   CHECK(sleepd_test_sleep_calls() == 1);
   CHECK(!sleepd_test_timer_armed(&sec));
 
-  // 3. Dark wake with display still off -> re-arms 15s grace; user wakes screen before 15s -> disarms!
+  // 3. Dark wake with display still off -> re-arms 10s grace; user wakes screen before 10s -> disarms!
   sleepd_test_dark_wake();
-  CHECK(sleepd_test_timer_armed(&sec) && sec == 15);
+  CHECK(sleepd_test_timer_armed(&sec) && sec == 10);
   sleepd_test_set_display(1, -1, 1);
   CHECK(!sleepd_test_timer_armed(&sec));
   CHECK(sleepd_test_sleep_calls() == 1);
@@ -160,7 +160,7 @@ int main(void)
   // 4. Busy with music / caffeinate -> retries at 30s until clear, then sleeps
   sleepd_test_set_busy(true, "coreaudiod (312) music playback");
   sleepd_test_set_display(0, -1, 0);
-  CHECK(sleepd_test_timer_armed(&sec) && sec == 15);
+  CHECK(sleepd_test_timer_armed(&sec) && sec == 10);
   sleepd_test_fire_timer();
   CHECK(sleepd_test_sleep_calls() == 1);
   CHECK(sleepd_test_timer_armed(&sec) && sec == 30);
@@ -172,7 +172,7 @@ int main(void)
   sleepd_test_set_display(1, -1, 1);
   sleepd_test_set_usb(true);
   sleepd_test_set_display(0, -1, 0);
-  CHECK(sleepd_test_timer_armed(&sec) && sec == 15);
+  CHECK(sleepd_test_timer_armed(&sec) && sec == 10);
   sleepd_test_fire_timer();
   CHECK(sleepd_test_sleep_calls() == 2);
   CHECK(sleepd_test_timer_armed(&sec) && sec == 30);
@@ -224,20 +224,20 @@ int main(void)
     CHECK(!sleepd_test_process_is_update(child, who, sizeof(who)));
   }
 
-  // 6. On AC power -> zero timer while plugged in; unplugging AC while screen is off arms 15s grace!
+  // 6. On AC power -> zero timer while plugged in; unplugging AC while screen is off arms 10s grace!
   sleepd_test_set_display(1, -1, 1);
   sleepd_test_set_power(false);
   sleepd_test_set_display(0, -1, 0);
   CHECK(!sleepd_test_timer_armed(&sec));
   sleepd_test_set_power(true);
-  CHECK(sleepd_test_timer_armed(&sec) && sec == 15);
+  CHECK(sleepd_test_timer_armed(&sec) && sec == 10);
   sleepd_test_fire_timer();
   CHECK(sleepd_test_sleep_calls() == 4);
 
   // 7. Toggle AutoDeepSleepOnDisplayOff off via plist (both "off" string and <false/> bool) -> disarms immediately!
   sleepd_test_set_display(1, -1, 1);
   sleepd_test_set_display(0, -1, 0);
-  CHECK(sleepd_test_timer_armed(&sec) && sec == 15);
+  CHECK(sleepd_test_timer_armed(&sec) && sec == 10);
   write_plist(plist,
               "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
               "<plist version=\"1.0\"><dict>"

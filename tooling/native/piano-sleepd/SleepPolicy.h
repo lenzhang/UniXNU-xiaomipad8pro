@@ -23,7 +23,7 @@
 #define PIANO_SLEEPD_NOTIFY_POWER_SETTINGS "com.unixnu.piano.power-settings.changed"
 
 enum {
-  PIANO_SLEEPD_DEFAULT_GRACE_SEC = 15,
+  PIANO_SLEEPD_DEFAULT_GRACE_SEC = 10,   // as opd-sleepd of GuangYiDing/OPPO-Pad-Mini-macOS-Release (its -g)
   PIANO_SLEEPD_MIN_GRACE_SEC = 3,
   PIANO_SLEEPD_MAX_GRACE_SEC = 3600,
 

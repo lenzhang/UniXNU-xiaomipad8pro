@@ -267,7 +267,7 @@ measured. The stock system's side is Android's, from its public kernel; no night
 
 | | Ours | OnePlus | OPPO | Stock |
 | --- | --- | --- | --- | --- |
-| Who asks for the sleep | `piano-sleepd`, 15 s after the screen went dark on battery; the cover (PianoPolicy); powerd's idle timer | cover and power key in the kernel (`Sm8750Policy.cpp`); no idle rule of its own found, so powerd's timer | `opd-sleepd`, 10 s after the dark screen | the kernel, as soon as nobody holds a wake lock |
+| Who asks for the sleep | `piano-sleepd`, 10 s after the screen went dark on battery (OPPO's figure, 15 s before); the cover (PianoPolicy); powerd's idle timer | cover and power key in the kernel (`Sm8750Policy.cpp`); no idle rule of its own found, so powerd's timer | `opd-sleepd`, 10 s after the dark screen | the kernel, as soon as nobody holds a wake lock |
 | What holds it off | sound, `caffeinate`, Keep Awake, Internet Sharing, an update, USB device, monitor, charger; any other program ten minutes (`SleepHolders.h`, from OPPO #520) | any assertion, without an end | the same ten minutes (#520) | a wake lock; Doze takes them from apps |
 | Timed wakes | all four of IOPMrootDomain's wake keys (`PmSchedule.h`); Power Nap off on battery, so mDNS's upkeep every 2 h is what is left | the user's alarm key alone (`6472a90d`) | none: its own limit of 2 h; the alarm in #421 | alarms, and Doze's windows further and further apart |
 | Our own timed wake | the battery check, as late as the charge allows (`critAsleepPeriod`) | none | the 2 h limit | not looked at |

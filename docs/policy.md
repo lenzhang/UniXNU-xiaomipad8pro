@@ -323,7 +323,7 @@ applied battery values remain until changed. `piano-pmset-defaults` seeds the AC
 (`sleep 0 displaysleep 15`) unless the owner set either timer first, and since W-649 Power Nap off on battery, once,
 where nobody has set it (`userland.md` §6).
 
-With the screen dark on battery `piano-sleepd` asks for the sleep itself, 15 s after the display went off, because the power key
+With the screen dark on battery `piano-sleepd` asks for the sleep itself, 10 s after the display went off, because the power key
 turns the panel off without a lid that macOS could see (`tooling/native/piano-sleepd/`). It looks at the power assertions first and,
 while something holds, again every 30 s:
 

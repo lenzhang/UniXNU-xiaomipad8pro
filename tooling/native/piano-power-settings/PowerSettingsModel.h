@@ -385,7 +385,7 @@ static inline const char *ps_describe(int key, int value)
     case PS_POWER_KEY: return value == PS_SLEEP ? "a short press of the power button sleeps the tablet" : "a short press of the power button turns the display off and locks";
     case PS_AUTO_BRIGHTNESS: return value == PS_AUTO_ON ? "the light sensor adjusts the brightness (the keys and the slider trim it)" : "the brightness stays where the keys and the slider put it";
     case PS_CHARGE_LIMIT: return value == PS_CHG_ON ? "charging stops at 80 % and the adapter powers the system directly (charging resumes at 75 %)" : "the battery charges to 100 % (the default)";
-    case PS_AUTO_DEEP_SLEEP: return value == PS_AUTO_ON ? "on battery, turning the display off puts the tablet to deep sleep after 15 s unless busy" : "turning the display off leaves the system awake until macOS's own idle timer";
+    case PS_AUTO_DEEP_SLEEP: return value == PS_AUTO_ON ? "on battery, turning the display off puts the tablet to deep sleep after 10 s unless busy" : "turning the display off leaves the system awake until macOS's own idle timer";
     case PS_ISLAND: return value == PS_AUTO_ON ? "from the next start on macOS has its Dynamic Island" : "from the next start on the menu bar has no Dynamic Island";
   }
   return "";

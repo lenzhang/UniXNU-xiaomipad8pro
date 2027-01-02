@@ -19,14 +19,14 @@ static int gChecks = 0;
 
 int main(void)
 {
-  // 1. Grace & retry clamping (default 15s grace, 30s retry)
-  CHECK(piano_sleep_clamp_grace(15) == 15);
+  // 1. Grace & retry clamping (default 10s grace, 30s retry)
+  CHECK(piano_sleep_clamp_grace(10) == 10);
   CHECK(piano_sleep_clamp_grace(3) == 3);
   CHECK(piano_sleep_clamp_grace(3600) == 3600);
-  CHECK(piano_sleep_clamp_grace(0) == 15);
-  CHECK(piano_sleep_clamp_grace(2) == 15);
-  CHECK(piano_sleep_clamp_grace(-5) == 15);
-  CHECK(piano_sleep_clamp_grace(7200) == 15);
+  CHECK(piano_sleep_clamp_grace(0) == 10);
+  CHECK(piano_sleep_clamp_grace(2) == 10);
+  CHECK(piano_sleep_clamp_grace(-5) == 10);
+  CHECK(piano_sleep_clamp_grace(7200) == 10);
 
   CHECK(piano_sleep_clamp_retry(30) == 30);
   CHECK(piano_sleep_clamp_retry(5) == 5);

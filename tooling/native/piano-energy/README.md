@@ -26,7 +26,7 @@ Each settles for 20 s and is then read for 60 s, at one brightness (`--brightnes
 | `scroll` | the same page, swipes of 120 events a second one after the other |
 | `drag` | `piano-window-drag` moves its window at every refresh |
 | `video` | a local 1080p file, 30 pictures a second, H.264, without its sound, in a window (`energyact`) or `--video FILE` |
-| `dark` | the display off, the tablet awake with Wi-Fi: `caffeinate -i` keeps piano-sleepd from its sleep after 15 s |
+| `dark` | the display off, the tablet awake with Wi-Fi: `caffeinate -i` keeps piano-sleepd from its sleep after 10 s |
 | `dark-nowifi` | the same with Wi-Fi off; ssh hangs until it is back. The difference is what Wi-Fi adds |
 | `sleep` | `--sleep MINUTES`: real suspends of at most 600 s each, ended by the kernel's timer (`machdep.piano_sleep_max_next`) |
 

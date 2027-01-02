@@ -148,7 +148,7 @@ struct PianoEnergyPage: View {
                      isOn: store.chargeLimitOn, enabled: store.chargeLimitAvailable) { _ in store.toggleChargeLimit() }
       PianoLine()
       PianoSwitchRow(id: "tile.deepSleep", title: PianoL10n.s(en: "Sleep soon after the display goes off", zh: "关屏后自动深睡"),
-                     note: PianoL10n.s(en: "On battery, after 15 seconds; not while sound plays or a download runs", zh: "用电池时，关屏 15 秒后睡眠；正在播放声音或下载时不睡"),
+                     note: PianoL10n.s(en: "On battery, after 10 seconds; not while sound plays or a download runs", zh: "用电池时，关屏 10 秒后睡眠；正在播放声音或下载时不睡"),
                      isOn: store.autoDeepSleepOn, enabled: store.powerSettingsAvailable) { _ in store.toggleAutoDeepSleep() }
     }
     PianoGroup(header: PianoL10n.s(en: "Power", zh: "用电"), footer: [r.limitSentence, r.supplyText].compactMap { $0 }.joined(separator: "\n")) { lines(r.power) }
