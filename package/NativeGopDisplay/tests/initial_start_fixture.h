@@ -366,10 +366,9 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   IOService *dpPort() { return fDpPort; }
   IOReturn dpModeStatus = kIOReturnSuccess;
   static inline NativeGopDisplay *sLit[2];
-  bool dpRollback = false;
   bool clearDpFrames()
   {
-    assert(fModeWorkLoop->inGate && pauses > resumes);
+    assert(fModeWorkLoop->inGate);
     ++dpFramesCleared;
     fDpState.observe({});
     fDpGeneration = 0;
@@ -396,6 +395,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       uint32_t count = 0, nativeIndex = 0;
       uint16_t nativeWidth = 0, nativeHeight = 0;
     } dpModes;
+    gopdp::RefusedModes dpRefused;
     struct {
       uint64_t taken = 0, idle = 0, lt2 = 0;
       unsigned left = 0;
@@ -600,6 +600,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   IOReturn publishInitialMode();
   IOReturn set_digital_out_mode(unsigned colorID, unsigned timingID);
   IOReturn setDpMode(unsigned timingID);
+  IOReturn refuseDpMode(unsigned timingID, IOReturn why);
   void setDpGeometry(const pianodpd::Head &);
   IOReturn setDynamicMode(unsigned index);
   IOReturn applyDynamicMode(unsigned index);
@@ -1038,16 +1039,14 @@ void testDpModePublication()
     assert(d.fModeWorkLoop->inGate && d.pauses > d.resumes && request.action == pianodpd::Action::setMode);
     assert(request.generation == d.fDpMode.generation && request.generation == d.dpGeneration());
     ++d.dpModeCalls;
-    if (d.dpModeStatus != kIOReturnSuccess && !d.dpRollback) return d.dpModeStatus;
+    if (d.dpModeStatus != kIOReturnSuccess) return d.dpModeStatus;
     const auto &table = d.fSwapTimeline->dpModes;
     const auto *selected = pianodpd::HeadModes{table.list, table.count}.find(request.timingId);
     assert(selected);
     request.head = d.fDpMode;
     ++request.head.generation;
-    if (!d.dpRollback) {
-      request.head.timingId = request.timingId;
-      request.head.mode = selected->timing;
-    }
+    request.head.timingId = request.timingId;
+    request.head.mode = selected->timing;
     return d.dpModeStatus;
   };
   d.fDpMode.sink.manufacturer = 0x4c2d;
@@ -1094,13 +1093,13 @@ void testDpModePublication()
   assert(d.fDpMode.timingId == uhd && d.timing == uhd && d.width == 3840 && d.height == 2160 && d.fRefreshHz == 30);
   assert(d.dpGeneration() == 8 && d.dpFramesCleared == 1 && d.fVideo.v_rowBytes == 3840 * 4);
   d.dpModeStatus = kIOReturnAborted;
-  assert(d.set_digital_out_mode(100, hd) == kIOReturnAborted && d.dpGeneration() == 8);
-  d.dpRollback = true;
-  assert(d.set_digital_out_mode(100, hd) == kIOReturnAborted && d.dpGeneration() == 9);
+  // A refused mode takes the display away, to be plugged in again (test_gop_external.py, refusedMode).
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnAborted && !d.dpGeneration() && !d.fPlugged && d.pauses == d.resumes);
   assert(d.fDpMode.timingId == uhd && d.fRefreshHz == 30 && d.current() == uhd);
   d.dpModeStatus = kIOReturnSuccess;
-  d.dpRollback = false;
-  assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && d.dpGeneration() == 10);
+  d.fPlugged = true;
+  d.fDpGeneration = 8;
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && d.dpGeneration() == 9);
   assert(d.timing == hd && d.fRefreshHz == 60 && d.current() == hd);
   assert(d.set_digital_out_mode(100, hd + 1) == kIOReturnBadArgument);
   assert(d.set_digital_out_mode(101, hd) == kIOReturnBadArgument);

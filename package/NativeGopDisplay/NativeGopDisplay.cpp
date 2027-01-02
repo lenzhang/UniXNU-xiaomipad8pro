@@ -1102,6 +1102,7 @@ private:
     IOService *dpPort();
     void powerDp(bool on);
     IOReturn setDpMode(unsigned timingID);
+    IOReturn refuseDpMode(unsigned timingID, IOReturn why);
     bool runDpJob(const Job &, bool retired, bool covered);
     void finishWaitingSwap(bool complete);
     void completeDisplaySwap_gated(IOMFBSwapIORequest *swap);
@@ -1180,6 +1181,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
       uint32_t count = 0, nativeIndex = 0;
       uint16_t nativeWidth = 0, nativeHeight = 0;
     } dpModes;
+    gopdp::RefusedModes dpRefused;         // family gate
     // Display holds (GopDisplayHold.h, 2026-12-14; here, not in the class, which is at its 16 KiB limit): WindowServer's frontend commits
     // a frame without waiting for its scheduling and holds the swap instead; swap_begin_gated leaves a queued swap queued while a hold
     // taken before it is outstanding (holdDefers), and the hold's end fires kick (an event source of the family work loop, registered
@@ -3171,6 +3173,7 @@ bool NativeGopDisplay::removeDpHead()
 {
     if (!clearDpFrames())
         return false;
+    fDpState = {};   // the link that runs may plug it in again
     fPlugged = false;
     __atomic_store_n(&fDpPitch, 96u, __ATOMIC_RELAXED);
     hotPlug_notify(0);
@@ -3197,7 +3200,7 @@ bool NativeGopDisplay::installDpHead(const pianodpd::Head &head, const pianodpd:
         const uint32_t n = modes.list && modes.count
             ? (modes.count < pianodp::kMaxExternalTimingModes ? modes.count : pianodp::kMaxExternalTimingModes) : 0;
         for (uint32_t i = 0; i < n; ++i) published.list[i] = modes.list[i];
-        published.count = n;
+        published.count = fSwapTimeline->dpRefused.strip(published.list, n, head);
         published.nativeIndex = modes.nativeIndex;
         published.nativeWidth = modes.nativeWidth;
         published.nativeHeight = modes.nativeHeight;
@@ -3238,6 +3241,8 @@ bool NativeGopDisplay::pollDpHead()
     if (result != kIOReturnSuccess)
         return false;
     const auto &head = request.head;
+    if (!gopdp::publishable(head))
+        fSwapTimeline->dpRefused.clear();
     if (fPlugged && (!gopdp::publishable(head) || !dpGeneration() ||
                      (!head.dark && head.generation != dpGeneration() && !fDpState.same(head)))) {
         // A replacement is published on a later work-loop tick, after the unplug.
@@ -10160,7 +10165,7 @@ IOReturn NativeGopDisplay::setDpMode(unsigned timingID)
     // No worker may submit against the old generation between the hardware
     // transaction and the display commit.
     if (!pausePresentation(false))
-        return kIOReturnBusy;
+        return refuseDpMode(timingID, kIOReturnBusy);
     if (fVblankArmed)
         vblankArm(false);
     Request selection{.action = pianodpd::Action::setMode, .generation = dpGeneration(), .timingId = timingID};
@@ -10170,23 +10175,39 @@ IOReturn NativeGopDisplay::setDpMode(unsigned timingID)
     const auto &head = selection.head;
     const bool validHead = gopdp::publishable(head) && head.generation > selection.generation;
     const bool applied = status == kIOReturnSuccess && validHead && head.timingId == timingID && head.mode == target->timing;
-    const bool restored = status != kIOReturnSuccess && validHead && head.timingId == fDpMode.timingId && head.mode == fDpMode.mode;
-    if ((applied || restored) && clearDpFrames() && fDpState.observe(head).plug) {
+    if (applied && clearDpFrames() && fDpState.observe(head).plug) {
         setDpGeometry(head);
         if (publishInitialMode() == kIOReturnSuccess && iomfbSetDisplayRefreshProperties(this)) {
             __atomic_store_n(&fDpPitch, gopdp::dotPitch(head.mode.horizontal.active, head.sink.widthMm), __ATOMIC_RELAXED);
             __atomic_store_n(&fDpGeneration, head.generation, __ATOMIC_RELEASE);
         } else {
-            removeDpHead();
             status = kIOReturnNoResources;
         }
     } else if (status == kIOReturnSuccess) {
         status = kIOReturnOffline;
     }
     resumePresentation();
+    if (status != kIOReturnSuccess)
+        return refuseDpMode(timingID, status);
     if (fVBL)
         fVBL->setTimeoutMS(1);
     return status;
+}
+
+// After an error WindowServer (QuartzCore's IOMFBDisplay::update_framebuffer_locked) empties the display's mode list, and only a plug
+// fills it again: so the display goes, and pollDpHead brings it back in the mode it runs in, without the one it did not take. A link
+// that went down meanwhile says nothing of the mode.
+IOReturn NativeGopDisplay::refuseDpMode(unsigned timingID, IOReturn why)
+{
+    if (why != kIOReturnOffline)
+        fSwapTimeline->dpRefused.add(fDpMode.sink, timingID);
+    GOPLOG("the display did not take mode %u (%#x): it is plugged in again without it\n", timingID, why);
+    removeDpHead();
+    if (fVblankArmed)
+        vblankArm(false);
+    if (fVBL)
+        fVBL->setTimeoutMS(1);
+    return why;
 }
 
 // Selector 0x17 calls the provider directly. Use the family's work loop so

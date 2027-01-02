@@ -26,7 +26,8 @@ whole = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceUbwc
          'bool NativeGopDisplay::removeDpHead(', 'void NativeGopDisplay::setDpGeometry(', 'bool NativeGopDisplay::installDpHead(',
          'void NativeGopDisplay::dpHeadChanged(', 'bool NativeGopDisplay::pollDpHead(', 'bool NativeGopDisplay::tickDp_gated(',
          'IOService *NativeGopDisplay::dpPort(', 'static __attribute__((noinline)) IOMemoryDescriptor *fillExternal(',
-         'static __attribute__((noinline)) IOMemoryDescriptor *fillExternalCursor(', 'void NativeGopDisplay::powerDp(', 'bool NativeGopDisplay::runDpJob(',
+         'static __attribute__((noinline)) IOMemoryDescriptor *fillExternalCursor(', 'void NativeGopDisplay::powerDp(',
+         'IOReturn NativeGopDisplay::setDpMode(', 'IOReturn NativeGopDisplay::refuseDpMode(', 'bool NativeGopDisplay::runDpJob(',
          'bool NativeGopDisplay::vblankArm(', 'void NativeGopDisplay::vblFired(', 'void NativeGopDisplay::retainJob(',
          'void NativeGopDisplay::releaseJob(', 'void NativeGopDisplay::queueRefresh(', 'void NativeGopDisplay::queueRetry(', 'void NativeGopDisplay::noteJobFence(',
          'bool NativeGopDisplay::panelFenceReady(', 'void NativeGopDisplay::recordLatch(', 'uint64_t NativeGopDisplay::shownPeriodNs(',
@@ -365,6 +366,89 @@ static void replaced()
   CHECK(r.d.plugs == (std::vector<unsigned>{1, 0, 1, 0, 1}) && r.d.fVideo.v_width == 1920);
 }
 
+// A mode the display does not take. WindowServer has no mode of it left after the error, so it is unplugged and plugged, without that
+// mode as long as it stays; a link that was down is not the mode's fault (W-658).
+static void refusedMode()
+{
+  using List = std::vector<uint32_t>;
+  struct Case { const char *name; IOReturn status; IOReturn (*answer)(NativeGopDisplay &, pianodpd::Request &); List after; };
+  const Case cases[] = {
+      {"the mode before is back", kIOReturnAborted, [](NativeGopDisplay &d, pianodpd::Request &r) {
+         d.dpu.dark();
+         d.dpu.lit();
+         r.head = d.dpu.head;
+         return kIOReturnAborted; }, {100}},
+      {"nothing was touched", kIOReturnBusy, [](NativeGopDisplay &, pianodpd::Request &) { return kIOReturnBusy; }, {100}},
+      {"the link was down", kIOReturnOffline, [](NativeGopDisplay &d, pianodpd::Request &) { d.dpu.dark(); d.dpu.lit(); return kIOReturnOffline; }, {100, 200}},
+  };
+  for (const auto &c : cases) {
+    Rig r(false);
+    r.announce(1);
+    r.d.dpu.modes.push_back({kHd, 200});
+    r.d.headEvent();
+    REQUIRE((r.d.offered == List{100, 200}));
+    r.show(r.a);
+    r.d.settle();
+    r.d.dp.setMode = c.answer;
+    CHECK(r.d.choose(200) == c.status && r.d.plugs == (std::vector<unsigned>{1, 0}) && !r.d.paused);
+    r.d.timerFires();
+    if (r.d.offered != c.after || r.d.plugs != std::vector<unsigned>{1, 0, 1}) {
+      CHECK(!"the display is back with its modes");
+      std::fprintf(stderr, "  %s\n", c.name);
+      continue;
+    }
+    CHECK(r.d.fVideo.v_width == 3840 && r.d.dpGeneration() == r.d.dpu.head.generation);
+    r.show(r.b);
+    r.d.settle();
+    CHECK(r.d.dpu.picture == &r.b);
+    // Plugged in anew it has every mode again.
+    auto modes = r.d.dpu.modes;
+    r.d.dpu.gone();
+    r.d.headEvent();
+    r.d.timerFires();
+    r.announce(9);
+    r.d.dpu.modes = modes;
+    r.d.headEvent();
+    CHECK((r.d.offered == List{100, 200}));
+    // And takes the mode: no plug.
+    r.d.dp.setMode = [](NativeGopDisplay &d, pianodpd::Request &q) {
+      d.dpu.lit();
+      d.dpu.head.mode = kHd;
+      d.dpu.head.timingId = q.timingId;
+      q.head = d.dpu.head;
+      return kIOReturnSuccess;
+    };
+    const auto plugs = r.d.plugs;
+    CHECK(r.d.choose(200) == kIOReturnSuccess && r.d.fVideo.v_width == 1920);
+    r.d.timerFires();
+    CHECK(r.d.plugs == plugs && r.d.offered.size() == 2 && r.d.dpGeneration() == 10);
+  }
+  // Neither mode came up, and the display engine keeps the stream: the display is gone, with the cable in and without it.
+  Rig r(false);
+  r.announce(1);
+  r.d.dpu.modes.push_back({kHd, 200});
+  r.d.headEvent();
+  r.d.dp.setMode = [](NativeGopDisplay &d, pianodpd::Request &) { d.dpu.dark(); return kIOReturnAborted; };
+  CHECK(r.d.choose(200) == kIOReturnAborted);
+  for (unsigned i = 0; i < 3; ++i) { r.d.headEvent(); r.d.timerFires(); }
+  CHECK(r.d.plugs == (std::vector<unsigned>{1, 0}) && !r.d.fPlugged);
+  r.d.dpu.lit();   // a later try of the port
+  r.d.headEvent();
+  CHECK(r.d.plugs == (std::vector<unsigned>{1, 0, 1}) && r.d.offered == List{100});
+  // The worker does not stop for the change.
+  r.d.workerStuck = true;
+  CHECK(r.d.choose(100) == kIOReturnSuccess);   // it runs in that one
+  r.d.dpu.modes.push_back({kHd, 300});
+  r.d.dpu.gone();
+  r.d.headEvent();
+  r.announce(20);
+  r.d.dpu.modes.push_back({kHd, 200});
+  r.d.headEvent();
+  CHECK(r.d.choose(200) == kIOReturnBusy && r.d.plugs.back() == 0);
+  r.d.timerFires();
+  CHECK(r.d.plugs.back() == 1 && r.d.offered == List{100});
+}
+
 // A cable that was in before the DPU served, a display that comes up asleep, and a DPU whose lock is taken.
 static void late()
 {
@@ -447,7 +531,8 @@ int main()
   unplug();
   replaced();
   late();
-  std::printf("NativeGopDisplay physical display: 10 scenarios, %u checks, %u failures\n", checks, failures);
+  refusedMode();
+  std::printf("NativeGopDisplay physical display: 11 scenarios, %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }
 '''

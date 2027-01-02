@@ -29,7 +29,8 @@ static unsigned checks, failures;
 #define REQUIRE(x) do { ++checks; if (!(x)) { std::fprintf(stderr, "FAIL external_fixture:%d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
 using IOReturn = int32_t;
-constexpr IOReturn kIOReturnSuccess = 0, kIOReturnOffline = -1, kIOReturnNotReady = -2, kIOReturnBusy = -3;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnOffline = -1, kIOReturnNotReady = -2, kIOReturnBusy = -3, kIOReturnAborted = -4,
+                   kIOReturnNoResources = -5, kIOReturnBadArgument = -6;
 static uint64_t nowAbs = 1000000000;
 static uint64_t mach_absolute_time() { return nowAbs; }
 constexpr uint64_t kAsleepAbs = 5000;   // the continuous clock is ahead by the time asleep
@@ -121,6 +122,7 @@ struct IOService : OSObject {
   bool headBusy = false, watchRefused = false, vsyncLive = true, armed = false;
   std::vector<bool> powers;
   IOReturn powerStatus = kIOReturnSuccess;
+  IOReturn (*setMode)(NativeGopDisplay &, pianodpd::Request &) = nullptr;   // PianoDp's answer to a mode
 
   std::vector<PianoDpuExternalRequest> frames;   // every request that reached the output
   std::vector<const void *> latched;             // each new picture
@@ -157,7 +159,9 @@ struct IOService : OSObject {
       }
       return kIOReturnSuccess;
     }
-    REQUIRE(!strcmp(name, pianodpd::kSubmitFunction) && r.action == pianodpd::Action::power);
+    REQUIRE(!strcmp(name, pianodpd::kSubmitFunction));
+    if (r.action == pianodpd::Action::setMode) return changeMode(r);
+    REQUIRE(r.action == pianodpd::Action::power);
     powers.push_back(r.on);
     return powerStatus;
   }
@@ -175,6 +179,7 @@ struct IOService : OSObject {
     return flip(*static_cast<PianoDpuExternalRequest *>(p1));
   }
   IOReturn flip(PianoDpuExternalRequest &r);
+  IOReturn changeMode(pianodpd::Request &r);
 };
 
 struct NativeGopDisplay : OSObject {
@@ -191,6 +196,7 @@ struct NativeGopDisplay : OSObject {
     Job queued, refresh;
     gopcompose::VideoInput underlay[gopcompose::kLayers];
     gopcompose::ScanoutSource sources[2];
+    gopdp::RefusedModes dpRefused;
     unsigned outstandingCount = 0;
     struct { unsigned left = 0; } completionVbl;
     IOInterruptEventSource *dpHeadEvent = nullptr;
@@ -257,7 +263,25 @@ struct NativeGopDisplay : OSObject {
   void observeTickets() {}
   void releaseSurfaceMaps() {}
   void endScanout(void *, bool) {}
-  void hotPlug_notify(unsigned on) { plugs.push_back(on); }
+  // WindowServer has the modes of a plug until a mode is refused.
+  std::vector<uint32_t> offered;
+  void hotPlug_notify(unsigned on)
+  {
+    plugs.push_back(on);
+    offered.clear();
+    for (uint32_t i = 0; on && i < state.dpModes.count; ++i) offered.push_back(state.dpModes.list[i].id);
+  }
+  IOReturn choose(uint32_t id)
+  {
+    const IOReturn status = setDpMode(id);
+    if (status != kIOReturnSuccess) offered.clear();
+    return status;
+  }
+  bool fHardwareAttached = true, fModeClosing = false, workerStuck = false, paused = false;
+  bool isInactive() const { return false; }
+  bool pausePresentation(bool) { REQUIRE(!paused); return paused = !workerStuck; }
+  void resumePresentation() { REQUIRE(paused); paused = false; }
+  IOReturn publishInitialMode() { return kIOReturnSuccess; }   // test_gop_initial_start.py
   bool createDisplayAttributes() { return true; }
   bool readGpuFenceSequence(uint64_t *, uint64_t *) { return false; }
   bool gpuFence(uint32_t *fence, pianodisplay::Fence *producer = nullptr)
@@ -388,6 +412,8 @@ struct NativeGopDisplay : OSObject {
   bool tickDp_gated(bool);
   IOService *dpPort();
   void powerDp(bool);
+  IOReturn setDpMode(unsigned);
+  IOReturn refuseDpMode(unsigned, IOReturn);
   bool runDpJob(const Job &, bool, bool);
   void vblankTick(bool);
   void traceVsync() {}   // the frame timeline: test_gop_frame_trace.py
@@ -413,6 +439,12 @@ inline IOService *IOService::copyMatchingService(OSDictionary *match)
   if (!strcmp(match->name, "PianoDp")) return &gDisplay->dp;
   REQUIRE(!strcmp(match->name, kPianoDpuServiceClass));
   return &gDisplay->dpu;
+}
+
+inline IOReturn IOService::changeMode(pianodpd::Request &r)
+{
+  REQUIRE(setMode && gDisplay->paused && !gDisplay->fVblankArmed && r.generation == gDisplay->dpGeneration());
+  return setMode(*gDisplay, r);
 }
 
 inline IOReturn IOService::flip(PianoDpuExternalRequest &r)

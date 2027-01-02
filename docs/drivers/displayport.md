@@ -115,6 +115,20 @@ On a 4K output the pointer's picture was right in the upper left quarter only. R
 So after 1080p the pointer ended at 1920 x 1080 in every larger mode. `publishInitialMode` now sends the family's power notification
 (`powerstate_notify`, the state unchanged) whenever it publishes another size. The sister project has the same report open (its issue #1066).
 
+### A mode the display did not take (`W-658`, 2027-01-03; host-tested, not yet run on the tablet)
+
+A user changed the resolution, the monitor lost its signal and macOS went on as if it were there, also without the cable. Read from macOS 27.3:
+when `IOMobileFramebufferSetDigitalOutMode` answers an error, QuartzCore's `IOMFBDisplay::update_framebuffer_locked` empties the display's mode
+list, and only a plug fills it again. `PianoDp` had put the previous mode back by then, but WindowServer no longer used the display, and we sent no
+plug. That this is what the user met is likely, not proven: the report of that version has no lines about it.
+
+The sister project's rule is that a display that refused a mode is another display, without that mode (`DpOutput.h`). So is ours now:
+
+- After any error `refuseDpMode` takes the display away, and `pollDpHead` plugs it in again in the mode it runs in. `gopdp::RefusedModes` keeps the
+  refused mode out of the list, or macOS would choose it again. Another display, or the cable pulled, forgets that.
+- If the link went down during the change (`kIOReturnOffline`), the mode is not to blame and stays in the list.
+- If the previous mode did not come back either, the display stays away until there is a picture to show.
+
 ## Who owns the port (2026-12-27; host-tested, not yet run on the tablet)
 
 `PianoUsbHost` owns the USB-C port on one thread, and `PianoDp` gets its turn there: a pass function it registers with

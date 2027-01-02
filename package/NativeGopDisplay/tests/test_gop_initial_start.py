@@ -11,7 +11,7 @@ driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['static void publishPanelSizes(', 'bool NativeGopDisplay::start(', 'bool NativeGopDisplay::start_hardware(', 'IOReturn NativeGopDisplay::last_client_close(',
            'uint32_t NativeGopDisplay::chosenTimingID(', 'IOReturn NativeGopDisplay::get_block(',
            'bool NativeGopDisplay::createDisplayAttributes(', 'void NativeGopDisplay::withdrawCursorPlane(', 'IOReturn NativeGopDisplay::publishInitialMode(',
-           'IOReturn NativeGopDisplay::set_digital_out_mode(', 'IOReturn NativeGopDisplay::setDpMode(',
+           'IOReturn NativeGopDisplay::set_digital_out_mode(', 'IOReturn NativeGopDisplay::setDpMode(', 'IOReturn NativeGopDisplay::refuseDpMode(',
            'void NativeGopDisplay::setDpGeometry(', 'IOReturn NativeGopDisplay::setDynamicMode(',
            'IOReturn NativeGopDisplay::applyDynamicMode(', 'IOReturn NativeGopDisplay::restoreDynamicMode(',
            'IOReturn NativeGopDisplay::set_notify_tag_mask_gated(', 'IOReturn NativeGopDisplay::supported_frame_info(',

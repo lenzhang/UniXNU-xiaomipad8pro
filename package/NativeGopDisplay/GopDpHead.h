@@ -70,6 +70,40 @@ class HeadState {
   pianodpd::Head current;
 };
 
+// The modes the display that is plugged did not take, which its next plug leaves out: macOS drops every mode of a display that refused one
+// until it is plugged in again, and would ask a display that is the same for the same mode.
+class RefusedModes {
+ public:
+  void add(const pianodpd::Sink &from, uint32_t id)
+  {
+    if (from != sink) count = 0;
+    sink = from;
+    if (!has(id) && count < pianodp::kMaxExternalTimingModes) ids[count++] = id;
+  }
+  void clear() { count = 0; }
+
+  // Out of the list, except the one the display runs in. Answers how many stay.
+  uint32_t strip(pianodpd::HeadMode *list, uint32_t modes, const pianodpd::Head &running)
+  {
+    if (running.sink != sink) count = 0;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < modes; ++i)
+      if (list[i].id == running.timingId || !has(list[i].id)) list[kept++] = list[i];
+    return kept;
+  }
+
+ private:
+  pianodpd::Sink sink;
+  uint32_t ids[pianodp::kMaxExternalTimingModes]{}, count = 0;
+
+  bool has(uint32_t id) const
+  {
+    for (uint32_t i = 0; i < count; ++i)
+      if (ids[i] == id) return true;
+    return false;
+  }
+};
+
 // What a job of the display leaves to do. A display that is dark is owed nothing: when it lights, the frame of the moment is brought to
 // it. Black is not offered twice either: there is no surface a retry could hold. Nor is a frame that the output can never take
 // (pianoDpuFlipFinal): the frame before stays until the next one, and no vsync interrupt and copy thread run for it.

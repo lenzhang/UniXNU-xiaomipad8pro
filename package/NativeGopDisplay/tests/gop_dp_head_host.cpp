@@ -85,6 +85,25 @@ int main()
   change = state.observe(again);
   CHECK(change.plug && change.unplug && state.lit());
 
+  // The modes a display refused: out of its list while it stays, except the one it runs in.
+  gopdp::RefusedModes refused;
+  Head runs = head;
+  HeadMode list[3] = {{head.mode, head.timingId}, {head.mode, 7}, {head.mode, 8}};
+  CHECK(refused.strip(list, 3, runs) == 3);
+  refused.add(runs.sink, 7);
+  refused.add(runs.sink, 7);
+  CHECK(refused.strip(list, 3, runs) == 2 && list[0].id == head.timingId && list[1].id == 8);
+  refused.add(runs.sink, head.timingId);
+  CHECK(refused.strip(list, 2, runs) == 2);
+  auto other = runs;
+  other.sink.serial += 9;
+  HeadMode again7[1] = {{head.mode, 7}};
+  CHECK(refused.strip(again7, 1, other) == 1 && refused.strip(again7, 1, runs) == 1);
+  refused.add(runs.sink, 7);
+  refused.clear();
+  CHECK(refused.strip(again7, 1, runs) == 1);
+  for (uint32_t id = 100; id < 200; ++id) refused.add(runs.sink, id);
+
   // Jobs: a paused or shown frame owes nothing, a refused one is brought again, black has nothing to bring.
   CHECK(gopdp::settled(true, true, false) && gopdp::settled(true, false, true) && !gopdp::settled(true, false, false));
   CHECK(gopdp::settled(false, false, false));
