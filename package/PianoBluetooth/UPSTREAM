@@ -166,3 +166,11 @@ In-band sleep of this chip, 2027-01-02, facts only (no code, no firmware bytes):
 android.hardware.bluetooth@1.0-impl-qti.so (OS3.0.303.0.WPYCNXM, sha256 cbf3e7e00e4e2741dcb096fa6c523f19031900f142a2723e22e21c2bf1cce3a3),
   PatchDLManager::UpdateNewNvmFormat -> QcaCodec.h patchNvm: which bits of NVM tags 17 and 27 the host sets for product ids above 0x0a;
   PeriPatchDLManager -> docs/drivers/bluetooth.md section 6h: the order and frame of the step this driver does not have.
+
+System sleep with the controller awake and its power on, 2027-01-02 · yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
+contributors; its drivers/soc/bluetooth/LICENSE is identical to LICENSE):
+  ce8360151293c1e19fd2cf034ee948bbfb56e373 (the receiver's tail is kept in a full buffer), final state at 88ff1231931420be9f250294fbb4124277960fe9
+  drivers/soc/bluetooth/BtBringup.h uartSuspend, uartResume, sleepMode -> BtSleep.h btHold, btResume, kHoldTail and BtBringup.h uartUp(resume):
+  RTS not ready, TX stopped, RX stopped into the room past the stream's limit, votes withdrawn, registers written anew, RTS ready last.
+  drivers/soc/bluetooth/tests/sleep_resume_host.cpp -> cases of tests/bt_sleep_host.cpp, written for Piano's simulator.
+  Piano's own: the in-band sleep tried first, the RTS pad held high by its pull-up, RTS released only when the stream is below its limit again.

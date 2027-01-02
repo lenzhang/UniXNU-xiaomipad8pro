@@ -34,7 +34,7 @@ fixtures, and the prior captures cited here. Pairing, RF behavior with PS enable
 
 - During a CTS stall the old TX loop copied incoming bytes from GENI into staging and waited for TX to finish before offering them to the tty. A full staging buffer could keep RFR deasserted even after userspace freed space. TX now services RX while waiting and retains its one-second deadline. A TX timeout ends the session and clears pending bytes, since part of a frame may already be on the wire. The loopback self-test also left a 48-byte count behind after releasing its buffer, which could prepend stale staging bytes to the first H4 read. Setup now clears the count before handing over to runtime. The tty serializes TX writers, accepts available space in short writes, and checks the session again after copying from userspace. The host regression moves 1,900 synthetic mouse notifications, 100 keyboard notifications, LE advertisements and two-handle completed-packet events through a stalled CTS and wrapped tty ring. It also checks split outbound H4 and a hard CTS timeout. The GENI model assumes committed partial FIFO words and working hardware RTS/CTS. [UART and ring regression](../../package/PianoBluetooth/tests/bt_nvm_uart_unit_host.cpp)
 - Sleep and fatal transport faults fence the tty, clear its queues, and wake blocked writers and selectors. The retired descriptor's read reports `ESTALE` when wake setup completes or when the teardown after a runtime TX failure or GENI RX FIFO overrun has ended. `bluetoothd` then leaves and launchd starts it again, at every fault. The UART owner discards staging and drains GENI. A new open waits for controller setup and receives the new stream from its first byte. GENI RX FIFO overruns increment `piano-bt-h4-rx-overruns` and can be distinguished from ordinary backpressure. An overrun during a TX wait cancels the command and withholds the affected RX snapshot. A failed controller ends the session the same way (`H4ControllerRx`, 2026-12-27): Hardware Error, the vendor event `01 09` that precedes the crash dump, or a byte that starts no packet. An event reaches the host only when it is complete, so no byte of the failure or of the dump escapes, and a failure seen during a send stops the send before the radio goes down. The next open runs the whole bring-up again. The counters are `piano-bt-h4-hardware-errors`, `piano-bt-h4-vendor-crashes` and `piano-bt-h4-framing-losses`. Host evidence only: no natural failure has been seen on the tablet. The actual daemon relaunch and HID reconnect require the owner session. [TTY implementation](../../package/PianoBluetooth/QbtTty.c) · [Bluetooth worker](../../package/PianoBluetooth/PianoBluetooth.cpp)
-- What a system sleep does to connected devices: since W-639 (2027-01-02, host tests only) the controller keeps its power, its links and its accept list, and a Bluetooth keyboard or mouse wakes the tablet (§6h). Where it cannot (§6h names the cases), BT_EN is cut and the links are gone. bluetoothd (27.2.1, disassembled) keeps its links over a sleep and adds nothing to the accept list again at the wake, so after such a cut its file is always retired: its next read or write fails, launchd starts it again, and it sets up everything as after a restart (W-630 did that only when a device was linked or waited for). [Session](../../package/PianoBluetooth/BtTtySession.h) · [Sleep](../../package/PianoBluetooth/BtSleep.h)
+- What a system sleep does to connected devices: since W-639 (2027-01-02, host tests only) the controller keeps its power, its links and its accept list (§6h). In its in-band sleep a Bluetooth keyboard or mouse wakes the tablet; a controller that stays awake is held by flow control and wakes nothing. Only where neither is possible (§6h names the cases) is BT_EN cut, and the links are gone. bluetoothd (27.2.1, disassembled) keeps its links over a sleep and adds nothing to the accept list again at the wake, so after such a cut its file is always retired: its next read or write fails, launchd starts it again, and it sets up everything as after a restart (W-630 did that only when a device was linked or waited for). [Session](../../package/PianoBluetooth/BtTtySession.h) · [Sleep](../../package/PianoBluetooth/BtSleep.h)
 - On a quick restart BT_EN gets its configured 100 ms low interval before rising. A GCC vote lock timeout skips the write. Teardown retains any clock bits it still owns so a later teardown can release them under the lock. A pending suspend takes over the rail release from the fault path. With opt-in WCN sleep release, either path can complete a verified WLAN park if Bluetooth holds the final vote. The Wi-Fi/BT interleaving fixture checks rail ownership in both orders, keeps a live WLAN vote powered, and covers a connected suspend with a partially delivered H4 frame. [Board sequencing](../../package/PianoBluetooth/BtBringup.h) · [Shared-rail regression](../../package/PianoBluetooth/tests/bt_nvm_uart_unit_host.cpp)
 - Firmware setup gives each expected reply one monotonic deadline across unrelated events. It matches the opcode and checks the reply shape before consuming status or return parameters. Firmware partition resources are released after an early power or UART failure as well as after setup. At runtime the H4 stream carries command and ACL credit events to `bluetoothd`, which owns HCI command timing, credit accounting, and recovery on a synchronized line. A successful HCI Reset clears any pending diagnostic LE-ready assist state. The observer's 1,024-byte ACL/ISO payload limit affects diagnostics, while the byte stream continues to the daemon. The offline link model exercises command timeout, credit recovery and synthetic bonded HID reconnect. [Setup codec](../../package/PianoBluetooth/QcaCodec.h) · [HCI link model](../../package/PianoBluetooth/tests/hci_link_model_host.cpp) · [Bluetooth HCI specification](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html)
 
@@ -474,6 +474,16 @@ Host tests only; the tablet rows are below. Needs the kernel with patch 0238.
 **What was wrong.** The sleep cut BT_EN. A controller without power hears no keyboard, and gpio27 was no wake source, so only the
 tablet's own keys ended a sleep.
 
+**Two ways to sleep with the power on.** Either way BT_EN and the rails stay, the daemon's file is held, and links, accept list and
+configuration go on after the wake without a reset.
+
+| | In band | Parked (held by flow control) |
+|---|---|---|
+| When | the controller answers our `fe` with its own | it does not, or it cannot be asked (see below) |
+| RTS during the sleep | low: it may send | high: it may not; it keeps what it has until the wake |
+| A keyboard or mouse | wakes the tablet | does not; the tablet's own keys and cover do |
+| From | Linux, the stock system | [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) `uartSuspend` / `uartResume`, the same controller, in use on that tablet |
+
 **What the reference does.** The stock device tree gives the Bluetooth UART a wake interrupt on gpio27, falling edge, with the wakeup
 byte `0xfd` (`hs_uart_wakeup`). Linux's `hci_qca.c` uses the controller's in-band sleep (HCI_IBS: `fe` I sleep, `fd` wake up, `fc` I am
 awake): `qca_suspend` sends `fe`, waits up to 200 ms for the controller's own and leaves it powered; `hci_suspend_sync` pauses the
@@ -482,22 +492,36 @@ scans. A bonded keyboard reconnects to the controller (page scan, or the LE acce
 **What ours does now** (`BtSleep.h`, `BtBringup.h`, always on; the boot argument `piano-bt-ibs` is gone):
 
 - The NVM asks for the in-band sleep (below). After the last HCI_Reset of the set-up one `fd` must be answered with `fc`; otherwise
-  the line runs as before and the system sleep cuts the power. The answer does not prove that the controller sleeps: its ROM answers
+  the line runs as before and the system sleep parks it. The answer does not prove that the controller sleeps: its ROM answers
   too. The controller is to sleep by itself between packets; every `fd` is
   answered between two packets of ours. Our side stays awake while the tablet is, so nothing we send waits for a wake.
 - At the sleep: the stream at rest between two packets, an unfiltered LE scan off (a stranger's advertisement must not wake the tablet; the
   accept-list scan stays), `fe`, the controller's `fe` within 200 ms, the UART and its clocks off, its pads GPIO inputs with TX high
   and RTS low. BT_EN and the rails stay. The kernel arms PDC pin 84 (gpio27).
-- At the wake: the UART anew, `fd` every 100 ms up to ten times, the scan on again. File, links and accept list go on.
+- No `fe` from the controller: RTS not ready, what the receiver still has goes to the daemon's buffer (which keeps 2040 bytes free for
+  it), then the same UART stop with RTS high. It works inside a packet of either direction: both streams go on at the next byte.
+- At the wake: the UART anew with RTS not ready, then ready; after an `fe` of ours `fd` every 100 ms up to ten times; the scan on again.
+  File, links and accept list go on. Without an `fe` of ours there is nothing to ask, and a dead controller shows at the daemon's next
+  command, as in the reference.
 - The wake is a dark one. The key or movement that follows lights the display ([policy.md](../policy.md) §15).
 
-**When the power is cut as before**: the handshake was not answered; the kernel has no 0238; the stream is not at rest in 500 ms; the
-controller does not sleep in 200 ms; no answer after the wake (about 1 s); the limit below; shutdown. The next climb starts from
-BT_EN low, and the daemon's file is always retired, so bluetoothd starts anew. `BtHostConfig.h`, which sent a kept file's configuration
-again, is gone.
+**When it is parked instead of asleep**: the handshake was not answered; the kernel has no 0238; the stream is not at rest in 500 ms; the
+controller does not sleep in 200 ms; the limit below.
+
+**When the power is cut**: the controller is not running; a fault of the line; the daemon closed its file; no answer after the wake (about
+1 s); shutdown. The next climb starts from BT_EN low, and the daemon's file is always retired, so bluetoothd starts anew.
+`BtHostConfig.h`, which sent a kept file's configuration again, is gone.
+
+**Why nothing wakes the tablet while it is parked.** With RTS high the controller sends nothing, so gpio27 does not move. Its own RTS
+(gpio24) says only that it can receive; H4 has no line for "I have something". With RTS low its first byte would move gpio27, but all it
+sends until the UART runs again is lost, and the resume takes far longer than an event, which is some tens of microseconds. The framing could be found
+again (send a command, search for its Command Complete). The lost events could not: a connection, a disconnection or returned credits that the
+host never hears of leave it with a wrong picture of the links. No reference does it either: Linux wakes by the in-band `fd` only, and
+`hci_suspend_sync` even disconnects every device before the sleep; and no Bluetooth device is in the other port's list of what wakes its tablet. So a wake
+by keyboard needs the in-band sleep.
 
 **First row on a tablet (2027-01-02): the controller did not sleep.** One 20 s sleep, no device, a scan of bluetoothd's running: no
-`fe` in the 200 ms after ours, the power cut as before, the rest of the sleep fine. In the 7 minutes before, it had sent no in-band byte
+`fe` in the 200 ms after ours, the power cut (this was before the parked way), the rest of the sleep fine. In the 7 minutes before, it had sent no in-band byte
 of its own: the two counted are its `fc` to the set-up's two `fd`, and LE reports came without an `fd` before them.
 
 What the stock system shows (a log of the same tablet model, and its Bluetooth HAL, disassembled):
@@ -513,35 +537,41 @@ What the stock system shows (a log of the same tablet model, and its Bluetooth H
   6 segment of up to 243 bytes, 8 arbitration) or `0xfff1` (0 activate, 2 baud, 3 reset), length, sub-opcode, `00`; answers are type
   `0x34`. Order: `fd`, version, baud, arbitration, download, reset, `fd`, (a step for the security core), activate.
 
-**Each park says what happened**: a line `bt-park1:` in the kernel log and `machdep.piano_bt_park_test`. `slept-at-ms` after our `fe`, or
+**Each park says what happened**: a line `bt-park1:` in the kernel log and `machdep.piano_bt_park_test`. `way=` is `in-band`, `parked` or
+`cut`; `slept-at-ms` after our `fe`, or
 `never`; `rx` bytes and the first four (packet headers, no address); `after-w/s/a` and `setup-w/s/a` its `fd`/`fe`/`fc` since our `fe` and
 since the set-up; `host` the daemon's last four commands, newest first, and their age; the scan, advertising and links; `back-ms` until it
 answered again. As root, `machdep.piano_bt_park_test=1` parks and resumes it once without a system sleep. That test listens for 2 s
-instead of 200 ms, never cuts the power of a controller that merely stays awake, and does not count for the limit below.
+instead of 200 ms, goes the same ways (a controller that stays awake is parked for 100 ms), and does not count for the limit below.
 
 | The line says | It means |
 |---|---|
-| `slept-at-ms` below 200 | it works: go on with the rows below |
+| `way=in-band`, `slept-at-ms` below 200 | it works: go on with the rows below |
 | `slept-at-ms` 200 to 2000 | too short a wait |
+| `way=parked` | links and file go on, no wake by keyboard; the rows below say why it stays awake |
+| `way=cut` | `result` has the fault; Bluetooth starts anew |
 | `never`, `setup-w/s/a=0/0/…` | the in-band sleep is not on in the controller: the peripheral core's firmware and NVM next |
 | `never`, but `s` in `setup` counts up | it can sleep and something keeps it awake: `rx`, `host`, `scan`, `adv`, `links` |
 | `result="the controller did not answer WAKE_IND"` | our `fe` put it to sleep without a word, and it did not wake |
 
-**Limit on wakes.** Five wakes by Bluetooth in a row without the display being lit, one more for each half hour; then the next sleep cuts
-the controller's power. Neither Linux nor the stock system has such a limit: this is ours. A lit display clears the count.
+**Limit on wakes.** Five wakes by Bluetooth in a row without the display being lit, one more for each half hour; then the next sleep parks
+the controller. Neither Linux nor the stock system has such a limit: this is ours. A lit display clears the count.
 
 **Cost (not measured).** The controller asleep with its page scan is taken as 1 to 2 mA, +0.01 to 0.03 % an hour of a 9200 mAh battery, over
-the 0.32 % an hour measured for W-611. A dark wake is about 10 s of a running system.
+the 0.32 % an hour measured for W-611. A dark wake is about 10 s of a running system. A parked controller stays awake; what that alone costs is
+not measured. The only figure is the other tablet's: "a night asleep: about 2 % of the battery" for the whole tablet, its controller
+parked this way (its `docs/CAPABILITIES.en.md`).
 
-**What to read.** `ioreg -rc PianoBluetooth | grep piano-bt-sleep` (`parked= cut= bluetooth-wakes= last=`), `machdep.piano_bt_poll_state`
+**What to read.** `ioreg -rc PianoBluetooth | grep piano-bt-sleep` (`in-band= parked= cut= bluetooth-wakes= last=`), `machdep.piano_bt_poll_state`
 (`holds=` sleeps that kept the file, `retired=`), and the lines `bt-sleep1:` in the kernel log.
 
 **Tablet rows**, on battery, nothing on USB, a bonded Bluetooth keyboard (then a mouse), new kernel collection:
 
 | Row | Do | Pass |
 |---|---|---|
-| The controller's sleep (first; no system sleep) | `sudo sysctl machdep.piano_bt_park_test=1; sleep 3; sysctl -n machdep.piano_bt_park_test`, ten times without a device and ten times with one | `slept-at-ms` below 200 each time, `n=` up by 1, the device goes on |
-| A short sleep | display off, wait 60 s, press a key | the display lights; log: `the controller sleeps with its power on`, `piano-sleep: … by bluetooth`, `the controller is back after the sleep`; the next key types; `holds=` up by 1, `retired=` unchanged |
+| The controller's sleep (first; no system sleep) | `sudo sysctl machdep.piano_bt_park_test=1; sleep 3; sysctl -n machdep.piano_bt_park_test`, ten times without a device and ten times with one | `way=in-band` or `way=parked` each time, never `cut`; `n=` up by 1, the device goes on |
+| Links over a sleep | a mouse or headphones linked, sleep 5 min, wake by the power key, then the same after 60 min | log: `the controller keeps its power`, `the controller is back after the sleep`; the device goes on or reconnects by itself within seconds; `holds=` up by 1, `retired=` and `cut=` unchanged |
+| A short sleep (this and the rows below but Drain: only if `way=in-band`) | display off, wait 60 s, press a key | the display lights; log: `the controller keeps its power`, `piano-sleep: … by bluetooth`, `the controller is back after the sleep`; the next key types; `holds=` up by 1, `retired=` unchanged |
 | A long sleep | the same after 60 minutes, the keyboard asleep itself by then | the same; the keyboard may need a second key while it reconnects |
 | Drain | one hour asleep with the keyboard off, and one with Bluetooth off | the two differ by less than 0.1 % of the battery; the first is no worse than about 0.35 %/h |
 | Strangers | asleep 30 min in a place with many Bluetooth devices, nothing touched | `bluetooth-wakes=` stays 0 |

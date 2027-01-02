@@ -216,6 +216,7 @@ struct Port {
   bool ackDue = false;                  // a WAKE_IND without its WAKE_ACK yet
   bool acked = false;                   // a WAKE_ACK came
   bool chipAsleep = false;              // its last word was SLEEP_IND
+  bool hostAsleep = false;              // ours was: WAKE_IND before the next packet
   uint32_t wakeInds = 0, sleepInds = 0, wakeAcks = 0;   // since the set-up
   ParkTrace park = {};
   BtH4Boundary txAt = {}, rxAt = {};    // where the wire is: inside a packet, or between two (rxAt: the raw stream only)
@@ -520,7 +521,10 @@ inline int portWake(Port &p)
         if (failed != kBtTx) return failed;
       }
       if (p.raw && p.rxOverrun) return kBtRxOverrun;
-      if (p.acked) return kBtOk;
+      if (p.acked) {
+        p.hostAsleep = false;
+        return kBtOk;
+      }
       if (cancelled(hw)) return kBtCancelled;
       hw.udelay(hw.ctx, 50);
     } while (hw.nowUs(hw.ctx) < until);
@@ -680,7 +684,7 @@ struct Bringup {
   UartState uart;
   SetupResult setup;
   int step = 0, error = 0;
-  bool parked = false;                   // btPark: the controller sleeps with its power on, the UART is stopped
+  bool parked = false;                   // BtSleep.h: the controller keeps its power, the UART is stopped
   bool up = false;                       // the ladder reached the asked level
   bool waitBtEnLow = false;
   uint64_t btEnLowSince = 0;
@@ -734,7 +738,7 @@ inline void safeOff(Bringup &b, const Hw &hw, const Options &o, PowerOff reason 
   }
   p.evHead = p.evCount = 0;
   p.dec.reset();
-  p.inBand = p.ackDue = p.chipAsleep = false;
+  p.inBand = p.ackDue = p.chipAsleep = p.hostAsleep = false;
   b.parked = false;
   if (u.pinsMuxed) {
     for (unsigned i = kPinCts; i <= kPinRx; ++i)
@@ -862,7 +866,8 @@ inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
 }
 
 // ================================================================================================================ level 3
-inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
+// RESUME: after a park (BtSleep.h). The raw stream goes on, so RFR stays not ready until its owner can take it, and nothing is drained.
+inline int uartUp(Bringup &b, const Hw &hw, const Options &o, bool resume = false)
 {
   UartState &u = b.uart;
   Port &p = b.port;
@@ -973,7 +978,7 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
     hw.write(hw.ctx, kWinSe, w.offset, v, w.what);
   }
   u.planWrites = plan.count;
-  hw.write(hw.ctx, kWinSe, kUartManualRfr, 0, "RFR by the engine");
+  hw.write(hw.ctx, kWinSe, kUartManualRfr, resume ? kRfrManual | kRfrNotReady : 0u, resume ? "RFR held not ready" : "RFR by the engine");
   u.engineUp = true;
   p.baud = plan.clock.baud;
   p.flow = true;
@@ -1021,11 +1026,12 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   }
   hw.udelay(hw.ctx, 200);
   u.ios = hw.read(hw.ctx, kWinSe, kGeniIos);
+  u.step = kStepPins;
+  if (resume) return kBtOk;
   p.raw = nullptr;
   for (unsigned i = 0; i < 4; ++i) u.drained += unsigned(portPoll(p));
   p.evHead = p.evCount = 0;
   p.dec.reset();
-  u.step = kStepPins;
   if (o.stopAfter == kStepPins) return u.error = kBtStopped;
   return kBtOk;
 }

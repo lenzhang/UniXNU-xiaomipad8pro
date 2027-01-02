@@ -90,3 +90,11 @@ sqlsec and the Snapdragon Hackintosh contributors (text in
 - `tools/stage1-kc/native-bt/test_bt_h4_madv.c` to `tests/stock_h4_host.cpp`
   (`madv`): the controller model with one legacy advertiser adapted to Piano's
   `Port` harness.
+
+### System sleep with the controller awake
+
+`BtSleep.h` btHold and btResume and the `resume` path of `BtBringup.h` uartUp are
+adapted from yzddmr6/onepluspad-2pro-macos, `88ff1231931420be9f250294fbb4124277960fe9`,
+`drivers/soc/bluetooth/BtBringup.h` uartSuspend and uartResume
+(BSD-2-Clause-Patent, text identical to this directory's `LICENSE`),
+Copyright (c) 2026 yzddmr6 and contributors. `UPSTREAM` lists what differs.

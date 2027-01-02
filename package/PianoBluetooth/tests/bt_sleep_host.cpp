@@ -18,7 +18,7 @@ static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 static const uint8_t kMadeUpAddress[6] = {0x02, 0x00, 0x00, 0x5e, 0x10, 0x01};
-static uint8_t gNvm[kNvmMaxBytes], gRaw[4096];
+static uint8_t gNvm[kNvmMaxBytes], gRaw[4096 + kHoldTail];
 static Bringup gB;
 
 struct Tablet {
@@ -26,7 +26,7 @@ struct Tablet {
   Hw hw = hwFor(b);
   Options o;
   Bytes host;   // what reached the daemon
-  explicit Tablet(bool dfs = false)
+  explicit Tablet(bool dfs = false, int ibs = 1)
   {
     gB = {};
     if (dfs) {
@@ -40,21 +40,21 @@ struct Tablet {
     }
     o.level = 4;
     o.setup.address = kMadeUpAddress;
-    o.setup.ibs = 1;
+    o.setup.ibs = ibs;
     climb();
   }
   void climb()
   {
-    CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && gB.up && gB.setup.inBand == 1);
+    CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && gB.up && gB.setup.inBand == o.setup.ibs);
     gB.port.raw = gRaw;
-    gB.port.rawCap = sizeof gRaw;
+    gB.port.rawCap = sizeof gRaw - kHoldTail;
     gB.port.rawHave = 0;
   }
   static int flush(void *c)
   {
     Tablet &t = *static_cast<Tablet *>(c);
     t.host.insert(t.host.end(), gRaw, gRaw + gB.port.rawHave);
-    gB.port.rawHave = 0;
+    portConsume(gB.port, gB.port.rawHave);
     return kBtOk;
   }
   // The worker's turns.
@@ -68,7 +68,8 @@ struct Tablet {
   }
   int send(const Bytes &d) { return portSend(gB.port, d.data(), d.size(), 1000, flush, this); }
   int park() { return btPark(gB, hw, flush, this); }
-  int resume() { return btResume(gB, hw, o, gRaw, sizeof gRaw); }
+  int hold() { return btHold(gB, hw, sizeof gRaw); }
+  int resume() { return btResume(gB, hw, o); }
   void event(const Bytes &e) { b.chip.events.push_back({b.chip.chipBaud, e}); }
   void off() const
   {
@@ -79,6 +80,7 @@ struct Tablet {
 };
 
 static const Bytes kKey = {0x3e, 6, 1, 2, kIbsWakeInd, kIbsSleepInd, kIbsWakeAck, 9};   // its payload holds the in-band bytes' values
+static void operator+=(Bytes &a, const Bytes &b) { a.insert(a.end(), b.begin(), b.end()); }
 static Bytes h4(Bytes event) { event.insert(event.begin(), kH4Event); return event; }
 
 static void awake()
@@ -208,7 +210,7 @@ static void lastWords()
 
 static void refusals()
 {
-  {   // It does not go to sleep: bounded, and the caller cuts its power.
+  {   // It does not go to sleep: bounded. The caller may still cut its power.
     Tablet t;
     t.b.chip.neverSleeps = true;
     const uint64_t t0 = t.b.us;
@@ -264,6 +266,131 @@ static void refusals()
   }
 }
 
+// A controller that stays awake keeps its power too, held by flow control. Nothing of either stream is lost or changed.
+static void held(int ibs, unsigned lag)
+{
+  Tablet t(false, ibs);
+  Sim &chip = t.b.chip;
+  chip.neverSleeps = true;
+  t.b.rfrLag = lag;
+  chip.answer[0x0c13] = 0;
+  const unsigned resets = chip.resets, writes = unsigned(t.b.pmicWrites.size()), rails = t.b.rails.txs, wakes = chip.wakeInds;
+  const Bytes command = {kH4Command, 0x13, 0x0c, 6, 'p', 'i', 'a', 'n', 'o', 0}, done = {4, 0x0e, 4, 1, 0x13, 0x0c, 0};
+  Bytes want;
+  for (unsigned i = 0; i < 4; ++i) {
+    const bool inside = i & 1;   // the sleep comes inside a packet of ours and of its
+    if (inside) CHECK(t.send({command.begin(), command.begin() + 6}) == kBtOk);
+    else CHECK(t.park() == kBtNoSleep && gB.port.hostAsleep == (ibs == 1));
+    for (unsigned k = 0; k < 3; ++k, want += h4(kKey)) t.event(kKey);
+    t.b.tick();
+    if (inside) (void)portPoll(gB.port);
+    const uint64_t t0 = t.b.us;
+    CHECK(t.hold() == kBtOk && gB.parked && !gB.up && t.b.us - t0 < 6000 && t.hold() == kBtArgument);
+    CHECK(t.b.powered && t.b.rails.allOn() && t.b.pmicWrites.size() == writes && t.b.rails.txs == rails);
+    CHECK(t.b.g(kGccQup2Vote) == 0 && !t.b.sActive && !t.b.mActive);
+    // RTS high: it may not send. TX idle. The other two are the controller's.
+    CHECK(t.b.tlmm[27 * kTlmmStride] == pinConfig(0, 0, 2, false) && t.b.tlmm[26 * kTlmmStride] == pinConfig(1, 0, 2, false) &&
+          t.b.tlmm[25 * kTlmmStride] == pinConfig(1, 0, 2, false) && t.b.tlmm[24 * kTlmmStride] == pinConfig(0, 0, 2, false));
+    for (unsigned k = 0; k < 3; ++k, want += h4(kKey)) t.event(kKey);   // during the sleep
+    t.b.se.erase(kUartManualRfr);                                     // and its registers do not survive
+    t.b.se.erase(kUartRxTransCfg);
+    t.hw.msleep(t.hw.ctx, 5000);
+    t.b.tick();
+    CHECK(!t.b.rxEdges && t.b.rxFifo.empty());
+    const uint64_t t1 = t.b.us;
+    CHECK(t.resume() == kBtOk && gB.up && !gB.parked && !gB.port.hostAsleep && t.b.us - t1 < 50000);
+    CHECK(t.b.hostBaud() == 3200000 && !t.b.garbage && !t.b.unclocked && !chip.junk && !chip.lostAsleep);
+    CHECK(t.send(inside ? Bytes(command.begin() + 6, command.end()) : command) == kBtOk);
+    t.pump(20);
+    want += done;
+    CHECK(t.host == want);
+    CHECK(chip.resets == resets && chip.config[0x0c13] == Bytes(command.begin() + 4, command.end()));
+  }
+  CHECK(chip.wakeInds == wakes + (ibs == 1 ? 2 : 0));   // WAKE_IND only where SLEEP_IND went before
+}
+
+static void heldBurst()
+{
+  // It has ten milliseconds of packets to send when it is held: it stops at the line, and the rest comes after the sleep.
+  Tablet t;
+  t.b.chip.neverSleeps = true;
+  t.b.rfrLag = 16;
+  Bytes want;
+  for (unsigned i = 0; i < 300; ++i, want += h4(kKey)) t.event(kKey);
+  const uint64_t t0 = t.b.us;
+  CHECK(t.hold() == kBtOk && t.b.us - t0 < 1000 && gB.port.rawHave < 200);
+  t.hw.msleep(t.hw.ctx, 100);
+  CHECK(t.resume() == kBtOk);
+  t.pump(50);
+  CHECK(t.host == want && !t.b.garbage);
+}
+
+static void heldFull()
+{
+  // The daemon reads nothing: the stream's buffer is full, and the FIFO's last bytes still find room, at each of two sleeps.
+  Tablet t;
+  t.b.chip.neverSleeps = true;
+  Port &p = gB.port;
+  const size_t cap = p.rawCap;
+  std::memset(gRaw, 0x55, sizeof gRaw);
+  p.rawHave = cap;
+  for (unsigned i = 0; i < 20; ++i) t.event(kKey);
+  (void)portPoll(p);
+  CHECK(p.rawHave == cap && t.b.rxFifo.size() > 40);
+  size_t have = 0;
+  for (unsigned i = 0; i < 2; ++i) {
+    CHECK(t.hold() == kBtOk && t.b.rxFifo.empty() && p.rawCap == cap && p.rawHave > cap + 40 && (!i || p.rawHave == have));
+    have = p.rawHave;
+    CHECK(t.resume() == kBtOk && !t.b.rfrReady() && p.rawHave == have);
+    t.b.tick();
+    CHECK(t.b.rxFifo.empty());
+  }
+  // Taken again: RFR is ready once there is room, and the stream goes on without a gap.
+  std::memmove(gRaw, gRaw + cap - 1, have - cap + 1);
+  portConsume(p, cap - 1);
+  CHECK(!t.b.se[kUartManualRfr]);
+  Bytes want = {0x55};
+  for (unsigned i = 0; i < 20; ++i) want += h4(kKey);
+  t.pump(20);
+  CHECK(t.host == want);
+  // Only the last byte over the limit opens it.
+  p.rawHave = cap + 2;
+  t.b.se[kUartManualRfr] = kRfrManual | kRfrNotReady;
+  portConsume(p, 1);
+  CHECK(!t.b.rfrReady());
+  portConsume(p, 1);
+  CHECK(t.b.rfrReady());
+}
+
+static void heldFaults()
+{
+  const auto held = [](Tablet &t) {
+    t.b.chip.neverSleeps = true;
+    CHECK(t.park() == kBtNoSleep && t.hold() == kBtOk);
+  };
+  {   // It does not answer after the sleep: its power is cut, and the next climb has it back.
+    Tablet t;
+    held(t);
+    t.b.chip.mute = true;
+    CHECK(t.resume() == kBtNoWake);
+    t.off();
+    t.climb();
+  }
+  {   // The UART does not come back.
+    Tablet t;
+    held(t);
+    t.b.stuckBranch = true;
+    CHECK(t.resume() == kBtBranch && !gB.parked && !t.b.powered);
+  }
+  {   // A shutdown, or a daemon that closes its file, while it is held.
+    Tablet t;
+    held(t);
+    safeOff(gB, t.hw, t.o, PowerOff::shutdown);
+    t.off();
+    CHECK(!t.b.unclocked && !gB.port.hostAsleep);
+  }
+}
+
 static void withoutInBand()
 {
   // A controller whose NVM did not take the bit: the climb goes on, and the driver knows.
@@ -280,15 +407,16 @@ static void withoutInBand()
 // machdep.piano_bt_park_test and the line of each park: every kind of controller reads differently, and none loses its power.
 static void parkTest()
 {
-  const auto test = [](Tablet &t, uint32_t &back) {
-    return btParkTest(gB, t.hw, t.o, gRaw, sizeof gRaw, Tablet::flush, &t, back);
+  ParkWay way = ParkWay::cut;
+  const auto test = [&way](Tablet &t, uint32_t &back) {
+    return btParkTest(gB, t.hw, t.o, sizeof gRaw, Tablet::flush, &t, way, back);
   };
-  const auto line = [](bool isTest, const char *result, uint32_t back) {
+  const auto line = [&way](bool isTest, const char *result, uint32_t back) {
     ParkHost h;
     for (uint16_t op : {0x0c1a, 0x200c, 0x2042, 0x2005, 0x0c03}) hostCommand(h, op, 1000);
     h.scan = "paused";
     static char out[320];
-    CHECK(formatPark(out, sizeof out, 7, isTest, result, gB.port, h, 5000, back) < 300);
+    CHECK(formatPark(out, sizeof out, 7, isTest, way, result, gB.port, h, 5000, back) < 300);
     return std::string(out);
   };
   const auto works = [](Tablet &t) {   // the same controller goes on, both ways
@@ -303,14 +431,14 @@ static void parkTest()
     const unsigned resets = t.b.chip.resets;
     for (unsigned i = 0; i < 10; ++i) {
       const uint64_t t0 = t.b.us;
-      CHECK(test(t, back) == kBtOk && t.b.us - t0 < 300000 && back < 50);
+      CHECK(test(t, back) == kBtOk && way == ParkWay::inBand && t.b.us - t0 < 300000 && back < 50);
       const ParkTrace &p = gB.port.park;
       CHECK(p.sent && p.slept && p.sleepMs < 5 && p.sleeps == 1 && !p.wakes && !p.acks && p.bytes == 1 && p.first[0] == kIbsSleepInd);
       works(t);
     }
     CHECK(t.b.chip.resets == resets);
     CHECK(line(true, "asleep and back", 3) ==
-          "n=7 test result=\"asleep and back\" slept-at-ms=0 waited-ms=0 rx=1:fe000000 after-w/s/a=0/1/0 setup-w/s/a=11/10/11 "
+          "n=7 test way=in-band result=\"asleep and back\" slept-at-ms=0 waited-ms=0 rx=1:fe000000 after-w/s/a=0/1/0 setup-w/s/a=11/10/11 "
           "host=0c03,2005,2042,200c:4ms scan=paused adv=0 links=0 back-ms=3");
   }
   {   // It sleeps late: this says when. A system sleep would have given up.
@@ -320,21 +448,21 @@ static void parkTest()
     works(t);
     CHECK(t.park() == kBtNoSleep && !gB.port.park.slept && gB.port.park.waitedMs >= 199 && gB.port.park.waitedMs <= 202);
   }
-  {   // It never does, and its packets come without WAKE_IND: woken, powered, and the line has the kind of what came.
+  {   // It never does, and its packets come without WAKE_IND: held, powered, and the line has the kind of what came.
     Tablet t;
     t.b.chip.neverSleeps = true;
     for (unsigned i = 0; i < 3; ++i) {
       t.host.clear();
       t.event(kKey);
       const uint64_t t0 = t.b.us;
-      CHECK(test(t, back) == kBtNoSleep && t.b.us - t0 >= 2000000 && t.b.us - t0 < 2100000 && back < 50);
+      CHECK(test(t, back) == kBtOk && way == ParkWay::held && t.b.us - t0 >= 2100000 && t.b.us - t0 < 2200000 && back < 50);
       const ParkTrace &p = gB.port.park;
       CHECK(p.sent && !p.slept && !p.wakes && !p.sleeps && !p.acks && p.bytes == h4(kKey).size() && p.first[0] == kH4Event && p.first[1] == 0x3e);
       CHECK(t.host == h4(kKey));
       works(t);
     }
     const std::string l = line(true, "no sleep", 1);
-    CHECK(l.find("slept-at-ms=never waited-ms=2000 rx=9:043e0601 after-w/s/a=0/0/0 setup-w/s/a=1/0/4 ") != std::string::npos);
+    CHECK(l.find("test way=parked ") != std::string::npos && l.find("slept-at-ms=never waited-ms=2000 rx=9:043e0601 after-w/s/a=0/0/0 setup-w/s/a=1/0/4 ") != std::string::npos);
   }
   {   // It slept before it was asked.
     Tablet t;
@@ -343,16 +471,18 @@ static void parkTest()
     CHECK(test(t, back) == kBtOk && gB.port.park.slept && !gB.port.park.bytes);
     works(t);
   }
-  {   // Inside a packet of the host's nothing is sent, and nothing needs a wake.
+  {   // Inside a packet of the host's no in-band byte is sent, before or after: it is held at once.
     Tablet t;
     const unsigned wakes = t.b.chip.wakeInds;
-    CHECK(t.send({kH4Command, 0x13}) == kBtOk && test(t, back) == kBtNoSleep && !gB.port.park.sent && t.b.chip.wakeInds == wakes && gB.up);
+    CHECK(t.send({kH4Command, 0x13}) == kBtOk && test(t, back) == kBtOk && way == ParkWay::held);
+    CHECK(!gB.port.park.sent && t.b.chip.wakeInds == wakes && gB.up && gB.port.inBand);
   }
   {   // Dead after it: the caller's fault path, in bounded time.
     Tablet t;
     t.b.chip.mute = true;
     const uint64_t t0 = t.b.us;
-    CHECK(test(t, back) == kBtNoWake && t.b.us - t0 < 3300000 && back >= 900);
+    CHECK(test(t, back) == kBtNoWake && way == ParkWay::cut && t.b.us - t0 < 3400000 && back >= 900);
+    t.off();
   }
 }
 
@@ -446,6 +576,11 @@ int main()
   lateWake();
   lastWords();
   refusals();
+  for (const int ibs : {1, 0})
+    for (const unsigned lag : {0u, 16u}) held(ibs, lag);
+  heldBurst();
+  heldFull();
+  heldFaults();
   withoutInBand();
   parkTest();
   scans();

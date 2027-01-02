@@ -40,10 +40,11 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
   properties (encoding 3) and the same valid address written to HCI,
   and releases the `PianoBluetoothStack` resource for the separately gated Apple consumer. Only level 5 derives a stable locally
   administered address from the chosen chip identifier when no private ADT address was supplied. Addresses are never logged.
-- From level 2 the driver joins the power tree. At level 5 a system sleep leaves the controller its power, links and accept list and
-  puts it to its in-band sleep; a keyboard or mouse then wakes the tablet through gpio27 (kernel patch 0238), and the held file goes on
-  (W-639, `BtSleep.h`; on a tablet on 2027-01-02 the controller did not sleep, so its power was cut as before).
-  `machdep.piano_bt_park_test` has the last park's line; root writes 1 there for one without a system sleep. Where that is not possible, and at the daemon's POSIX H4 close, the teardown is BT_EN low,
+- From level 2 the driver joins the power tree. At level 5 a system sleep leaves the controller its power, links and accept list, and the
+  held file goes on (W-639, `BtSleep.h`). In its in-band sleep a keyboard or mouse wakes the tablet through gpio27 (kernel patch 0238). A
+  controller that stays awake, as on a tablet on 2027-01-02, is held by flow control instead and wakes nothing.
+  `machdep.piano_bt_park_test` has the last park's line; root writes 1 there for one without a system sleep. For a controller that is not running or does not
+  answer after the sleep, and at the daemon's POSIX H4 close, the teardown is BT_EN low,
   UART stopped, Bluetooth's clock and rail ownership dropped; Wi-Fi keeps its own. A sleep that cut the power retires the daemon's
   file, and bluetoothd starts anew. `machdep.piano_bt_poll_state` counts both (`holds=`, `retired=`); the property
   `piano-bt-sleep` has the wakes and the last reason. A user-disabled controller stays off until the next startup request.

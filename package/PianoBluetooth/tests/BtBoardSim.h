@@ -224,7 +224,8 @@ struct Board {
   }
   // The controller's in-band bytes. With RX a plain input (the system sleep) a byte of its own is an edge of gpio27, and it sends
   // only while the host's RTS pad is low.
-  unsigned rxEdges = 0;
+  unsigned rxEdges = 0, rfrLag = 0, rfrLate = 0;
+  uint64_t rfrLateAt = 0;
   uint64_t lateFrom = 0;
   void inBand()
   {
@@ -245,6 +246,14 @@ struct Board {
       else if (tlmm[25 * kTlmmStride] == pinConfig(-1, 0, 2, false)) ++rxEdges;
     }
   }
+  // A real transmitter sees the line only after the rfrLag bytes it already has in hand, 3 us each.
+  bool late()
+  {
+    if (rfrLate >= rfrLag || us / 3 == rfrLateAt) return false;
+    rfrLateAt = us / 3;
+    ++rfrLate;
+    return true;
+  }
   void tick()
   {
     power();
@@ -260,6 +269,7 @@ struct Board {
       }
     }
     inBand();
+    if (!sActive && !chipTx.empty() && !rfrReady() && late()) chipTx.pop_front();   // no receiver any more: it is lost
     if (!sActive || !pinIsEngine(27) || loopback()) return;
     for (;;) {
       if (chipTx.empty()) {
@@ -277,7 +287,8 @@ struct Board {
           chipTx.push_back(kIbsSleepInd);
         }
       }
-      if (!rfrReady()) break;
+      if (rfrReady()) rfrLate = 0;
+      else if (rxFifo.size() >= kRxBytes || !late()) break;
       rxFifo.push_back(chipTx.front());
       chipTx.pop_front();
     }

@@ -22,8 +22,8 @@
 // Levels are cumulative; the first failure leaves everything safe (BtBringup.h safeOff: the engine stopped, the pins inputs with
 // pull-downs, BT_EN low, this driver's clock votes withdrawn, the rails put). Below piano-bt=2 the radio is never powered. From level
 // 2 the driver joins the power tree (package/include/PianoPowerContract.h): system sleep takes the radio down the same way and the
-// wake brings it back to the same level. At level 5 a system sleep leaves the controller its power and puts it to its in-band sleep
-// (BtSleep.h): links and accept list stay, and a Bluetooth keyboard or mouse wakes the tablet.
+// wake brings it back to the same level. At level 5 a system sleep leaves the controller its power (BtSleep.h): links and accept list
+// stay, and from its in-band sleep a Bluetooth keyboard or mouse wakes the tablet.
 // Other arguments: piano-bt-delay=S (optional initial wait, default 0), piano-bt-se=0, piano-bt-smmu=0, piano-bt-hwcg=1, piano-bt-spmi=0|1 (the survey's; levels 2 and up
 // read BT_EN regardless), piano-bt-baud=B (the operating speed, default 3200000; 115200 stays at the initial one), piano-bt-peri=0
 // (no WCN7860 peripheral baud frame), piano-bt-reset0=0 (no HCI_Reset before
@@ -1048,10 +1048,10 @@ class PianoBluetooth : public IOService {
   bool publishRadio();
   void transportResult();
   const char *restStream(int &error);
-  const char *parkBlocked(int &error);
+  const char *sleepInBand(int &error);
   int resumeScan();
   void parkTest();
-  void reportPark(bool test, const char *result, uint64_t t0, uint32_t backMs);
+  void reportPark(bool test, ParkWay way, const char *result, uint64_t t0, uint32_t backMs);
   bool parkController();
   void resumeController();
   void resetTransportStream();
@@ -1092,7 +1092,7 @@ class PianoBluetooth : public IOService {
   bool fReady = false;
   uint32_t fLit = 0;           // the display was lit since the last sleep (darkChanged)
   WakeBudget fWakes;
-  uint32_t fParks = 0, fCuts = 0, fBtWakes = 0, fParkLines = 0;
+  uint32_t fWays[3] = {}, fBtWakes = 0, fParkLines = 0;   // fWays: ParkWay
   PianoPollBackoff fPoll;      // the worker's idle back-off (run(); its kicks come from transportWake)
   pianoirq::Waiter fWake = {};
   pianoirq::SpiLine fRxLine = {};
@@ -1399,7 +1399,7 @@ void PianoBluetooth::transportResult()
   if (!fBootError && !gB.port.raw) {
     portFinishPacket(gB.port);
     gB.port.raw = gStream;
-    gB.port.rawCap = sizeof gStream;
+    gB.port.rawCap = sizeof gStream - kHoldTail;
     gB.port.rawHave = 0;
   }
   if (!qbt_transport_boot_result(fBootError, gB.setup.build, kOperBaud)) return;
@@ -1607,7 +1607,7 @@ int PianoBluetooth::flushRx()
   // event in order.
   if (cl.in) {
     memmove(gStream, gStream + cl.in, p.rawHave - cl.in);
-    p.rawHave -= cl.in;
+    portConsume(p, cl.in);
     gControllerRx.consume(cl.in);
   }
   return kBtOk;
@@ -2234,19 +2234,22 @@ int PianoBluetooth::resumeScan()
         return portSend(gB.port, on, n, 1000, [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); }, this);
     }
     if (const int error = pump()) return error;
-    if (nowUs() >= until) return kBtTx;
+    if (nowUs() >= until) {
+      note("bt-sleep1: the paused scan stays off until the daemon starts one: a command is still unanswered");
+      break;   // no reason to lose the links
+    }
   }
   return kBtOk;
 }
 
 // One line for each time the controller was asked to sleep.
-void PianoBluetooth::reportPark(bool test, const char *result, uint64_t t0, uint32_t backMs)
+void PianoBluetooth::reportPark(bool test, ParkWay way, const char *result, uint64_t t0, uint32_t backMs)
 {
   gParkHost.scan = fLeScanClamp.scanPaused() ? "paused" : fLeScanClamp.scanning() ? "on" : "off";
   gParkHost.advertising = gStock.advertising();
   gParkHost.links = fAudio.bredrLinks() + fAudio.syncLinks() + gStock.leLinks();
   char line[QBT_PARK_LINE];
-  formatPark(line, sizeof line, ++fParkLines, test, result, gB.port, gParkHost, t0, backMs);
+  formatPark(line, sizeof line, ++fParkLines, test, way, result, gB.port, gParkHost, t0, backMs);
   qbt_transport_set_park(line);
   note("bt-park1: %s", line);
 }
@@ -2257,64 +2260,81 @@ void PianoBluetooth::parkTest()
   const uint64_t t0 = nowUs();
   int error = 0;
   uint32_t backMs = 0;
+  ParkWay way = ParkWay::cut;
   gB.port.park = {};
   const char *why = restStream(error);
-  if (!why) {
-    error = btParkTest(gB, gHw, bringupOptions(4, false), gStream, sizeof gStream,
-                       [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); }, this, backMs);
-    why = error ? bringupErrorName(error) : "asleep and back";
-    if (error == kBtNoSleep) error = kBtOk;   // it kept its power
-  }
-  reportPark(true, why, t0, backMs);
+  if (!error)
+    error = btParkTest(gB, gHw, bringupOptions(4, false), sizeof gStream,
+                       [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); }, this, way, backMs);
+  if (error) why = bringupErrorName(error);
+  else if (way == ParkWay::inBand) why = "asleep and back";
+  else if (!why) why = bringupErrorName(kBtNoSleep);
+  reportPark(true, way, why, t0, backMs);
   if (!error) error = resumeScan();
   fMovedMs = nowUs() / 1000;
   if (error && !hwCancelled(nullptr)) transportFault(error);
 }
 
-// Why this sleep cannot leave the controller its power, or null once it sleeps with the UART down. With fLock held.
-const char *PianoBluetooth::parkBlocked(int &error)
+// The controller to its in-band sleep, from which it can wake the tablet: null, or why it stays awake. ERROR: it is not usable.
+const char *PianoBluetooth::sleepInBand(int &error)
 {
-  if (powerOffRequest() != PowerOff::runtime || fSuspended || fBootError || !gB.up) return "it is not running";
+  if (const char *why = restStream(error)) return why;
   if (gB.setup.inBand != 1) return "it did not answer WAKE_IND in its set-up";
-  if (__atomic_exchange_n(&fLit, 0u, __ATOMIC_ACQ_REL)) fWakes.lit();
   if (!fWakes.allows(continuousMs())) return "it woke the tablet too often without anyone there";
   if (!sleepWake(true)) return "this kernel has no wake by Bluetooth";
-  if (const char *why = restStream(error)) return why;
-  const auto flush = [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); };
-  if ((error = btPark(gB, gHw, flush, this))) return bringupErrorName(error);
-  return qbt_transport_park() ? nullptr : "the daemon closed its file";
+  error = btPark(gB, gHw, [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); }, this);
+  if (!error) return nullptr;
+  const char *why = bringupErrorName(error);
+  if (error == kBtNoSleep) error = kBtOk;
+  return why;
 }
 
-// System sleep with the controller's power on. False: the caller cuts it, as before.
+// System sleep with the controller's power on: in its in-band sleep, else held by flow control. False: the caller cuts it. That is for
+// a controller that is not running, a fault, or a file the daemon closed.
 bool PianoBluetooth::parkController()
 {
   if (!fTransport || !__atomic_load_n(&fReady, __ATOMIC_ACQUIRE)) return false;
   IOLockLock(fLock);
   const uint64_t t0 = nowUs();
   int error = 0;
+  ParkWay way = ParkWay::cut;
+  const char *why = "it is not running";
   gB.port.park = {};
-  const char *why = parkBlocked(error);
-  reportPark(false, why ? why : "asleep", t0, 0);
+  if (__atomic_exchange_n(&fLit, 0u, __ATOMIC_ACQ_REL)) fWakes.lit();
+  if (powerOffRequest() == PowerOff::runtime && !fSuspended && !fBootError && gB.up) {
+    why = sleepInBand(error);
+    way = why ? ParkWay::held : ParkWay::inBand;
+    if (why) (void)sleepWake(false);
+    if (why && !error && (error = btHold(gB, gHw, sizeof gStream))) why = bringupErrorName(error);
+    if (!error && !qbt_transport_park()) {
+      why = "the daemon closed its file";
+      error = kBtCancelled;
+    }
+    if (error) way = ParkWay::cut;
+  }
+  reportPark(false, way, why ? why : "asleep", t0, 0);
+  const bool parked = way != ParkWay::cut;
   PowerOff running = PowerOff::runtime, sleeping = PowerOff::sleep;
-  if (!why) {
+  if (parked) {
     __atomic_store_n(&fReady, false, __ATOMIC_RELEASE);
     fSuspended = true;
     (void)__atomic_compare_exchange(&gPowerOff, &running, &sleeping, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    ++fParks;
   } else {
     (void)sleepWake(false);
-    ++fCuts;
   }
+  ++fWays[unsigned(way)];
   const unsigned links = fAudio.bredrLinks() + fAudio.syncLinks() + gStock.leLinks();
-  char line[128];
-  snprintf(line, sizeof line, "parked=%u cut=%u bluetooth-wakes=%u last=%s", fParks, fCuts, fBtWakes, why ? why : "parked");
+  char line[144];
+  snprintf(line, sizeof line, "in-band=%u parked=%u cut=%u bluetooth-wakes=%u last=%s", fWays[0], fWays[1], fWays[2], fBtWakes,
+           why ? why : "in-band");
   IOLockUnlock(fLock);
   setProperty("piano-bt-sleep", line);
-  if (why) note("bt-sleep1: no sleep with the controller's power on: %s", why);
+  if (way == ParkWay::cut) note("bt-sleep1: no sleep with the controller's power on: %s", why);
   else
-    note("bt-sleep1: the controller sleeps with its power on (%u links, scan %s, %llu ms); a Bluetooth keyboard or mouse wakes the tablet",
-         links, fLeScanClamp.scanPaused() ? "paused" : "as it was", (unsigned long long)((nowUs() - t0) / 1000));
-  return !why;
+    note("bt-sleep1: the controller keeps its power and %u links (%s%s%s, scan %s, %llu ms); a Bluetooth keyboard or mouse %s the tablet",
+         links, wayName(way), why ? ": " : "", why ? why : "", fLeScanClamp.scanPaused() ? "paused" : "as it was",
+         (unsigned long long)((nowUs() - t0) / 1000), why ? "cannot wake" : "wakes");
+  return parked;
 }
 
 // The worker's first turn after such a sleep: the same file, links and configuration go on. A controller that does not answer is a
@@ -2322,7 +2342,7 @@ bool PianoBluetooth::parkController()
 void PianoBluetooth::resumeController()
 {
   const uint64_t t0 = nowUs();
-  int error = btResume(gB, gHw, bringupOptions(4, false), gStream, sizeof gStream);
+  int error = btResume(gB, gHw, bringupOptions(4, false));
   if (error) {
     if (hwCancelled(nullptr)) return;   // the next sleep or a shutdown has the teardown
     note("bt-sleep1: the controller did not come back after the sleep (%s); its power is cut", bringupErrorName(error));
