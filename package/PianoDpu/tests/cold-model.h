@@ -41,6 +41,7 @@ struct Model {
   std::map<uint64_t, uint32_t> reg;
   uint64_t now = 0;
   bool mmcx = true, vddioOn = true;
+  bool ucscWriteOnly = false;   // the UCSC's coefficients read as 0: nothing says that they read back
   bool failDsiPll = false, failVbif = false, failDcs = false;
   uint32_t slaveAtStart[4] = {};   // the slave's OUTDIV_RATE, CLK_CFG0, CLK_CFG1 DSICLK_SEL, PERF_OPTIMIZE as the master PLL starts
   std::vector<std::string> violations;
@@ -101,6 +102,9 @@ struct Model {
   uint32_t rd(uint64_t pa)
   {
     check(pa, "load");
+    if (ucscWriteOnly)
+      for (unsigned p : slices::kUcscPipes)
+        if (pa > slices::ucscReg(p, 0) && pa < slices::ucscReg(p, kUcscWords)) return 0;
     return get(pa);
   }
   bool wr(uint64_t pa, uint32_t v, int = -1)
@@ -120,7 +124,8 @@ struct Model {
   {
     now += us;
     const auto flush = slices::ctlReg(0, kCtlFlush);
-    if (get(flush) == slices::kFlushDspp) reg[flush] = 0;
+    // A colour's flush: the DSPPs, and the pipes with them (VIG0, VIG1).
+    if ((get(flush) & ~0x3u) == slices::kFlushDspp) reg[flush] = 0;
   }
   uint64_t pollDeadline(uint32_t us) const { return now + us; }
   void pollWait(uint64_t end, bool) { if (now < end) delayUs(uint32_t(end - now)); }

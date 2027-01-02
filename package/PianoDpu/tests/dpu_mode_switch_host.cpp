@@ -764,14 +764,15 @@ void nightShiftAndCleanEpochs()
   };
   auto replay = [&] {
     ++replays;
-    CHECK(io.pccActive[0][0] == 0 && io.pccActive[1][0] == 0);
+    CHECK(io.pccActive[0][0] == 0 && io.pccActive[1][0] == 0 && !io.ucscActive[0][0] && !io.ucscActive[1][0]);
     CHECK(pcc::updateNightShift(io, readPath(io), wanted, last, true).result.ok);
   };
+  // The matrix in the pipes' UCSC, the correction in the PCC.
+  const uint32_t tint[kUcscWords] = {0x00300256, 0x30003c00, 0, 0x3a000000, 0, 0, 0x3800, 0x3c000000, 0x3c000000, 0x3c000000, 0x3c000000};
   auto checkColor = [&] {
-    for (unsigned d = 0; d < 2; ++d) {
-      CHECK(io.pccActive[d][0] == 1 && io.pccActive[d][4] == 0x4000);
-      CHECK(io.pccActive[d][7] == 0x0800 && io.pccActive[d][12] == 0x2eb4);
-    }
+    for (unsigned d = 0; d < 2; ++d)
+      for (unsigned k = 0; k < 9; ++k) CHECK(io.pccActive[d][0] == 1 && io.pccActive[d][4 + k] == (k % 4 ? 0u : 0x4000u));
+    CHECK(io.tinted(tint));
   };
   checkColor();
   CHECK(!m::switchTo(io, 120, kAllTimings, invalidate, replay).why);
@@ -1159,16 +1160,18 @@ void runtimePccProof()
 {
   auto options = kRuntime;
   options.previousHz = 120;
-  enum class Fault { none, replay, restorePcc, pendingPcc, pccAfterTimingRollback };
-  for (Fault fault : {Fault::none, Fault::replay, Fault::restorePcc, Fault::pendingPcc, Fault::pccAfterTimingRollback}) {
+  enum class Fault { none, replay, replayUcsc, restorePcc, pendingPcc, pccAfterTimingRollback };
+  for (Fault fault : {Fault::none, Fault::replay, Fault::replayUcsc, Fault::restorePcc, Fault::pendingPcc, Fault::pccAfterTimingRollback}) {
     RuntimeIo io;
     pcc::PanelPcc base;
     auto path = readPath(io);
     CHECK(pcc::capturePanelPcc(io, path, base));
     pcc::NightShift warm;
+    const uint64_t matrix[9] = {1ull << 32, 0, 0, 0, 3ull << 30, 0, 0, 0, 1ull << 31};
+    CHECK(warm.setMatrix(matrix) == pcc::NightShift::Input::accepted);
     warm.setCorrection(pcc::kOne / 2);
     const auto last = pcc::nightShiftPrograms(base, warm);
-    CHECK(pcc::applyPrograms(io, path, last.dspp).ok);
+    CHECK(pcc::applyColour(io, path, last, 60000).ok && io.tinted(last.ucsc.w));
     io.resetPccOnTimingChange = true;
     if (fault == Fault::pccAfterTimingRollback) {
       io.dropStore = dsiReg(1, kDsiTotal);
@@ -1180,6 +1183,10 @@ void runtimePccProof()
       if (++replays == 1) {
         if (fault == Fault::pendingPcc) {
           io.flushStuck = true;
+        } else if (fault == Fault::replayUcsc) {
+          io.dropStore = ucscReg(1, 0);
+          io.dropValue = ucsc::kControl;
+          io.dropCount = 1;
         } else if (fault != Fault::none) {
           io.dropStore = pccReg(1, kPccCoef[2][2]);
           io.dropValue = last.dspp[1].words.w[2][2];
@@ -1189,16 +1196,18 @@ void runtimePccProof()
       return m::replayModePcc(io, readPath(io), last, m::frameBudgetUs(60));
     });
     CHECK(invalidations == 1);
-    if (fault == Fault::none || fault == Fault::replay) {
+    if (fault == Fault::none || fault == Fault::replay || fault == Fault::replayUcsc) {
       CHECK(m::outcome(result) == (fault == Fault::none ? m::ModeOutcome::committed : m::ModeOutcome::rolledBack));
       CHECK(replays == (fault == Fault::none ? 1u : 2u) && !io.ctlFlush);
       checkMode(io, fault == Fault::none ? 60 : 120);
       pcc::PanelPcc active;
-      CHECK(pcc::capturePanelPcc(io, readPath(io), active) && pcc::same(active, last));
+      CHECK(pcc::capturePanelPcc(io, readPath(io), active));
+      active.ucsc = last.ucsc;   // not captured: the latched words below
+      CHECK(pcc::same(active, last) && io.tinted(last.ucsc.w));
     } else {
       CHECK(m::outcome(result) == m::ModeOutcome::unverified && result.restoreWhy && replays == 1);
       CHECK(result.reverted == (fault == Fault::pccAfterTimingRollback));
-      if (fault == Fault::pendingPcc) CHECK(io.ctlFlush == kFlushDspp);
+      if (fault == Fault::pendingPcc) CHECK(io.ctlFlush == (kFlushDspp | 0x3u));   // with VIG0 and VIG1
     }
     CHECK(io.dcs.empty() && io.bandwidthVotes.empty());
   }

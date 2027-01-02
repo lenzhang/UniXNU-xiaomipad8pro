@@ -20,7 +20,7 @@ struct Suspend {
   uint64_t us = 0;
 
   template <class Io>
-  bool enter(Io &io, const sleep_scanout::DisplayPolicy &policy, unsigned hz)
+  bool enter(Io &io, const sleep_scanout::DisplayPolicy &policy, unsigned hz, const ucsc::Words &tint)
   {
     if (phase == down || phase == fault ||
         sleep_scanout::evaluatePolicy(policy) != sleep_scanout::PolicyAction::StopEngines) return false;
@@ -47,6 +47,7 @@ struct Suspend {
     // A failed capture leaves all supplies up and only the timing engines
     // stopped. Resume owns precisely the mask we stopped.
     if (!capture(io, kMdssDepth, image, &why)) return true;
+    image.setUcsc(tint);
     image.rateHz = hz;
     image.sleeping = phase == retained;
     io.wr(kMdp + kTopIntrEn, 0);

@@ -44,6 +44,7 @@ Design, hardware facts, the staged plan, the boot arguments and the test plan wi
 | `tests/dpu_flip_host.cpp` | host tests of B1b against DPU/MDSS/SMMU/RAM models |
 | `DpuSlices.h` | portable: what B1c/B1d/B1e share: the Io, the store guard, the live path, frame edges, line windows, latches, the rate |
 | `DpuRefresh.h`, `DpuPcc.h`, `DpuPanel.h` | portable: B1c's switch and policy, B1d's conversion and stores, B1e's DCS FIFO packets and sleep/wake (bit 4: the on-command + PPS replay of `data/panel`) |
+| `DpuUcsc.h` | portable (B1d): the location-9 matrix in linear light in the panel pipes' UCSC block (`docs/drivers/dpu-m4-pcc-colour.md`) |
 | `DpuDsc.h` | portable: our own VESA DSC 1.1 PPS packer over the committed panel configuration (`data/panel`, `PanelTables.h` generated); byte-checked in the host tests |
 | `DpuSlices.cpp` | the slices in the kernel: arguments, the worker thread, page maps, the platform functions NativeGopDisplay calls |
 | `tests/dpu_model.h`, `tests/dpu_{refresh,pcc,panel}_host.cpp` | a timed register model and the slices' host tests |

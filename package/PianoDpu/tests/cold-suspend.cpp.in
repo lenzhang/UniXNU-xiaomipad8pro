@@ -141,6 +141,9 @@ void wr32(uintptr_t a, uint32_t v)
           const auto pa = slices::pccReg(d, kPccCoef[2][2]);
           CHECK(m.get(pa) == rig->saved.words.at(pa));
         }
+        // True Tone's matrix, before the first frame is fetched.
+        for (unsigned p : slices::kUcscPipes)
+          for (unsigned k = 0; k < kUcscWords; ++k) CHECK(m.get(slices::ucscReg(p, k)) == rig->saved.words.at(slices::ucscReg(p, k)));
         for (unsigned d = 0; d < 2; ++d) {
           const auto pa = kMdp + kDscBase + d*kDscStride + kDscEnc[0] + 0x30;
           CHECK(m.get(pa) == rig->saved.words.at(pa));
@@ -213,8 +216,9 @@ struct IOService {
     CHECK(bits == 32 && value < 100000);
     if (s == "IOPlatformSleepAction"sv || s == "IOPlatformWakeAction"sv) ++rig->actions;
   }
+  void setProperty(const char *s, const char *value) { CHECK(s == "piano-dpu-night-shift-ucsc"sv && std::strlen(value) > 80); }
   IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *);
-} root, dpu, backlight, touch;
+} root, dpu, backlight, touch, *gService = &dpu;
 IOService *IOService::getPMRootDomain() { return &root; }
 IOService *IOService::copyMatchingService(OSDictionary *) { return &touch; }
 namespace pianobacklight {
@@ -245,7 +249,7 @@ struct {
   pcc::State color;
 } gS;
 pcc::PanelColour gNightShiftBase, gNightShiftLast;
-bool gPccBroken;
+bool gPccBroken, gNightShiftOn;
 unsigned gPccApplies, gPccFailures;
 const auto noBootArg = [](const char *, void *, unsigned) { return false; };
 auto gA = slices::readStartupArgs(noBootArg, noBootArg);   // piano-dpu-cold is on without a word
@@ -387,6 +391,13 @@ void scenario(Fault f, bool csot)
   CHECK(modes::matchesScanout(m, gPath, gHz));
   CHECK(pcc::captureColour(m, gPath, gNightShiftBase));
   gNightShiftLast = gNightShiftBase;
+  const uint64_t warm[9] = {1ull << 32, 1ull << 29, 0, 0, 3ull << 30, 0, 0, 0, 1ull << 31};
+  gS.nightShift = {};
+  CHECK(gS.nightShift.setMatrix(warm) == pcc::NightShift::Input::accepted);
+  gNightShiftLast.ucsc = gS.nightShift.ucsc();
+  for (unsigned p : slices::kUcscPipes)
+    for (unsigned k = 0; k < kUcscWords; ++k) b.set(m, slices::ucscReg(p, k), gNightShiftLast.ucsc.w[k]);
+  m.ucscWriteOnly = true;
   slaveAsLinux(b);
   m.failVbif = f == halt;
   m.failDsiPll = f == linkPll;
@@ -506,6 +517,8 @@ void scenario(Fault f, bool csot)
   if (shouldLight) {
     CHECK(r.lit == 2 && gPccApplies == 1 && !r.paused);
     for (unsigned i = 0; i < 2; ++i) CHECK(m.get(slices::pccReg(i, kPccCoef[2][2])) == 0x4000);
+    for (unsigned p : slices::kUcscPipes)
+      for (unsigned k = 0; k < kUcscWords; ++k) CHECK(m.get(slices::ucscReg(p, k)) == gNightShiftLast.ucsc.w[k]);
   } else CHECK(!r.lit);
   if (f == panelId)
     for (const auto &stream : m.dcs) CHECK(stream == std::vector<Bytes>({{0x11}, {0x29}}));

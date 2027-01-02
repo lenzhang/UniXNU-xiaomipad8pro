@@ -594,7 +594,7 @@ void testInterleavedSlices()
         ++replays;
         CHECK(invalidations == transitions && replays == transitions);
         CHECK(!flipper.cleanEpochs[0].known() && !flipper.cleanEpochs[1].known());
-        CHECK(!io.pccActive[0][0] && !io.pccActive[1][0]);
+        CHECK(!io.pccActive[0][0] && !io.pccActive[1][0] && !io.ucscActive[0][0] && !io.ucscActive[1][0]);
         CHECK(applyColor(true).result.ok);
       });
       if (switched.why) std::fprintf(stderr, "switch %u -> %u Hz: %s\n", switched.from, step.hz, switched.why);
@@ -608,13 +608,13 @@ void testInterleavedSlices()
         for (unsigned o = 0; o < 3; ++o) {
           for (unsigned i = 0; i < 3; ++i) {
             const unsigned index = kPccCoef[o][i] / sizeof(uint32_t);
-            const unsigned gain = pcc::encodeGain(pcc::kOne >> (step.warm && o ? o + 1 : 0));
-            const unsigned q16 = (2 * baseDiagonal[d][o] * uint64_t(gain) + 32768) / 65536;
-            const unsigned expected = o != i ? 0 : ((q16 + step.correctionDivisor / 2) / step.correctionDivisor + 1) / 2;
+            const unsigned expected = o != i ? 0 : baseDiagonal[d][o] / step.correctionDivisor;
             CHECK(io.pccActive[d][index] == expected && s.dspp[d].pcc[index] == expected);
           }
         }
       }
+      const uint32_t tint[kUcscWords] = {0x00300256, 0x3c00, 0, 0x34000000, 0, 0, 0x3000, 0x3c000000, 0x3c000000, 0x3c000000, 0x3c000000};
+      CHECK(step.warm ? io.tinted(tint) : !io.ucscActive[0][0] && !io.ucscActive[1][0]);
       CHECK(prepare(0) == Action::initialized && prepare(1) == Action::initialized);
     }
   }
@@ -821,18 +821,17 @@ void testDailyCombo(unsigned hz, bool switchFrom60, bool failReadback)
     const uint64_t matrix[9] = {1ull << 32, 0, 0, 0, (1ull << 32) / divisor, 0, 0, 0, (1ull << 32) / divisor};
     CHECK(state.setMatrix(matrix) == pcc::NightShift::Input::accepted);
     apply(false);
-    const auto blue = io.pccActive[0][kPccCoef[2][2] / 4];
-    if (divisor == 1) {
-      CHECK(!io.pccActive[0][0] && blue == base.dspp[0].words.w[2][2]);
-    } else {
-      CHECK(io.pccActive[0][0] && blue == uint32_t(pcc::encodeGain(pcc::kOne / divisor) + 1) / 2);
-    }
+    // The matrix is the pipes' alone: the PCC stays as the firmware left it.
+    const auto blue = io.ucscActive[0][6];
+    CHECK(blue == (divisor == 1 ? 0x3800u : ucsc::half(pcc::kOne / divisor)));   // off: the gains of the last matrix stay
+    CHECK(io.ucscActive[0][0] == (divisor == 1 ? 0u : 0x00300256u) && io.ucscActive[1][0] == io.ucscActive[0][0]);
+    CHECK(!io.pccActive[0][0] && io.pccActive[0][kPccCoef[2][2] / 4] == base.dspp[0].words.w[2][2]);
     CHECK(pcc::same(last, base) == (divisor == 1));
     show(0, kSplashStride, 0, true);
     CHECK(hw.events == skippedLatch);
     show(1, kSplashStride, 0, true);
     CHECK(hw.events == skippedLatch);
-    CHECK(io.pccActive[0][kPccCoef[2][2] / 4] == blue && io.pccActive[1][kPccCoef[2][2] / 4] == blue);
+    CHECK(io.ucscActive[0][6] == blue && io.ucscActive[1][6] == blue);
   }
   // WC eligibility covers the allocation. A new stride/offset on the same slot still latches.
   show(1, kSplashStride + 64, 64, true);

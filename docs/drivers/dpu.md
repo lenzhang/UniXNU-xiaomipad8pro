@@ -256,6 +256,10 @@ need both counts and PCC snapshots to distinguish a repeat from a missing callba
 The Linux reference is the piano kernel at `b5100d5f2e0b`, under `drivers/gpu/drm/msm/disp/dpu1`.
 The [M4 PCC colour analysis](dpu-m4-pcc-colour.md) gives the full register comparison and the y12q blue-cast evidence.
 
+Since W-664 the matrix is in the UCSC block of the panel's pipes, in linear light, and the PCC keeps the firmware base and the
+brightness correction: [the matrix in linear light](dpu-m4-pcc-colour.md#the-matrix-in-linear-light-w-664). The table below is about the
+PCC.
+
 | Linux reference | M4 path | Comparison |
 |---|---|---|
 | `dpu_crtc.c:45–46,794–817` converts DRM's sign-magnitude S31.32 CTM and discards the sign | `DpuPcc.h` and `DpuNightShift.h` decode Apple's two's-complement S31.32 and apply the unsigned Q16.16 correction | M4 writes signed 18-bit two's-complement words and follows Qualcomm SDE's input-grouped register layout. Optical verification is pending. |
@@ -264,16 +268,17 @@ The [M4 PCC colour analysis](dpu-m4-pcc-colour.md) gives the full register compa
 | `dpu_hw_ctl.c:144–180,394–413` stages DSPP sub-block flushes and triggers CTL once | `DpuPcc.h` stages both DSPP PCC masks before one CTL flush, waits for its latch and reads back both halves | Same order. M4 checks the latch and both sets of register words. |
 
 M4 starts with `native-gop-display-night-shift=1` and `piano-dpu>=1`. M4 owns the two PCC blocks when the legacy PCC argument is
-also present. It captures the enable and nine coefficient words from each DSPP at startup. The worker multiplies the matrix by the
-unsigned correction gain (unity at `0x10000`) and composes it with an enabled firmware base. It retains the last matrix when a
-slider step only sends a correction or sends no callbacks. A location-9 identity restores the captured base, including disabled PCC
-and the original words. All-zero matrices are treated as blanking markers, preserving the last colour across wake.
+also present. It captures the enable and nine coefficient words from each DSPP at startup. The worker writes the matrix to the pipes'
+UCSC and multiplies the firmware base (identity when it is disabled) by the unsigned correction gain (unity at `0x10000`) for the
+PCC. It retains the last matrix when a slider step only sends a correction or sends no callbacks. A location-9 identity turns the UCSC
+off and restores the captured base, including disabled PCC and the original words. All-zero matrices are treated as blanking markers, preserving the last colour across wake.
 An OFF operation with no usable matrix or correction leaves the previous transform in effect. A unity correction preserves
 the selected matrix. M1 received unity alongside its non-identity matrix.
 
 Display wake, a successful `set_digital_out_mode`, and a successful PianoDpu refresh switch replay the desired state. The PCC
-transaction holds the same lock as the flip engine until the latch and read-back finish. Each changed program logs both DSPPs'
-verified words in ascending register order. On a failed transaction the worker attempts to restore the last verified words on both DSPPs.
+transaction holds the same lock as the flip engine until the latch and read-back finish. Each changed program updates the property
+`piano-dpu-night-shift-ucsc`; a line goes to the log when the matrix goes on or off and at a replay. On a failed transaction the worker
+attempts to restore the last verified words in the pipes and on both DSPPs.
 
 **4.5 Panel off/on (B1e, M5a).** With the default display sleep, the backlight goes dark and the DPU keeps scanning. M5a adds
 light sleep and stops fetch using the B1e command path. The DCS packet uses the host command FIFO described by the DSI0 FIFO
@@ -499,7 +504,7 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-cold=0` | 1 | 1: system sleep takes the panel's and the MDSS's power (`DpuCold.h`). 0: the panel's sleep commands only, and the kernel then never asks for the system state (k27 0228, [power.md](../power.md) §3.8) |
 | `piano-dpu-idle-hz=HZ`, `-idle-dark-hz=HZ`, `-idle-ms=MS`, `-idle-deep-ms=MS` | 60, 30, 1100, 0 | its parameters (a 120 Hz VFP-family rate 10..120; 100..600000 ms; 0..600000 ms), live through the matching `machdep.piano_dpu_idle_*` |
 | `piano-dpu-pcc=1` | 0 | B1d: the PCC as found written once (`swap_set_color_matrix` is only logged by NativeGopDisplay, the ICC blocks are declined) |
-| `native-gop-display-night-shift=1` | 0 | M4 location-9 matrix and brightness correction on DSPP0/1 (§4.4.1) |
+| `native-gop-display-night-shift=1` | 0 | M4 location-9 matrix in the panel pipes' UCSC, brightness correction on DSPP0/1 (§4.4.1) |
 | `piano-dpu-pcc-encode=0`, `piano-dpu-pcc-negative=1` | 1, 0 | a diagonal as sent (default: linear → encoded); negative coefficients as two's complement (default: clamped) |
 | `piano-dpu-pcc-test=R,G,B` | none | a test diagonal in thousandths written as the PCC's values after the start (0..4000 each) |
 | `piano-dpu-panel=0\|1` | on | the panel's light sleep (DCS 28/10, wake 11/29) with the engines running; given as `=1`, M5a: engines and scanout fetch stop too, with `piano-backlight=2` and the configured touch driver |
@@ -603,7 +608,7 @@ timed register model (INTF frames and counters, CTL latches at the frame start, 
 candidate place, the command DMA from the FIFO in the blanking, the panel halves following DCS, the store guard, fault injection):
 `dpu_refresh_host.cpp` (the exact twelve stores, one frame and the line window, 100 round trips, both shadow layouts, the anomalies and
 reverts, the policy and a 30 s session), `dpu_pcc_host.cpp` (S31.32 both sign conventions, the product, the gain table against
-pow, S3.15 words, the stores read back by the survey's decoder, the gamma fit), `dpu_panel_host.cpp` (the packet, the stores and
+pow, S3.15 words, the stores read back by the survey's decoder, the gamma fit; the UCSC's words, its one flush with the PCC, its pipes and the colours that come out), `dpu_panel_host.cpp` (the packet, the stores and
 their restore, blanking with and without the hardware's block, refusals, the sleep/wake order and timing, 50 cycles, failures).
 
 Header variables shared between translation units (`DpuHw.h`'s `pageManagedHook` and `dramTopHook`, `VideoHw.h`'s pair): the kext is
@@ -908,13 +913,14 @@ the GUI session and live flips before running the reads. Use M1's `nightshift.js
    Capture a white window spanning both halves with the C920. Keep the window, exposure and white balance fixed.
 2. Run `nightshift.js on 1.0` and wait for the transition to settle. Save the same snapshot, callback counts and C920 frame.
    Look for accepted `set_matrix #` at location 9, `setBrightnessCorrection #` if sent, and
-   `PianoDpu: night shift: PCC read back` with the latched words from both DSPPs. Confirm that both halves warm consistently.
+   `PianoDpu: night shift: UCSC read back` with the same control word for `vig0`, `vig1` and `dma4`. Confirm that both halves and the
+   pointer warm consistently.
 3. Run `nightshift.js strength 0.5`, then `strength 1.0`. Take the same readings after each step. A new matrix or a changed
-   correction should update PCC. A repeated or absent callback should keep both sets of words and the measured colour stable.
+   correction should update `piano-dpu-night-shift-ucsc`. A repeated or absent callback should keep the words and the measured colour stable.
    Compare the IORegistry counters to distinguish repeats from no callbacks. Record the CoreBrightness log as the positive
    control when its slider succeeds without a driver update.
 4. While warm, read both DSPPs after display sleep/wake and after each accepted mode set available in that build. Require the
-   `display wake` or mode-set replay line, the pre-transition PCC words on both halves, and a matching C920 frame. Record any
+   `display wake` or mode-set replay line, the pre-transition UCSC words on the three pipes, and a matching C920 frame. Record any
    mode transition that the profile cannot exercise as pending.
 5. Run `nightshift.js off` and wait for the transition. Require the base words and enable states on both halves and a C920
    frame matching the baseline. If CoreBrightness reports OFF and the counters show no driver update, record OFF as unresolved.

@@ -14,12 +14,13 @@
 //   uintptr_t irqOff(); void irqRestore(uintptr_t)   a few back-to-back stores with nothing in between
 //
 // The store guard (storeAllowed) is the whole list of registers the three slices write: CTL flush words, INTF1/INTF2's timing
-// engine enable, fetch configuration, porch timing and counter enable, the DSPPs' PCC, the DSI controllers' command-DMA words,
+// engine enable, fetch configuration, porch timing and counter enable, the DSPPs' PCC, the UCSC of the panel's pipes (kUcscPipes: never
+// the external output's), the DSI controllers' command-DMA words,
 // video TOTAL, timing shadow words, the panel transaction's DSI host reset, local clock control and the read reply clear, the wake
 // latch's CTL_DSC_FLUSH (with a panel CTL only), and the DPU's INTF underrun status (write-one-to-clear, those two bits only). Never
 // TLMM (so
 // never the panel's reset gpio98 or the supply enables gpio117/118 that switch the KTZ8866's AVDD/AVEE), never the backlight's I2C,
-// the display clocks, the DSI PHYs, VBIF, REGDMA, the SSPPs, the LMs, the DSC or the SMMU.
+// the display clocks, the DSI PHYs, VBIF, REGDMA, anything else of the SSPPs, the LMs, the DSC or the SMMU.
 #pragma once
 #include <stdint.h>
 #include "DpuSurvey.h"
@@ -56,6 +57,9 @@ constexpr uint64_t intfReg(unsigned i, uint32_t off) { return kMdp + kIntfBase +
 constexpr uint64_t ctlReg(unsigned c, uint32_t off) { return kMdp + kCtlBase + uint64_t(kCtlStride) * c + off; }
 constexpr uint64_t pccReg(unsigned d, uint32_t off) { return kMdp + kDsppBase + uint64_t(kDsppStride) * d + kPcc + off; }
 constexpr uint64_t dsiReg(unsigned l, uint32_t off) { return kDsi[l] + off; }
+// The pipes that ever scan on the panel's CTL: the base pair VIG0 and VIG1 and the cursor's DMA4, rect 0 of each (DpuOverlayPlan.h).
+constexpr unsigned kUcscPipes[] = {0, 1, 8};
+constexpr uint64_t ucscReg(unsigned pipe, unsigned word) { return kMdp + kPipes[pipe].base + kUcsc + 4 * word; }
 
 // The DSI 6G words the slices write, offsets from the controller's base (DpuHw.h counts like the hardware: msm's dsi.xml + 4).
 // Command DMA (msm dsi.xml CMD_DMA_CTRL 0x38, DMA_LEN 0x48, TRIG_CTRL 0x80, TRIG_DMA 0x8c, INTR_CTRL 0x10c, TEST_PATTERN_GEN_CTRL
@@ -102,6 +106,8 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int p
   }
   for (unsigned d = 0; d < kDsppCount; ++d)
     if (pa == pccReg(d, 0) || (pa >= pccReg(d, 0x10) && pa <= pccReg(d, 0x30))) return true;
+  for (unsigned p : kUcscPipes)
+    if (pa >= ucscReg(p, 0) && pa < ucscReg(p, kUcscWords)) return true;
   for (unsigned l = 0; l < 2; ++l) {
     if (panelCtl >= 0 && unsigned(panelCtl) < kCtlCount) {
       if (pa == dsiReg(l, kDsiSwReset)) return v <= 1;

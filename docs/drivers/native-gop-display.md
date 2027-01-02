@@ -625,8 +625,9 @@ frames, `set_block` 0x33 (matrix) and 0x34 (curve). All addresses are the 27.3 s
   would have passed, as a black panel.
 - A refusal only makes a log line. QuartzCore does not convert the colour on the GPU instead; the conversion was lost.
 - The blocks are a pipeline of 8 matrices with curves between them; two matrices are per layer, before the blend. The DPU's PCC is one
-  matrix after the blend, with no offsets, and belongs to Night Shift. The per-layer steps need each pipe's own colour block, the
-  curves need the DSPP's gamma block through REGDMA. Neither is built. When they are, publish true.
+  matrix after the blend, with no offsets, and holds Night Shift's brightness correction. The per-layer steps need each pipe's own
+  colour block (UCSC; the panel's base and pointer use it for the Night Shift matrix since W-664), the curves
+  need the DSPP's gamma block through REGDMA. Neither is built. When they are, publish true.
 - Night Shift and True Tone do not use the blocks while the key is false: they come through `set_matrix` location 9
   (`update_color_matrix` 0x18e1e54cc) and `setBrightnessCorrection`.
 - Still missing, as before: an app's own gamma ramp (`CGSetDisplayTransferBy...`; `set_cg_curve` 0x18e21044c logs that the display does

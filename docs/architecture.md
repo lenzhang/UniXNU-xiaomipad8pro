@@ -46,8 +46,8 @@ stack entries. [Native kext manifest](../configs/k27-native-kexts.txt) · [Nativ
 ## Display, GPU and media paths
 
 - **PianoDpu.** M2 adds an opt-in scanout cache-clean skip when the write-combined backing is verified, with a full clean as
-  fallback. M3 defines 60, 90, 120 and 144 Hz timings and verifies the selected fixed mode. M4 routes Night Shift through
-  PCC coefficients. The reference daily build uses 60 Hz flips with refresh switching, Night Shift routing and native panel
+  fallback. M3 defines 60, 90, 120 and 144 Hz timings and verifies the selected fixed mode. M4 puts the Night Shift
+  and True Tone matrix into the pipes' UCSC block, in linear light. The reference daily build uses 60 Hz flips with refresh switching, Night Shift routing and native panel
   sleep off. Fixed 120/144 Hz scanout and the unlocked Night Shift sweep have RAM qualification.
   [M2 cache policy](drivers/dpu-m2-analysis.md) · [M3 refresh modes](drivers/dpu-m3.md) · [M4 colour](drivers/dpu-m4-pcc-colour.md) · [Support status](STATUS.md)
 - **PianoA830.** Every buffer object is backed by VM pages: the paged path (the installed default) or the BO pool cut from

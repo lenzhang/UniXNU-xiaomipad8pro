@@ -2,7 +2,8 @@
 
 The original M4 investigation below covers PCC register encoding. The
 [location-9 boot-reference fix](#location-9-boot-reference) covers the remaining warm
-Night Shift OFF state and records the 2026-11-27 RAM qualification. **Owner decision
+Night Shift OFF state and records the 2026-11-27 RAM qualification. Since W-664 the matrix is no
+longer in the PCC: [the matrix in linear light](#the-matrix-in-linear-light-w-664). **Owner decision
 (2026-11-27, `OWNER-0749`):** `y12t` install with Night Shift daily routing ON is
 APPROVED (combinable with DPU M2 promotion if safe, with backup, SHA-256, read-back
 verify, and a ready rollback).
@@ -225,12 +226,13 @@ contributor metadata. The trace establishes the transform's linear-light
 semantics and the transport. The live policy behind the captured warm
 baseline and the DCP firmware's transfer-block order remain unknown.
 QuartzCore has separate gamma and ICC paths. NativeGopDisplay publishes
-synthetic sRGB primaries, D65 xy and gamma 2.2.
+synthetic sRGB primaries, D65 xy and gamma 2.2. For the panel's measured primaries see
+[below](#what-the-measured-primaries-change).
 
 PianoDpu retains the input-grouped, signed PCC words and single CTL latch
 from the M4 encoding fix. The Qualcomm catalog places PCC v6 and GC v2
 in separate blocks at DSPP + `0x1700` and `0x17c0`. Native routing programs
-PCC only. [M4 register layout and source references](#references-and-register-layout)
+PCC only (until W-664). [M4 register layout and source references](#references-and-register-layout)
 
 ### Boot-reference cancellation and replay
 
@@ -264,7 +266,51 @@ python3 tooling/native/pcc-gray.py --expect off "$NS_TEST_DIR/ns-off-dpu.txt"
 python3 tooling/native/pcc-gray.py --expect warm "$NS_TEST_DIR/ns-warm-dpu.txt"
 ```
 
-The [gray grader](../../tooling/native/pcc-gray.py) checks both DSPPs.
+The [gray grader](../../tooling/native/pcc-gray.py) checks both DSPPs, and with them the
+pipes' UCSC when the snapshot has its lines.
 OFF accepts unity gray within 2%, including bypass. Warm requires both
 PCCs enabled and `R >= G >= B` with `R >= 0.9`. The earlier grader's
 minimum for every channel rejected full warmth when blue reached 0.059.
+
+## The matrix in linear light (W-664)
+
+The PCC multiplies gamma-encoded values. Scaling the matrix's rows for that is exact for greys only. With the True Tone matrix of the
+first capture, full red, green and blue must become 244/0/0, 82/235/0 and 34/11/220; they became 231/0/0, 21/235/0 and 3/0/225. At Night
+Shift's warmest: 210/0/0, 150/165/0 and 58/19/102, and they became 166/0/0, 79/167/0 and 10/1/159 (host tests, 8 bits a channel).
+
+Each VIG and DMA pipe has a UCSC block before the blend: de-gamma, a matrix, re-gamma, in floating point.
+[`DpuUcsc.h`](../../package/PianoDpu/DpuUcsc.h) puts the matrix there, in the three pipes of the panel's CTL (VIG0, VIG1 and the pointer's
+DMA4), in the same CTL flush as the PCC. The PCC keeps the firmware base and the brightness correction. Both curves are gamma 2.2, the
+exponent used before, so greys stay as they were. Adapted from onepluspad-2pro-macos `ab1b60ab`, the same SM8750.
+
+| Fact | Source |
+| --- | --- |
+| The block at pipe + `0x700` for rectangle 0 (`0x1700` for rectangle 1), version 1.1, on every VIG and DMA pipe | Qualcomm `sun-sde-common.dtsi:305-351` |
+| Control word `+0x0`: IGC enable bit 1 and curve 8-10, CSC enable 2, GC enable 4 and curve 5-7, conversions 20 and 21, un-premultiply 0 and 18, alpha dither 17. Ours is `0x00300256` | `sde_hw_color_proc_v4.c:902-1261` |
+| Coefficients `+0x4` to `+0x28`: two a word, the low half first; a row is three gains and an offset, then the clamps | the same function, `msm_drm_pp.h:840-845` |
+| The coefficients are IEEE half floats | inferred: Qualcomm's display HAL writes that format for the same type (`drm_plane.cpp:196-216`), and the sister project's tablet gave another picture for each of 123 strengths |
+
+Qualcomm: `OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750` at `cc463675855a`; the HAL: LineageOS
+`android_hardware_qcom_display`, display-core, at `2a8af58154f2`.
+
+- **Only the panel.** The store guard takes UCSC addresses of these three pipes and no other. The external output scans DMA0 to DMA2 on
+  CTL1 and keeps its own colours. If a pipe of another owner ever scanned on the panel's CTL, the change is refused as a whole.
+- **One flush.** Pipes that scan are flushed with the DSPPs, under the flip engine's lock. The hidden pointer's words wait in its
+  registers and latch with the flush that shows it. Flips, direct scanout, scaling and the pointer never write the block.
+- **Power.** A light sleep and a rate change keep the block; their replay writes both again. After a system sleep the cold path writes the
+  words from the driver's own copy before the pipes start, because Qualcomm's driver only relies on the control word to read back.
+- **Cost.** An unchanged matrix costs a comparison and no register access. Nothing is added to a flip. A step of the fade is 33 more
+  stores and one property.
+- **Seen from outside.** `ioreg -rc PianoDpu -d1 | grep night-shift-ucsc` shows the control words of the three pipes, the gains and the
+  PCC enables of the last change; `machdep.piano_dpu_snapshot` reads the registers themselves. The log has a `night shift: UCSC read back`
+  line when the matrix goes on or off and at a replay.
+
+### What the measured primaries change
+
+The display override tells macOS the panel's own primaries (W-654, [display.md](display.md)). The numbers of the location-9 matrix do not
+change with it: CoreBrightness builds the matrix with a constant sRGB/D65 basis (`_Mrgb2xyzD65`, `0x1be8780a8` in 27.3.1) and QuartzCore
+only ramps and sends it. It still is a matrix for linear light, but the frame buffer's numbers are now the panel's primaries, so its
+basis is not quite theirs. Computed for this panel, as sent against converted to the panel's basis: at most ΔE 1.1 with True Tone; white
+4.7, green 2.9 and blue 5.4 at half Night Shift; white 9.8, green 5.2 and blue 6.6 at the warmest (255/162/71 against 249/165/85). The
+fault repaired here was ΔE 8.8 for green with True Tone and 20 to 41 for red, green and blue at the warmest. macOS sends the same matrix
+to every display that has no ICC blocks, so the driver applies it as sent.

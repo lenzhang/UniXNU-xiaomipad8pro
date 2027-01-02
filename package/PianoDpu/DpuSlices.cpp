@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PianoDpu's writing slices in the kernel: B1c refresh (DpuRefresh.h), B1d Night Light (DpuPcc.h), B1e panel sleep (DpuPanel.h);
+// PianoDpu's writing slices in the kernel: B1c refresh (DpuRefresh.h), B1d Night Light (DpuPcc.h, DpuUcsc.h), B1e panel sleep (DpuPanel.h);
 // docs/drivers/dpu.md §4.3-4.5 (design), §6 (arguments), §8 (test images and expected lines). Each slice is inert without its own
 // argument, and all of them need piano-dpu >= 1: the read-only survey (PianoDpu.cpp) runs first and is waited for, so every boot
 // that writes also logs what it found. The worker owns the writing slices between mode calls. A synchronous mode caller
@@ -17,7 +17,7 @@
 //   piano-dpu-pcc-encode=0               matrices as macOS sends them (default: from linear light to the encoded values)
 //   piano-dpu-pcc-negative=1             negative coefficients as two's complement S3.15 (default: clamped to 0)
 //   piano-dpu-pcc-test=R,G,B             a diagonal in thousandths written as the PCC's values after the start (e.g. 1000,1000,500)
-//   native-gop-display-night-shift=1      the location-9 matrix and correction through DSPP0/1
+//   native-gop-display-night-shift=1      the location-9 matrix in the panel pipes' UCSC, the correction in the PCC of DSPP0/1
 //   piano-dpu-panel=1                    the panel's light sleep with display sleep (NativeGopDisplay calls PianoDpuPanel);
 //                         absent default 1 (installed, with the m5 trace); 0: off, 2+: on without the trace
 //   piano-dpu-panel-engines=0            DCS only: the timing engines keep running
@@ -156,7 +156,7 @@ struct Page {
   IOMemoryMap *map;
   uintptr_t va;
 };
-constexpr unsigned kMaxPages = 40;
+constexpr unsigned kMaxPages = 48;
 Page gPages[kMaxPages];
 unsigned gPageCount, gMapFailures, gRefused, gIrqOffMisses;
 uint64_t gLoads, gStores;
@@ -429,6 +429,8 @@ bool premap()
                          pccReg(2, 0), pccReg(3, 0), dsiReg(0, 0), dsiReg(1, 0)};
   for (uint64_t pa : at)
     if (!pageVa(pa)) return false;
+  for (unsigned p : kUcscPipes)
+    if (!pageVa(ucscReg(p, 0))) return false;
   for (unsigned c = 0; c < kCtlCount; ++c)
     if (!pageVa(ctlReg(c, 0))) return false;
   return true;
@@ -472,6 +474,7 @@ struct Shared {
 LivePath gPath;
 bool gAsleep, gEnginesStopped, gRefreshBroken, gPanelBroken, gPanelUnsafe, gPccBroken;
 bool gNightShiftVerified;
+bool gNightShiftOn;   // the last change left the UCSC's matrix on
 pcc::Replay gNightShiftReplay;
 IOReturn gModeFailure = kIOReturnSuccess;
 // A rate change and its way back that both failed their check (W-462): the rate the panel's wake writes again, 0: none.
@@ -829,21 +832,24 @@ void nightShiftUpdateLocked(bool replay, const char *why, uint32_t timeoutUs = 6
   if (a.ok) {
     gNightShiftVerified = true;
     gNightShiftReplay.verified();
-    if (changed || replay) {
-      for (unsigned i = 0; i < pianodpu::kDsppCount; ++i) {
-        if (!(wanted.mask & (1u << i))) continue;
-        const auto &w = a.readback[i];
-        note("night shift: PCC read back apply %u, %s, en %x, %d us; DSPP%u %05x %05x %05x | %05x %05x %05x | %05x %05x %05x",
-             gPccApplies, why, a.enable[i], a.latchUs, i, w[0][0], w[1][0], w[2][0], w[0][1], w[1][1], w[2][1],
-             w[0][2], w[1][2], w[2][2]);
-      }
-    }
+    // The matrix in force: the pipes' control words, the first pipe's gains (half floats, two a word) and the PCC enables.
+    const auto &u = update.pipes.readback;
+    const uint32_t *w = u[0];
+    char line[160];
+    snprintf(line, sizeof line, "vig0 %08x vig1 %08x dma4 %08x gains %08x %08x %08x %08x %08x %08x pcc %x%x",
+             u[0][0], u[1][0], u[2][0], w[1], w[2], w[3], w[4], w[5], w[6], a.enable[0] & 1u, a.enable[1] & 1u);
+    gService->setProperty("piano-dpu-night-shift-ucsc", line);
+    // True Tone and Night Shift fade in hundreds of steps: a switch between on and off and a replay are worth a line.
+    const bool on = w[0] & ucsc::kOn;
+    if (on != gNightShiftOn || replay)
+      note("night shift: UCSC read back apply %u, %s, pipe flush %08x, %d us; %s", gPccApplies, why, update.pipes.flush, a.latchUs, line);
+    gNightShiftOn = on;
   } else {
     ++gPccFailures;
     gNightShiftVerified = update.restored;
     gPccBroken = !update.restored;
     if (!gPccBroken) gNightShiftReplay.defer(nowMs());
-    note("night shift: %s failed: %s; previous PCC restore %s%s", why, a.why, update.restored ? "verified" : "failed",
+    note("night shift: %s failed: %s; previous colour restore %s%s", why, a.why, update.restored ? "verified" : "failed",
          gPccBroken ? "; disabled for this boot" : "");
   }
 }

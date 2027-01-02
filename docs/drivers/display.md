@@ -241,7 +241,8 @@ The driver's own attributes still say sRGB. What macOS writes into the panel's c
 and replaces a stored profile whose tags differ. The numbers are the maker's measurement of this panel, the inverse of `lcm_array` in
 `/odm/etc/mdss_dsi_p81_35_02_0b_dualdsi_dsc_vid_mi.xml` (the `42_02_0a` panel's file has the same): red 0.679/0.310, green 0.287/0.665,
 blue 0.150/0.037, white 0.296/0.316. The maker's own sRGB table for the panel (`disp0/…/miLut_0.txt`) sends full red as 3387/124/55 of
-4095; without the override's numbers macOS sent 4095/0/0.
+4095; without the override's numbers macOS sent 4095/0/0. The Night Shift and True Tone matrix does not follow these numbers:
+[what the measured primaries change](dpu-m4-pcc-colour.md#what-the-measured-primaries-change).
 
 ### 7. Kernel archive / component
 

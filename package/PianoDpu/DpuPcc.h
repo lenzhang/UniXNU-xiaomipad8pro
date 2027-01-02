@@ -14,8 +14,8 @@
 //   PianoDpuGammaTable: 3 channels of (1 word + 256 32-bit entries), 771 words, the iOS
 //     gamma table layout open-source night-light tools wrote (GammaThingy's data[j + 0x001/0x102/0x203]). Three
 //     ramps that are scaled copies of each other are a PCC diagonal exactly (scale of the brightest channel = 1.0).
-// The matrix is linear light (a display pipeline applies it between de-gamma and re-gamma) and the PCC works on the encoded values:
-// encode() converts it (piano-dpu-pcc-encode=0: as sent). B1d clamps negative coefficients to 0 unless
+// The PCC works on the encoded values, where a matrix for linear light is right for greys only. Location 9's (True Tone, Night Shift)
+// goes to the pipes' UCSC instead (DpuUcsc.h). B1d's piano-dpu-pcc=1 converts with encode() (piano-dpu-pcc-encode=0: as sent). It clamps negative coefficients to 0 unless
 // piano-dpu-pcc-negative=1. M4 uses 18-bit two's complement by default.
 #pragma once
 #include "DpuSlices.h"
@@ -91,10 +91,10 @@ inline Decoded decodeS3132(const uint64_t raw[9], bool acceptSignMagnitude = tru
 }
 
 // a * b (b applied first), Q16.16, rounded and clamped.
-inline Matrix multiply(const Matrix &a, const Matrix &b, int32_t limit = 8 * kOne)
+inline Matrix multiply(const Matrix &a, const Matrix &b)
 {
+  constexpr int32_t limit = 8 * kOne;
   Matrix r{};
-  if (limit <= 0) return r;
   for (unsigned o = 0; o < 3; ++o)
     for (unsigned i = 0; i < 3; ++i) {
       // Sum the whole and fractional parts separately. Three full-width products can overflow int64_t.
@@ -265,9 +265,10 @@ struct Apply {
   uint32_t enable[kDsppCount] = {};
   uint32_t readback[kDsppCount][3][3] = {};   // [DSPP][output][input]
 };
-// Stage all DSPPs before the CTL flush at the next frame start, then read back each DSPP.
+// Stage all DSPPs before the CTL flush at the next frame start, then read back each DSPP. pipes: CTL_FLUSH bits of pipes the caller
+// staged, latched with them.
 template <class Io>
-Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCount], uint32_t timeoutUs = 60000)
+Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCount], uint32_t timeoutUs = 60000, uint32_t pipes = 0)
 {
   Apply a;
   a.dspps = p.dspps;
@@ -295,8 +296,8 @@ Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCo
     a.why = "a PCC staging store was refused";
     return a;
   }
-  wr(ctlReg(unsigned(p.ctl), kCtlFlush), kFlushDspp);
-  a.latchUs = waitFlush(io, unsigned(p.ctl), kFlushDspp, timeoutUs);
+  wr(ctlReg(unsigned(p.ctl), kCtlFlush), kFlushDspp | pipes);
+  a.latchUs = waitFlush(io, unsigned(p.ctl), kFlushDspp | pipes, timeoutUs);
   bool same = true;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((a.dspps >> d) & 1u)) continue;
@@ -309,7 +310,7 @@ Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCo
       }
   }
   if (a.refused) a.why = "the store guard refused a store";
-  else if (a.latchUs < 0) a.why = "CTL_FLUSH bit 29 did not clear before its deadline (are the engines running?)";
+  else if (a.latchUs < 0) a.why = "CTL_FLUSH bit 29 or a pipe's did not clear before its deadline (are the engines running?)";
   else if (!same) a.why = "a PCC word did not read back";
   else {
     a.ok = true;

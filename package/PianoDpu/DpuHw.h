@@ -102,6 +102,10 @@ constexpr uint32_t kSrcSize = 0x00, kSrcXy = 0x08, kOutSize = 0x0c, kOutXy = 0x1
                    kSrcSizeRec1 = 0x16c, kMultirect = 0x170, kSrcFormatRec1 = 0x174, kUnpackRec1 = 0x178, kOpModeRec1 = 0x17c;
 // Multirect (MULTIRECT_OPMODE): bit 0 rect 1 enabled (as written by msm: the rect index ORed in), bit 2 time-multiplexed (else
 // parallel). Rect 0 fetches from SRC0 (plane 0) / SRC2, rect 1 from SRC1 / SRC3; YSTRIDE0 = rect 1 pitch << 16 | rect 0 pitch.
+// UCSC v1.1, on every pipe (Qualcomm's sun-sde-common.dtsi qcom,sde-ucsc-*; rect 1 has its own at 0x1700, unused here): the control
+// word, then ten words of the matrix's coefficients (DpuUcsc.h).
+constexpr uint32_t kUcsc = 0x700;
+constexpr unsigned kUcscWords = 11;
 
 // -------------------------------------------------------------------------------------------------------------------- CTL
 // CTL0..5 at 0x15000 + 0x1000 n (msm catalog). DPU 12 has no CTL_LAYER blend registers: the blend stages are in the LMs, the CTL

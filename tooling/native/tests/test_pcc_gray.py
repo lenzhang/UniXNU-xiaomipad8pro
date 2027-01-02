@@ -84,6 +84,21 @@ class PccGrayTests(unittest.TestCase):
         self.assertEqual(self.run_cli(text, "off").returncode, 0)
         self.assertEqual(self.run_cli(text, "warm").returncode, 1)
 
+    def test_warm_in_the_pipes_ucsc(self):
+        # Rows 1 .125 0 | -.25 .75 0 | 0 0 .5 with the PCC in bypass: white at 1, .5^(1/2.2), .5^(1/2.2).
+        warm = "control 00300256 gains 30003c00 00000000 | 3a00b400 00000000 | 00000000 00003800"
+        text = snapshot(CAPTURES["base"], "00000000") + "".join(f"\nucsc {p}: {warm}" for p in ("VIG0", "VIG1", "DMA4"))
+        for _, (r, g, b), enabled in grader.responses(text):
+            self.assertTrue(enabled)
+            self.assertAlmostEqual(r, 1, delta=.001)
+            self.assertAlmostEqual(g, .730, delta=.001)
+            self.assertAlmostEqual(b, .730, delta=.001)
+        self.assertEqual(self.run_cli(text, "warm").returncode, 0)
+        self.assertEqual(self.run_cli(text, "off").returncode, 1)
+        # One half without its matrix is a fault, and off everywhere is off.
+        self.assertEqual(self.run_cli(text.replace("VIG1: control 00300256", "VIG1: control 00000000"), "warm").returncode, 1)
+        self.assertEqual(self.run_cli(text.replace("control 00300256", "control 00000000"), "off").returncode, 0)
+
     def test_both_halves_must_pass(self):
         text = snapshot(CAPTURES["warm"]).splitlines()[0] + "\n"
         text += snapshot("08000 00000 00000 | 00000 04000 00000 | 00000 00000 06000").splitlines()[1]

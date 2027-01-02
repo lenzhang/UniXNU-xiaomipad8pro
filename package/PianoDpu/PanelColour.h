@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Each active mixer needs its own PCC. Compose the profile and requested white point
+// Each active mixer needs its own PCC, each pipe the white point in its UCSC. Compose the profile
 // before staging either half, with the firmware words as the immutable base.
 #pragma once
 #include "DpuNightShift.h"
@@ -53,7 +53,7 @@ bool captureColour(Io &io, const LivePath &path, PanelColour &base)
 
 inline bool same(const PanelColour &a, const PanelColour &b)
 {
-  if (a.mask != b.mask) return false;
+  if (a.mask != b.mask || a.ucsc != b.ucsc) return false;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!(a.mask & (1u << d))) continue;
     if (a.dspp[d].enabled != b.dspp[d].enabled) return false;
@@ -66,9 +66,9 @@ inline bool same(const PanelColour &a, const PanelColour &b)
 
 inline PanelColour panelPrograms(const PanelColour &base, const NightShift &night, const Matrix &profile)
 {
-  if (night.neutral() && isIdentity(profile)) return base;
-  PanelColour result;
-  result.mask = base.mask;
+  PanelColour result = base;
+  result.ucsc = night.ucsc();
+  if (!night.corrects() && isIdentity(profile)) return result;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!(result.mask & (1u << d))) continue;
     Matrix firmware = identity();
@@ -76,8 +76,7 @@ inline PanelColour panelPrograms(const PanelColour &base, const NightShift &nigh
       for (unsigned o = 0; o < 3; ++o)
         for (unsigned i = 0; i < 3; ++i)
           firmware.m[o][i] = pccSignedQ15(base.dspp[d].words.w[o][i]) * 2;
-    // Profile in the framebuffer's encoded space first. Keep the signed
-    // Night Shift coefficients and independent correction on both halves.
+    // Profile in the encoded space first, then the firmware's matrix and the correction.
     result.dspp[d] = {pccWords(multiply(night.corrected(firmware), profile), true), true};
   }
   return result;
@@ -102,9 +101,9 @@ NightShiftApply applyPanelColour(Io &io, const LivePath &path, const PanelColour
   if (io.rd(flush)) return update;
   timeoutUs = latchBudget(path, timeoutUs);
   update.attempted = true;
-  update.result = applyPrograms(io, path, wanted.dspp, timeoutUs);
+  update.result = applyColour(io, path, wanted, timeoutUs, &update.pipes);
   if (update.result.ok) last = wanted;
-  else if (!io.rd(flush)) update.restored = applyPrograms(io, path, last.dspp, timeoutUs).ok;
+  else if (!io.rd(flush)) update.restored = applyColour(io, path, last, timeoutUs).ok;
   return update;
 }
 

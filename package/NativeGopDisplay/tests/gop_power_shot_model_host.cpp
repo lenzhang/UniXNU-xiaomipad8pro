@@ -472,10 +472,9 @@ void testNightShiftReplay()
     const auto checkRegisters = [&] {
         for (unsigned d = 0; d < 2; ++d) {
             CHECK(m.io.pccActive[d][0] == 1);
-            CHECK(m.io.pccActive[d][4] == 0x4000);  // encoded white point, then half brightness in Q15
-            CHECK(m.io.pccActive[d][8] == 0x3828);
-            CHECK(m.io.pccActive[d][12] == 0x2eb4);
+            for (unsigned c : {4u, 8u, 12u}) CHECK(m.io.pccActive[d][c] == 0x4000);  // half brightness in Q15
         }
+        CHECK(m.io.tinted(wanted.ucsc.w) && wanted.ucsc.w[0] == pianodpu::ucsc::kControl);  // the white point, in linear light
         CHECK(pcc::same(m.last, wanted));
     };
     checkRegisters();
@@ -486,6 +485,7 @@ void testNightShiftReplay()
     const auto losePcc = [&] {
         std::memset(m.io.pccActive, 0, sizeof m.io.pccActive);
         std::memset(m.io.pccShadow, 0, sizeof m.io.pccShadow);
+        m.io.loseUcsc();
     };
     losePcc();
     m.powerChange(1, 1);

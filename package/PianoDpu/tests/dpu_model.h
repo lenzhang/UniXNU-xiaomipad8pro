@@ -6,6 +6,7 @@
 //     VSYNC_PERIOD_F0 is a shadow taken at a CTL INTF flush;
 //   - the CTL: FLUSH bits latch at INTF1's frame start. A stopped CTL consumes a route change after SW_RESET and START.
 //   - the DSPPs' PCC words: shadows taken at a CTL DSPP flush (CTL_DSPP_n_FLUSH bit 4);
+//   - the pipes' UCSC words: shadows taken at a CTL flush with the pipe's bit;
 //   - each DSI controller's video TOTAL with its timing shadow (DB mode + 0x1e8, flush + 0x1e4), latched at
 //     its INTF's frame start; a frame whose DSI and INTF totals differ, or a TOTAL that changes inside a frame, is a glitch and sets
 //     the INTF's underrun bit in DPU TOP0 (cleared by INTR_CLEAR);
@@ -57,6 +58,7 @@ struct Dpu {
   bool engineStuck[2] = {false, false}; // EN = 0 does not stop INTF1 / INTF2
   bool engineDead[2] = {false, false};  // EN = 1 does not start it
   bool flushStuck = false;              // CTL_FLUSH never latches
+  uint32_t flushHeld = 0;               // CTL_FLUSH bits that never clear
   unsigned timingFlushDelay = 0;       // skip this many master edges before the timing CTL latch
   unsigned dsiTimingDelay[2] = {};     // skip this many local edges before each DSI timing latch
   bool modeWrites = false;              // M3's extra INTF timing registers are writable
@@ -69,7 +71,7 @@ struct Dpu {
   uint32_t votedMinFetchLineNs = 0;    // model's service limit after a successful vote
   bool handleUnderrunIrq = false;
   uint32_t irqUnderruns = 0;
-  bool resetPccOnTimingChange = false;
+  bool resetPccOnTimingChange = false;   // the DSPPs' PCC and the pipes' UCSC lose their words
   uint32_t oversleepUs = 0;             // every blocking sleep ends this much late (IOSleep's own latency)
   uint64_t porchHiddenUntil = 0;        // until then no read of INTF1's line counter falls in the front porch (every window missed)
   unsigned lateDmas = 0;               // delay this many DMA completions past a short front porch
@@ -126,6 +128,7 @@ struct Dpu {
   uint32_t latchedMaster = kDsiIntfMaster;
   uint64_t ctlResetDoneNs = 0;
   uint32_t pccShadow[4][13] = {}, pccActive[4][13] = {};
+  uint32_t ucscActive[kPipeCount][kUcscWords] = {};
   uint32_t topStatus = 0;
   struct Half {
     bool displayOn = true, sleeping = false;
@@ -195,6 +198,20 @@ struct Dpu {
   {
     return pixelsLatched && intf[1].on && intf[2].on && half[0].displayOn && half[1].displayOn && !half[0].sleeping && !half[1].sleeping;
   }
+  void loseUcsc()
+  {
+    for (unsigned p = 0; p < kPipeCount; ++p)
+      for (unsigned k = 0; k < kUcscWords; ++k) regs[ucscReg(p, k)] = ucscActive[p][k] = 0;
+  }
+  // The panel's base pair shows these UCSC words, and the cursor's pipe holds them for the flush that shows it.
+  bool tinted(const uint32_t (&want)[kUcscWords]) const
+  {
+    for (unsigned k = 0; k < kUcscWords; ++k) {
+      const auto cursor = regs.find(ucscReg(kUcscPipes[2], k));
+      if (ucscActive[0][k] != want[k] || ucscActive[1][k] != want[k] || (cursor == regs.end() ? 0 : cursor->second) != want[k]) return false;
+    }
+    return true;
+  }
   void latchCtl(bool atStart = false)
   {
     if (!ctlFlush || flushStuck) return;
@@ -233,12 +250,17 @@ struct Dpu {
     if (timingChanged && resetPccOnTimingChange) {
       for (unsigned d = 0; d < 2; ++d)
         for (unsigned k = 0; k < 13; ++k) pccActive[d][k] = pccShadow[d][k] = 0;
+      loseUcsc();
     }
     if (ctlFlush & kFlushDspp)
       for (unsigned d = 0; d < 4; ++d)
         if (dsppFlush[d] & kDsppFlushPcc)
           for (unsigned k = 0; k < 13; ++k) pccActive[d][k] = pccShadow[d][k];
-    ctlFlush = ctlIntfFlush = 0;
+    for (unsigned p = 0; p < kPipeCount; ++p)
+      if ((ctlFlush >> kPipes[p].flushBit) & 1u)
+        for (unsigned k = 0; k < kUcscWords; ++k) ucscActive[p][k] = regs[ucscReg(p, k)];
+    ctlFlush &= flushHeld;
+    ctlIntfFlush = 0;
     for (unsigned &f : dsppFlush) f = 0;
   }
   void checkFrame(unsigned i)

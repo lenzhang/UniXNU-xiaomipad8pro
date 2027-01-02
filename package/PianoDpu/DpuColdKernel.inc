@@ -187,7 +187,7 @@ void coldAction(bool wake)
       IOLockLock(lock);
       const sleep_scanout::DisplayPolicy policy{true, flipPanelPaused(), dp::dpOwnsDisplayResources(), gEnginesStopped};
       IOLockUnlock(lock);
-      if (gCold.enter(gColdIo, policy, hz)) {
+      if (gCold.enter(gColdIo, policy, hz, gNightShiftLast.ucsc)) {
         gEnginesStopped = true;
         publish();
         note("cold #%u: %s %s, %u stores, %llu us, MMCX sleep zero %u", gCold.scan.seq, gCold.step, gCold.why,

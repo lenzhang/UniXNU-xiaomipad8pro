@@ -40,11 +40,15 @@ void verify(model::Dpu &io, Timing t)
   CHECK(!io.irqDepth && io.refused.empty());
 }
 
+// True Tone's matrix, on through every change.
+constexpr ucsc::Words kTint = ucsc::words(pcc::Matrix{{{pcc::kOne, 0, 0}, {0, pcc::kOne / 2, 0}, {0, 0, pcc::kOne / 4}}});
+
 m::Result change(model::Dpu &io, Timing from, Timing to)
 {
   const m::Options opt{.fixedHz = 120, .runtime = true, .nativeModes = true, .previousHz = from.hz};
   pcc::PanelPcc last;
   CHECK(pcc::capturePanelPcc(io, readPath(io), last));
+  last.ucsc = kTint;
   return m::switchRuntime(io, to.hz, opt, [] {}, [&] {
     return m::replayModePcc(io, readPath(io), last, m::frameBudgetUs(60));
   });
@@ -69,6 +73,7 @@ void transition(Timing from, Timing to)
   CHECK(r.rate.milliHz > to.hz * 980 && r.rate.milliHz < to.hz * 1020);
   verify(io, to);
   for (unsigned l = 0; l < 2; ++l) CHECK(io.pccActive[l][0] == 1 && io.pccActive[l][4] == 0x8000 - l);
+  CHECK(io.tinted(kTint.w));
   const bool group = from.b2 != to.b2 || from.b3 != to.b3;
   if (group && from.hz == 60) {   // the pen clear: three low-power writes a link ahead of the group
     for (unsigned i = 0; i < 6; ++i) CHECK(io.dcs.at(first + i).lowPower);

@@ -34,6 +34,7 @@
 #include "DpuSurvey.h"
 #include "DpuPanel.h"
 #include "DpuScaleFilter.h"
+#include "DpuUcsc.h"
 
 namespace pianodpu {
 namespace cold {
@@ -280,9 +281,12 @@ constexpr DpuList dpuList()
     for (uint32_t w : kIntfWords) l.add(kMdp + kIntfBase + kIntfStride * i + w);
   for (unsigned c = 0; c < kCtlCount; ++c)
     for (uint32_t w : kCtlWords) l.add(kMdp + kCtlBase + kCtlStride * c + w);
+  for (unsigned p : slices::kUcscPipes)   // last: kUcscFirst
+    for (unsigned k = 0; k < kUcscWords; ++k) l.add(slices::ucscReg(p, k));
   return l;
 }
 constexpr DpuList kDpu = dpuList();
+constexpr unsigned kUcscFirst = kDpu.n - ucsc::kBlockCount * kUcscWords;
 static_assert(kDpu.n < sizeof kDpu.off / sizeof kDpu.off[0], "the DPU word list");
 constexpr unsigned kDpuUbwcWords = 3;   // kDpu.off[0..2]: MDSS top, written with the clocks, before VBIF
 
@@ -346,6 +350,15 @@ struct Snapshot {
   uint32_t vbifClkOn = 0, vbif[kVbifWords] = {};
   uint32_t dpu[kDpu.n] = {}, intrEn = 0, intr2En = 0;
   uint32_t dsiWord(unsigned l, uint32_t off) const { return dsi[l][dsiIndex(off)]; }
+  // After capture(): the matrix of a block that is on, as the driver wrote it. Nothing says that its coefficients read back.
+  void setUcsc(const ucsc::Words &words)
+  {
+    for (unsigned b = 0; b < ucsc::kBlockCount; ++b) {
+      uint32_t *block = dpu + kUcscFirst + b * kUcscWords;
+      if (block[0] & ucsc::kOn)
+        for (unsigned k = 1; k < kUcscWords; ++k) block[k] = words.w[k];
+    }
+  }
 };
 inline uint32_t phyWord(const PhyRegs &p, uint32_t off) { return p.cmn[wordIndex(kPhyCmnWords, off)]; }
 inline uint32_t pllWord(const PhyRegs &p, uint32_t off) { return p.pll[wordIndex(kPhyPllWords, off)]; }

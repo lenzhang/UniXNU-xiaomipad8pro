@@ -142,6 +142,34 @@ static void scalerFilter()
   }
 }
 
+// True Tone's matrix on through a sleep: every pipe's UCSC comes back as the driver wrote it, also if only its control word reads back.
+static void ucscKept()
+{
+  Model m;
+  Boot b = boot(m);
+  slaveAsLinux(b);
+  m.ucscWriteOnly = true;
+  pcc::Matrix warm = pcc::identity();
+  warm.m[0][1] = pcc::kOne / 8;
+  warm.m[2][2] = pcc::kOne / 2;
+  const ucsc::Words words = ucsc::words(warm);
+  for (unsigned p : slices::kUcscPipes)
+    for (unsigned k = 0; k < kUcscWords; ++k) b.set(m, slices::ucscReg(p, k), words.w[k]);
+  Snapshot s;
+  const char *why = "";
+  CHECK(capture(m, kMdssDepth, s, &why));
+  s.setUcsc(words);
+  CHECK(powerOff(m, s).ok);
+  m.collapseMmcx();
+  m.stored.clear();
+  CHECK(powerOn(m, s, kMdssDepth).ok && differences(m, b, true) == 0);
+  // Ahead of the flush that latches them with the first frame.
+  const auto flush = std::find(m.stored.begin(), m.stored.end(), kMdp + kCtlBase + kCtlFlush);
+  for (unsigned p : slices::kUcscPipes)
+    for (unsigned k = 0; k < kUcscWords; ++k) CHECK(std::find(m.stored.begin(), flush, slices::ucscReg(p, k)) != flush);
+  noViolations(m);
+}
+
 // A DSI PLL that does not lock: the rebuild stops there, with no access to the hosts behind their never-started clocks.
 static void pllFails()
 {
@@ -319,6 +347,7 @@ int main()
   cycle(kMdssDepth, kAhbOnPll1);
   slavePll();
   scalerFilter();
+  ucscKept();
   pllFails();
   offFailsUndo();
   dcsFailsUndo();

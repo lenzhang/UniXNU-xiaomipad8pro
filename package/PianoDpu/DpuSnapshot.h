@@ -13,7 +13,7 @@
 //     TEST_PATTERN_GEN_CTRL, +0x390, STATUS0 (B1e's open question 8; the panel's rate-group DCS of 90/144 goes the same way);
 //   - the DSI clock control and lane status (the clock lane kept in high speed, Ubuntu 6d57c462);
 //   - INTF1/INTF2's engines and counters (the DPU fetch during display sleep: do the counters move with the backlight off?);
-//   - the DSPPs' PCC and GC words (Night Shift's target; read back after a colour change);
+//   - the DSPPs' PCC and GC words and the panel pipes' UCSC (True Tone's and Night Shift's matrix; read back after a colour change);
 //   - the live mode classified against DpuModes.h's plans, and each mode's words; the VFP slice's verdict (DpuRefresh.h refuse).
 #pragma once
 #include <stdint.h>
@@ -105,6 +105,8 @@ struct Snapshot {
   bool m5 = false;
   M5LinkWords m5Link[2];
   DsppWords dspp[2];
+  static constexpr unsigned kUcscShown = 7;   // the control word and the gains (DpuUcsc.h)
+  uint32_t ucsc[sizeof slices::kUcscPipes / sizeof slices::kUcscPipes[0]][kUcscShown] = {};
   uint32_t ctlFlush = 0, ctlIntfFlush = 0, ctlDsppFlush[2] = {0, 0};
   uint32_t ctlDscActive = 0, ctlDscFlush = 0, ctlPipeActive = 0, ctlFetchActive = 0;
   uint32_t topIntrEn = 0, topIntrStatus = 0, mdssIntrStatus = 0;
@@ -165,6 +167,8 @@ void take(Snapshot &s, Load load, bool hwGatedAhb, bool m5 = false)
     for (unsigned k = 0; k < 13; ++k) s.dspp[d].pcc[k] = io.rd(slices::pccReg(d, 4 * k));
     s.dspp[d].gcEnable = io.rd(kMdp + kDsppBase + uint64_t(kDsppStride) * d + kGc);
   }
+  for (unsigned b = 0; b < sizeof s.ucsc / sizeof s.ucsc[0]; ++b)
+    for (unsigned k = 0; k < Snapshot::kUcscShown; ++k) s.ucsc[b][k] = io.rd(slices::ucscReg(slices::kUcscPipes[b], k));
   // A DSI controller only with its own link clocks on (DpuSurvey.h surveyDpu's rule).
   for (unsigned l = 0; l < 2; ++l) {
     if (!branchOn(s.path.clocks.byte[l]) || !branchOn(s.path.clocks.pclk[l])) continue;
@@ -218,7 +222,7 @@ void take(Snapshot &s, Load load, bool hwGatedAhb, bool m5 = false)
 // ------------------------------------------------------------------------------------------------------------- the text
 // Out: `void line(const char *fmt, ...)` printf-like, one line per call (the kernel's appends to the sysctl's buffer, the host's
 // to a string). At most kMaxLines lines of at most ~300 characters.
-constexpr unsigned kMaxLines = 28;
+constexpr unsigned kMaxLines = 31;
 constexpr uint32_t kTrigDmaMask = 7u;   // TRIG_CTRL bits 2:0, the DMA trigger (4 = software; DpuPanel.h)
 
 inline const char *trigName(uint32_t trig)
@@ -314,6 +318,11 @@ void format(const Snapshot &s, uint64_t serial, uint64_t atUs, Out &out)
     out.line("dspp%u: pcc en %08x c %08x %08x %08x | %08x %08x %08x | %08x %08x %08x (+%08x %08x %08x); gc en %08x", d, p.pcc[0],
              p.pcc[4], p.pcc[5], p.pcc[6], p.pcc[7], p.pcc[8], p.pcc[9], p.pcc[10], p.pcc[11], p.pcc[12], p.pcc[1], p.pcc[2], p.pcc[3],
              p.gcEnable);
+  }
+  for (unsigned b = 0; b < sizeof s.ucsc / sizeof s.ucsc[0]; ++b) {
+    const uint32_t (&u)[Snapshot::kUcscShown] = s.ucsc[b];
+    out.line("ucsc %s: control %08x gains %08x %08x | %08x %08x | %08x %08x", kPipes[slices::kUcscPipes[b]].name, u[0], u[1], u[2], u[3],
+             u[4], u[5], u[6]);
   }
   if (s.mode.hz) out.line("mode: live %u Hz (%s)", s.mode.hz, s.mode.why);
   else out.line("mode: live is none of 144/120/90/60 (link %u: %s)", s.mode.link, s.mode.why);

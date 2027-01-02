@@ -8,3 +8,9 @@ DpuScaleFilter.h adapts the scaler sampling of yzddmr6/onepluspad-2pro-macos
 drivers/soc/display/Sm8750Dpu/DpuScale.h. Its filter coefficients are computed here.
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 BSD-2-Clause-Patent. See LICENSE.full-suspendpanel-1227 for the license terms.
+
+DpuUcsc.h and its use in the Night Shift code adapt yzddmr6/onepluspad-2pro-macos
+(https://github.com/yzddmr6/onepluspad-2pro-macos), commit ab1b60ab0a56e40fef42873757a31089b62958e5,
+drivers/soc/display/Sm8750Dpu/DpuUcsc.h. Files and local changes are in UPSTREAM.
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+BSD-2-Clause-Patent. See LICENSE.full-suspendpanel-1227 for the license terms.

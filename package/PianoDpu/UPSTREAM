@@ -167,3 +167,13 @@ The scaler's sampling (W-559), yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Paten
     filter's words and the place of its memory are facts from the same project. Its table DpuScaleLut.h holds the vendor's
     coefficients and is not taken: ours are computed from R. Keys, "Cubic convolution interpolation for digital image processing",
     IEEE Transactions on Acoustics, Speech and Signal Processing 29(6), 1981, with a = -3/4.
+
+The Night Shift and True Tone matrix in linear light (W-664; host-tested), yzddmr6/onepluspad-2pro-macos
+ab1b60ab0a56e40fef42873757a31089b62958e5 (BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors), drivers/soc/display/:
+  Sm8750Dpu/DpuUcsc.h -> DpuUcsc.h; the UCSC parts of Sm8750Dpu/{DpuHw.h,DpuSlices.h,DpuPcc.h,DpuNightShift.h,DpuCold.h,DpuSlices.cpp}
+  and of tests/{dpu_model.h,dpu_pcc_host.cpp,cold-path.cpp} -> the files of the same names. 119e52ff: a log line only at on and off.
+  Local differences: applyColour() is shared by the worker, the restore and the replay of a mode change; a foreign pipe on the panel's CTL
+  refuses the change; the snapshot, the property and the gray grader show the block; the block's pages are mapped before the start.
+  Facts checked against OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750 cc463675855afb8702a263f415330a240f5cd919
+  (sde_hw_color_proc_v4.c, sun-sde-common.dtsi, msm_drm_pp.h) and LineageOS android_hardware_qcom_display
+  2a8af58154f27c65cb349d816c2131535fc9a2cc (sde-drm/drm_plane.cpp); no text of either is copied.

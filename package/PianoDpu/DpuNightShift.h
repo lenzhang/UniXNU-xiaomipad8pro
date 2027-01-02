@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The composed location-9 white-point matrix and independent brightness correction on 27.3.
-// Encode the requested white point even when the first callback is already warm.
+// The matrix is for linear light: the pipes' UCSC applies it (DpuUcsc.h). The correction scales the captured base PCC.
 #pragma once
-#include "DpuPcc.h"
+#include "DpuUcsc.h"
 
 namespace pianodpu::pcc {
 
@@ -61,10 +61,12 @@ class NightShift {
   void setCorrection(uint32_t gain) { correction_ = gain; }
   bool neutral() const { return isIdentity(matrix_) && correction_ == kOne; }
 
-  Matrix corrected(const Matrix &base = identity()) const
+  ucsc::Words ucsc() const { return isIdentity(matrix_) ? ucsc::Words{} : ucsc::words(matrix_); }
+  bool corrects() const { return correction_ != kOne; }
+
+  Matrix corrected(const Matrix &base) const
   {
-    // The base holds encoded values already. The limit is above the PCC's range: the clamp to that comes after the gain.
-    Matrix m = multiply(base, encode(matrix_), 48 * kOne);
+    Matrix m = base;
     for (auto &row : m.m)
       for (int32_t &q : row) {
         const int64_t scaled = int64_t(q) * correction_;
@@ -81,10 +83,12 @@ class NightShift {
 
 struct PanelPcc {
   Program dspp[kDsppCount]{};
+  ucsc::Words ucsc{};
 };
 
 inline bool same(const PanelPcc &a, const PanelPcc &b)
 {
+  if (a.ucsc != b.ucsc) return false;
   for (unsigned d = 0; d < 2; ++d) {
     if (a.dspp[d].enabled != b.dspp[d].enabled) return false;
     for (unsigned o = 0; o < 3; ++o)
@@ -112,8 +116,9 @@ bool capturePanelPcc(Io &io, const LivePath &p, PanelPcc &base)
 
 inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state)
 {
-  if (state.neutral()) return base;
-  PanelPcc result;
+  PanelPcc result = base;
+  result.ucsc = state.ucsc();
+  if (!state.corrects()) return result;
   for (unsigned d = 0; d < 2; ++d) {
     Matrix baseMatrix = identity();
     if (base.dspp[d].enabled) {
@@ -126,8 +131,28 @@ inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state
   return result;
 }
 
+// One colour state, the pipes' UCSC and the DSPPs' PCC, in one CTL flush: no frame shows one without the other.
+template <class Io, class Colour>
+Apply applyColour(Io &io, const LivePath &path, const Colour &c, uint32_t timeoutUs, ucsc::Staged *told = nullptr)
+{
+  ucsc::Staged pipes = ucsc::stage(io, unsigned(path.ctl), c.ucsc);
+  Apply a;
+  if (pipes.refused) {
+    a.why = "a UCSC store was refused";
+  } else {
+    a = applyPrograms(io, path, c.dspp, timeoutUs, pipes.flush);
+    if (!ucsc::holds(io, pipes, c.ucsc) && a.ok) {
+      a.ok = false;
+      a.why = "a UCSC control word did not read back";
+    }
+  }
+  if (told) *told = pipes;
+  return a;
+}
+
 struct NightShiftApply {
   Apply result;
+  ucsc::Staged pipes;   // of result
   bool attempted = false, restored = false;
 };
 
@@ -138,9 +163,9 @@ NightShiftApply updateNightShift(Io &io, const LivePath &path, const PanelPcc &w
   NightShiftApply update;
   if (!path.ok || path.dspps != kPanelDspps || (!replay && same(wanted, last))) return update;
   update.attempted = true;
-  update.result = applyPrograms(io, path, wanted.dspp, timeoutUs);
+  update.result = applyColour(io, path, wanted, timeoutUs, &update.pipes);
   if (update.result.ok) last = wanted;
-  else update.restored = applyPrograms(io, path, last.dspp, timeoutUs).ok;
+  else update.restored = applyColour(io, path, last, timeoutUs).ok;
   return update;
 }
 

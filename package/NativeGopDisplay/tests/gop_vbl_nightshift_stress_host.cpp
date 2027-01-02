@@ -176,21 +176,18 @@ constexpr uint32_t pccWord(int32_t q15) { return uint32_t(q15) & 0x3ffffu; }
 struct Color {
     // Absolute linear coefficients in eighths.
     unsigned green = 8, blue = 8, gain = 8;
-    bool off() const { return green == 8 && blue == 8 && gain == 8; }
+    bool tinted() const { return green != 8 || blue != 8; }   // in the pipes' UCSC; the PCC has the gain alone
     std::array<uint64_t, 9> matrix() const
     {
         return {kS3132One, 0, 0, 0, green * kS3132One / 8, 0, 0, 0, blue * kS3132One / 8};
     }
     uint32_t expectedWord(unsigned d, unsigned out, unsigned in) const
     {
-        if (off())
+        if (gain == 8)
             return pccWord(kBaseWords[d][out][in]);
-        const unsigned scale[] = {8, green, blue};
         const int32_t base = d == 0 ? kBaseWords[d][out][in] : (out == in ? kQ15One : 0);
-        const int32_t encoded = pcc::encodeGain(int32_t(scale[in]) * (pcc::kOne / 8));
         const int32_t mag = base < 0 ? -base : base;
-        const int32_t q16 = (int64_t(mag) * encoded + 16384) / 32768;
-        const int32_t word = ((q16 * int32_t(gain) + 4) / 8 + 1) / 2;
+        const int32_t word = ((2 * mag * int32_t(gain) + 4) / 8 + 1) / 2;
         return pccWord(base < 0 ? -word : word);
     }
 };
@@ -330,10 +327,15 @@ struct Display {
     void checkPcc(Color color) const
     {
         for (unsigned d = 0; d < 2; ++d) {
-            CHECK(io.pccActive[d][0] == unsigned(!color.off() || d == 0));
+            CHECK(io.pccActive[d][0] == unsigned(color.gain != 8 || d == 0));
             for (unsigned o = 0; o < 3; ++o)
                 for (unsigned i = 0; i < 3; ++i)
                     CHECK(io.pccActive[d][pianodpu::kPccCoef[o][i] / 4] == color.expectedWord(d, o, i));
+            const uint32_t *ucsc = io.ucscActive[d];   // VIG0, VIG1
+            CHECK(ucsc[0] == (color.tinted() ? pianodpu::ucsc::kControl : 0));
+            if (color.tinted())
+                CHECK(ucsc[3] >> 16 == pianodpu::ucsc::half(int32_t(color.green) * (pcc::kOne / 8)) &&
+                      ucsc[6] == pianodpu::ucsc::half(int32_t(color.blue) * (pcc::kOne / 8)));
         }
     }
 
@@ -376,9 +378,10 @@ struct Display {
             unsafe = !result.scanoutRestored;
             errors += unsigned(fallback);
             if (result.ok) {
-                // Model lost PCC registers while keeping the boot base and last programmed coefficients.
+                // Model lost PCC and UCSC registers while keeping the boot base and last programmed coefficients.
                 std::memset(io.pccActive, 0, sizeof io.pccActive);
                 std::memset(io.pccShadow, 0, sizeof io.pccShadow);
+                io.loseUcsc();
             }
         }
         if (on)
@@ -505,7 +508,7 @@ void testPowerReplay()
         std::binary_semaphore entered{0}, allowReply{0}, replied{0};
         const bool failWake = cycle == cycles - 2;
         const bool cutWake = cycle % 5 == 0;
-        const Color inFlight = cutWake ? (final.off() ? warm : Color{}) : final;
+        const Color inFlight = cutWake ? (!final.tinted() && final.gain == 8 ? warm : Color{}) : final;
         std::jthread panelWorker([&] {
             CHECK(display.begin());
             entered.release();

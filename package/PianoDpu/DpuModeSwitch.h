@@ -96,9 +96,9 @@ ColorReplay replayModePcc(Io &io, const LivePath &path, const Colour &last, uint
   if (!pcc::colourRoute(path, pcc::activeMask(last)) || io.rd(ctlReg(unsigned(path.ctl), kCtlFlush)))
     return ColorReplay::unverified;
   timeoutUs = pcc::latchBudget(path, timeoutUs);
-  if (pcc::applyPrograms(io, path, last.dspp, timeoutUs).ok) return ColorReplay::verified;
+  if (pcc::applyColour(io, path, last, timeoutUs).ok) return ColorReplay::verified;
   if (io.rd(ctlReg(unsigned(path.ctl), kCtlFlush))) return ColorReplay::unverified;
-  return pcc::applyPrograms(io, path, last.dspp, timeoutUs).ok ? ColorReplay::restored : ColorReplay::unverified;
+  return pcc::applyColour(io, path, last, timeoutUs).ok ? ColorReplay::restored : ColorReplay::unverified;
 }
 
 struct Result {
