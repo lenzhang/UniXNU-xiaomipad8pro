@@ -565,6 +565,16 @@ class Transactions(Case):
         t.power(20, True)
         self.app(t, 'install', 'macos').run()
 
+    def test_the_battery_of_a_pen_is_not_the_tablets(self):
+        # As the kernel's HID battery publishes itself (hid-input.c, hidinput_setup_battery); its name comes after "battery".
+        t = self.tablet()
+        t.power(74, False)
+        pen = t.root / 'sys/class/power_supply/hid-0018:22D9:0001.0001-battery'
+        pen.mkdir()
+        for name, value in (('type', 'Battery'), ('scope', 'Device'), ('capacity', 5), ('status', 'Charging'), ('online', 1)):
+            (pen / name).write_text(f'{value}\n')
+        self.assertEqual(self.app(t, 'install', 'macos').power(), (74, False))
+
     def test_another_account_or_region_assembles_again(self):
         t = self.tablet()
         app = self.app(t, 'install', 'macos')

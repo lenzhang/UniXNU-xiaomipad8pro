@@ -386,6 +386,8 @@ class TabletInstaller(Environment):
         battery, charging = None, False
         root = self.path('/sys/class/power_supply')
         for supply in sorted(root.iterdir()) if root.is_dir() else ():
+            if attribute(supply / 'scope') == 'Device':   # a pen's or a keyboard's
+                continue
             if attribute(supply / 'type') == 'Battery':
                 capacity = attribute(supply / 'capacity')
                 battery = int(capacity) if capacity else battery
