@@ -31,6 +31,7 @@ HEADS = (
     'bool PianoTouch::switchTouchModeLocked(uint32_t nextMode, const char *why)',
     'void PianoTouch::publishTouchMode()',
     'int PianoTouch::setTouchMode(uint32_t mode, const char *why)',
+    'void PianoTouch::lockChanged(bool locked)',
     'void PianoTouch::lost(uint64_t now)',
     'void PianoTouch::cancelTouches(uint64_t now)',
     'void PianoTouch::penLink(bool connected, unsigned kind)',

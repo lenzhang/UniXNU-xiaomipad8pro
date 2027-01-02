@@ -12,7 +12,7 @@ struct PianoTouchPage: View {
 
   var body: some View {
     PianoGroup(header: PianoL10n.s(en: "What a finger does", zh: "手指怎么操作"),
-               footer: PianoL10n.s(en: "Trackpad mode is switched on only here or in the panel. To leave it, double-tap the screen with four fingers. After a restart a finger taps directly again.", zh: "触控板模式只能在这里或控制面板里打开。四指连点两下屏幕就能退出；重启以后也是手指直接点。")) {
+               footer: PianoL10n.s(en: "Double-tap the screen with four fingers to switch between the two at any time. While the screen is locked and after a restart, a finger always taps directly.", zh: "随时可以用四指连点两下屏幕，在两种方式之间切换。锁屏时和重启以后，都是手指直接点。")) {
       PianoChoiceRow(id: "settings.touch.direct", title: PianoL10n.s(en: "Finger taps directly", zh: "手指直接点"),
                      note: PianoL10n.s(en: "What you touch is clicked", zh: "碰到哪里就点哪里"), chosen: store.touchMode == .direct) { store.selectTouchMode(.direct) }
       PianoLine()

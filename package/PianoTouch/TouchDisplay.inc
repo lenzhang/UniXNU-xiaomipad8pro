@@ -19,6 +19,7 @@ bool PianoTouch::watchDisplay()
     watchEventServices();
     if (!fPublished) return false;
     if (!publishTrackpad()) note("trackpad: not there: the touch screen alone, machdep.piano_touch_mode stays 0");
+    watchLock();
     if (gArgs.nativeUuid[0]) {
       strlcpy(fNativeUuid, gArgs.nativeUuid, sizeof fNativeUuid);
       fNativeUuidSource = "piano-touch-native-uuid";

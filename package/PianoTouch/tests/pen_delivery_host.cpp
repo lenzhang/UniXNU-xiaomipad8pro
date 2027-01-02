@@ -274,6 +274,8 @@ struct PianoTouch : IOService {
   volatile uint8_t fTouchMode = kTouchModeDirect;
   volatile uint64_t fTouchModeMs = 0;
   const char *volatile fTouchModeBy = "start";
+  bool fGlassLocked = false;
+  uint8_t fUnlockedMode = kTouchModeDirect;
   volatile uint16_t fLongestLeap = 0;
   volatile uint32_t fTouchModeSwitches = 0, fMtSent = 0;
   bool fSwitchWaitClear = false, fGlassTouched = false;
@@ -354,6 +356,7 @@ struct PianoTouch : IOService {
   uint32_t touchMode() const { return __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE); }
   bool switchTouchModeLocked(uint32_t nextMode, const char *why);
   void publishTouchMode();
+  void lockChanged(bool locked);
   int setTouchMode(uint32_t mode, const char *why);
 
   bool startScanning();
@@ -1107,7 +1110,7 @@ static void testVirtualTrackpadSwitch()
   CHECK(r.t.setTouchMode(kTouchModeTrackpad, "sysctl") == ENODEV && r.t.touchMode() == kTouchModeDirect && !r.t.fTouchModeSwitches);
   r.t.fMt = &r.t.mt;
 
-  // A 4-finger double-tap leaves trackpad mode and never leads into it (W-646): on the touch screen it is four fingers' two taps.
+  // A 4-finger double-tap on bare glass switches Direct Touch (0) -> Virtual Trackpad (1) and back.
   const auto doubleTap = [&r] {
     const std::vector<Peak> four = {{18, 12}, {18, 22}, {18, 34}, {18, 46}};
     for (int tap = 0; tap < 2; ++tap) {
@@ -1115,18 +1118,42 @@ static void testVirtualTrackpadSwitch()
       for (int i = 0; i < 6; ++i) r.fingers({});
     }
   };
-  for (int times = 0; times < 3; ++times) doubleTap();
-  CHECK(r.t.touchMode() == kTouchModeDirect && !r.t.fTouchModeSwitches && r.t.fNative.downs == 24);
-  CHECK(r.t.setTouchMode(kTouchModeTrackpad, "sysctl") == 0);
-  CHECK(r.t.touchMode() == kTouchModeTrackpad && r.t.properties[kTouchModeProperty] == kTouchModeTrackpad && !strcmp(r.t.fTouchModeBy, "sysctl"));
-  for (int i = 0; i < 6; ++i) r.fingers({});
   doubleTap();
-  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTouchModeSwitches == 2);
+  CHECK(r.t.touchMode() == kTouchModeTrackpad && r.t.fTouchModeSwitches == 1);
   CHECK(r.t.fTouchModeMs && !strcmp(r.t.fTouchModeBy, "4-finger double-tap"));
-  CHECK(r.t.properties[kTouchModeProperty] == kTouchModeDirect);
+  CHECK(r.t.properties[kTouchModeProperty] == kTouchModeTrackpad);
   doubleTap();
-  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTouchModeSwitches == 2);
-  CHECK(r.t.setTouchMode(kTouchModeTrackpad, "sysctl") == 0);
+  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTouchModeSwitches == 2 && r.t.properties[kTouchModeProperty] == kTouchModeDirect);
+  CHECK(r.t.setTouchMode(kTouchModeTrackpad, "sysctl") == 0 && r.t.fTouchModeSwitches == 3 && !strcmp(r.t.fTouchModeBy, "sysctl"));
+
+  // The screen locks: a touch screen, which no double-tap changes, and a finger is a touch there. Unlocked: the trackpad again. Each
+  // change is told once, a second notice of the same state changes nothing (the kernel sends one for every change of the sessions).
+  for (int i = 0; i < 6; ++i) r.fingers({});
+  r.t.lockChanged(true);
+  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.properties[kTouchModeProperty] == kTouchModeDirect && !strcmp(r.t.fTouchModeBy, "screen locked"));
+  const uint32_t lockedDowns = r.t.fNative.downs;
+  doubleTap();
+  r.t.lockChanged(true);
+  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTouchModeSwitches == 4 && r.t.fNative.downs == lockedDowns + 8);
+  for (int i = 0; i < 6; ++i) r.fingers({{20, 30}});   // the unlocking finger is still down: cancelled, and no pointer moves with it
+  const uint32_t sentLocked = r.t.fMtSent;
+  r.t.lockChanged(false);
+  CHECK(r.t.touchMode() == kTouchModeTrackpad && r.t.properties[kTouchModeProperty] == kTouchModeTrackpad && !strcmp(r.t.fTouchModeBy, "screen unlocked"));
+  for (int i = 0; i < 6; ++i) r.fingers({{24, 30}});
+  CHECK(r.t.fMtSent == sentLocked);
+  for (int i = 0; i < 6; ++i) r.fingers({});
+  r.t.lockChanged(false);
+  CHECK(r.t.fTouchModeSwitches == 5);
+  // A mode set meanwhile counts from the unlocking on; a touch screen before is one after.
+  r.t.lockChanged(true);
+  CHECK(r.t.setTouchMode(kTouchModeDirect, "sysctl") == 0 && r.t.touchMode() == kTouchModeDirect);
+  r.t.lockChanged(false);
+  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTouchModeSwitches == 6);
+  r.t.lockChanged(true);
+  r.t.lockChanged(false);
+  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTouchModeSwitches == 6);
+  doubleTap();
+  CHECK(r.t.touchMode() == kTouchModeTrackpad && r.t.fTouchModeSwitches == 7);
   for (int i = 0; i < 50; ++i) r.fingers({});
   CHECK(nativeIdle(r.t.fNative) && nativeBalanced(r.t.fNative) && r.t.fTrackpad.idle());
 

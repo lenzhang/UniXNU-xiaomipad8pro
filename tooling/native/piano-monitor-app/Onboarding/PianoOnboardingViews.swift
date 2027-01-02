@@ -760,8 +760,8 @@ private struct PianoTouchStepView: View {
         Text(PianoL10n.s(en: "Direct Touch & Virtual Trackpad", zh: "直触屏幕，亦是触控板"))
           .font(.system(size: 25, weight: .bold, design: .rounded))
           .pianoStaggered(0)
-        Text(PianoL10n.s(en: "Switch on trackpad mode here or in the Piano Monitor panel. Double-tap with four fingers to leave it",
-                         zh: "在这里或 Piano Monitor 的面板里打开触控板模式；四指连点两下屏幕就能退出"))
+        Text(PianoL10n.s(en: "Four-finger double-tap anywhere to switch between iPad-like touch and precision cursor",
+                         zh: "四指连点两下屏幕任意位置，在平板直触与精准虚拟触控板间自由切换"))
           .font(.system(size: 13.5))
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
@@ -805,7 +805,7 @@ private struct PianoTouchStepView: View {
                ? PianoL10n.s(en: "Virtual Trackpad · Precision Pointer & Multi-Finger Gestures", zh: "虚拟触控板 · 单指移指针 · 双指滚动与缩放")
                : PianoL10n.s(en: "Direct Touch Mode · Native Multi-Touch Like iPad", zh: "直触模式 · 原生多点触控即点即达"))
             .font(.system(size: 15, weight: .semibold))
-          Text(PianoL10n.s(en: "Tap the canvas, or switch with the buttons below", zh: "轻点画布体验水波反馈，或点击下方胶囊实时切换"))
+          Text(PianoL10n.s(en: "Tap the canvas or try a four-finger switch below", zh: "轻点画布体验水波反馈，或点击下方胶囊实时切换"))
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
         }

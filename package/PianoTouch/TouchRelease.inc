@@ -15,6 +15,8 @@ void PianoTouch::releaseTouch()
     sysctl_unregister_oid(&gOidTouchNative);
   }
   fMutedDark.stop();
+  if (fLockNotice) fLockNotice->remove();   // waits for one under way
+  fLockNotice = nullptr;
   fDisplayFollow.stop();
   fHallFollow.stop();
   if (fPublished) { fPublished->remove(); fPublished = nullptr; }

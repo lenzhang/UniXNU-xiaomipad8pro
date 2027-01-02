@@ -296,6 +296,7 @@ static void sysctl_unregister_oid(int *) {}
 bool PianoTouch::se2Clocked() { return true; }
 #if N52_CURRENT
 void PianoTouch::se2Power(bool) {}   // bus_clocks_host.cpp
+void PianoTouch::watchLock() {}      // pen_delivery_host.cpp has what it leads to
 #endif
 bool PianoTouch::engineIdle() { return true; }
 unsigned PianoTouch::pollLimit(uint32_t) const { return 100; }

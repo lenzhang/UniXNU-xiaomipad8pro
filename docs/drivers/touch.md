@@ -203,10 +203,12 @@ rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge u
 
 **Virtual trackpad** (2026-12-30, host-tested, not run on a tablet; `package/PianoTouch/TouchTrackpad.h`). `machdep.piano_touch_mode`
 (any user may write it): 0 direct touch, the state at every boot; 1 the whole glass is a multitouch trackpad, a second HID device beside
-the cover's (location `PTM`, the cover's is `PKM`). Trackpad mode starts on purpose only, by Piano Monitor or the sysctl. It ends the same
-ways, by a 4-finger double-tap on the glass, or at a restart. Until v1.3.11 the double-tap led into it too, and users who got there without
-knowing took it for a broken touch screen (W-615, W-646). Piano Monitor shows each change for two seconds; the driver's
-`kIOMessageServicePropertyChange` tells it, nothing is polled. A switch ends every touch, and
+the cover's (location `PTM`, the cover's is `PKM`). A 4-finger double-tap on the glass switches too. Piano Monitor shows each change for
+two seconds, so nobody is in the other mode without knowing (W-615, W-646); the driver's `kIOMessageServicePropertyChange` tells it, nothing
+is polled. **While the screen is locked, and at the login window**, the glass is a touch screen: a password or PIN is typed with the fingers,
+and Piano Monitor is not there. The driver learns it from the kernel (`IOConsoleSecurityInterest` on the service root: `IOConsoleLocked`, or
+the console session's `CGSSessionScreenIsLocked`), so it holds with and without `piano-unlock`. No double-tap switches then, a write of the
+sysctl counts from the unlocking on, and the mode from before comes back with the unlocking (`lockChanged`; `by="screen locked"`). A switch ends every touch, and
 fingers already down count for nothing until the glass is clear. Without the device (`trackpad: not there` in the log) a write of 1 is
 refused with `ENODEV`. The tap's limits are for a hand, not for four fingers in one frame:
 
@@ -218,7 +220,7 @@ refused with `ENODEV`. The tap's limits are for a hand, not for four fingers in 
 | the four fingers' mean displacement | 90 px (6.7 mm) | a swipe moves all four one way |
 | two fingers against each other | 170 px (12.6 mm) | a pinch, spread or rotation, whose mean is zero |
 
-In trackpad mode, 4-finger chords played that fast in a music app look the same and leave it.
+Repeated 4-finger chords played that fast in a music app look the same and switch too.
 
 **Its taps click** (W-444, 2026-12-31, host-tested, not run on a tablet). Glass cannot be pressed, and macOS's "Tap to click" cannot be
 had for this device alone: MultitouchHID reads a device's `TrackpadUserPreferences`, then its `MultitouchPreferences`, and the user's
@@ -989,7 +991,7 @@ Root's words are `axes=panel|desktop` and `uuid=U` (§18.3).
 - Two fingers used normally leave `cancels` at 0 and `maxfingers` at 2 or more.
 
 **For a problem report** (W-646): `sysctl machdep.piano_touch_state` (every user may read it) gives `panel=BOE|CSOT mode=touch|trackpad by="..."
-mode_s=` (who set the mode, how long ago) `switches=`, the contacts (`contacts palms no_slot most_fingers cancels longest_step_px`) and the
+mode_s=` (who set the mode, how long ago) `switches= locked=`, the contacts (`contacts palms no_slot most_fingers cancels longest_step_px`) and the
 controller's frames (`frames bad inconsistent watchdog read_errors gaps stale`) and whether the glass rests at its reference (§14.4). Piano Monitor takes it, the lines `PianoTouch: mode: ...`, and the
 line of each contact that lifts: `contact N up after T ms (F frames, peak up to P, area up to A nodes), D px from where it came down, S px at
 most in one frame` (13.5 px are a millimetre). Positions are in none of them: on the on-screen keyboard they would be what was typed.

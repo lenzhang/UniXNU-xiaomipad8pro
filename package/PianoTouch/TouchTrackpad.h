@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Bare-screen Virtual Trackpad mode, integer 1-Euro pointer stabilization, and the 4-finger double-tap that leaves it, for PianoTouch.
+// Bare-screen Virtual Trackpad mode, integer 1-Euro pointer stabilization, and 4-finger double-tap mode switch for PianoTouch.
 //
 // Reuses MtHid.h's Apple Multitouch Trackpad family 0x81 model (0x05AC / 0x0281, version 0x0804) on a dedicated built-in
 // LocationID ('PTM' = 0x50544d00, distinct from PianoKeyboardMT's 'PKM' = 0x504b4d00) so System Settings -> Trackpad
 // exposes all 11 multi-finger gestures even when no physical keyboard cover is attached.
 //
-// Default mode at boot is Direct Touch (kTouchModeDirect = 0). Writing sysctl machdep.piano_touch_mode (0 = Direct Touch, 1 = Virtual
-// Trackpad) atomically finishes active contacts and hot-switches. In trackpad mode a 4-finger double-tap on the glass goes back to Direct
-// Touch (FourFingerDoubleTap below: sized for a hand whose fingers land and lift one after another, with 4-finger swipes and pinches
-// excluded). It does not lead into trackpad mode: users got there without knowing and took it for a broken touch screen (W-646).
+// Default mode at boot is Direct Touch (kTouchModeDirect = 0). A 4-finger double-tap on the glass (FourFingerDoubleTap
+// below: sized for a hand whose fingers land and lift one after another, with 4-finger swipes and pinches excluded) OR writing
+// sysctl machdep.piano_touch_mode (0 = Direct Touch, 1 = Virtual Trackpad) atomically finishes active contacts and
+// hot-switches between Direct Touch and Virtual Trackpad. Piano Monitor shows each change (W-646). While the screen is locked the glass
+// is a touch screen, and no tap changes that (PianoTouch::lockChanged).
 //
 // The driver clicks itself (W-444): glass cannot be pressed, and "Tap to click" is the user's preference for every trackpad (macOS writes
 // it over a personality's defaults), off by default. See VirtualTrackpad.
@@ -584,7 +585,7 @@ struct VirtualTrackpadDelivery {
   }
 };
 
-// 4-finger double-tap detector, run in trackpad mode only. The limits are a hand's, on this panel (3200 px over 236.8 mm: 13.5 px a mm):
+// 4-finger double-tap detector on the bare glass. The limits are a hand's, on this panel (3200 px over 236.8 mm: 13.5 px a mm):
 //   - A tap runs from the first finger's landing to the last one's lift, as the tracker sees them. Fingers land one after another over
 //     40 to 80 ms and lift the same way, and the tracker lets go of a lifted finger up to 40 ms late (TouchTrack.h hold, liftMs): with
 //     100 to 150 ms of contact a tap takes up to about 350 ms. All four must be down together at some moment; a fifth contact, a palm or

@@ -153,7 +153,7 @@ struct PianoPanelView: View {
     if let problem = store.touchProblem { return problem }
     guard store.touchMode == .trackpad else { return PianoL10n.s(en: "Finger taps directly", zh: "手指直接点") }
     return store.sayWayBack
-      ? PianoL10n.s(en: "Double-tap with four fingers to leave", zh: "四指连点两下屏幕可以退出")
+      ? PianoL10n.s(en: "Double-tap with four fingers to switch back", zh: "四指连点两下屏幕可以切换回来")
       : PianoL10n.s(en: "Finger moves the pointer", zh: "手指移动指针")
   }
 

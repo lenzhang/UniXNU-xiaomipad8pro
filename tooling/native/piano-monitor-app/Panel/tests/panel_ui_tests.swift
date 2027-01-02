@@ -441,7 +441,7 @@ struct PanelUITests {
     // Trackpad mode: off is grey; on says how to come back, and only until the panel opens again
     check(!s.node("tile.touchMode").on && s.node("tile.touchMode").label.contains("手指直接点"), s.node("tile.touchMode").label)
     s.press("tile.touchMode")
-    check(t.touch == .trackpad && s.node("tile.touchMode").on && s.node("tile.touchMode").label.contains("四指连点两下屏幕可以退出"), s.node("tile.touchMode").label)
+    check(t.touch == .trackpad && s.node("tile.touchMode").on && s.node("tile.touchMode").label.contains("四指连点两下屏幕可以切换回来"), s.node("tile.touchMode").label)
     store.panelOpens()
     s.settle()
     check(s.node("tile.touchMode").label.contains("手指移动指针"), "after the next opening: " + s.node("tile.touchMode").label)
@@ -1249,7 +1249,7 @@ struct Pictures {
       hint(mode, "hint-\(mode.rawString)-800x534-\(l)", Display(size: CGSize(width: 800, height: 534)))
     }
     hint(.trackpad, "hint-trackpad-1068x1600-\(l)", Display(size: CGSize(width: 1068, height: 1600)))
-    guide("guide-touch-\(l)", PianoL10n.s(en: "Double-tap with four fingers to leave it", zh: "四指连点两下屏幕就能退出")) { $0.go(.touch) }
+    guide("guide-touch-\(l)", PianoL10n.s(en: "Four-finger double-tap anywhere", zh: "四指连点两下屏幕任意位置")) { $0.go(.touch) }
     let t = Tablet()
     section(t, .touch); window(t, "touch-\(l)")
   }

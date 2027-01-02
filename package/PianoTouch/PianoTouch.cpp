@@ -439,7 +439,7 @@ IOReturn PianoTouchScreen::newReportDescriptor(IOMemoryDescriptor **descriptor) 
 // ------------------------------------------------------------------------------------------- the virtual multitouch trackpad
 // MtHid.h's Apple Multitouch Trackpad family 0x81 (0x05AC / 0x0281, LocationID 'PTM' = 0x50544d00), published at boot so
 // System Settings -> Trackpad unlocks all 11 multi-finger gestures even with no cover attached, and driven whenever
-// machdep.piano_touch_mode == 1 (a 4-finger double-tap on the bare glass leaves that mode).
+// machdep.piano_touch_mode == 1 (or toggled live via a 4-finger double-tap on the bare glass).
 class PianoTouchMT : public IOHIDDevice {
   OSDeclareDefaultStructors(PianoTouchMT)
 
@@ -665,6 +665,10 @@ class PianoTouch : public IOService {
   volatile uint64_t fTouchModeMs = 0;       // when it was last switched, 0: never
   const char *volatile fTouchModeBy = "start";
   volatile uint16_t fLongestLeap = 0;       // of every contact that lifted, panel pixels (TouchTrack.h leap)
+  // The screen locked (lockChanged), and the mode that comes back after it; both under fScreenLock. fLockNotice: the kernel's.
+  bool fGlassLocked = false;
+  uint8_t fUnlockedMode = kTouchModeDirect;
+  IONotifier *fLockNotice = nullptr;
   bool fSwitchWaitClear = false;
   bool fGlassTouched = false;   // contacts in the last frame touches() handled, under fScreenLock (fTracker is the frame thread's alone)
   touch_spi fGpio = {};
@@ -805,6 +809,9 @@ class PianoTouch : public IOService {
   void deliverTrackpad(const TrackpadOut &o, uint64_t nowMs);
   bool switchTouchModeLocked(uint32_t nextMode, const char *why);
   void publishTouchMode();
+  void watchLock();
+  void readLock();
+  void lockChanged(bool locked);
 
   void deliverNative(const NativeOut &o);
   bool sendNative(const uint8_t *bytes, const NativeSource &source);
@@ -1803,9 +1810,8 @@ void PianoTouch::touches(uint64_t now)
   } else if (fScreenInputBusy && fScreenReplacing) {
     fNative.blocked = true;   // the fingers on the glass while the screen is replaced: none of them once it is back
   }
-  // The quick way out of trackpad mode. None leads into it: that is for Piano Monitor or the sysctl, on purpose (W-646).
-  if (touchMode() == kTouchModeTrackpad && touchAccepting() && fFourTap.step(fTracker, now))
-    notifyMode = switchTouchModeLocked(kTouchModeDirect, "4-finger double-tap");
+  if (!fGlassLocked && touchAccepting() && fFourTap.step(fTracker, now))
+    notifyMode = switchTouchModeLocked(touchMode() == kTouchModeDirect ? kTouchModeTrackpad : kTouchModeDirect, "4-finger double-tap");
   IOLockUnlock(fScreenLock);
   if (notifyMode) publishTouchMode();
 }
@@ -1874,7 +1880,7 @@ bool PianoTouch::publishTrackpad()
   fMtDelivery.reset();
   fMtClock.reset();
   IOLockUnlock(fScreenLock);
-  note("trackpad: virtual multitouch trackpad published: vendor %#x product %#x location %#x, %u-byte descriptor, surface %u x %u (0.01 mm); mode=%u (direct touch default; %s switches, a 4-finger double-tap leaves)",
+  note("trackpad: virtual multitouch trackpad published: vendor %#x product %#x location %#x, %u-byte descriptor, surface %u x %u (0.01 mm); mode=%u (direct touch default, 4-finger double-tap or %s toggles)",
        kMtVendorId, kMtProductId, kMtTouchLocationId, kMtDescriptor.length, kMtTouchSurface.width, kMtTouchSurface.height,
        touchMode(), kTouchModeSysctl);
   return true;
@@ -1959,11 +1965,67 @@ int PianoTouch::setTouchMode(uint32_t mode, const char *why)
   if (mode > kTouchModeTrackpad) return EINVAL;
   if (!fScreenLock) return ENOENT;
   IOLockLock(fScreenLock);
-  const bool changed = switchTouchModeLocked(mode, why ? why : "sysctl");
   const bool missing = mode == kTouchModeTrackpad && !fMt;
+  if (fGlassLocked && !missing) fUnlockedMode = uint8_t(mode);   // the lock page keeps its touch screen: from the unlocking on
+  const bool changed = !fGlassLocked && switchTouchModeLocked(mode, why ? why : "sysctl");
   IOLockUnlock(fScreenLock);
   if (changed) publishTouchMode();
   return missing ? ENODEV : 0;
+}
+
+// Whether a password or PIN is asked for: nobody logged in, or the console's session locked. loginwindow tells the registry root
+// (IOConsoleUsers), and the kernel adds its own IOConsoleLocked and tells those who asked (IOService::updateConsoleUsers, message
+// kIOMessageConsoleSecurityChange): nothing is polled. Both are read: IOConsoleLocked follows a lock time the session may leave out.
+static bool consoleLocked()
+{
+  IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+  OSObject *flag = root->copyProperty("IOConsoleLocked"), *list = root->copyProperty("IOConsoleUsers");
+  bool locked = flag == kOSBooleanTrue;
+  if (OSArray *users = OSDynamicCast(OSArray, list))
+    for (unsigned i = 0; i < users->getCount(); ++i) {
+      OSDictionary *user = OSDynamicCast(OSDictionary, users->getObject(i));
+      locked |= user && user->getObject("kCGSSessionOnConsoleKey") == kOSBooleanTrue && user->getObject("CGSSessionScreenIsLocked") == kOSBooleanTrue;
+    }
+  OSSafeReleaseNULL(list);
+  OSSafeReleaseNULL(flag);
+  return locked;
+}
+
+void PianoTouch::readLock()
+{
+  bool locked;
+  do lockChanged(locked = consoleLocked());   // two notices at once: what is true after both counts
+  while (locked != consoleLocked());
+}
+
+void PianoTouch::watchLock()
+{
+  if (const OSSymbol *type = OSSymbol::withCStringNoCopy("IOConsoleSecurityInterest")) {
+    fLockNotice = getServiceRoot()->registerInterest(type, [](void *self, void *, UInt32, IOService *, void *, vm_size_t) -> IOReturn {
+      static_cast<PianoTouch *>(self)->readLock();
+      return kIOReturnSuccess;
+    }, this);
+    type->release();
+  }
+  if (fLockNotice) readLock();
+  else note("mode: no notice of a locked screen: the glass keeps its mode there");
+}
+
+// The screen locked (the login window too) or unlocked, from the kernel's own notice (watchLock): a password or a PIN
+// is typed with the fingers, so the glass is a touch screen there, and after it what it was before. No double-tap switches it there: users had learned one to get away from the trackpad on that page, and it would now lead into it (W-646).
+void PianoTouch::lockChanged(bool locked)
+{
+  if (!fScreenLock) return;
+  IOLockLock(fScreenLock);
+  bool changed = false;
+  if (locked != fGlassLocked) {
+    if (locked) fUnlockedMode = uint8_t(touchMode());
+    fGlassLocked = locked;
+    fFourTap.reset();
+    changed = switchTouchModeLocked(locked ? kTouchModeDirect : fUnlockedMode, locked ? "screen locked" : "screen unlocked");
+  }
+  IOLockUnlock(fScreenLock);
+  if (changed) publishTouchMode();
 }
 
 // Root's "uuid=U": the touch screen published again with the display UUID (WindowServer and BackBoard read a service's displayUUID
@@ -2171,9 +2233,10 @@ void PianoTouch::touchState(char *out, size_t size) const
   size_t used = 0;
   out[0] = 0;
   const uint64_t at = __atomic_load_n(&fTouchModeMs, __ATOMIC_RELAXED);
-  append(out, size, used, "panel=%s mode=%s by=\"%s\" mode_s=%llu switches=%u", fPanel == kPanelBoe ? "BOE" : fPanel == kPanelCsot ? "CSOT" : "unknown",
+  append(out, size, used, "panel=%s mode=%s by=\"%s\" mode_s=%llu switches=%u locked=%u", fPanel == kPanelBoe ? "BOE" : fPanel == kPanelCsot ? "CSOT" : "unknown",
          touchMode() == kTouchModeTrackpad ? "trackpad" : "touch", __atomic_load_n(&fTouchModeBy, __ATOMIC_RELAXED),
-         (unsigned long long)((nowMs() - (at ? at : fStartMs)) / 1000), __atomic_load_n(&fTouchModeSwitches, __ATOMIC_RELAXED));
+         (unsigned long long)((nowMs() - (at ? at : fStartMs)) / 1000), __atomic_load_n(&fTouchModeSwitches, __ATOMIC_RELAXED),
+         fGlassLocked);
   append(out, size, used, " contacts=%u palms=%u no_slot=%u most_fingers=%u cancels=%u longest_step_px=%u", fTracker.downs, fTracker.palms,
          fTracker.noSlot, fNative.maxFingers, fNative.cancels, __atomic_load_n(&fLongestLeap, __ATOMIC_RELAXED));
   append(out, size, used, " frames=%u bad=%u inconsistent=%u watchdog=%u read_errors=%u gaps=%u stale=%u", fGood, fBad, fInconsistent, fWdt,
