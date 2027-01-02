@@ -10,12 +10,14 @@
 //                         wake that cannot bring the link back is logged at every attempt, retried, and ends in a panic (the root
 //                         disk is gone; every acknowledged write is on the medium: FUA, and the sync before the link went down).
 //   native-ufs-ahit=MS    runtime auto-hibernate: the controller puts the link into Hibern8 after MS ms without a command and
-//                         brings it back by itself at the next doorbell. Without it AHIT stays 0 (hostWakeLink's bring-up value).
+//                         brings it back by itself at the next doorbell. On by default, 0 off (RootRecover.h hostAhitBringUp).
 //
 // Facts (UFSHCI as JEDEC JESD223 describes it; Linux ufshcd.c / ufs-qcom.c read as the specification only, nothing copied):
 //   AHIT 0x18: bits 9:0 the idle timer, bits 12:10 its scale (0 1 us, 1 10 us, 2 100 us, 3 1 ms, 4 10 ms, 5 100 ms); 0 disables
 //   auto-hibernate. CAP 0x00 bit 23 (AUTOH8): the controller has it. The controller enters Hibern8 only with no transfer, task or
 //   UIC command outstanding, and leaves it for a doorbell; with AHIT 0 a link in Hibern8 stays there until DME_HIBERNATE_EXIT.
+//   While the timer's own enter or exit runs, HCS.UCRDY (bit 3) reads 0 for a short while (Linux ufshcd_ready_for_uic_cmd): every UIC
+//   command here waits for it first, so a DME_GET after AHIT 0 reads the lane after an enter that had begun, not in the middle of it.
 //   UIC 0x17 DME_HIBERNATE_ENTER / 0x18 DME_HIBERNATE_EXIT: UCCS (IS bit 10) with UCMDARG2[7:0] = 0, then UHES (IS bit 6) / UHXS
 //   (bit 5), and HCS.UPMCRS (bits 10:8) = 1 PWR_LOCAL (what ufshcd_uic_pwr_ctrl requires of both); entered with the doorbells clear.
 //   MPHY TX_FSM_STATE (attribute 0x41, TX lane 0) = 1: the lane is in HIBERN8 (ufs-qcom's check of a hibernated link).
@@ -55,7 +57,7 @@ struct UfsPowerStatus {
   UfsPower state = UfsPower::On;
   UfsAbort abortKind = UfsAbort::None;   // the last suspend's abort (None after a suspend that went down)
   uint32_t suspends = 0, aborts = 0, resumes = 0, retries = 0, vetoes = 0;
-  uint32_t ahitRuntime = 0;          // AHIT while the system runs: 0 (auto-hibernate off, today's) or native-ufs-ahit's
+  uint32_t ahitRuntime = 0;          // AHIT while the system runs: 0 (auto-hibernate off) or the timer's
   uint32_t ahitSaved = 0;            // AHIT as the last suspend found it (restored by the wake)
   uint32_t txBefore = 0xffffffff, txAfter = 0xffffffff;
   bool entered = false;              // the last suspend sent DME_HIBERNATE_ENTER (false: auto-hibernate had the link there)
@@ -157,9 +159,8 @@ static bool hostTxState (uint32_t *tx, const char **why)
   return true;
 }
 
-// The link back for the queue (one attempt, under gHost.lock): Hibern8 exit when lane 0 reads HIBERN8, lane 0 out of it, and a NOP
-// OUT through slot 0 (the transport end to end: the device answers).
-static bool hostLinkUp (const char **step, const char **why)
+// The link out of Hibern8 (one attempt, under gHost.lock): the exit when lane 0 reads HIBERN8, and lane 0 out of it.
+static bool hostLinkOut (const char **step, const char **why)
 {
   uint32_t tx = 0;
   gPower.txBefore = gPower.txAfter = 0xffffffff;
@@ -175,6 +176,18 @@ static bool hostLinkUp (const char **step, const char **why)
     if (tx == kTxHibern8) { *why = "TX lane 0 still in HIBERN8"; return false; }
   }
   gPower.txAfter = tx;
+  return true;
+}
+
+// The link back for the queue (one attempt): out of Hibern8, and a NOP OUT through slot 0 (the transport end to end: the device
+// answers). The NOP goes without gHost.lock, which is for UIC commands: unanswered, it enters the link recovery (RootRecover.h), which
+// takes the lock itself, resets the host and rings the NOP again.
+static bool hostLinkUp (const char **step, const char **why)
+{
+  IOLockLock (gHost.lock);
+  const bool out = hostLinkOut (step, why);
+  IOLockUnlock (gHost.lock);
+  if (!out) return false;
   *step = "NOP OUT";
   if (hostNop () != kIOReturnSuccess) {
     *why = gHost.poisoned ? "no answer (the transport is quarantined)" : "rejected";
@@ -191,12 +204,10 @@ static bool hostLinkRestore (unsigned number, const char *what)
     if (kResumeBackoffMs[attempt]) IOSleep (kResumeBackoffMs[attempt]);
     const char *step = "", *why = "";
     const uint64_t t0 = mach_absolute_time ();
-    IOLockLock (gHost.lock);
-    const bool up = hostLinkUp (&step, &why);
-    IOLockUnlock (gHost.lock);
-    if (up) {
+    if (hostLinkUp (&step, &why)) {
       gPower.exitUs = hostPowerMicros (mach_absolute_time () - t0);
       gPower.retries += attempt;
+      if (gPower.ahitSaved) gPower.ahitSaved = gPower.ahitRuntime;   // 0 when a recovery on the way here turned it off
       if (gPower.ahitSaved) {
         hostWrite (0x18, gPower.ahitSaved);
         if (read32 (gHost.hc, 0x18) != gPower.ahitSaved)
@@ -401,7 +412,7 @@ static bool hostResume (void)
   hostIrqQuiesce (false);
   hostHoldSet (false);
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "
-                "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter, gPower.ahitSaved ? "on again" : "off",
+                "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter, gPower.ahitSaved && gPower.ahitRuntime ? "on again" : "off",
                 (unsigned long long) (gHoldWaits - gPower.held), (unsigned long long) hostPowerMicros (mach_absolute_time () - t0));
   return true;
 }

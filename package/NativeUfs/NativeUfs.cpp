@@ -1243,8 +1243,8 @@ static void slotSysctlsStop (void)
 }
 
 // ---- Auto-hibernate and link recovery, live (UniXNU-piano 2026-11-29, ufs-ahit; RootRecover.h) ---------------------------------------
-//   machdep.native_ufs_ahit          0 off (default), else the idle time in ms before the controller takes the link into Hibern8
-//                                    (1..100000; rounded up to its 1/10/100 ms step). On: the snapshot for a host reset first, recovery
+//   machdep.native_ufs_ahit          the idle time in ms before the controller takes the link into Hibern8, 0 off; from the boot
+//                                    native-ufs-ahit=MS or kAhitDefaultMs (1..100000; rounded up to its 1/10/100 ms step). On: the snapshot for a host reset first, recovery
 //                                    armed. Off: the doorbells held while AHIT goes to 0 and a hibernated link is brought out.
 //   machdep.native_ufs_recover       0 none (a fault quarantines the transport, as before), 1 link tier, 2 + host reset (default),
 //                                    3 as 2 also without auto-hibernate. Modes 1-2 arm only once auto-hibernate went on.
@@ -1547,20 +1547,14 @@ static bool hostBringUp (const char **why)
       gHost.ready = true;
       hostEnableInterrupt ();
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
-      // UniXNU-piano: native-ufs-ahit=MS, the runtime auto-hibernate timer (RootPower.h); without it AHIT stays 0 as hostWakeLink left it.
-      // ufs-ahit: native-ufs-recover=N (0 off, 1 link, 2 + host reset (default), 3 = 2 also without auto-hibernate); the link
-      // snapshot a host reset restores is taken before auto-hibernate goes on (link active).
-      uint32_t ahitMs = 0, recover = kRecoverReset;
+      // UniXNU-piano: the runtime auto-hibernate timer (RootPower.h), on by default; native-ufs-ahit=MS another time, 0 off.
+      // ufs-ahit: native-ufs-recover=N (0 off, 1 link, 2 + host reset (default), 3 = 2 also without auto-hibernate).
+      uint32_t ahitMs = kAhitDefaultMs, recover = kRecoverReset;
       gRecoverLock = IOLockAlloc ();
       if (PE_parse_boot_argn ("native-ufs-recover", &recover, sizeof (recover)) && recover <= kRecoverAlways) gRecover.mode = recover;
       if (!gRecoverLock) gRecover.mode = kRecoverOff;
-      if (PE_parse_boot_argn ("native-ufs-ahit", &ahitMs, sizeof (ahitMs)) && ahitMs && gRecover.mode != kRecoverOff) hostRecoverSnapshot ();
-      if (gRecover.mode == kRecoverAlways) hostRecoverSnapshot ();
-      if (ahitMs) {
-        hostAh8ClockSet (gAh8Clk);
-        hostAutoHibernateStart (ahitMs);
-      }
-      hostRecoverAhitStarted ();
+      (void) PE_parse_boot_argn ("native-ufs-ahit", &ahitMs, sizeof (ahitMs));
+      hostAhitBringUp (ahitMs);
 #endif
       return true;
     }

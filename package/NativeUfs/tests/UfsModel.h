@@ -70,6 +70,7 @@ struct Model {
   unsigned rpmbAttention = 0;
   // UniXNU-piano 2026-11-29 (ufs-ahit): the host controller enable, the link start-up, UniPro attributes (local and the device's),
   // the vendor registers the boot firmware set, the device's init and unit attentions, the doorbells a recovery clears.
+  uint64_t enterDone = 0;                      // autoHibernating: when the controller's own enter ends (0 none)
   unsigned faultLeft = 0;                      // faults of the kinds above still to inject (0 with such a fault: always)
   bool hce = true, linkUp = true, deviceInit = true;
   uint32_t gear = 5, stuck = 0, uaPending = 0;
@@ -147,6 +148,17 @@ static std::string hex (uint32_t value) { char text[16]; snprintf (text, sizeof 
 static uint32_t &reg (unsigned offset) { return m.registers.at (offset / 4); }
 // The controller's timer ran out: the link in Hibern8, UHES left set in IS (a software enter or exit must clear it before its own).
 static void autoHibernated () { assert (reg (0x18)); m.txState = 1; reg (0x20) |= 0x40; reg (0x30) = (reg (0x30) & ~0x700U) | (1U << 8); }
+// The timer has run out and the controller is taking the link down: for `us` the UIC layer is not ready (HCS.UCRDY 0, as Linux
+// ufshcd_ready_for_uic_cmd says), then the link is in Hibern8, whatever AHIT holds by then.
+static void autoHibernating (uint64_t us) { assert (reg (0x18) && m.txState != 1); reg (0x30) &= ~8U; m.enterDone = m.now + us; }
+static void autoHibernatingStep (bool now = false)
+{
+  if (!m.enterDone || (!now && m.now < m.enterDone)) return;
+  m.enterDone = 0;
+  m.txState = 1;
+  reg (0x20) |= 0x40;
+  reg (0x30) = (reg (0x30) & ~0x700U) | (1U << 8) | 8U;
+}
 // UniXNU-piano (ufs-ahit): a fault of the running link fires (and counts down when limited).
 static bool faultFires (Fault f)
 {
@@ -164,7 +176,7 @@ static void uic (uint32_t command)
   const uint32_t attr = reg (0x94);
   if (command == 0x01 && attr != 0x00410000) {   // UniXNU-piano (ufs-ahit): any other local attribute
     reg (0x9c) = m.dme[attr];
-    reg (0x98) = 0;
+    reg (0x98) = m.fault == Fault::UicResult ? 1 : 0;
     reg (0x20) |= 0x400;
     return;
   }
@@ -280,6 +292,7 @@ static void doorbell (uint32_t value)
   m.lastSlot = slot;
   if (m.onDoorbell) m.onDoorbell (slot, m.device.data () + (gSlotGeom[slot].ucdPhys - gHost.phys));
   ++m.doorbells;
+  autoHibernatingStep (true);   // a doorbell waits for the enter to end, then finds the link hibernated
   // UniXNU-piano (ufs-ahit): after a host reset nothing may be rung before the link, the power mode, the request list and the device
   // are back.
   if (m.resets) assert (m.hce && m.linkUp && m.gear == 5 && reg (0x60) == 1 && reg (0x50) == uint32_t (gHost.phys));
@@ -322,7 +335,7 @@ static void doorbell (uint32_t value)
   if (nop) {
     ++m.nops;
     m.events.push_back ("nop");
-    if (m.fault == Fault::NopTimeout) { reg (0x58) |= value; return; }
+    if (faultFires (Fault::NopTimeout)) { reg (0x58) |= value; return; }
   }
   if (sync) {
     assert (cmd[2] == 0 && cmd[1] == 0);
@@ -433,6 +446,7 @@ static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *)
 {
   if (op <= 1) assert (hostPowerClocksUp ());   // a controller register with its clocks off stalls the bus
   if (op == 0) {
+    autoHibernatingStep ();
     if (address == 0x20 && m.exitAt && m.now >= m.exitAt) { reg (0x20) |= 0x20; m.exitAt = 0; }
     return m.registers.at (address / 4);
   }
@@ -482,7 +496,10 @@ static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *)
       return 0;
     }
     m.registers.at (address / 4) = uint32_t (value);
-    if (address == 0x90) uic (uint32_t (value));
+    if (address == 0x90) {
+      assert ((reg (0x30) & 8) && "a UIC command while the controller is not ready for one");
+      uic (uint32_t (value));
+    }
     return 0;
   }
   if (op == 2 || op == 3) {

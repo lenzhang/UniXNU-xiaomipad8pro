@@ -30,8 +30,8 @@
 //     Then AHIT as it was, the interrupt back, the gate open: each command in flight is rung again (its waiter's requeue, up to
 //     kUfsRequeueMax times) and runs as if nothing happened. Unrecovered: the transport is quarantined exactly as before (no hang:
 //     every step is bounded).
-//   * Stop rule: kAutoOffRecoveries recoveries within kAutoOffWindowS with auto-hibernate on turn auto-hibernate off (logged once;
-//     the sysctl turns it on again).
+//   * Stop rule: the first recovery with auto-hibernate on turns it off for this boot (OPPO-Pad-Mini-macOS-Release #554 stops after the
+//     first unanswered command too; logged, the sysctl turns it on again). What it saves is not worth a second host reset.
 // Durability: a requeued write is the same WRITE(10) of the same data to the same blocks (idempotent; nothing that depends on it was
 // acknowledged); FUA writes (the Data store) are on the medium when acknowledged. A tier 2 re-initialises the device: a non-FUA write
 // acknowledged before it and not yet covered by a SYNCHRONIZE CACHE may be lost if the device dropped its cache; the line says how many.
@@ -43,8 +43,9 @@ static constexpr uint32_t kUfsLinkEventBits = kIsUe | kIsUhxs | kIsUhes;
 enum : uint32_t { kRecoverOff = 0, kRecoverLink = 1, kRecoverReset = 2, kRecoverAlways = 3 };
 enum : uint32_t { kBreakNone = 0, kBreakExit = 1, kBreakEnter = 2, kBreakUic = 3 };
 static constexpr uint8_t kRecoverWbFlags[3] = { 0x0e, 0x10, 0x0f };   // RootDevice.h's order: enable, flush in Hibern8, flush
-static constexpr unsigned kAutoOffRecoveries = 3;
-static constexpr uint32_t kAutoOffWindowS = 600;
+// The idle time without a boot argument: OPPO-Pad-Mini-macOS-Release #554 measured 5 ms and 100 ms and found no difference in power; the
+// longer one pays the exit (about 1 ms) less often.
+static constexpr uint32_t kAhitDefaultMs = 100;
 static constexpr uint32_t kHealMs = 50;
 // This many suspect auto-hibernate events in a row that healed by themselves (no command failed): the error rule misreads this
 // controller's UPMCRS after its own transitions; from then on such events are counted only (timeouts and fatal bits still recover).
@@ -90,9 +91,6 @@ struct UfsRecoverState {
   bool scanning = false;
   // auto-hibernate's idle rule (ticks; 0 off)
   uint64_t idleTicks = 0, idleSince = 0;
-  bool autoOffDone = false;
-  uint64_t windowStart = 0;
-  uint32_t windowCount = 0;
   uint32_t wbFlags = 0;               // bit k: kWbFlags[k] read 1 after the bring-up (set again after a host reset)
   // counters (relaxed)
   uint64_t h8Enter = 0, h8Exit = 0, ah8Errors = 0, uicErrors = 0, uicBroken = 0;
@@ -470,8 +468,9 @@ static void hostAhitRuntimeApply (void)
 }
 
 // Run by exactly one thread (gRecover.running, owner = it). `timedOut`: a command found no completion in its time; `seen`: the IS bits
-// its poll saw (synthetic ones included). forceTier 1 / 2: the test entry (machdep.native_ufs_recover_test). true: the link is usable.
-static bool hostRecoverRun (const char *reason, bool timedOut, uint32_t seen, unsigned forceTier = 0)
+// its poll saw (synthetic ones included). forceTier 1 / 2: that tier and no other; `test`: the test entry
+// (machdep.native_ufs_recover_test), which the stop rule does not count. true: the link is usable.
+static bool hostRecoverRun (const char *reason, bool timedOut, uint32_t seen, unsigned forceTier = 0, bool test = false)
 {
   const uint64_t t0 = mach_absolute_time ();
   const unsigned number = static_cast<unsigned> (__atomic_add_fetch (&gRecover.recoveries, 1, __ATOMIC_RELAXED));
@@ -552,16 +551,7 @@ static bool hostRecoverRun (const char *reason, bool timedOut, uint32_t seen, un
   gRecover.lastTier = ok ? tier : "failed";
   gRecover.lastUs = hostPowerMicros (mach_absolute_time () - t0);
   if (ok) {
-    // The stop rule: kAutoOffRecoveries recoveries within kAutoOffWindowS with auto-hibernate on turn it off (the test entry's
-    // forced recoveries do not count).
-    bool stop = false;
-    if (gPower.ahitRuntime && !forceTier) {
-      const uint64_t now = mach_absolute_time ();
-      if (!gRecover.windowCount || now - gRecover.windowStart > recoverTicks (uint64_t (kAutoOffWindowS) * 1000000)) {
-        gRecover.windowStart = now; gRecover.windowCount = 0;
-      }
-      stop = ++gRecover.windowCount >= kAutoOffRecoveries;
-    }
+    const bool stop = gPower.ahitRuntime && !test;   // the stop rule
     if (stop) {
       gPower.ahitRuntime = 0;
       recoverBump (gRecover.autoOff);
@@ -577,7 +567,7 @@ static bool hostRecoverRun (const char *reason, bool timedOut, uint32_t seen, un
                   "again%s%s", number, reason, timedOut ? " (timeout)" : "", is, hcs, db, tx, gRecover.lastUec[0], gRecover.lastUec[1],
                   gRecover.lastUec[2], gRecover.lastUec[3], gRecover.lastUec[4], tier, (unsigned long long) gRecover.lastUs,
                   unsigned (__builtin_popcount (abandoned)),
-                  stop ? "; auto-hibernate OFF (stop rule: recoveries within 10 min; machdep.native_ufs_ahit turns it on again)" : "",
+                  stop ? "; auto-hibernate OFF until the next boot (stop rule; machdep.native_ufs_ahit turns it on again)" : "",
                   !strcmp (tier, "host reset") && unsynced ? "; non-FUA writes acknowledged since the last cache sync may be lost "
                                                               "(the device was re-initialised)" : "");
   } else {
@@ -711,7 +701,6 @@ static int hostAhitSet (uint32_t ms)
       return 5;
     }
     gPower.ahitRuntime = ahit;
-    gRecover.windowCount = 0;
     hostRecoverAhitStarted ();
     hostRecoverOpEnd ();
     hostPowerLog ("auto-hibernate: on (machdep.native_ufs_ahit=%u): AHIT %08x, Hibern8 after %llu ms idle; recovery %s (mode %u)", ms,
@@ -753,7 +742,7 @@ static int hostRecoverTest (unsigned tier)
   if (!idle) { hostGateOpen (); hostRecoverOpEnd (); return 16; }
   // the gate stays closed into the recovery (its close is idempotent), so nothing is rung in between
   recoverBump (gRecover.tests);
-  const bool ok = hostRecoverRun (tier == 1 ? "test: link tier" : "test: host reset", false, 0, tier);
+  const bool ok = hostRecoverRun (tier == 1 ? "test: link tier" : "test: host reset", false, 0, tier, true);
   hostRecoverOpEnd ();
   return ok ? 0 : 5;
 }
@@ -772,6 +761,23 @@ static int hostAh8ClockSet (uint32_t on)
   IOLockUnlock (gHost.lock);
   gAh8Clk = on;   // a host reset restores the boot firmware's value and then applies the switch again
   return 0;
+}
+
+// At the end of the bring-up, the link active and AHIT 0: the boot argument's idle time or the default's, 0 off. Only with a recovery
+// that can reset the host and a complete snapshot to do it from: a link lost without one is the root disk lost.
+static void hostAhitBringUp (uint32_t ms)
+{
+  const uint32_t mode = __atomic_load_n (&gRecover.mode, __ATOMIC_RELAXED);
+  if (ms ? mode >= kRecoverReset : mode == kRecoverAlways) hostRecoverSnapshot ();
+  if (!ms) return;
+  if (!gSnap.taken || gSnap.localOk != (1U << kSnapLocals) - 1 || gSnap.peerOk != (1U << kSnapPeers) - 1) {
+    hostPowerLog ("auto-hibernate: off: no host reset to fall back on (recovery mode %u, %u of %u local and %u of %u device attributes)",
+                  mode, unsigned (__builtin_popcount (gSnap.localOk)), kSnapLocals, unsigned (__builtin_popcount (gSnap.peerOk)), kSnapPeers);
+    return;
+  }
+  hostAh8ClockSet (gAh8Clk);
+  hostAutoHibernateStart (ms);
+  hostRecoverAhitStarted ();
 }
 
 // One line of state (machdep.native_ufs_ahit_stats). `tx`: TX lane 0's FSM read just now (0xffffffff: not read).

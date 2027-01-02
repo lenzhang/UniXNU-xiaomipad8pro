@@ -292,10 +292,13 @@ of the 3.3 wakes an hour in the reports. `piano-pmset-defaults` seeds that once 
 not for the attached bit (`piano_supply_read`). The charger's hold when its service is gone (`a2d64448`): ours goes with `reachable`. CPU
 clocks for a busy GPU (OPPO #537): `GpuActiveFloor.h`. The shutdown at 3 %: [charging.md](charging.md).
 
-**Open:** the storage link rests only with `native-ufs-ahit=MS`, off by default (OPPO #554; awake only, a sleep puts it into Hibern8).
-The AWDL thread wakes every 2 ms while awake with awdl0 up (`needsFastWake`; OnePlus `750cc699`), and the Wi-Fi supplicant once a second
-(`82d31ab1`); neither runs asleep. A USB receiver left in keeps the tablet awake all night, here as in OPPO's. A program that plays
-silence counts as sound.
+**Awake with nothing to do (W-650, host-tested):** the storage link rests after 100 ms (OPPO #554; [ufs.md](ufs.md) §12.4). The AWDL
+thread sleeps until its next frame instead of 2 ms (OnePlus `750cc699`; [wifi-awdl.md](wifi-awdl.md)), and the Wi-Fi supplicant until a
+message or a deadline instead of one second (`82d31ab1`). None of them ran asleep.
+
+**Open, as in OPPO's:** a USB receiver left in keeps the tablet awake all night. To sleep with it, the host controller must suspend with
+the port powered and wake the SoC on a key ([usb-host.md](usb-host.md)). A program that plays silence counts as sound, as on a Mac, where
+coreaudiod's assertion decides and not the level; to tell silence, the audio driver would have to measure its output over minutes.
 
 **A night's figures** come from [piano-night](../../tooling/native/piano-night/README.md): started in the evening, read in the morning.
 

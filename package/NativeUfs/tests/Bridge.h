@@ -4,6 +4,7 @@
 // From ShengUfs b11de87 tests/RootCommandsBridge.cpp and UniXNU-Odin3 6d58c09 tests/RootCommandsBridge.cpp (BSD-2-Clause-Patent,
 // blu-sharky; ../UPSTREAM); UniXNU-piano: the slot pool's sleep hook, the hold, RootPower.h's port (IOSleep, hostPowerLog,
 // hostPowerPanic), a clock that advances on every read (hostWaitRegister polls without IODelay on SM8750).
+#include <algorithm>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -45,9 +46,22 @@ static void clock_interval_to_deadline (uint32_t interval, unsigned scale, uint6
 [[maybe_unused]] static void IODelay (uint32_t us) { callback (5, 0, us, nullptr); }
 static void IOSleep (uint32_t ms) { callback (5, 0, uint64_t (ms) * 1000, nullptr); }
 struct IOLock;
-static void IOLockLock (void *) {}
-static void IOLockUnlock (void *) {}
-static bool IOLockTryLock (void *) { return true; }
+// One thread, so a lock never waits; but the kernel's is not recursive: taken twice by its owner it panics. A null lock is not watched.
+static std::vector<void *> gTestLocksHeld;
+static bool testLockHeld (void *lock) { return std::find (gTestLocksHeld.begin (), gTestLocksHeld.end (), lock) != gTestLocksHeld.end (); }
+static void IOLockLock (void *lock)
+{
+  if (!lock) return;
+  assert (!testLockHeld (lock) && "a lock taken twice by its owner");
+  gTestLocksHeld.push_back (lock);
+}
+static void IOLockUnlock (void *lock)
+{
+  if (!lock) return;
+  assert (testLockHeld (lock) && "a lock given back that is not held");
+  gTestLocksHeld.erase (std::find (gTestLocksHeld.begin (), gTestLocksHeld.end (), lock));
+}
+static bool IOLockTryLock (void *lock) { if (testLockHeld (lock)) return false; IOLockLock (lock); return true; }
 constexpr int THREAD_UNINT = 0;
 // Single-threaded: a sleeping taker hands control to the model (op 6), which plays the other thread (e.g. the wake that releases the
 // hold) and returns; the caller's loop then checks its condition again.
@@ -199,7 +213,9 @@ static void ufs_test_reset (Callback cb, uint64_t physical)
   callback = cb;
   gShutdownStarted = gShutdownFinished = gSleepChanging = false;
   memset (memory, 0, sizeof (memory));
-  gHost = { memory, physical, true, false, 0x1000, nullptr };
+  static char hostLock;
+  gTestLocksHeld.clear ();
+  gHost = { memory, physical, true, false, 0x1000, reinterpret_cast<IOLock *> (&hostLock) };
   gRootDiagnostic = UfsRootDiagnostics {};
   gStoreOpen = gLogOpen = gSharedOpen = gEspOpen = false;
   gStoreFirst = gStoreBlocks = gLogFirst = gLogBlocks = 0;

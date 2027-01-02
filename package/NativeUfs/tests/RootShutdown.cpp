@@ -74,5 +74,16 @@ int main ()
   assert (hostStoreOpen (100, 64) && hostSuspend ());
   assert (hostResume () && !hostShuttingDown () && m.syncs == 1 && m.nops == 1);
   assert (hostWrite4k (0, 100, 1, data) == kIOReturnSuccess);
+  // The timer takes the link down in the moment AHIT goes to 0: its enter ends first, and no second one is sent into it.
+  reset ();
+  hostAutoHibernateStart (100);
+  callback = [] (unsigned op, uint64_t address, uint64_t value, void *bytes) -> uint64_t {
+    if (op == 1 && address == 0x18 && !value && reg (0x18)) autoHibernating (300);
+    return io (op, address, value, bytes);
+  };
+  hostShutdown (true);
+  assert (gShutdownFinished && m.txState == 1 && !m.enterCommands && !linesContain ("proceeding to reset/power-off"));
+  puts ("PASS: a shutdown in the moment the timer takes the link down leaves it in Hibern8 with one enter");
+
   puts ("PASS: suspend and wake leave admission open and the terminal fence unused");
 }

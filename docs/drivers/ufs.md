@@ -172,8 +172,8 @@ copying). No Linux code is copied.
 
 Status 2026-11-11: **built, host-tested, linked into a KC with the k27 0063 kernel; not run on the tablet.** Since 2026-12-27
 NativeUfs always takes part in a system sleep, gates its nine GCC clocks in Hibern8 (`UfsSleepClocks.h`) and cancels a sleep it cannot
-join: the kernel withdraws the buses then (`../power.md` §3.8), and a clock left on stalls the SoC until its watchdog. Auto-hibernate at run
-time stays off by default. The contract this implements:
+join: the kernel withdraws the buses then (`../power.md` §3.8), and a clock left on stalls the SoC until its watchdog. Since 2027-01-02
+auto-hibernate at run time is on by default, 100 ms (§12.4; this default has not run on a tablet yet). The contract this implements:
 [`../power.md`](../power.md) §4 and `package/include/PianoPowerContract.h`. Code: `package/NativeUfs/RootPower.h` (the sequence,
 shared with the host harness), `NativeUfs.cpp` (the power-tree join, `setPowerState`, the exports), `RootQueue.h`
 (`hostLinkCommand` also takes DME_HIBERNATE_ENTER), `RootCommands.h` (the hold in `hostSlotTake`), `package/NativeRamBlock/PowerHold.h`
@@ -285,14 +285,38 @@ sleep and the wake restores it.
   enter and exit on this link happen on every boot (§12.1).
 - **2026-11-29 (ufs-ahit):** risk (1) is answered by §12.10 (detection and recovery, host-tested, not run on the tablet), and the
   timer is now also a live switch (`machdep.native_ufs_ahit`), so the A/B needs no image of its own.
-- **Recommendation:** test `native-ufs-ahit=1000` (image `ufsahit`: idle desktop, A/B against `base`), then 150; keep it out of the
-  daily profile until a long soak (hours of mixed use, a build, a large copy) shows no timeout and the gain is measured.
+- **2027-01-02 (W-650): on by default, 100 ms.** Risk (3) is answered: `native-ufs-ahit=10` was in both tablets' installed arguments for
+  about three weeks (r5u6 line to 2026-12-25). Every line kept from then reads AHIT `00000c0a`, TX lane 0 in HIBERN8 at rest, no
+  auto-hibernate or UIC error, no recovery; one has 4918 cold commands at 419 us on average (13.1 ms at most) against 58 us warm. It was
+  not in the public profile that replaced those arguments, and nothing says that was meant. Linux's default is 150 ms, stock Android
+  runs this unit at 5 ms. OPPO-Pad-Mini-macOS-Release #554 measured on its SM8845 tablet: 0.53-0.6 W less on a still
+  web page, 0.4 W in the middle during 1080p60 video, no difference in power between 5 and 100 ms, 2442 against 2419 MB/s in sequence,
+  the first 4 KiB read after a pause 1.1-1.25 ms instead of 0.26 (p90). Hence 100 ms. **Piano's own saving is not measured.**
+- **Only while awake:** a system sleep puts the link into Hibern8 itself, so a night asleep gains nothing from this.
+
+**What can go wrong, and what stands against it** (host tests: `RootRecover.cpp`, `RootPower.cpp`, `RootShutdown.cpp`):
+
+| Hazard | Guard |
+|---|---|
+| The timer takes the link down in the moment a sleep, a shutdown or the switch sets AHIT to 0 | UCRDY reads 0 while the enter runs, and every UIC command waits for it (100 ms): the lane is read after the enter. Hibernated: no second enter, the wake or the switch sends the exit. Not ready in time: the sleep is cancelled, AHIT as before |
+| A doorbell on a link left in Hibern8 with AHIT 0 never completes | the switch holds the doorbells until the link is out; should one still hang, its timeout enters the recovery |
+| The controller's exit fails, the link is lost, a command gets no answer | §12.10: the link tier only when the command cannot have reached the device, else a host reset; the same command again, at most three times; then the quarantine as before |
+| The recovery costs more than the timer saves | the first recovery turns auto-hibernate off for this boot (#554's rule; before: three within 10 min) |
+| A write acknowledged without FUA is lost by a host reset | the Data store writes with FUA; the line says when others were open. Not closed: it is the price of any host reset |
+| The host cannot be reset | no auto-hibernate without recovery mode 2 or 3 and a complete snapshot (25 local and 2 device attributes) |
+| The wake's NOP gets no answer | it goes without the controller's lock, which the recovery takes itself. Before, the recovery ran under it and took it twice: a panic in the kernel. Only with recovery armed, so auto-hibernate would have brought it back |
+| A recovery during the wake turns auto-hibernate off | the wake restores what runs now, not what the suspend saved |
+| A panic's log write meets a hibernated link | AHIT stays on in a panic: the doorbell brings the link out |
+| `cpu-qos`, memory and clock votes | the 10 ms linger is below 100 ms, so unchanged; the votes ask for nothing the controller's own enter needs (*inferred*) |
+
+**Not shown on a tablet:** the host reset itself (`machdep.native_ufs_recover_test=2`; no record of a run was found), and the timer
+together with what came after 2026-12-25 (`UfsVotes.h`, the clocks gated in a sleep, coherent DMA).
 
 ### 12.5 Boot arguments and lines
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `native-ufs-ahit=MS` | none (AHIT 0) | the controller's auto-hibernate after MS ms idle: §12.4 |
+| `native-ufs-ahit=MS` | 100 | the controller's auto-hibernate after MS ms idle (10..100000), 0 off: §12.4 |
 | `native-ufs-suspend-abort-test=N` | 0 | a test's switch: suspend N is aborted as "I/O in flight" before anything is held or touched (no hold, drain, sync or UIC command), so the cancel path is proven with the link never in Hibern8 (`../power.md` §6 test C2) |
 | `native-ufs-recover=N` | 2 | (2026-11-29) the link recovery of §12.10: 0 none (a fault quarantines the transport as before), 1 link tier only, 2 link tier and host reset, 3 as 2 also when auto-hibernate never went on. Modes 1-2 are armed only once auto-hibernate went on (boot argument or sysctl) |
 
@@ -365,8 +389,7 @@ everything and why U1 isolates the UFS part with the CPUs in WFI.
 - The undo of a failed Hibern8 enter runs the same exit; if that fails too, the same panic.
 - No system-level veto exists (§12.3): an aborted UFS suspend still sleeps, with UFS up.
 - The GCC/RPMh/ICC votes stay UEFI's (§12.2): Hibern8 alone will not show in aosd; U6 says what it is worth.
-- Auto-hibernate: no error recovery natively (§12.4); opt-in, not daily. 2026-11-29: §12.10 adds detection and recovery (host-tested
-  only); still opt-in until its tablet steps pass.
+- Auto-hibernate: on by default since 2027-01-02 with the recovery of §12.10 (host-tested only); §12.4 has the hazards.
 - I/O that arrives in the sleep window waits; a kernel thread the sleep itself depends on that did root-disk I/O in that window
   would deadlock the sleep (none known: user tasks are suspended and the file systems synced before the drivers' off; the panic
   path does not wait).
@@ -379,11 +402,11 @@ Status: **host-tested, in a KC; not run on the tablet.** Code: `package/NativeUf
 linger cap), `NativeUfs.cpp` (port, sysctls, boot arguments). Behaviour from UFSHCI and Linux `ufshcd.c` / `ufs-qcom.c` read as the
 specification (the auto-hibernate error rule, the UIC error classes, the error handler's order); nothing is taken from their code.
 
-**Live switches** (root; all default off or as before):
+**Live switches** (root):
 
 | sysctl | Meaning |
 |---|---|
-| `machdep.native_ufs_ahit` | 0 off (default), else the idle time in ms (1..100000; the boot argument keeps 10..100000). On: the link snapshot for a host reset is taken first (link active, AHIT 0), recovery armed, the idle rule and the linger cap set. Off: the doorbells are held while AHIT goes to 0, and a link the timer hibernated is brought out with DME_HIBERNATE_EXIT before any doorbell (with AHIT 0 it would never leave Hibern8 by itself) |
+| `machdep.native_ufs_ahit` | the idle time in ms (100 by default), 0 off (1..100000; the boot argument keeps 10..100000). On: the link snapshot for a host reset is taken first (link active, AHIT 0), recovery armed, the idle rule and the linger cap set. Off: the doorbells are held while AHIT goes to 0, and a link the timer hibernated is brought out with DME_HIBERNATE_EXIT before any doorbell (with AHIT 0 it would never leave Hibern8 by itself) |
 | `machdep.native_ufs_recover` | 0..3 as `native-ufs-recover` |
 | `machdep.native_ufs_recover_test` | write 1: the link tier now; 2: a host reset now. The doorbells are held until nothing is in flight (up to 1 s, else EBUSY); not counted by the stop rule |
 | `machdep.native_ufs_ah8_clk` | 1: `UFS_AH8_CFG` (0xfc) bits 2-5 (ufs-qcom's hardware clock control: system, ICE, UniPro and aux clock requests gated in Hibern8); 0: as the boot firmware left it. Kept across a host reset |
@@ -422,8 +445,8 @@ fatal bits / the deadline) and enters the recovery. Not scanned while the gate i
    the OCS and the response are reset) with a fresh timeout, at most `kUfsRequeueMax` = 3 times; then it fails as before.
 5. Unrecovered: the transport is quarantined exactly as before (every step bounded; no hang, no panic).
 
-**Stop rule** (in the driver): 3 recoveries within 10 min with auto-hibernate on turn it off (the disk keeps running; logged; the sysctl
-turns it on again).
+**Stop rule** (in the driver): the first recovery with auto-hibernate on turns it off until the next boot (the disk keeps running; logged;
+the sysctl turns it on again; the test entry does not count).
 
 **Durability.** A requeued write is the same WRITE(10) of the same data to the same blocks (idempotent; nothing that depends on it was
 acknowledged). FUA writes (the Data store) are on the medium when acknowledged. A host reset re-initialises the device: a non-FUA write
@@ -439,8 +462,8 @@ on the interrupt at once) and its wait is no service-time sample (the EWMA that 
 benchmark rows never idle and are unchanged; every burst after a pause pays one exit (with 1000 ms rarely, with 5 ms on most bursts).
 Per command while not armed: one atomic increment and decrement (the gate) and three relaxed loads; nothing else changes.
 
-**Boot.** `native-ufs-recover=N` (default 2); with `native-ufs-ahit=MS` the snapshot is taken before the timer is set; mode 3 takes it at
-every boot. No boot argument: AHIT 0, not armed, every path as before (host test `defaults`).
+**Boot.** `native-ufs-recover=N` (default 2). `hostAhitBringUp` takes the snapshot, then sets the timer: 100 ms, or `native-ufs-ahit=MS`.
+It stays off in modes 0 and 1 and with an incomplete snapshot. `native-ufs-ahit=0`: AHIT 0, not armed (mode 3: snapshot and armed).
 
 **Host tests** (`tests/RootRecover.cpp`, plain and ASan/UBSan, in `run-tests.sh`): the live switch (on, change, off with the link
 hibernated, refusals, 5 ms), the controller's transitions counted, UE during the Hibern8 exit (link tier; with the exits failing too,

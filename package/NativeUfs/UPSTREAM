@@ -41,3 +41,7 @@ W-434, 2026-12-31, UniXNU/ShengUfs d9cdb02c RootCommands.h (hostRpmbInfo, hostRp
 -> RootRpmb.h: the RPMB logical unit's size from its descriptors, UNIT ATTENTION, and one request with its answer, none of which
 quarantines the root disk when the unit refuses. Changed: read only (the two request types that change nothing, checked on the frame
 that is sent), one call for the request and its answer, a slot from the pool with Piano's wait and recovery rules.
+
+W-650, 2027-01-02, GuangYiDing/OPPO-Pad-Mini-macOS-Release PR #554 (BSD-2-Clause-Patent, Copyright (c) 2026 OPPO Pad Mini (OPD2515)
+Native macOS Port contributors) -> RootRecover.h (kAhitDefaultMs, hostAhitBringUp, the stop rule): its measured choice of 100 ms, its stop
+after the first unanswered command, and no auto-hibernate without a working host reset. The rules only; no source is taken.

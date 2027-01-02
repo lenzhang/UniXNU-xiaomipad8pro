@@ -129,7 +129,7 @@ static void ueDuringExit ()
   assert (gRecover.ah8Errors == 1 && gRecover.uicErrors == 1 && gRecover.linkOk == 1 && gRecover.resetOk == 0 && m.resets == 0);
   assert (m.clears == 1 && m.exitCommands == 1 && gRecover.requeued == 1 && gTestIrqRestores == 1);
   assert (has ("recover 1: auto-hibernate exit error") && has (": link in "));
-  assertHealthy (0xfe8);
+  assertHealthy (0);
   // The same with every software exit failing too: the link tier gives up, the host reset brings the link back.
   start (Fault::AutoExitUe, 1);
   assert (hostAhitSet (1000) == 0);
@@ -142,7 +142,7 @@ static void ueDuringExit ()
   for (auto &v : m.vendorBoot) assert (reg (v.first) == v.second);
   assert (m.dme[0x15680000] == 5 && m.peer[0x15a80000] == 2 && m.gear == 5);
   assert (has ("link tier FAILED at Hibern8 exit") && has (": host reset in "));
-  assertHealthy (0xfe8);
+  assertHealthy (0);
   puts ("PASS: UE during the controller's Hibern8 exit: link tier (UTRLCLR, Hibern8 exit, NOP, requeue); with the exits failing, host "
         "reset (HCE, vendor registers, 25 attributes, link start-up, HS-G5 x2 again, fDeviceInit, unit attention, requeue); data intact");
 }
@@ -154,7 +154,7 @@ static void linkLostAndTimeout ()
   readOk ();
   assert (gRecover.linkOk == 0 && gRecover.resetOk == 1 && m.resets == 1 && gRecover.requeued == 1);
   assert (has ("fatal status") && has (": host reset in "));
-  assertHealthy (0xfe8);
+  assertHealthy (0);
   // A command the device never answers (no status bit at all): the timeout, the link up: a host reset (the device may hold the task).
   start (Fault::Stuck, 1);
   assert (hostAhitSet (1000) == 0);
@@ -162,7 +162,7 @@ static void linkLostAndTimeout ()
   readOk ();
   assert (gRecover.resetOk == 1 && gRecover.linkOk == 0 && m.stuck == 0 && has ("command timeout (timeout)"));
   assert (m.now - t0 < 1500000);   // the 1 s command timeout and the reset
-  assertHealthy (0xfe8);
+  assertHealthy (0);
   puts ("PASS: a link lost (fatal ULLS) and a command timeout with the link up: host reset and requeue, never the link tier");
 }
 
@@ -182,7 +182,7 @@ static void twoInFlight ()
   assert (hostScsiAwait (b, 0, 4096, d1, &s1) == 0 && b.data[0] == 0x7c);
   assert (gRecover.recoveries == 1 && gRecover.requeued == 2 && m.resets == 1);
   assert (has ("2 commands rung again"));
-  assertHealthy (0xfe8);
+  assertHealthy (0);
   puts ("PASS: two commands in flight: one recovery, both rung again (the second by its own waiter, epoch changed), both complete");
 }
 
@@ -193,7 +193,7 @@ static void beforeCommand ()
   reg (0x20) |= 0x20000;         // a system bus fatal error between two commands
   readOk ();
   assert (gRecover.resetOk == 1 && has ("fatal status before a command"));
-  assertHealthy (0xfe8);
+  assertHealthy (0);
   puts ("PASS: a fatal status found before a command: recovered, the command then built and run");
 }
 
@@ -204,7 +204,7 @@ static void oneSlot ()
   assert (hostAhitSet (1000) == 0);
   readOk ();
   assert (gRecover.resetOk == 1 && gRecover.requeued == 1 && m.lastSlot == 0);
-  assertHealthy (0xfe8);
+  assertHealthy (0);
   puts ("PASS: a one-slot host: the recovery's commands on slot 0 with the waiting command saved and restored, then requeued");
 }
 
@@ -237,7 +237,7 @@ static void bounded ()
   assert (hostAhitSet (1000) == 0);
   assert (hostRead4k (0, 3, 1, out.data ()) == kIOReturnTimeout);
   assert (gRecover.recoveries == kUfsRequeueMax && gRecover.requeued == kUfsRequeueMax && gRecover.autoOff == 1);
-  assert (gPower.ahitRuntime == 0 && reg (0x18) == 0 && has ("auto-hibernate OFF (stop rule"));
+  assert (gPower.ahitRuntime == 0 && reg (0x18) == 0 && has ("auto-hibernate OFF until the next boot (stop rule"));
   assertQuarantined ();
   // Mode 1 (link tier only) and a link lost: no link-tier case, no reset: quarantined.
   start (Fault::LinkLost, 1, kRecoverLink);
@@ -250,20 +250,89 @@ static void bounded ()
 
 static void stopRule ()
 {
-  start (Fault::LinkLost, 0);
+  // The first recovery turns auto-hibernate off; the disk keeps running, recovery stays armed for the next fault.
+  start (Fault::LinkLost, 1);
   assert (hostAhitSet (1000) == 0);
-  for (unsigned k = 0; k < 2; ++k) { m.fault = Fault::LinkLost; m.faultLeft = 1; readOk (); }
-  assert (gRecover.resetOk == 2 && gPower.ahitRuntime == 0xfe8);
+  readOk ();
+  assert (gRecover.resetOk == 1 && gRecover.autoOff == 1 && gPower.ahitRuntime == 0 && reg (0x18) == 0 && gTestAhitIdleUs == 0);
+  assert (has ("auto-hibernate OFF until the next boot (stop rule"));
+  assertHealthy (0);
   m.fault = Fault::LinkLost; m.faultLeft = 1;
   readOk ();
-  assert (gRecover.resetOk == 3 && gRecover.autoOff == 1 && gPower.ahitRuntime == 0 && reg (0x18) == 0 && gTestAhitIdleUs == 0);
+  assert (gRecover.resetOk == 2 && gRecover.autoOff == 1);
   assertHealthy (0);
-  // Past the window the count starts again.
-  start (Fault::LinkLost, 0);
-  assert (hostAhitSet (1000) == 0);
-  for (unsigned k = 0; k < 3; ++k) { m.fault = Fault::LinkLost; m.faultLeft = 1; readOk (); m.now += 700ULL * 1000000; }
-  assert (gRecover.resetOk == 3 && gRecover.autoOff == 0 && gPower.ahitRuntime == 0xfe8);
-  puts ("PASS: stop rule: 3 recoveries within 10 min with auto-hibernate on turn it off (the disk keeps running); spread out, no");
+  // The sysctl turns it on again; the next recovery stops it again.
+  assert (hostAhitSet (1000) == 0 && reg (0x18) == 0xfe8);
+  m.fault = Fault::LinkLost; m.faultLeft = 1;
+  readOk ();
+  assert (gRecover.autoOff == 2);
+  assertHealthy (0);
+  puts ("PASS: stop rule: the first recovery with auto-hibernate on turns it off, the disk keeps running, the sysctl turns it on again");
+}
+
+// What the bring-up does (NativeUfs.cpp): the default, the boot argument, and the cases in which auto-hibernate stays off.
+static void bringUp ()
+{
+  start ();
+  assert (kAhitDefaultMs == 100);
+  hostAhitBringUp (kAhitDefaultMs);
+  assert (reg (0x18) == 0xc64 && hostRecoverArmed () && gSnap.taken && gTestAhitIdleUs == 100000);
+  assert (has ("auto-hibernate: on (native-ufs-ahit=100): AHIT 00000c64"));
+  m.now += 2000000;
+  autoHibernated ();
+  readOk ();
+  assert (m.autoExits == 1 && gRecover.recoveries == 0);
+  assertHealthy (0xc64);
+  start (); hostAhitBringUp (0);
+  assert (reg (0x18) == 0 && !hostRecoverArmed () && !gSnap.taken && gPowerLines.empty ());
+  // Nothing that could reset the host: off. Mode 3 takes its snapshot with auto-hibernate off too.
+  for (uint32_t mode : { kRecoverOff, kRecoverLink }) {
+    start (Fault::None, 1, mode); hostAhitBringUp (kAhitDefaultMs);
+    assert (reg (0x18) == 0 && !hostRecoverArmed () && has ("auto-hibernate: off: no host reset to fall back on"));
+    readOk ();
+  }
+  start (Fault::UicResult); hostAhitBringUp (kAhitDefaultMs);   // the attributes could not be read
+  assert (reg (0x18) == 0 && has ("0 of 25 local and "));
+  start (Fault::None, 1, kRecoverAlways); hostAhitBringUp (0);
+  assert (reg (0x18) == 0 && gSnap.taken && hostRecoverArmed ());
+  start (); reg (0x00) &= ~(1U << 23); hostAhitBringUp (kAhitDefaultMs);
+  assert (reg (0x18) == 0 && !hostRecoverArmed () && has ("the controller has no auto-hibernate"));
+  puts ("PASS: bring-up: 100 ms by default, 0 off, off without a host reset to fall back on, without every attribute or without AUTOH8");
+}
+
+// Turned off, or a sleep, or a shutdown, in the moment the timer takes the link down: the enter ends first, then the lane is read.
+static void inTheMiddle ()
+{
+  for (uint64_t us : { 1ULL, 300ULL, 5000ULL }) {
+    start ();
+    hostAhitBringUp (kAhitDefaultMs);
+    autoHibernating (us);
+    assert (hostAhitSet (0) == 0 && reg (0x18) == 0 && m.exitCommands == 1 && m.txState == 5);
+    assertHealthy (0);
+    assert (m.doorbellInHibern8 == 0);
+
+    start ();
+    hostAhitBringUp (kAhitDefaultMs);
+    autoHibernating (us);
+    assert (hostSuspend () && m.txState == 1 && m.enterCommands == 0 && has ("link already in Hibern8 (auto-hibernate)"));
+    assert (hostResume () && m.exitCommands == 1 && m.doorbellInHibern8 == 0);
+    assertHealthy (0xc64);
+
+    start ();
+    hostAhitBringUp (kAhitDefaultMs);
+    autoHibernating (us);
+    readOk ();                     // a command in that moment: the controller's own exit
+    assert (m.autoExits == 1 && gRecover.recoveries == 0);
+    assertHealthy (0xc64);
+  }
+  // An enter that never ends: the sleep is cancelled with auto-hibernate as it was; nothing was rung.
+  start ();
+  hostAhitBringUp (kAhitDefaultMs);
+  autoHibernating (60000000);
+  const unsigned rings = m.doorbells;
+  assert (!hostSuspend () && ufsCancelWanted (gPower.abortKind) && reg (0x18) == 0xc64 && !gHostHeld && m.doorbells == rings);
+  puts ("PASS: off, a sleep and a command while the timer takes the link down: the enter ends first, no doorbell meets a link that stays "
+        "in Hibern8; an enter that never ends cancels the sleep");
 }
 
 static void heal ()
@@ -293,7 +362,13 @@ static void sleepAndTest ()
   m.exitBroken = true;
   assert (hostResume () && gPanics == 0 && gRecover.resetOk == 1 && m.resets == 1 && gPower.state == UfsPower::On && !gHostHeld);
   assert (has ("the link is back after a host reset"));
-  assertHealthy (0xfe8);
+  assertHealthy (0);   // the stop rule
+  // A wake whose exit worked but whose NOP gets no answer: the recovery runs from inside the wake (it takes the controller's lock
+  // itself), resets the host, and the wake goes on.
+  start (Fault::NopTimeout, 1);
+  assert (hostAhitSet (1000) == 0);
+  assert (hostSuspend () && hostResume () && gPanics == 0 && gRecover.resetOk == 1 && m.resets == 1 && !gHostHeld);
+  assertHealthy (0);   // the stop rule
   // The test entry: the link tier with the link hibernated by the timer (the exit path), then a host reset.
   start ();
   assert (hostAhitSet (1000) == 0);
@@ -329,6 +404,8 @@ int main ()
   oneSlot ();
   bounded ();
   stopRule ();
+  bringUp ();
+  inTheMiddle ();
   heal ();
   sleepAndTest ();
   return 0;
