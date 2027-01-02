@@ -594,8 +594,8 @@ the history before that change (`ee980b6e0`). The contact tracking below is unch
 - **Tracking** (`TouchTrack.h`): up to 8 contacts, IDs 1..255; each frame the pairs of a contact and a point within 400 px of where
   the contact was heading (its last motion carried on: two fingers passing each other keep their IDs), nearest first. A new contact
   counts after 2 frames (or at once from a peak of 400); it ends after 3 frames without a point, or at the first one once it was
-  last seen 40 ms ago (slow frames). A shorter dropout keeps it, its ID and its place. Its position moves only past 2 px (a
-  resting finger sends nothing), and a still finger is held (§14.3).
+  last seen 40 ms ago (slow frames). A shorter dropout keeps it, its ID and its place. Its position trails the finger's
+  by 2 px on each axis (a resting finger sends nothing), and a still finger is held (§14.3).
 - **Palms**: a blob of 48 nodes or more, or with 3 peaks or more, never starts a contact, and marks a palm zone (its box and 2
   nodes around) for 500 ms; a contact whose point turns into a palm, or that starts in a zone, is a palm until it lifts. So a palm
   that lands (small, then large) or lifts (large, then a fingertip-sized remnant) never clicks.
@@ -628,17 +628,36 @@ too weak to be a finger of its own (0.8 mm before); from 14 mm on 0.6 mm (0.8 be
 
 **The still finger** (`TouchTrack.h` `steady`). What is left is noise, and the fingertip itself: one that flattens rolls toward the palm,
 and its centre goes with it. Nothing in a frame tells that from a movement except the pressure. So a contact that stayed within 3 px
-for 250 ms is held until the finger has moved 5 px (0.37 mm), or up to 20 px more (1.5 mm) by the share its load (the sum of its nodes'
+for 250 ms is held until the finger has moved 4 px (0.30 mm), or up to 20 px more (1.5 mm) by the share its load (the sum of its nodes'
 weights) changed: a press that triples the load gets 1.0 mm. When it lets go, the touch moves at once by what is past that; the rest is
 made up over twice its distance, so nothing jumps. Both paths take the same position: the touch screen, and the virtual trackpad,
 which used the unfiltered one before.
 
 A finger that has not rested is never held: at 2 to 500 mm/s every one of 240 frames is the same with and without the hold. After a
-rest a movement shows later than without the hold: in frame 1 instead of 1 at 200 mm/s, 2 instead of 1 at 50, 7 instead of 3 at 10, 35
-instead of 13 at 2 mm/s (the 0.37 mm). The pen has its own path and no hold.
+rest a movement shows later than without the hold: in frame 1 instead of 1 at 200 mm/s, 2 instead of 1 at 50, 7 instead of 3 at 10, 31
+instead of 13 at 2 mm/s (the 0.30 mm). The pen has its own path and no hold.
 
 Others: piano-thp holds every new contact until it leaves a radius, a wide one at first and half of it once the contact is a few frames old; libinput has a hysteresis of the
 device's fuzz, or about a quarter of a millimetre, and leaves it off until a touchpad wobbles.
+
+**A finger that only holds its place** (W-598; a user of v1.3.9 saw the window tremble). Recorded fingers, W-551's tablet row, replayed
+through the tracker on a Mac: the decoded position goes 1 to 2 px either way, and one frame past the hold's reach ends the hold. From
+there the 2 px filter passed on every 3 px change whole, so 0.2 to 0.3 mm to and fro. Now the position moves only by what is past the
+2 px, on each axis, which is how piano-thp's jitter and axis locks follow a finger (`nvt_finger_filter.cpp` `moveTowardByExcess`, and the
+4 px of the hold). `tests/RestingFinger.h` is one of those fingers:
+
+| | v1.3.8 | now |
+|---|---|---|
+| held for 2.7 s: steps given to macOS | 23 | 36 |
+| of them back against the one before | 10 | 0 |
+| of 3 px or more where the finger did not move as far | 18 | 0 |
+| longest step | 0.31 mm | 0.22 mm |
+| it sets off: the touch is at 0.25 mm after the finger, at 5 / 10 / 20 mm/s | 77 / 41 / 22 ms | 77 / 42 / 25 ms |
+| at 50 / 100 / 200 mm/s | 12 / 6 / 7 ms | 12 / 7 / 7 ms |
+| behind a finger that moves, at any speed | 0 to 0.08 mm | 0.18 mm |
+
+The last row is the cost: 1.8 ms at 100 mm/s. piano-thp's own first lock, 24 px on landing and 12 px after 18 frames, is not taken: 0.9 mm
+of a slow movement would not show.
 
 **On the tablet**: `tooling/native/piano-touch-press` records a contact while a person presses (`machdep.piano_touch_trace`: the last 32
 frames of the first finger with the 9 x 9 nodes around its peak; only root may read it) and says in mm how far it moved, and how far
