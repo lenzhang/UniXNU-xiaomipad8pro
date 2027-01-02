@@ -166,7 +166,8 @@ publish; the RAM root keeps booting.
 
 `ufs-qcom.c`/`ufshcd.c` (GPL-2.0) are read as the specification only; the UFSHCI register layout is the JEDEC
 standard. ShengUfs and the Odin3 fork are reused under their own licences (check `LICENSE` in each repo before
-copying). No Linux code is copied.
+copying). No Linux code is copied. `UfsCoreReset.h` (W-671) has the register offsets, their order and the delays of `phy-qcom-qmp-ufs.c`,
+`gcc-sm8750.c` and `pinctrl-sm8750.c` as facts, not their values: those are read from the tablet.
 
 ## 12. Power: system sleep and auto-hibernate (`native-ufs-ahit=MS`)
 
@@ -303,13 +304,14 @@ sleep and the wake restores it.
 | The controller's exit fails, the link is lost, a command gets no answer | §12.10: the link tier only when the command cannot have reached the device, else a host reset; the same command again, at most three times; then the quarantine as before |
 | The recovery costs more than the timer saves | the first recovery turns auto-hibernate off for this boot (#554's rule; before: three within 10 min) |
 | A write acknowledged without FUA is lost by a host reset | the Data store writes with FUA; the line says when others were open. Not closed: it is the price of any host reset |
-| The host cannot be reset | no auto-hibernate without recovery mode 2 or 3 and a complete snapshot (25 local and 2 device attributes) |
+| The host cannot be reset | no auto-hibernate without recovery mode 2 or 3 and a complete snapshot (19 local and 2 device attributes, the PHY's configuration, the three reset blocks mapped) |
+| A host reset gives a link that loses commands (W-671) | §12.10, tier 2: the device's pin, the core and the PHY are reset too, in Linux's order, and the device gets Linux's data link timeouts |
 | The wake's NOP gets no answer | it goes without the controller's lock, which the recovery takes itself. Before, the recovery ran under it and took it twice: a panic in the kernel. Only with recovery armed, so auto-hibernate would have brought it back |
 | A recovery during the wake turns auto-hibernate off | the wake restores what runs now, not what the suspend saved |
 | A panic's log write meets a hibernated link | AHIT stays on in a panic: the doorbell brings the link out |
 | `cpu-qos`, memory and clock votes | the 10 ms linger is below 100 ms, so unchanged; the votes ask for nothing the controller's own enter needs (*inferred*) |
 
-**Not shown on a tablet:** the host reset itself (`machdep.native_ufs_recover_test=2`; no record of a run was found), and the timer
+**Not shown on a tablet:** the host reset of W-671 (the one before it ran there and failed, §12.10), and the timer
 together with what came after 2026-12-25 (`UfsVotes.h`, the clocks gated in a sleep, coherent DMA).
 
 ### 12.5 Boot arguments and lines
@@ -396,7 +398,8 @@ everything and why U1 isolates the UFS part with the CPUs in WFI.
 
 ### 12.10 Run-time auto-hibernate with error detection and link recovery (2026-11-29, `claude/ufs-ahit`)
 
-Status: **host-tested, in a KC; not run on the tablet.** Code: `package/NativeUfs/RootRecover.h` (shared with the host harness), hooks in
+Status: **host-tested; the host reset before W-671 ran on the tablet and left a link that lost commands; the present one has not run
+there.** Code: `package/NativeUfs/RootRecover.h` and `UfsCoreReset.h` (shared with the host harness), hooks in
 `RootCommands.h` (the doorbell gate, the requeue inside `hostAwait`, `hostReissue`), `TransferPoll.h` (two synthetic IS bits),
 `RootPower.h` (a suspend during a recovery aborts; a wake whose exits fail gets one host reset before the panic), `CpuQos.h` (the
 linger cap), `NativeUfs.cpp` (port, sysctls, boot arguments). Behaviour from UFSHCI and Linux `ufshcd.c` / `ufs-qcom.c` read as the
@@ -408,7 +411,7 @@ specification (the auto-hibernate error rule, the UIC error classes, the error h
 |---|---|
 | `machdep.native_ufs_ahit` | the idle time in ms (100 by default), 0 off (1..100000; the boot argument keeps 10..100000). On: the link snapshot for a host reset is taken first (link active, AHIT 0), recovery armed, the idle rule and the linger cap set. Off: the doorbells are held while AHIT goes to 0, and a link the timer hibernated is brought out with DME_HIBERNATE_EXIT before any doorbell (with AHIT 0 it would never leave Hibern8 by itself) |
 | `machdep.native_ufs_recover` | 0..3 as `native-ufs-recover` |
-| `machdep.native_ufs_recover_test` | write 1: the link tier now; 2: a host reset now. The doorbells are held until nothing is in flight (up to 1 s, else EBUSY); not counted by the stop rule |
+| `machdep.native_ufs_recover_test` | write 1: the link tier now; 2: a host reset now (a SYNCHRONIZE CACHE before it; ENOTSUP without a complete snapshot, the link untouched). The doorbells are held until nothing is in flight (up to 1 s, else EBUSY); not counted by the stop rule |
 | `machdep.native_ufs_ah8_clk` | 1: `UFS_AH8_CFG` (0xfc) bits 2-5 (ufs-qcom's hardware clock control: system, ICE, UniPro and aux clock requests gated in Hibern8); 0: as the boot firmware left it. Kept across a host reset |
 | `machdep.native_ufs_off_charge` | the installer's number, handed over at each start: HyperOS charges the tablet when it is switched off; 0: a charger starts macOS ([off-charging.md](off-charging.md)) |
 | `machdep.native_ufs_ahit_stats` | one line: `ahit_ms ahit ah8_cfg ah8_clk tx` (TX lane 0 FSM read now, 1 = HIBERN8) `h8_enter h8_exit ah8_errors uic_errors uic_broken ah8_count_only recover armed snapshot recoveries healed link_ok reset_ok failed requeued repolled auto_off tests last last_why last_us last_is last_hcs last_db last_tx last_uec cold cold_mean_us cold_max_us warm warm_mean_us` |
@@ -432,18 +435,59 @@ fatal bits / the deadline) and enters the recovery. Not scanned while the gate i
      no fatal bit): AHIT 0, the doorbells cleared (UTRLCLR, write 0 to clear), UHXS/UHES/UE cleared, DME_HIBERNATE_EXIT (three tries,
      0/1/10 ms), TX lane 0 out of HIBERN8, a NOP OUT on the recovery's own slot (the panic slot; with one slot, slot 0 with the waiting
      command saved and restored).
-   - **tier 2, host reset** (mode >= 2; twice, 100 ms apart): IE, AHIT, run-stop 0; HCE 0 then 1 (UIC ready); the eight vendor registers
-     (0xc0 0xc4 0xd0 0xd8 0xdc 0xe0 0xf8 0xfc) and the five pre-start-up attributes (DME_VS_CORE_CLK_CTRL 0xd002, PA_VS_CORE_CLK_40NS_CYCLES
-     0x9007, PA_Local_TX_LCC_Enable 0x155e, DL_VS_CLK_CFG 0xa00b, PA_VS_CLK_CFG_REG 0x9004) from the snapshot; DME_LINKSTARTUP (three
-     tries, then HCS.DP); AH8_CFG; PA_TACTIVATE / PA_HIBERN8TIME local and the device's (DME_PEER_SET); the power mode attributes as the
-     boot firmware set them (gears, lanes, terminations, series, PA_PWRMODEUSERDATA0-5, DME_Local FC0/TC0/AFC0 timeouts), PA_TXHSADAPTTYPE
-     initial (HS-G4+) and PA_PWRMODE (UPMS, PWR_LOCAL; the gears read back); the request list again (`hostStartQueue`); NOP OUT (5 tries);
-     SET FLAG fDeviceInit and READ FLAG until clear (1.5 s); bCurrentPowerMode (START STOP UNIT if not active); TEST UNIT READY to every
-     logical unit that ever answered (their unit attention); the WriteBooster flags that read 1 after the bring-up.
+   - **tier 2, host reset** (mode >= 2; twice, 100 ms apart), in the order of Linux's `ufshcd_reset_and_restore`:
+     1. the device's reset pin (TLMM 215, active low): 10 us low, 10 us after it;
+     2. IE, AHIT, run-stop 0; HCE 0 (10 ms; Linux goes on without it, so does this);
+     3. the controller core's reset, `GCC_UFS_PHY_BCR`: 200 us held, 1 ms after it. Nobody reads a controller register meanwhile (below);
+     4. the PHY: power-down bit off and on, its soft reset asserted, 155 configuration registers, the soft reset released, SERDES start,
+        PCS ready (every 200 us, 10 ms at most);
+     5. the eight vendor registers (0xc0 0xc4 0xd0 0xd8 0xdc 0xe0 0xf8 0xfc), which choose the UniPro mode; HCE 1, UIC ready; TX lane 0 in
+        HIBERN8 (100 ms, only logged); the vendor registers again; `REG_UFS_DEBUG_SPARE_CFG` (0x284c, the link start-up mode) from
+        hardware version 6.2 on; the five pre-start-up attributes (DME_VS_CORE_CLK_CTRL 0xd002, PA_VS_CORE_CLK_40NS_CYCLES 0x9007,
+        PA_Local_TX_LCC_Enable 0x155e, DL_VS_CLK_CFG 0xa00b, PA_VS_CLK_CFG_REG 0x9004);
+     6. DME_LINKSTARTUP: four tries, each after steps 2-5 again; then HCS.DP, AH8_CFG, the request list (`hostStartQueue`), NOP OUT (10
+        tries of 50 ms, the doorbell cleared between them), SET FLAG fDeviceInit and READ FLAG until clear (1.5 s);
+     7. PA_TACTIVATE / PA_HIBERN8TIME, local and the device's; the power mode: gears, lanes, terminations, series and the DME_Local
+        FC0/TC0/AFC0 timeouts from the snapshot, PA_PWRMODEUSERDATA0-5 as Linux writes them (8191, 65535, 32767, twice), PA_TXHSADAPTTYPE
+        initial (HS-G4+), PA_PWRMODE (UPMS, PWR_LOCAL; the gears read back);
+     8. bCurrentPowerMode (START STOP UNIT if not active); TEST UNIT READY to every logical unit that ever answered (their unit
+        attention); the WriteBooster flags that read 1 after the bring-up.
 4. AHIT as it was (unless the stop rule), the interrupt back (a fatal state its handler recorded is forgiven), the transport usable, the
    gate open. Each command in flight is rung again by its waiter (`hostReissue`: the same request list entry, command UPIU and PRDT; only
    the OCS and the response are reset) with a fresh timeout, at most `kUfsRequeueMax` = 3 times; then it fails as before.
 5. Unrecovered: the transport is quarantined exactly as before (every step bounded; no hang, no panic).
+
+**What the host reset was missing (W-671, 2027-01-03).** Measured on the tablet: each `recover_test=2` of the code before ended well,
+and after about 7 of 10 the first larger writes stayed in the doorbell until their timeout, through 5 to 14 further resets; only a
+restart helped. The registers of the controller and the PHY and the local attributes were the same before and after. Two things
+differed: the device's `DL_FC0ProtectionTimeOutVal` and `DL_AFC0ReqTimeOutVal` read 0xffff instead of 0x1fff and 0x7fff, since the
+snapshot had read PA_PWRMODEUSERDATA0-5, which always read 0xffff here, and wrote that back; and nothing below HCE was reset. Which of
+the two lost the commands is not known; both are gone.
+
+| Step of Linux's reset | Before W-671 | Now |
+|---|---|---|
+| The device's reset pin | no | yes |
+| `GCC_UFS_PHY_BCR` | no | yes |
+| PHY off, on, configured, started, ready awaited | no | yes, with the boot firmware's values instead of Linux's tables |
+| UniPro mode before HCE 1 | after it | before and after it |
+| The lane in HIBERN8 checked after HCE 1 | no | yes, logged as in Linux |
+| 0x284c written again (hardware 6.2 on) | no | yes, the boot firmware's value |
+| A failed link start-up begins again from HCE 0 and the core reset | the command alone again | yes, four tries |
+| NOP OUT and fDeviceInit before the power mode; the doorbell of an unanswered NOP cleared | after it; no | yes |
+| PA_PWRMODEUSERDATA0-5 = 8191, 65535, 32767, twice | 0xffff | yes |
+| Supplies, reference and branch clocks off and on | no | no: the boot firmware's votes, NativeUfs holds none. The branch clocks, the GDSC and the SMMU's stream are outside the core's reset |
+| The inline crypto engine set up again | no | no: not used, and removed from this board's device tree |
+| The tuning Linux keeps for one vendor's devices | no | no: the boot firmware's tuning is restored |
+| Five rounds | two | two: each has four link start-ups, and a command waits meanwhile |
+
+**The registers during the core's reset.** A read of a core in reset may never end. Every reader outside the recovery's lock (the polls
+of commands in flight, the interrupt, the votes, the statistics line) goes through `hostRegistersEnter` / `hostRegistersLeave`: the
+reset waits for those inside (100 ms, else it is not done) and the others are told to look again later. Enter and Leave are one atomic
+increment and decrement and a load.
+
+**The PHY's values** are read once, before auto-hibernate first goes on (`snapshot ...; PHY read`): the registers Linux's tables for this
+SoC write (`sm8750_ufsphy_cfg`), in their order, with what this tablet's boot firmware put there. A setting of the firmware outside those
+registers would be lost in the reset (*unknown*; the PHY's 1664 words read before and after show it).
 
 **Stop rule** (in the driver): the first recovery with auto-hibernate on turns it off until the next boot (the disk keeps running; logged;
 the sysctl turns it on again; the test entry does not count).
@@ -470,14 +514,18 @@ hibernated, refusals, 5 ms), the controller's transitions counted, UE during the
 host reset), a link lost, a timeout with the link up, two commands in flight, a fatal status before a command, one slot, bounded
 failures (a device that never answers, no device at the link start-up, a command failing after every recovery, mode 1 with a fatal
 status), the stop rule, the heal and its fallback, a suspend during a recovery, a wake whose exits fail, the test entry, AH8_CFG
-across a reset, the state line. The model (`tests/UfsModel.h`) gained HCE, the link start-up with its preconditions (vendor registers
+across a reset, the state line; the host reset's order, the device's six timeouts after it, 256 reads without a loss, no register
+touched while the core is in reset, and its faults (the PHY not ready, a start-up refused three times, HCE stuck, a device that
+answers late, a register access that does not end, no PHY values). The model (`tests/UfsModel.h`) gained HCE, the link start-up with its preconditions (vendor registers
 and attributes restored, checked), DME SET / PEER GET / PEER SET, the power mode change (every attribute as the boot firmware left it,
-checked), UTRLCLR, fDeviceInit and unit attentions (no data command may meet one), and the faults.
+checked), UTRLCLR, fDeviceInit and unit attentions (no data command may meet one), and the faults; with W-671 the core reset (the
+controller's and the PHY's state lost), the PHY, the pin, PA_PWRMODEUSERDATA that reads 0xffff, and a link that loses data commands
+unless the pin and the core were reset before it (the tablet's symptom, not its proven cause).
 
 **Unknown until the tablet** (*needs-boot*): whether this controller sets UHES/UHXS with UPMCRS = PWR_LOCAL after its own transitions
-(if not, the heal fallback switches the rule to counting after 8 events), the Hibern8 exit cost, whether HCE alone (no GCC reset, no
-PHY re-init: NativeUfs has no PHY tables) brings the link back (the vendor `REG_UFS_DEBUG_SPARE_CFG` at 0x284c, ufs-qcom's link
-start-up mode, is outside the registers restored), and the saving. Plan and stop rules: the maintainer's local notes (not in this repository).
+(if not, the heal fallback switches the rule to counting after 8 events), the Hibern8 exit cost, whether the host reset
+of W-671 gives a link that holds (the test: `machdep.native_ufs_recover_test=2`, then 32 MiB and more of writes, many times over),
+and the saving. Plan and stop rules: the maintainer's local notes (not in this repository).
 
 ## 13. Read path speed (the boot-time lane, 2026-11-14)
 

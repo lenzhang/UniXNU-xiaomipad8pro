@@ -88,8 +88,8 @@ ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 nativ
 - Power (`RootPower.h`): a system sleep puts the link into Hibern8 for a system sleep and undoes everything on any
   failure; `native-ufs-ahit=MS` the controller's auto-hibernate at run time (100 by default, 0 off). [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §12.
 - Auto-hibernate with error recovery (`RootRecover.h`, 2026-11-29; on by default since 2027-01-02): `machdep.native_ufs_ahit` (live timer, ms),
-  the auto-hibernate / UIC error rule at every poll, a link tier (Hibern8 exit) and a host reset (HCE, link start-up, power mode,
-  device init) behind a doorbell gate, the commands in flight rung again; `native-ufs-recover=N` / `machdep.native_ufs_recover`,
+  the auto-hibernate / UIC error rule at every poll, a link tier (Hibern8 exit) and a host reset (the device's pin, the core and the
+  PHY in `UfsCoreReset.h`, HCE, link start-up, device init, power mode) behind a doorbell gate, the commands in flight rung again; `native-ufs-recover=N` / `machdep.native_ufs_recover`,
   `_recover_test`, `_ah8_clk`, `_ahit_stats`. Host tests: `tests/RootRecover.cpp`. [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §12.10.
 - Interrupt aggregation (`RootQueue.h`/`CompletionIrq.h`, 2026-12-02; off by default): `native-ufs-iacr=1` writes UTRIACR (0x4c)
   with Linux ufshcd's legacy doorbell parameters — 31 completions or 2 x 40 us = 80 us per batch, whichever first — where the
