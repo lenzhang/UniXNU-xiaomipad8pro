@@ -74,6 +74,24 @@ void audio_chain_restart(AudioChain *c)
 }
 int audio_chain_silent(const AudioChain *c) {return c->fade_pos == 0 && c->fade != AudioFadeIn;}
 
+
+/* The ceiling's soft knee: below 3/4 of the ceiling the sample passes unchanged; above it the excess is squeezed towards
+ * the ceiling (knee + excess * span / (span + excess)), so a loud master's DC-blocker overshoot is compressed instead of
+ * hard cut. Monotonic, never above the ceiling, no state. ceiling-cut counts the samples the old clamp would have cut. */
+static int64_t audio_soft_ceiling(int64_t s, int32_t ceiling, uint32_t *counted)
+{
+    const int32_t knee = ceiling - ceiling / 4;
+    const int32_t span = ceiling - knee;
+    const int64_t a = s < 0 ? -s : s;
+    if (a <= knee) return s;
+    if (a > ceiling) ++*counted;   /* the samples the old hard clamp would have cut */
+    if (span <= 0) return s < 0 ? -ceiling : ceiling;
+    const int64_t excess = a - knee;
+    int64_t y = knee + (excess * span) / (span + excess);
+    if (y > ceiling) y = ceiling;
+    return s < 0 ? -y : y;
+}
+
 void audio_chain_run(AudioChain *c, int16_t *frames, uint32_t count)
 {
     for (uint32_t i = 0; i < count; ++i) {
@@ -83,13 +101,12 @@ void audio_chain_run(AudioChain *c, int16_t *frames, uint32_t count)
              * so rounding -32768 never drives this path one step into the safety clamp. */
             int64_t sample = dc_step(&c->dc, ch, frames[i * c->channels + ch]);
             if (sample == INT16_MIN && c->gain_q15 == c->ceiling) sample = -AUDIO_Q15_ONE;
-            /* The only limit is the ceiling below: what the DC blocker adds to a peak is cut there, after the volume, and counted. */
+            /* The only limit is the ceiling below: what the DC blocker adds to a peak is bent there (soft knee), after the volume, and counted. */
             const int64_t product = sample * c->gain_q15;
             const int32_t half = AUDIO_Q15_ONE / 2;
             int64_t s = (product + (product < 0 ? -half : half)) / AUDIO_Q15_ONE;
             s = s * (int64_t)c->fade_pos / (int64_t)c->fade_frames;
-            if (s > c->ceiling) {s = c->ceiling; c->clamped++;}
-            else if (s < -c->ceiling) {s = -c->ceiling; c->clamped++;}
+            s = audio_soft_ceiling(s, c->ceiling, &c->clamped);
             frames[i * c->channels + ch] = (int16_t)s;
         }
         if (c->fade == AudioFadeIn && c->fade_pos < c->fade_frames && ++c->fade_pos == c->fade_frames) c->fade = AudioFadeSteady;
