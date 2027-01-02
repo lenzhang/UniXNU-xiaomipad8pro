@@ -124,6 +124,7 @@ POSSIBILITY OF SUCH DAMAGE.
   - The merge of the kernel's files at the link (`tooling/kernel/native-make.sh`) follows its `kernel/build-xnu-x1e.sh` (two linker options, no text taken).
 - 0240 The cache is written back when many pages stop being cacheable. yzddmr6/onepluspad-2pro-macos [`9245ff50`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/9245ff50d5b63890fdcf7eff389dc01bf01b9d99), `vm-write-the-cache-back-when-many-pages-stop-being-cacheable.patch`, with [`a07175ce`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/a07175ce5915b5e4757230933160bcc228da6faa) (one pair of barriers for 64 pages). APSL-2.0, 2026 yzddmr6 and contributors.
 - 0241 A program's signed pointer is checked without a trap. yzddmr6/onepluspad-2pro-macos [`8f4911fb`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/8f4911fbf1dc81de8ded04777ffabff7de4f35bb), `arm64-check-a-program-s-signed-pointers-without-trapping.patch`. APSL-2.0, 2026 yzddmr6 and contributors.
+- 0242 What a program writes past a mapped file's end is clean once synced. yzddmr6/onepluspad-2pro-macos [`7382ae60`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/7382ae606027326489fbb870d8b1f0056b5e12bf), the change to its patch of 16 KiB pages for programs; `tooling/k27/user-pages/test_page_ends.c` as of that commit (BSD-2-Clause-Patent). APSL-2.0, 2026 yzddmr6 and contributors.
 
 yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 

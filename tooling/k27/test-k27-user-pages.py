@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Test the 16 KiB pages of 64-bit processes on the 4 KiB kernel (k27 0215 to 0223) with the kernel's own code.
+"""Test the 16 KiB pages of 64-bit processes on the 4 KiB kernel (k27 0215 to 0223, 0242) with the kernel's own code.
 
 The functions the patches add or change are cut out of the patched tree and compiled for the host under ASan and UBSan:
 what a fault locks (user-pages/test_fault_range.c), what lies behind an object's or a file's end and copies between maps
@@ -27,7 +27,7 @@ sys.path.insert(0, str(HERE))
 import k27_xnu_input  # noqa: E402
 
 NEEDED = ['bsd/kern/kern_mman.c', 'bsd/kern/kern_sysctl.c', 'bsd/kern/mach_loader.c', 'bsd/kern/ubc_subr.c', 'bsd/kern/sysv_shm.c',
-          'bsd/vm/vm_unix.c', 'bsd/vm/vnode_pager.c', 'osfmk/arm/arm_init.c', 'osfmk/arm/commpage/commpage.c', 'osfmk/kern/host.c',
+          'bsd/vfs/vfs_cluster.c', 'bsd/vm/vm_unix.c', 'bsd/vm/vnode_pager.c', 'osfmk/arm/arm_init.c', 'osfmk/arm/commpage/commpage.c', 'osfmk/kern/host.c',
           'osfmk/ipc/ipc_kmsg.c', 'osfmk/mach/vm_param.h', 'osfmk/vm/vm_fault.c', 'osfmk/vm/vm_map.c', 'osfmk/vm/vm_map.h',
           'osfmk/vm/vm_map_store.c', 'osfmk/vm/vm_object.c', 'osfmk/vm/vm_shared_region.c']
 
@@ -75,11 +75,13 @@ class UserPages(unittest.TestCase):
         after = self.function('bsd/vm/vnode_pager.c', 'vnode_pagein_after_end')
         trim = self.function('osfmk/vm/vm_map.c', 'vm_map_copy_trim_to_target')
         run = lambda *parts: self.run_c('test_page_ends.c', {'ends.h': '\n'.join(parts)})
-        self.assertTrue(run(fill, after, trim))
+        clean = self.function('bsd/vfs/vfs_cluster.c', 'cluster_pageout_after_end')
+        self.assertTrue(run(fill, after, clean, trim))
         self.assertFalse(run(once(fill, 'vm_object_set_size(object, end, end);',
-                                  'vm_object_set_size(object, object->vo_size, object->vo_size);'), after, trim))
-        self.assertFalse(run(fill, once(after, 'f_offset < round_page_64(end) ||', 'true ||'), trim))
-        self.assertFalse(run(fill, after, once(trim, 'if (data_end < end) {', 'if (data_end < end && !size) {')))
+                                  'vm_object_set_size(object, object->vo_size, object->vo_size);'), after, clean, trim))
+        self.assertFalse(run(fill, once(after, 'f_offset < round_page_64(end) ||', 'true ||'), clean, trim))
+        self.assertFalse(run(fill, after, once(clean, 'f_offset < page_end ?', 'false ?'), trim))
+        self.assertFalse(run(fill, after, clean, once(trim, 'if (data_end < end) {', 'if (data_end < end && !size) {')))
 
     def test_the_callers_of_those(self):
         vm_map = self.source('osfmk/vm/vm_map.c')
@@ -87,6 +89,9 @@ class UserPages(unittest.TestCase):
         self.assertEqual(vm_map.count('vm_map_copy_trim_to_target(copy, dst_map);'), 1)
         self.assertIn('size = VM_MAP_ROUND_PAGE(copy_map->size, MAX(PAGE_MASK, VM_MAP_PAGE_MASK(target_map)));', vm_map)
         self.assertIn('if (vnode_pagein_after_end(vp, f_offset + upl_offset, &error)) {', self.source('bsd/vm/vnode_pager.c'))
+        pageout = self.function('bsd/vfs/vfs_cluster.c', 'cluster_pageout_ext')
+        self.assertEqual(pageout.count('cluster_pageout_after_end('), 2)
+        self.assertNotIn('f_offset >= filesize ||', pageout)
         self.assertIn('olastpgend = (osize + PAGE_MAX_MASK) & ~(off_t)PAGE_MAX_MASK;', self.source('bsd/kern/ubc_subr.c'))
         self.assertIn('object->vo_size + PAGE_MAX_SIZE - PAGE_SIZE;', self.source('osfmk/vm/vm_object.c'))
         self.assertIn('vm_map_trunc_page(copy->offset, VM_MAP_PAGE_MASK(map)) != copy->offset', self.source('osfmk/ipc/ipc_kmsg.c'))

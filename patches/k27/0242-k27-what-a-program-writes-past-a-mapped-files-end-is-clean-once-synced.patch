@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 23:55:00 +0800
+Subject: [PATCH] k27 0242: what a program writes past a mapped file's end is clean once synced
+
+SPDX-License-Identifier: APSL-2.0
+
+With 16 KiB pages for programs and 4 KiB in the kernel, the page that a file ends
+in can have whole kernel pages past the end. What a program writes there has no
+place in the file. cluster_pageout() refused those pages with EINVAL: every sync
+of the program's page failed again, APFS logged it, and the pages stayed dirty
+and in memory for as long as the file was mapped.
+
+They are committed as clean, without I/O. Pages past the program's page are the
+error they were.
+
+From yzddmr6/onepluspad-2pro-macos 7382ae606027326489fbb870d8b1f0056b5e12bf
+(APSL-2.0, 2026 yzddmr6 and contributors).
+tooling/k27/test-k27-user-pages.py.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/vfs/vfs_cluster.c | 41 +++++++++++++++++++++++++++++++++++------
+ 1 file changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/bsd/vfs/vfs_cluster.c b/bsd/vfs/vfs_cluster.c
+index 7ae2f39..0dca62d 100644
+--- a/bsd/vfs/vfs_cluster.c
++++ b/bsd/vfs/vfs_cluster.c
+@@ -2655,6 +2655,35 @@ cluster_pageout(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offset,
+ }
+ 
+ 
++/*
++ * The page of a program that a file ends in can have kernel pages past the end.
++ * What the program wrote there has no place in the file: they become clean
++ * without I/O.  Pages further out are an error.
++ *
++ * filesize is the file system's, under its lock: while a write extends the
++ * file, ubc_getsize() can still be the old size.
++ */
++static int
++cluster_pageout_after_end(
++	upl_t           upl,
++	upl_offset_t    upl_offset,
++	off_t           f_offset,
++	int             size,
++	off_t           filesize,
++	int             local_flags)
++{
++	off_t page_end = (filesize + PAGE_MAX_MASK) & ~(off_t)PAGE_MAX_MASK;
++	int clean = f_offset < page_end ? (int)MIN(page_end - f_offset, size) : 0;
++
++	if ((local_flags & CL_COMMIT) && clean) {
++		ubc_upl_commit_range(upl, upl_offset, clean, UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++	}
++	if ((local_flags & CL_COMMIT) && clean < size) {
++		ubc_upl_abort_range(upl, upl_offset + clean, size - clean, UPL_ABORT_FREE_ON_EMPTY);
++	}
++	return clean < size ? EINVAL : 0;
++}
++
+ int
+ cluster_pageout_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offset,
+     int size, off_t filesize, int flags, int (*callback)(buf_t, void *), void *callback_arg)
+@@ -2704,13 +2733,15 @@ cluster_pageout_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offs
+ 	 * or if the file offset isn't page aligned
+ 	 * or the size requested isn't a multiple of PAGE_SIZE
+ 	 */
+-	if (f_offset < 0 || f_offset >= filesize ||
+-	    (f_offset & PAGE_MASK_64) || (size & PAGE_MASK)) {
++	if (f_offset < 0 || (f_offset & PAGE_MASK_64) || (size & PAGE_MASK)) {
+ 		if (local_flags & CL_COMMIT) {
+ 			ubc_upl_abort_range(upl, upl_offset, size, UPL_ABORT_FREE_ON_EMPTY);
+ 		}
+ 		return EINVAL;
+ 	}
++	if (f_offset >= filesize) {
++		return cluster_pageout_after_end(upl, upl_offset, f_offset, size, filesize, local_flags);
++	}
+ 	max_size = filesize - f_offset;
+ 
+ 	if (size < max_size) {
+@@ -2722,10 +2753,8 @@ cluster_pageout_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offs
+ 	rounded_size = (io_size + (PAGE_SIZE - 1)) & ~PAGE_MASK;
+ 
+ 	if (size > rounded_size) {
+-		if (local_flags & CL_COMMIT) {
+-			ubc_upl_abort_range(upl, upl_offset + rounded_size, size - rounded_size,
+-			    UPL_ABORT_FREE_ON_EMPTY);
+-		}
++		(void)cluster_pageout_after_end(upl, upl_offset + rounded_size, f_offset + rounded_size,
++		    size - rounded_size, filesize, local_flags);
+ 	}
+ 	return cluster_io(vp, upl, upl_offset, f_offset, io_size,
+ 	           local_flags, (buf_t)NULL, (struct clios *)NULL, callback, callback_arg);
+-- 
+2.50.1
+
