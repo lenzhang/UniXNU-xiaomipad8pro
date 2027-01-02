@@ -9,6 +9,7 @@
 //   void hostRecoverIrq (bool restore)      the completion interrupt masked for a recovery, back after it (a fatal state forgiven)
 //   void hostRecoverAhitChanged (uint64_t)  the auto-hibernate idle time in us, 0 off (the CPU latency hold's linger follows it)
 //   IOLock *gRecoverLock                    the recovery's lock (its waiters sleep on it)
+//   ufs_core_reset::Io hostResetIo ()       the GCC, the PHY and the device's reset pin, mapped at the bring-up (UfsCoreReset.h)
 //
 // What it does (docs/drivers/ufs.md §12.10):
 //   * Detection, at every poll of a command while armed: IS.UHES / UHXS (the controller's own Hibern8 enter / exit) are counted and
@@ -22,11 +23,12 @@
 //     loses its doorbell (a new epoch) and:
 //       tier 1 (link, mode >= 1): only when the commands cannot have reached the device (TX lane 0 in HIBERN8, or the Hibern8 exit
 //              failed) and no fatal bit: AHIT 0, the doorbells cleared (UTRLCLR), the link out of Hibern8 (three tries), a NOP OUT;
-//       tier 2 (host reset, mode >= 2): HCE 0 -> 1, the vendor registers and UniPro attributes the boot firmware set restored from
-//              the snapshot taken when auto-hibernate first went on, DME_LINKSTARTUP (three tries), the power mode back to the
-//              snapshot's gear/lanes/series (HS-G5 x2 rate B here), the request list again, NOP OUT, fDeviceInit, the power mode of
-//              the device, TEST UNIT READY to every logical unit that ever answered (their unit attention), the WriteBooster flags;
-//              tried twice.
+//       tier 2 (host reset, mode >= 2), in Linux's order (W-671): the device's reset pin, HCE 0, the controller core's reset, the PHY
+//              again with the boot firmware's configuration (UfsCoreReset.h), HCE 1, the vendor registers and UniPro attributes from
+//              the same snapshot (taken before auto-hibernate first goes on), DME_LINKSTARTUP (four tries, each from HCE 0 on), the
+//              request list, NOP OUT, fDeviceInit, the tuning, the snapshot's gear/lanes/series (HS-G5 x2 rate B here), the power
+//              mode of the device, TEST UNIT READY to every logical unit that ever answered (their unit attention), the WriteBooster
+//              flags; tried twice.
 //     Then AHIT as it was, the interrupt back, the gate open: each command in flight is rung again (its waiter's requeue, up to
 //     kUfsRequeueMax times) and runs as if nothing happened. Unrecovered: the transport is quarantined exactly as before (no hang:
 //     every step is bounded).
@@ -56,15 +58,18 @@ static constexpr uint32_t kHealLimit = 8;
 static constexpr uint16_t kSnapVendor[] = { 0xc0, 0xc4, 0xd0, 0xd8, 0xdc, 0xe0, 0xf8, 0xfc };
 static constexpr unsigned kSnapVendors = sizeof (kSnapVendor) / sizeof (kSnapVendor[0]);
 // Local UniPro attributes: before the link start-up (the core clock, LCC off, the clock gating attributes), the tuning, and the power
-// mode change (gears, lanes, terminations, series, the power mode user data and timeouts, the adapt type, PA_PWRMODE last).
+// mode change (gears, lanes, terminations, series, the local timeouts, the adapt type, PA_PWRMODE last).
 struct UfsSnapAttr { uint16_t id; uint8_t phase; };   // phase 0 before the link start-up, 1 after it, 2 the power mode change
 static constexpr UfsSnapAttr kSnapLocal[] = {
   { 0xd002, 0 }, { 0x9007, 0 }, { 0x155e, 0 }, { 0xa00b, 0 }, { 0x9004, 0 },
   { 0x15a8, 1 }, { 0x15a7, 1 },
   { 0x1568, 2 }, { 0x1583, 2 }, { 0x1560, 2 }, { 0x1580, 2 }, { 0x1569, 2 }, { 0x1584, 2 }, { 0x156a, 2 },
-  { 0x15b0, 2 }, { 0x15b1, 2 }, { 0x15b2, 2 }, { 0x15b3, 2 }, { 0x15b4, 2 }, { 0x15b5, 2 },
   { 0xd041, 2 }, { 0xd042, 2 }, { 0xd043, 2 }, { 0x15d4, 2 }, { 0x1571, 2 } };
 static constexpr unsigned kSnapLocals = sizeof (kSnapLocal) / sizeof (kSnapLocal[0]);
+// PA_PWRMODEUSERDATA0..5: the data link timeouts the power mode change gives the device (FC0 protection, TC0 replay, AFC0 request, the
+// same for TC1). Write only: they read 0xffff on this controller, so they are no part of the snapshot (W-671: a host reset that wrote
+// what it had read left the device with 0xffff). Linux include/ufs/unipro.h DL_*_Default, ufshcd_dme_change_power_mode.
+static constexpr uint16_t kAttrUserData = 0x15b0, kUserData[6] = { 8191, 65535, 32767, 8191, 65535, 32767 };
 static constexpr uint16_t kSnapPeer[] = { 0x15a8, 0x15a7 };   // PA_TACTIVATE, PA_HIBERN8TIME of the device
 static constexpr unsigned kSnapPeers = sizeof (kSnapPeer) / sizeof (kSnapPeer[0]);
 static constexpr uint16_t kAttrTxGear = 0x1568, kAttrRxGear = 0x1583, kAttrAdapt = 0x15d4, kAttrPwrMode = 0x1571;
@@ -73,8 +78,16 @@ struct UfsLinkSnapshot {
   uint32_t vendor[kSnapVendors] = {};
   uint32_t local[kSnapLocals] = {}, localOk = 0;
   uint32_t peer[kSnapPeers] = {}, peerOk = 0;
+  uint32_t version = 0, spare = 0;    // REG_UFS_HW_VERSION, REG_UFS_DEBUG_SPARE_CFG (the boot firmware's link start-up mode)
+  ufs_core_reset::PhySnapshot phy;
 };
 static UfsLinkSnapshot gSnap;
+// ufs-qcom.h: REG_UFS_HW_VERSION (major 31:28, minor 27:16), REG_UFS_DEBUG_SPARE_CFG. ufs-qcom.c writes the latter again from 6.2 on.
+static constexpr uint32_t kHwVersion = 0xe4, kSpareCfg = 0x284c, kSpareCfgSince = 0x60020000U;
+static bool hostSnapshotWhole (void)
+{
+  return gSnap.taken && gSnap.localOk == (1U << kSnapLocals) - 1 && gSnap.peerOk == (1U << kSnapPeers) - 1 && gSnap.phy.ok;
+}
 static uint32_t gAh8Clk = 1;          // machdep.native_ufs_ah8_clk (hostAh8ClockSet)
 
 struct UfsRecoverState {
@@ -163,6 +176,21 @@ static void hostGateOpen (void)
   IOLockWakeup (gRecoverLock, &gRecover.closed, false);
   IOLockUnlock (gRecoverLock);
 }
+
+// ---- The registers during a core reset (W-671) ---------------------------------------------------------------------------
+// A register of a controller whose core is in reset may never answer, and the CPU that asked hangs. Whoever reads or writes one without
+// gHost.lock and outside the gate (the polls of commands in flight, the interrupt, the counters) does it between Enter and Leave; the
+// core reset waits for those inside and refuses the next ones until the registers are back. Nobody sleeps in between.
+static uint32_t gRegisterUsers = 0;
+static bool gRegistersGone = false;
+static bool hostRegistersEnter (void)
+{
+  __atomic_add_fetch (&gRegisterUsers, 1U, __ATOMIC_SEQ_CST);
+  if (!__atomic_load_n (&gRegistersGone, __ATOMIC_SEQ_CST)) return true;
+  __atomic_sub_fetch (&gRegisterUsers, 1U, __ATOMIC_SEQ_CST);
+  return false;
+}
+static void hostRegistersLeave (void) { __atomic_sub_fetch (&gRegisterUsers, 1U, __ATOMIC_SEQ_CST); }
 
 // ---- Detection ---------------------------------------------------------------------------------------------------------
 // The UIC error code registers (read clears them) into gRecover.lastUec; true when one of them breaks the link (Linux resets for a
@@ -295,13 +323,16 @@ static void hostRecoverSnapshot (void)
   for (unsigned i = 0; i < kSnapVendors; ++i) s.vendor[i] = read32 (gHost.hc, kSnapVendor[i]);
   for (unsigned i = 0; i < kSnapLocals; ++i) if (dmeGet (kSnapLocal[i].id, &s.local[i], &why)) s.localOk |= 1U << i;
   for (unsigned i = 0; i < kSnapPeers; ++i) if (dmeGet (kSnapPeer[i], &s.peer[i], &why, true)) s.peerOk |= 1U << i;
+  s.version = read32 (gHost.hc, kHwVersion);
+  s.spare = read32 (gHost.hc, kSpareCfg);
+  ufs_core_reset::phySnapshot (hostResetIo (), s.phy);
   s.taken = true;
   gSnap = s;
   IOLockUnlock (gHost.lock);
   hostPowerLog ("recover: link snapshot for a host reset: %u of %u local and %u of %u device attributes read; tx gear %u rx gear %u "
-                "pwrmode %02x series %u; CFG1 %08x AH8_CFG %08x", unsigned (__builtin_popcount (s.localOk)), kSnapLocals,
+                "pwrmode %02x series %u; CFG1 %08x AH8_CFG %08x; PHY %s; hw %08x spare %08x", unsigned (__builtin_popcount (s.localOk)), kSnapLocals,
                 unsigned (__builtin_popcount (s.peerOk)), kSnapPeers, s.local[7], s.local[8], s.local[kSnapLocals - 1], s.local[13],
-                s.vendor[4], s.vendor[7]);
+                s.vendor[4], s.vendor[7], s.phy.ok ? "read" : "NOT read", s.version, s.spare);
 }
 
 // ---- Tier 1: the link --------------------------------------------------------------------------------------------------
@@ -347,46 +378,58 @@ static bool hostRecoverLink (const char **step, const char **why)
 }
 
 // ---- Tier 2: host reset ------------------------------------------------------------------------------------------------
-static bool hostRecoverReset (const char **step, const char **why)
+// The controller from its stop to the point where the link may start (Linux ufshcd_hba_execute_hce with ufs-qcom's hooks: the core reset,
+// the PHY, the UniPro mode, HCE 1, the lane in Hibern8, clocks and clock gating). Under gHost.lock.
+static bool hostControllerEnable (const char **step, const char **why)
 {
-  if (!gSnap.taken) { *step = "snapshot"; *why = "no link snapshot (auto-hibernate never went on)"; return false; }
-  const UfsSlot slot = recoverSlot ();
-  IOLockLock (gHost.lock);
+  const ufs_core_reset::Io io = hostResetIo ();
   *step = "host controller disable";
   hostWrite (0x24, 0);
   hostWrite (0x18, 0);
   hostWrite (0x60, 0);
   hostWaitRegister (0x60, 1, 0, 10);
   hostWrite (0x34, 0);
-  if (!hostWaitRegister (0x34, 1, 0, 100)) { *why = "HCE did not read 0"; IOLockUnlock (gHost.lock); return false; }
+  hostWaitRegister (0x34, 1, 0, 10);   // Linux goes on without it: the core reset follows
+  *step = "core reset";
+  __atomic_store_n (&gRegistersGone, true, __ATOMIC_SEQ_CST);
+  const auto used = [] {
+    return __atomic_load_n (&gRegisterUsers, __ATOMIC_SEQ_CST) || __atomic_load_n (&gRecover.issuing, __ATOMIC_SEQ_CST);
+  };
+  for (unsigned us = 0; used () && us < 100000; ++us) IODelay (1);
+  const bool alone = !used ();
+  if (alone) ufs_core_reset::corePulse (io);
+  __atomic_store_n (&gRegistersGone, false, __ATOMIC_SEQ_CST);
+  if (!alone) { *why = "a register access in progress did not end"; return false; }
+  if (!hostWaitRegister (0x34, 1, 0, 100)) { *why = "HCE did not read 0"; return false; }
   hostOwnStopped ();
+  *step = "PHY";
+  if (!ufs_core_reset::phyStart (io, gSnap.phy)) { *why = "PCS ready did not come"; return false; }
   *step = "host controller enable";
+  const auto vendors = [] {
+    for (unsigned i = 0; i < kSnapVendors; ++i)
+      if (read32 (gHost.hc, kSnapVendor[i]) != gSnap.vendor[i]) hostWrite (kSnapVendor[i], gSnap.vendor[i]);
+  };
+  vendors ();   // CFG0 and CFG1 choose the UniPro mode before HCE 1
   hostWrite (0x34, 1);
-  if (!hostWaitRegister (0x34, 1, 1, 100) || !hostWaitRegister (0x30, 8, 8, 100)) {
-    *why = "HCE or UIC ready did not come"; IOLockUnlock (gHost.lock); return false;
-  }
+  IODelay (100);   // ufshcd_hba_execute_hce: HCE may still read the 1 just written
+  if (!hostWaitRegister (0x34, 1, 1, 100) || !hostWaitRegister (0x30, 8, 8, 100)) { *why = "HCE or UIC ready did not come"; return false; }
+  // The PHY goes from DISABLED to HIBERN8 (ufs_qcom_check_hibern8, 100 ms). Linux only logs a lane that did not; the link start-up decides.
+  uint32_t tx = 0xffffffff;
+  const char *ignored = "";
+  for (unsigned ms = 0; dmeGet (0x41, &tx, &ignored) && tx != kTxHibern8 && ms < 100; ++ms) IOSleep (1);
+  if (tx != kTxHibern8) hostPowerLog ("recover: TX lane 0 reads %x, not HIBERN8, after the host controller enable", tx);
   *step = "vendor registers";
-  for (unsigned i = 0; i < kSnapVendors; ++i)
-    if (read32 (gHost.hc, kSnapVendor[i]) != gSnap.vendor[i]) hostWrite (kSnapVendor[i], gSnap.vendor[i]);
+  vendors ();
+  if (gSnap.version >= kSpareCfgSince) hostWrite (kSpareCfg, gSnap.spare);
   *step = "UniPro attributes before the link start-up";
   for (unsigned i = 0; i < kSnapLocals; ++i)
-    if (kSnapLocal[i].phase == 0 && (gSnap.localOk >> i & 1) && !dmeSet (kSnapLocal[i].id, gSnap.local[i], why)) {
-      IOLockUnlock (gHost.lock); return false;
-    }
-  *step = "link start-up";
-  bool up = false;
-  for (unsigned attempt = 0; attempt < 3 && !up; ++attempt) {
-    hostWrite (0x20, read32 (gHost.hc, 0x20));
-    up = hostUic (0x16, 0, 0, nullptr, 0, why) && hostWaitRegister (0x30, 1, 1, 10);
-    if (!up && attempt < 2) IOSleep (5);
-  }
-  if (!up) { if (!**why) *why = "no device present"; IOLockUnlock (gHost.lock); return false; }
-  hostWrite (0x20, kIsUlss | kUfsLinkEventBits);
-  hostUicErrorsRead ();
-  {
-    const uint32_t ah8 = gAh8Clk ? (gSnap.vendor[7] | 0x3cU) : gSnap.vendor[7];
-    if (read32 (gHost.hc, 0xfc) != ah8) hostWrite (0xfc, ah8);
-  }
+    if (kSnapLocal[i].phase == 0 && (gSnap.localOk >> i & 1) && !dmeSet (kSnapLocal[i].id, gSnap.local[i], why)) return false;
+  return true;
+}
+
+// The link to the snapshot's gears and lanes, the device initialised. Under gHost.lock.
+static bool hostPowerModeRestore (const char **step, const char **why)
+{
   *step = "tuning";
   for (unsigned i = 0; i < kSnapLocals; ++i)
     if (kSnapLocal[i].phase == 1 && (gSnap.localOk >> i & 1)) dmeSet (kSnapLocal[i].id, gSnap.local[i], why);
@@ -399,17 +442,49 @@ static bool hostRecoverReset (const char **step, const char **why)
     const uint16_t id = kSnapLocal[i].id;
     if (id == kAttrTxGear) gear = gSnap.local[i];
     if (id == kAttrPwrMode || id == kAttrAdapt) continue;
-    if (!dmeSet (id, gSnap.local[i], why)) { IOLockUnlock (gHost.lock); return false; }
+    if (!dmeSet (id, gSnap.local[i], why)) return false;
   }
+  for (uint16_t i = 0; i < 6; ++i)
+    if (!dmeSet (static_cast<uint16_t> (kAttrUserData + i), kUserData[i], why)) return false;
   // HS-G4 and above train with an initial adapt, lower gears with none (Linux ufshcd_dme_configure_adapt: PA_INITIAL_ADAPT 1,
   // PA_NO_ADAPT 3), whatever the snapshot read.
-  if (gear && !dmeSet (kAttrAdapt, gear >= 4 ? 1U : 3U, why)) { IOLockUnlock (gHost.lock); return false; }
+  if (gear && !dmeSet (kAttrAdapt, gear >= 4 ? 1U : 3U, why)) return false;
   if (gSnap.localOk >> (kSnapLocals - 1) & 1) {
-    if (!dmeSet (kAttrPwrMode, gSnap.local[kSnapLocals - 1], why, false, kIsUpms)) { IOLockUnlock (gHost.lock); return false; }
+    if (!dmeSet (kAttrPwrMode, gSnap.local[kSnapLocals - 1], why, false, kIsUpms)) return false;
     uint32_t tx = 0, rx = 0;
     if (!dmeGet (kAttrTxGear, &tx, why) || !dmeGet (kAttrRxGear, &rx, why) || tx != gSnap.local[7] || rx != gSnap.local[8]) {
-      *why = "the gears did not come back"; IOLockUnlock (gHost.lock); return false;
+      *why = "the gears did not come back";
+      return false;
     }
+  }
+  return true;
+}
+
+// Linux ufshcd_reset_and_restore: the device's reset pin, the controller and the link start-up (ufshcd_link_startup: a start-up that
+// fails begins again with the controller, DME_LINKSTARTUP_RETRIES 3), the request list, the device's init, then the power mode.
+static bool hostRecoverReset (const char **step, const char **why)
+{
+  *step = "snapshot";
+  if (!gSnap.taken) { *why = "no link snapshot (auto-hibernate never went on)"; return false; }
+  if (!gSnap.phy.ok || !hostResetIo ().mapped) { *why = "no PHY configuration to write back"; return false; }
+  const UfsSlot slot = recoverSlot ();
+  IOLockLock (gHost.lock);
+  *step = "device reset";
+  ufs_core_reset::devicePulse (hostResetIo ());
+  bool up = false;
+  for (unsigned attempt = 0; attempt < 4 && !up; ++attempt) {
+    if (!hostControllerEnable (step, why)) { IOLockUnlock (gHost.lock); return false; }
+    *step = "link start-up";
+    hostWrite (0x20, read32 (gHost.hc, 0x20));
+    up = hostUic (0x16, 0, 0, nullptr, 0, why);
+  }
+  if (up && !hostWaitRegister (0x30, 1, 1, 10)) { *why = "no device present"; up = false; }
+  if (!up) { IOLockUnlock (gHost.lock); return false; }
+  hostWrite (0x20, kIsUlss | kUfsLinkEventBits);
+  hostUicErrorsRead ();
+  {
+    const uint32_t ah8 = gAh8Clk ? (gSnap.vendor[7] | 0x3cU) : gSnap.vendor[7];
+    if (read32 (gHost.hc, 0xfc) != ah8) hostWrite (0xfc, ah8);
   }
   *step = "request list";
   const bool listed = hostStartQueue (why);
@@ -417,8 +492,11 @@ static bool hostRecoverReset (const char **step, const char **why)
   if (!listed) return false;
   *step = "NOP OUT";
   bool nop = false;
-  for (unsigned attempt = 0; attempt < 5 && !nop; ++attempt) {
-    if (attempt) IOSleep (10);
+  for (unsigned attempt = 0; attempt < 10 && !nop; ++attempt) {   // NOP_OUT_RETRIES, NOP_OUT_TIMEOUT
+    if (attempt) {
+      hostWrite (0x5c, ~slot.bit);   // a device still starting did not answer: its doorbell back (Linux ufshcd_clear_cmd)
+      if (!hostWaitRegister (0x58, slot.bit, 0, 100)) break;
+    }
     nop = hostNopOn (slot, 50000) == kIOReturnSuccess;
   }
   if (!nop) { *why = "no NOP IN"; return false; }
@@ -431,6 +509,10 @@ static bool hostRecoverReset (const char **step, const char **why)
     if (ms >= 1500) { *why = "fDeviceInit did not clear in 1.5 s"; return false; }
     IOSleep (10);
   }
+  IOLockLock (gHost.lock);
+  const bool fast = hostPowerModeRestore (step, why);
+  IOLockUnlock (gHost.lock);
+  if (!fast) return false;
   *step = "device power mode";
   uint32_t power = 0;
   if (hostQueryOn (slot, 0x03, 0x02, 0, &power) == kIOReturnSuccess && (power & 0xff) != 0x11) {
@@ -520,6 +602,9 @@ static bool hostRecoverRun (const char *reason, bool timedOut, uint32_t seen, un
   __atomic_add_fetch (&gRecover.epoch, 1U, __ATOMIC_SEQ_CST);
   hostRecoverIrq (false);
   if (gSlotCount == 1) { memcpy (gRecoverSave, rslot.utrd, 32); memcpy (gRecoverSave + 32, rslot.ucd, kUcdStride); }
+  // The test's link works: what the device still holds in its cache goes to the medium before its reset pin is pulled.
+  if (test && forceTier == 2 && hostAnyWritable () && hostSyncOn (rslot) != kIOReturnSuccess)
+    hostPowerLog ("recover %u: SYNCHRONIZE CACHE before the reset failed", number);
   const uint32_t mode = __atomic_load_n (&gRecover.mode, __ATOMIC_RELAXED);
   const bool linkTier = forceTier ? forceTier == 1 :
                         mode >= kRecoverLink && !fatal && (tx == kTxHibern8 || (suspect && kind == kBreakExit));
@@ -735,6 +820,7 @@ static int hostRecoverTest (unsigned tier)
   if (tier != 1 && tier != 2) return 22;
   if (!gHost.ready || gHost.poisoned || gHostPanic || gPower.state != UfsPower::On || gHostHeld) return 16;
   if (tier == 2 && !gSnap.taken) hostRecoverSnapshot ();
+  if (tier == 2 && !hostSnapshotWhole ()) return 45;                     // ENOTSUP: a working link is not given up for a reset that cannot end
   if (!hostRecoverOpBegin (false)) return 16;
   hostGateClose ();
   bool idle = false;
@@ -770,9 +856,10 @@ static void hostAhitBringUp (uint32_t ms)
   const uint32_t mode = __atomic_load_n (&gRecover.mode, __ATOMIC_RELAXED);
   if (ms ? mode >= kRecoverReset : mode == kRecoverAlways) hostRecoverSnapshot ();
   if (!ms) return;
-  if (!gSnap.taken || gSnap.localOk != (1U << kSnapLocals) - 1 || gSnap.peerOk != (1U << kSnapPeers) - 1) {
-    hostPowerLog ("auto-hibernate: off: no host reset to fall back on (recovery mode %u, %u of %u local and %u of %u device attributes)",
-                  mode, unsigned (__builtin_popcount (gSnap.localOk)), kSnapLocals, unsigned (__builtin_popcount (gSnap.peerOk)), kSnapPeers);
+  if (!hostSnapshotWhole ()) {
+    hostPowerLog ("auto-hibernate: off: no host reset to fall back on (recovery mode %u, %u of %u local and %u of %u device attributes, "
+                  "PHY %s)", mode, unsigned (__builtin_popcount (gSnap.localOk)), kSnapLocals,
+                  unsigned (__builtin_popcount (gSnap.peerOk)), kSnapPeers, gSnap.phy.ok ? "read" : "not read");
     return;
   }
   hostAh8ClockSet (gAh8Clk);
@@ -786,14 +873,16 @@ static int hostRecoverFormat (char *line, size_t size, uint32_t tx, Micros &&mic
 {
   const UfsRecoverState &r = gRecover;
   const uint64_t cold = recoverRead (r.cold), warm = recoverRead (r.warm);
-  const bool readable = gPower.state == UfsPower::On && !gHostHeld;     // else a system sleep has, or is taking, the clocks
+  // else a system sleep has, or is taking, the clocks, or a host reset the registers
+  const bool readable = gPower.state == UfsPower::On && !gHostHeld && hostRegistersEnter ();
+  const uint32_t ahit = readable ? read32 (gHost.hc, 0x18) : 0, clock = readable ? read32 (gHost.hc, 0xfc) : 0;
+  if (readable) hostRegistersLeave ();
   return snprintf (line, size, "ahit_ms=%llu ahit=%08x ah8_cfg=%08x ah8_clk=%u tx=%x h8_enter=%llu h8_exit=%llu ah8_errors=%llu "
                    "uic_errors=%llu uic_broken=%llu ah8_count_only=%u recover=%u armed=%u snapshot=%u recoveries=%llu healed=%llu link_ok=%llu reset_ok=%llu "
                    "failed=%llu requeued=%llu repolled=%llu auto_off=%llu tests=%llu last=%s last_why=%s last_us=%llu last_is=%08x "
                    "last_hcs=%08x last_db=%08x last_tx=%x last_uec=%08x/%08x/%08x/%08x/%08x cold=%llu cold_mean_us=%llu cold_max_us=%llu "
                    "warm=%llu warm_mean_us=%llu ah8_enters_inferred=%llu ah8_exits_inferred=%llu tx_fsm=%x",
-                   (unsigned long long) (ufsAhitMicros (gPower.ahitRuntime) / 1000), readable ? read32 (gHost.hc, 0x18) : 0,
-                   readable ? read32 (gHost.hc, 0xfc) : 0, gAh8Clk, tx, (unsigned long long) recoverRead (r.h8Enter), (unsigned long long) recoverRead (r.h8Exit),
+                   (unsigned long long) (ufsAhitMicros (gPower.ahitRuntime) / 1000), ahit, clock, gAh8Clk, tx, (unsigned long long) recoverRead (r.h8Enter), (unsigned long long) recoverRead (r.h8Exit),
                    (unsigned long long) recoverRead (r.ah8Errors), (unsigned long long) recoverRead (r.uicErrors),
                    (unsigned long long) recoverRead (r.uicBroken), r.ah8CountOnly ? 1U : 0U, r.mode, hostRecoverArmed () ? 1U : 0U, gSnap.taken ? 1U : 0U,
                    (unsigned long long) recoverRead (r.recoveries), (unsigned long long) recoverRead (r.healed),

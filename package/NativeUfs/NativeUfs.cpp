@@ -51,6 +51,7 @@ extern const uint8_t verified_root_key[];
 #include <PianoDiskIdentity.h>    // UniXNU-piano: the windows as internal UFS disks to diskutil (piano-disk-identity)
 #include "GccUfs.h"
 #include "UfsSleepClocks.h"
+#include "UfsCoreReset.h"            // UniXNU-piano: the device pin, the core reset and the PHY of a host reset (W-671)
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
 #include "CompletionIrq.h"           // UniXNU-piano: native-ufs-irq=1
@@ -406,7 +407,7 @@ static void hostIacrNotice (const char *detail)
 {
   hostPowerLog ("interrupt aggregation: %s", detail);
 }
-// The controller's GCC branch clocks around a system sleep's Hibern8 (UfsSleepClocks.h; the maps are joinPower's).
+// The controller's GCC branch clocks around a system sleep's Hibern8 (UfsSleepClocks.h).
 static bool hostPowerGateClocks (const char **why, uint32_t *gated);
 static bool hostPowerRestoreClocks (const char **why);
 static bool hostPowerClocksUp (void);
@@ -417,6 +418,34 @@ static uintptr_t hostRecoverSelf (void) { return reinterpret_cast<uintptr_t> (cu
 static bool hostRecoverCanBlock (void) { return !gHostPanic && ml_get_interrupts_enabled () && preemption_enabled (); }
 static void hostRecoverIrq (bool restore);
 static void hostRecoverAhitChanged (uint64_t idleUs);
+// UEFI's UFS clocks and the core's reset (GCC page 0x177000; a system sleep gates the clocks, UfsSleepClocks.h), the PHY and the device's
+// reset pin: mapped once at the bring-up, so a recovery allocates nothing.
+static OSSharedPtr<IOMemoryMap> gPowerGccMap, gResetPhyMap, gResetPinMap;
+static uintptr_t gPowerGcc = 0, gResetPhy = 0, gResetPin = 0;
+static void hostResetMap (void)
+{
+  using namespace ufs_core_reset;
+  gPowerGcc = mapPhys (kGccPage, 0x1000, gPowerGccMap);
+  gResetPhy = mapPhys (kPhyBase, kPhyBytes, gResetPhyMap);
+  gResetPin = mapPhys (kTlmmPage, 0x1000, gResetPinMap);
+}
+static uintptr_t hostResetBase (ufs_core_reset::Block block)
+{
+  return block == ufs_core_reset::Block::Gcc ? gPowerGcc : block == ufs_core_reset::Block::Phy ? gResetPhy : gResetPin;
+}
+static ufs_core_reset::Io hostResetIo (void)
+{
+  ufs_core_reset::Io io;
+  io.mapped = gPowerGcc && gResetPhy && gResetPin;
+  io.read = [] (ufs_core_reset::Block block, uint32_t offset) { return read32 (hostResetBase (block), offset); };
+  io.write = [] (ufs_core_reset::Block block, uint32_t offset, uint32_t value) {
+    __asm__ volatile ("dsb sy" ::: "memory");
+    write32 (hostResetBase (block), offset, value);
+    __asm__ volatile ("dsb sy" ::: "memory");
+  };
+  io.delayUs = [] (uint32_t us) { IODelay (us); };
+  return io;
+}
 #include "RootRecover.h"
 #include "RootShutdown.h"
 #include "RootRpmb.h"
@@ -539,7 +568,8 @@ struct HostIrqPort {
   // re-enable IAEN with stale parameters).
   void aggrReset () { if (gUfsIacrActive) hostWrite (0x4c, kUfsIacrResetWord); }
   uint32_t doorbell () { return read32 (gHost.hc, 0x58); }
-  void enable (uint32_t ie) { hostWrite (0x24, ie); }
+  // (a core reset, which has the registers, clears it; the recovery sets it again at its end)
+  void enable (uint32_t ie) { if (hostRegistersEnter ()) { hostWrite (0x24, ie); hostRegistersLeave (); } }
   uint64_t now () { return mach_absolute_time (); }
   void completed (unsigned entry)
   {
@@ -578,7 +608,10 @@ struct HostIrqPort {
   bool finished (unsigned entry)
   {
     const int index = gEntrySlot[entry];
-    if (index < 0 || (read32 (gHost.hc, 0x58) & (1U << entry))) return false;
+    if (index < 0 || !hostRegistersEnter ()) return false;
+    const bool rung = read32 (gHost.hc, 0x58) & (1U << entry);
+    hostRegistersLeave ();
+    if (rung) return false;
     HardwareTransferPort command = { gSlotGeom[index], 0 };
     return command.completedOcs () != 15;
   }
@@ -670,8 +703,10 @@ static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started, 
 
 static void hostInterrupt (void *)
 {
+  if (!hostRegistersEnter ()) return;   // a core reset (masked at the source before it): nothing to read
   HostIrqPort port = { 0 };
   ufsIrqService (port, gIrq, &gOutstanding);
+  hostRegistersLeave ();
 }
 
 // A system sleep (RootPower.h): the source masked before the link goes into Hibern8 and unmasked when the queue is released.
@@ -867,7 +902,13 @@ struct HostVotesPort {
   uint64_t ticks (uint32_t us) { return irqTicks (us); }
   void lock () { IOSimpleLockLock (gVotesLock); }
   void unlock () { IOSimpleLockUnlock (gVotesLock); }
-  uint32_t rung (uint32_t bits) { return read32 (gHost.hc, 0x58) & bits; }
+  uint32_t rung (uint32_t bits)
+  {
+    if (!hostRegistersEnter ()) return bits;   // a core reset: looked at again later
+    const uint32_t doorbells = read32 (gHost.hc, 0x58);
+    hostRegistersLeave ();
+    return doorbells & bits;
+  }
   void sendLock () { IOLockLock (gVotesSend); }
   void sendUnlock () { IOLockUnlock (gVotesSend); }
   void kick () { thread_call_enter (gVotesNow); }
@@ -1554,6 +1595,7 @@ static bool hostBringUp (const char **why)
       if (PE_parse_boot_argn ("native-ufs-recover", &recover, sizeof (recover)) && recover <= kRecoverAlways) gRecover.mode = recover;
       if (!gRecoverLock) gRecover.mode = kRecoverOff;
       (void) PE_parse_boot_argn ("native-ufs-ahit", &ahitMs, sizeof (ahitMs));
+      hostResetMap ();
       hostAhitBringUp (ahitMs);
 #endif
       return true;
@@ -3518,9 +3560,8 @@ static uint32_t gCancels = 0, gCancelRefusals = 0;
 static uint32_t gAbortTest = 0;
 static UfsAtomicField<int, true> gPowerJoin;   // 0 starting, 1 joined, -1 not taking part
 static NativeUfs *gPowerOwner = nullptr;
-// UEFI's UFS clocks (GCC page 0x177000), gated over a system sleep's Hibern8 by UfsSleepClocks.h, and the PHY GDSC, read for the log.
-static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap;
-static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0;
+static OSSharedPtr<IOMemoryMap> gPowerPhyGdscMap;   // the PHY GDSC, read for the log
+static uintptr_t gPowerPhyGdsc = 0;
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
 static ufs_sleep_clocks::State gPowerClockState;
 static ufs_sleep_clocks::Io hostPowerClockIo (void)
@@ -3569,7 +3610,6 @@ static void powerClockLine (const char *when)
 void NativeUfs::joinPower (void)
 {
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
-  gPowerGcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gPowerGccMap);
   gPowerPhyGdsc = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, gPowerPhyGdscMap);
   fPowerJoined = true;
   const IOReturn r = pianopower::join (this);

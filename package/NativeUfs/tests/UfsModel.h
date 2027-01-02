@@ -28,7 +28,12 @@ enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow, Over
   FatalOnce,       // a doorbell sets IS.SBFES (fatal), the command stuck
   SpuriousUhes,    // a command completes, and IS.UHES is left set with UPMCRS 0 (a misread rule, not a broken link)
   LinkStartFail,   // DME_LINKSTARTUP never finds the device (a host reset cannot bring the link back)
-  PmcFail };       // the power mode change answers PWR_ERROR_CAP
+  PmcFail,         // the power mode change answers PWR_ERROR_CAP
+  // W-671: a host reset's own faults
+  PhyNotReady,     // PCS ready never comes
+  StartupRefused,  // DME_LINKSTARTUP answers a failure
+  HceStuck,        // HCE does not read 0 until the core's reset
+  LateDevice };    // after its reset pin the device lets the first NOP OUT go unanswered
 
 struct Model {
   Fault fault = Fault::None;
@@ -36,7 +41,7 @@ struct Model {
   std::vector<uint8_t> stageDevice;            // the pages of gTestStages, where gTestDmaMap puts them
   std::vector<uint8_t> listDevice = std::vector<uint8_t> (4096);   // gTestList
   std::vector<uint8_t> agreed, stageAgreed, listAgreed;            // what both sides last saw
-  std::array<uint32_t, 256> registers {};
+  std::array<uint32_t, 0x3000 / 4> registers {};
   uint64_t now = 0;
   unsigned writes = 0, releases = 0, acquires = 0, sleeps = 0;
   bool released = false, wrote = false, bringUp = false, exitBroken = false;   // exitBroken: every Hibern8 exit fails, whatever the fault
@@ -77,6 +82,15 @@ struct Model {
   unsigned resets = 0, linkStartups = 0, pmcs = 0, clears = 0, dmeSets = 0, peerSets = 0, initSets = 0, uaReported = 0;
   std::map<uint32_t, uint32_t> dme, peer, dmeBoot, peerBoot;
   std::map<unsigned, uint32_t> vendorBoot;
+  // W-671, the resets below HCE: the core's (GCC BCR) takes the controller's registers and the PHY's configuration with it, and no
+  // register of the controller answers while it is held and for 1 ms after it; the device's pin takes the device's state. On the tablet a
+  // link started without them lost commands in 7 of 10 resets: here always (`fragile`).
+  std::map<uint32_t, uint32_t> phy, phyBoot;
+  uint32_t bcr = 0, pin = 1, spareBoot = 0x40001;
+  uint64_t bcrAt = 0, settledAt = 0, pinAt = 0;
+  bool phyReady = true, pinReset = false, coreReset = false, fragile = false;
+  unsigned devicePulses = 0, corePulses = 0, phyStarts = 0, clockRegisterWrites = 0;
+  std::function<void ()> onCoreReset;          // the core is held in reset: the test plays another thread
 };
 static Model m;
 
@@ -144,6 +158,19 @@ static uint8_t *dmaData (uint64_t address, uint64_t bytes, bool write = false)
   return m.stageDevice.data () + offset;
 }
 
+// What survives neither the host controller's disable nor the core's reset.
+static void hostStateLost ()
+{
+  m.hce = m.linkUp = false;
+  m.stuck = 0;
+  for (unsigned r : { 0x18U, 0x20U, 0x24U, 0x30U, 0x34U, 0x4cU, 0x50U, 0x54U, 0x58U, 0x60U }) m.registers[r / 4] = 0;
+  for (auto &v : m.vendorBoot) m.registers[v.first / 4] = 0;
+  m.dme.clear ();
+  m.txState = 0;
+}
+// PA_PWRMODEUSERDATA0..5 cannot be read back: 0xffff on the tablet.
+static bool userData (uint32_t attr) { return attr >= 0x15b00000 && attr <= 0x15b50000; }
+
 static std::string hex (uint32_t value) { char text[16]; snprintf (text, sizeof (text), "%x", value); return text; }
 static uint32_t &reg (unsigned offset) { return m.registers.at (offset / 4); }
 // The controller's timer ran out: the link in Hibern8, UHES left set in IS (a software enter or exit must clear it before its own).
@@ -175,7 +202,7 @@ static void uic (uint32_t command)
   if (m.bringUp) assert (reg (0x60) == 0 && reg (0x58) == 0 && m.releases == 0);
   const uint32_t attr = reg (0x94);
   if (command == 0x01 && attr != 0x00410000) {   // UniXNU-piano (ufs-ahit): any other local attribute
-    reg (0x9c) = m.dme[attr];
+    reg (0x9c) = userData (attr) ? 0xffff : m.dme[attr];
     reg (0x98) = m.fault == Fault::UicResult ? 1 : 0;
     reg (0x20) |= 0x400;
     return;
@@ -196,10 +223,12 @@ static void uic (uint32_t command)
       ++m.pmcs;
       m.events.push_back ("pmc");
       assert (m.linkUp);
-      for (uint32_t a : { 0x15680000U, 0x15830000U, 0x15600000U, 0x15800000U, 0x15690000U, 0x15840000U, 0x156a0000U, 0x15b00000U,
-                          0x15b50000U, 0xd0410000U, 0xd0430000U, 0x15d40000U, 0x15710000U })
+      for (uint32_t a : { 0x15680000U, 0x15830000U, 0x15600000U, 0x15800000U, 0x15690000U, 0x15840000U, 0x156a0000U,
+                          0xd0410000U, 0xd0430000U, 0x15d40000U, 0x15710000U })
         assert (m.dme[a] == m.dmeBoot[a]);
-      for (auto &p : m.peerBoot) assert (m.peer[p.first] == p.second);
+      for (uint32_t a : { 0x15a80000U, 0x15a70000U }) assert (m.peer[a] == m.peerBoot[a]);
+      // The device takes its data link timeouts from the user data as written: FC0, TC0, AFC0, FC1, TC1, AFC1.
+      for (uint32_t i = 0; i < 6; ++i) m.peer[(i < 3 ? 0x20410000U : 0x205e0000U) + (i << 16)] = m.dme[0x15b00000U + (i << 16)];
       if (faultFires (Fault::PmcFail)) { reg (0x30) = (reg (0x30) & ~0x700U) | (4U << 8); reg (0x20) |= 0x10; return; }
       m.gear = m.dme[0x15680000];
       m.txState = 5;
@@ -215,9 +244,14 @@ static void uic (uint32_t command)
     m.events.push_back ("linkstartup");
     for (auto &v : m.vendorBoot) assert (reg (v.first) == v.second);
     for (uint32_t a : { 0xd0020000U, 0x155e0000U }) assert (m.dme[a] == m.dmeBoot[a]);
-    reg (0x98) = 0;
+    // No link without a PHY that runs with the boot firmware's configuration.
+    bool phy = m.phyReady;
+    for (auto &p : m.phyBoot) phy = phy && m.phy[p.first] == p.second;
+    reg (0x98) = !phy || faultFires (Fault::StartupRefused) ? 1 : 0;
     reg (0x20) |= 0x400;
-    if (m.fault == Fault::LinkStartFail) return;
+    if (reg (0x98) || m.fault == Fault::LinkStartFail) return;
+    m.fragile = !m.coreReset || !m.pinReset;
+    m.coreReset = m.pinReset = false;
     m.linkUp = true;
     m.deviceInit = false;
     m.uaPending = 0xffU;
@@ -293,9 +327,12 @@ static void doorbell (uint32_t value)
   if (m.onDoorbell) m.onDoorbell (slot, m.device.data () + (gSlotGeom[slot].ucdPhys - gHost.phys));
   ++m.doorbells;
   autoHibernatingStep (true);   // a doorbell waits for the enter to end, then finds the link hibernated
-  // UniXNU-piano (ufs-ahit): after a host reset nothing may be rung before the link, the power mode, the request list and the device
-  // are back.
-  if (m.resets) assert (m.hce && m.linkUp && m.gear == 5 && reg (0x60) == 1 && reg (0x50) == uint32_t (gHost.phys));
+  // UniXNU-piano (ufs-ahit): after a host reset nothing may be rung before the link and the request list are back, and no SCSI command
+  // before the power mode is too (Linux: NOP OUT and fDeviceInit first).
+  if (m.resets) {
+    assert (m.hce && m.linkUp && reg (0x60) == 1 && reg (0x50) == uint32_t (gHost.phys));
+    assert (m.gear == 5 || *dmaData (gSlotGeom[slot].ucdPhys, kUcdStride) != 1);
+  }
   if (m.fault == Fault::StuckAll) { m.stuck |= value; return; }
   if (!m.linkUp) { m.stuck |= value; return; }
   if (m.txState == 1) {
@@ -312,6 +349,11 @@ static void doorbell (uint32_t value)
     ++m.autoExits;
     reg (0x20) |= 0x20;   // the controller's own exit leaves UHXS set, as its own enter leaves UHES (autoHibernated)
     reg (0x30) = (reg (0x30) & ~0x700U) | (1U << 8);
+  }
+  if (m.fragile && cmdIsData (slot)) { m.stuck |= value; return; }
+  if (m.fault == Fault::LateDevice && m.devicePulses && *dmaData (gSlotGeom[slot].ucdPhys, kUcdStride) == 0 && faultFires (Fault::LateDevice)) {
+    m.stuck |= value;
+    return;
   }
   if (faultFires (Fault::LinkLost)) { reg (0x20) |= 0x80; m.linkUp = false; m.txState = 0; m.stuck |= value; return; }
   if (faultFires (Fault::FatalOnce)) { reg (0x20) |= 0x20000; m.stuck |= value; return; }
@@ -442,9 +484,67 @@ static void doorbell (uint32_t value)
   }
 }
 
+// The GCC page, the PHY and the page of the device's reset pin.
+static uint64_t resetBlocks (bool write, uint64_t address, uint32_t value)
+{
+  using namespace ufs_core_reset;
+  const Block block = Block (address >> 16);
+  const uint32_t at = uint32_t (address) & 0xffff;
+  if (block == Block::Gcc) {
+    if (at != kCoreBcr) { if (write) ++m.clockRegisterWrites; return gTestGcc[at >> 2]; }
+    if (!write) return m.bcr;
+    if ((value & 1) && !(m.bcr & 1)) {
+      assert (!gHost.ready || gRecover.running);
+      ++m.corePulses;
+      m.events.push_back ("core");
+      hostStateLost ();
+      reg (0x284c) = 0;
+      m.phy.clear ();
+      m.phy[kPhySwReset] = 1;
+      m.phyReady = false;
+      m.coreReset = true;
+      if (m.fault == Fault::HceStuck) m.fault = Fault::None;
+      m.bcrAt = m.now;
+    }
+    if (!(value & 1) && (m.bcr & 1)) { assert (m.now - m.bcrAt >= 200); m.settledAt = m.now + 1000; }
+    m.bcr = value;
+    if ((value & 1) && m.onCoreReset) m.onCoreReset ();
+    return 0;
+  }
+  if (block == Block::Tlmm) {
+    assert (at == kDevicePin);
+    if (!write) return m.pin;
+    if (!(value & 1) && (m.pin & 1)) {
+      ++m.devicePulses;
+      m.events.push_back ("device");
+      m.pinAt = m.now;
+      m.linkUp = m.deviceInit = false;
+      m.pinReset = true;
+    }
+    if ((value & 1) && !(m.pin & 1)) assert (m.now - m.pinAt >= 10);
+    m.pin = value;
+    return 0;
+  }
+  if (!write) return m.phy[at];
+  const uint32_t before = m.phy[at];
+  m.phy[at] = value;
+  const bool control = at == kPhyPower || at == kPhySwReset || at == kPhyStart;
+  if (!control) assert ((m.phy[kPhyPower] & 1) && (m.phy[kPhySwReset] & 1) && "the configuration of a PHY that is off, or runs");
+  if (at == kPhyStart && (value & 1) && !(before & 1)) {
+    ++m.phyStarts;
+    m.events.push_back ("phy");
+    assert (!(m.phy[kPhySwReset] & 1) && (m.phy[kPhyPower] & 1));
+    m.phyReady = m.fault != Fault::PhyNotReady;
+    m.phy[kPhyReady] = m.phyReady;
+  }
+  return 0;
+}
+
 static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *)
 {
   if (op <= 1) assert (hostPowerClocksUp ());   // a controller register with its clocks off stalls the bus
+  if (op <= 1) assert (!(m.bcr & 1) && m.now >= m.settledAt && "a controller register while its core is in reset");
+  if (op >= 7) return resetBlocks (op == 8, address, uint32_t (value));
   if (op == 0) {
     autoHibernatingStep ();
     if (address == 0x20 && m.exitAt && m.now >= m.exitAt) { reg (0x20) |= 0x20; m.exitAt = 0; }
@@ -470,15 +570,12 @@ static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *)
         // HCE 0: the UTP and UIC layers reset; the vendor registers and the local attributes lose what the boot firmware set
         ++m.resets;
         m.events.push_back ("hce0");
-        m.hce = m.linkUp = false;
-        m.stuck = 0;
-        for (unsigned r : { 0x18U, 0x20U, 0x24U, 0x30U, 0x4cU, 0x50U, 0x54U, 0x58U, 0x60U }) reg (r) = 0;
-        for (auto &v : m.vendorBoot) reg (v.first) = 0;
-        m.dme.clear ();
-        m.txState = 0;
+        if (m.fault == Fault::HceStuck) return 0;
+        hostStateLost ();
       } else if (!m.hce) {
+        m.events.push_back ("hce1");
         m.hce = true;
-        m.txState = 1;          // the PHY from DISABLED to HIBERN8 (ufs-qcom checks exactly this)
+        m.txState = m.phyReady ? 1 : 0;   // the PHY from DISABLED to HIBERN8 (ufs-qcom checks exactly this)
         reg (0x30) = 8;         // UIC ready
       }
       reg (0x34) = uint32_t (value & 1);
@@ -537,15 +634,23 @@ static void reset (Fault f = Fault::None)
   // UniXNU-piano (ufs-ahit): the link as the boot firmware left it (this tablet's perf link line: HS-G5 x2 rate B, fast mode)
   m.dmeBoot = { { 0xd0020000, 0x12c }, { 0x90070000, 0x14 }, { 0x155e0000, 0 }, { 0xa00b0000, 0x3 }, { 0x90040000, 0x1f },
                 { 0x15a80000, 0x0a }, { 0x15a70000, 0x80 }, { 0x15680000, 5 }, { 0x15830000, 5 }, { 0x15600000, 2 }, { 0x15800000, 2 },
-                { 0x15690000, 1 }, { 0x15840000, 1 }, { 0x156a0000, 2 }, { 0x15b00000, 0x1fff }, { 0x15b10000, 0xffff },
-                { 0x15b20000, 0x7fff }, { 0x15b30000, 0x1fff }, { 0x15b40000, 0xffff }, { 0x15b50000, 0x7fff },
+                { 0x15690000, 1 }, { 0x15840000, 1 }, { 0x156a0000, 2 },
                 { 0xd0410000, 0x1fff }, { 0xd0420000, 0xffff }, { 0xd0430000, 0x7fff }, { 0x15d40000, 1 }, { 0x15710000, 0x11 } };
-  m.peerBoot = { { 0x15a80000, 0x02 }, { 0x15a70000, 0x40 } };
+  m.peerBoot = { { 0x15a80000, 0x02 }, { 0x15a70000, 0x40 }, { 0x20410000, 0x1fff }, { 0x20420000, 0xffff }, { 0x20430000, 0x7fff },
+                 { 0x20610000, 0x1fff }, { 0x20620000, 0xffff }, { 0x20630000, 0x7fff } };
   m.dme = m.dmeBoot;
   m.peer = m.peerBoot;
   m.vendorBoot = { { 0xc0, 0x13 }, { 0xc4, 0x00140014 }, { 0xd0, 0x2 }, { 0xd8, 0x1 }, { 0xdc, 0x02000101 }, { 0xe0, 0x1f }, { 0xf8, 0x1 },
                    { 0xfc, 0x0 } };
   for (auto &v : m.vendorBoot) reg (v.first) = v.second;
+  // W-671: a controller of version 6.2 with the boot firmware's start-up mode, and the PHY as that firmware configured it: a value of its
+  // own in every register.
+  reg (0xe4) = 0x60020000;
+  reg (0x284c) = m.spareBoot;
+  for (const auto &run : ufs_core_reset::kPhyRuns)
+    for (unsigned i = 0; i < run.count; ++i) m.phyBoot[run.base + run.at[i]] = 1 + m.phyBoot.size () % 255;
+  m.phy = m.phyBoot;
+  m.phy[ufs_core_reset::kPhyStart] = m.phy[ufs_core_reset::kPhyPower] = m.phy[ufs_core_reset::kPhyReady] = 1;
   ufs_test_reset (io, 0x8cb5e9000);
 }
 

@@ -33,7 +33,8 @@ static std::vector<TestStage> gTestStages;    // pages the controller reaches th
 using Callback = uint64_t (*) (unsigned operation, uint64_t address, uint64_t value, void *bytes);
 static Callback callback;
 // 0: MMIO read; 1: ordered MMIO write; 2: ufsDmaWmb; 3: ufsDmaRmb; 4: monotonic microseconds (advances on every read);
-// 5: delay microseconds; 6: a thread would sleep on `address` (the hold, or the slot pool). Callbacks must not throw.
+// 5: delay microseconds; 6: a thread would sleep on `address` (the hold, or the slot pool); 7, 8: a register outside the controller
+// read, written (`address`: ufs_core_reset::Block << 16 | offset). Callbacks must not throw.
 static uint32_t read32 (uintptr_t, unsigned offset) { return uint32_t (callback (0, offset, 0, nullptr)); }
 static void hostWrite (unsigned offset, uint32_t value) { callback (1, offset, value, nullptr); }
 static void ufsDmaWmb () { callback (2, 0, 0, nullptr); }
@@ -190,6 +191,18 @@ static uintptr_t hostRecoverSelf () { return 1; }
 static bool hostRecoverCanBlock () { return true; }
 static void hostRecoverIrq (bool restore) { if (restore) ++gTestIrqRestores; }
 static void hostRecoverAhitChanged (uint64_t idleUs) { gTestAhitIdleUs = idleUs; }
+#include "../UfsCoreReset.h"
+static bool gTestResetUnmapped;      // the GCC, the PHY or the reset pin is not mapped
+static ufs_core_reset::Io hostResetIo ()
+{
+  using ufs_core_reset::Block;
+  ufs_core_reset::Io io;
+  io.mapped = !gTestResetUnmapped;
+  io.read = [] (Block block, uint32_t offset) { return uint32_t (callback (7, uint64_t (block) << 16 | offset, 0, nullptr)); };
+  io.write = [] (Block block, uint32_t offset, uint32_t value) { callback (8, uint64_t (block) << 16 | offset, value, nullptr); };
+  io.delayUs = [] (uint32_t us) { IODelay (us); };
+  return io;
+}
 #include "../RootRecover.h"
 static unsigned haltSyncIssued, haltSyncDone;
 #include "../../include/PianoHaltTrace.h"
@@ -239,6 +252,9 @@ static void ufs_test_reset (Callback cb, uint64_t physical)
   gRecover = UfsRecoverState {};
   gRecover.mode = kRecoverOff;     // as without auto-hibernate: a test arms it
   gSnap = UfsLinkSnapshot {};
+  gRegisterUsers = 0;
+  gRegistersGone = false;
+  gTestResetUnmapped = false;
   gAh8Clk = 0;
   for (unsigned i = 0; i < kSlots; ++i) { gSlotEpoch[i] = 0; gSlotTimeoutUs[i] = 0; }
   gSlotCold = 0;

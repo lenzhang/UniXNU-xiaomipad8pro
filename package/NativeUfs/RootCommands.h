@@ -87,6 +87,8 @@ static bool hostRecoverArmed (void);
 static bool hostRecoverOwn (void);                                   // this thread runs a recovery (its own commands pass the gate)
 static uint32_t hostRecoverGateEnter (const UfsSlot &slot);          // waits while a recovery holds the doorbells; the epoch
 static void hostRecoverGateLeave (void);
+static bool hostRegistersEnter (void);                               // false: the controller's core is in reset, no register answers
+static void hostRegistersLeave (void);
 static bool hostRecoverFault (const UfsSlot &slot, const char *why);   // a fault before a command: true = recovered, check again
 static UfsRecoverEnd hostRecoverJoin (const UfsSlot &slot, uint32_t seen, bool timedOut, uint64_t *deadline);
 static uint32_t hostLinkEvents (const UfsSlot &slot, uint32_t is);   // synthetic IS bits (TransferPoll.h) for this poll
@@ -97,6 +99,8 @@ static inline bool hostRecoverArmed (void) { return false; }
 static inline bool hostRecoverOwn (void) { return false; }
 static inline uint32_t hostRecoverGateEnter (const UfsSlot &) { return 0; }
 static inline void hostRecoverGateLeave (void) {}
+static inline bool hostRegistersEnter (void) { return true; }
+static inline void hostRegistersLeave (void) {}
 static inline bool hostRecoverFault (const UfsSlot &, const char *) { return false; }
 static inline UfsRecoverEnd hostRecoverJoin (const UfsSlot &, uint32_t, bool, uint64_t *) { return UfsRecoverEnd::Fail; }
 static inline uint32_t hostLinkEvents (const UfsSlot &, uint32_t) { return 0; }
@@ -150,9 +154,21 @@ struct HardwareTransferPort {
   uint64_t started = mach_absolute_time ();   // when the wait began: the port polls first and sleeps only past its spin budget
   uint32_t bytes = 0;
   uint64_t last = 0, slept = 0;
-  uint32_t doorbell () { seen = hostCompletionCount (slot.index); return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U; }
+  // W-671: a poll that meets a core reset (RootRecover.h) reads nothing: still running, and its doorbell was taken away.
+  uint32_t doorbell () {
+    seen = hostCompletionCount (slot.index);
+    if (!hostRegistersEnter ()) return 1U;
+    const uint32_t rung = read32 (gHost.hc, 0x58) & slot.bit;
+    hostRegistersLeave ();
+    return rung ? 1U : 0U;
+  }
   // ufs-ahit: with recovery armed, the auto-hibernate / UIC error rule and a recovery's requeue as synthetic bits (RootRecover.h).
-  uint32_t interrupt () { const uint32_t is = read32 (gHost.hc, 0x20); return hostRecoverArmed () ? is | hostLinkEvents (slot, is) : is; }
+  uint32_t interrupt () {
+    if (!hostRegistersEnter ()) return kUfsSyntheticRequeue;
+    const uint32_t is = read32 (gHost.hc, 0x20), events = hostRecoverArmed () ? is | hostLinkEvents (slot, is) : is;
+    hostRegistersLeave ();
+    return events;
+  }
   uint32_t completedOcs () {
     ufsDmaRmb ();
     return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;
@@ -232,6 +248,15 @@ static void hostRing (const UfsSlot &slot, bool announced, uint32_t timeoutUs, u
   }
 }
 
+// Before a command is built: this slot's doorbell still set, or a fatal status. Inside the gate: a host reset may have the registers.
+static void hostSlotFault (const UfsSlot &slot, bool *busy, bool *fatal)
+{
+  hostRecoverGateEnter (slot);
+  *busy = read32 (gHost.hc, 0x58) & slot.bit;
+  *fatal = !*busy && (read32 (gHost.hc, 0x20) & kUfsFatalStatus);
+  hostRecoverGateLeave ();
+}
+
 #include "../NativeRamBlock/RootUnmap.h"
 static uint64_t gStoreUnmapFloor;
 static bool storeUnmapAllowed (const UfsSlot &, unsigned, unsigned, unsigned);
@@ -249,8 +274,8 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
   // ufs-ahit: with recovery armed a fault found here (this slot's doorbell still set, a fatal status) is recovered first and checked
   // again (twice at most); unrecovered, or without recovery, the transport is quarantined as before.
   for (unsigned tries = 0;; ++tries) {
-    const bool busy = read32 (gHost.hc, 0x58) & slot.bit;
-    const bool fatal = !busy && (read32 (gHost.hc, 0x20) & kUfsFatalStatus);
+    bool busy = false, fatal = false;
+    hostSlotFault (slot, &busy, &fatal);
     if (!busy && !fatal) break;
     if (tries < 2 && !hostRecoverOwn () && hostRecoverFault (slot, busy ? "doorbell set before a command" : "fatal status before a command"))
       continue;
@@ -405,8 +430,8 @@ static bool hostClearUcd (const UfsSlot &slot)
   if (!slot.bit || (gHost.poisoned && !hostRecoverOwn ())) return false;
   // Check before touching the command/response area, not just before ringing. ufs-ahit: recovered first when armed (hostIssue).
   for (unsigned tries = 0;; ++tries) {
-    const bool busy = read32 (gHost.hc, 0x58) & slot.bit;
-    const bool fatal = !busy && (read32 (gHost.hc, 0x20) & kUfsFatalStatus);
+    bool busy = false, fatal = false;
+    hostSlotFault (slot, &busy, &fatal);
     if (!busy && !fatal) break;
     if (tries < 2 && !hostRecoverOwn () && hostRecoverFault (slot, busy ? "doorbell set before a command" : "fatal status before a command"))
       continue;

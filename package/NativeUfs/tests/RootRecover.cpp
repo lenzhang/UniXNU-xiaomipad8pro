@@ -6,7 +6,8 @@
 // registers and UniPro attributes back, link start-up, power mode, request list, device init, unit attention, requeue), a link lost,
 // a command timeout, two commands in flight, a fatal status found before a command, the one-slot host, a wake whose exits fail; the
 // bounded failures (a device that never answers; a command that fails after every recovery; mode 1 without a link-tier case) end in
-// the quarantine as before, never in a hang; the stop rule turning auto-hibernate off; a suspect event that heals by itself, and the
+// the quarantine as before, never in a hang; the host reset's own steps (W-671: the device's pin, the core's reset, the PHY, in Linux's
+// order, the device's timeouts after it, nobody at the registers while the core is in reset); the stop rule turning auto-hibernate off; a suspect event that heals by itself, and the
 // misread rule falling back to counting; mode 0 and auto-hibernate never on: byte for byte the old path.
 #include "UfsModel.h"
 #include "../CpuQos.h"
@@ -71,7 +72,7 @@ static void liveSwitch ()
   assert (hostAhitSet (1000) == 0);
   assert (reg (0x18) == 0xfe8 && gPower.ahitRuntime == 0xfe8 && hostRecoverArmed () && gTestAhitIdleUs == 1000000);
   assert (gSnap.taken && gSnap.localOk == (1U << kSnapLocals) - 1 && gSnap.peerOk == 3 && gSnap.local[7] == 5 && gSnap.vendor[4] == 0x02000101);
-  assert (has ("link snapshot for a host reset: 25 of 25 local and 2 of 2 device attributes"));
+  assert (has ("link snapshot for a host reset: 19 of 19 local and 2 of 2 device attributes"));
   assert (has ("auto-hibernate: on (machdep.native_ufs_ahit=1000): AHIT 00000fe8"));
   assert (hostAhitSet (5) == 0 && reg (0x18) == 0xc05 && gTestAhitIdleUs == 5000);   // Android's 5 ms (below the boot argument's 10)
   assert (hostAhitSet (150) == 0 && reg (0x18) == ((3U << 10) | 150) && gTestAhitIdleUs == 150000);
@@ -94,7 +95,7 @@ static void liveSwitch ()
   q.lingerUs = 10000; q.lingerCapUs = 5000; assert (ufsQosLinger (q) == 5000);
   q.lingerCapUs = 150000; assert (ufsQosLinger (q) == 10000);
   q.lingerCapUs = 0; assert (ufsQosLinger (q) == 10000);
-  puts ("PASS: machdep.native_ufs_ahit: on (snapshot of 25 local + 2 device attributes and 8 vendor registers, recovery armed, the "
+  puts ("PASS: machdep.native_ufs_ahit: on (snapshot of 19 local + 2 device attributes, 8 vendor registers and the PHY, recovery armed, the "
         "linger cap), change, off (a hibernated link brought out first), refusals");
 }
 
@@ -144,7 +145,7 @@ static void ueDuringExit ()
   assert (has ("link tier FAILED at Hibern8 exit") && has (": host reset in "));
   assertHealthy (0);
   puts ("PASS: UE during the controller's Hibern8 exit: link tier (UTRLCLR, Hibern8 exit, NOP, requeue); with the exits failing, host "
-        "reset (HCE, vendor registers, 25 attributes, link start-up, HS-G5 x2 again, fDeviceInit, unit attention, requeue); data intact");
+        "reset (HCE, vendor registers, attributes, link start-up, fDeviceInit, HS-G5 x2 again, unit attention, requeue); data intact");
 }
 
 static void linkLostAndTimeout ()
@@ -230,7 +231,7 @@ static void bounded ()
     m.fault = Fault::LinkStartFail;
     assert (hostScsiAwait (ufsSlot (0), 0, 4096, d, &sc) == kIOReturnTimeout);
   }
-  assert (gRecover.failed == 1 && m.linkStartups == 6 && has ("no device present"));
+  assert (gRecover.failed == 1 && m.linkStartups == 2 && has ("no device present"));
   assertQuarantined ();
   // A command that fails after every recovery: kUfsRequeueMax rings, then the quarantine; the stop rule turned auto-hibernate off.
   start (Fault::Stuck, 0);
@@ -292,7 +293,7 @@ static void bringUp ()
     readOk ();
   }
   start (Fault::UicResult); hostAhitBringUp (kAhitDefaultMs);   // the attributes could not be read
-  assert (reg (0x18) == 0 && has ("0 of 25 local and "));
+  assert (reg (0x18) == 0 && has ("0 of 19 local and "));
   start (Fault::None, 1, kRecoverAlways); hostAhitBringUp (0);
   assert (reg (0x18) == 0 && gSnap.taken && hostRecoverArmed ());
   start (); reg (0x00) &= ~(1U << 23); hostAhitBringUp (kAhitDefaultMs);
@@ -333,6 +334,115 @@ static void inTheMiddle ()
   assert (!hostSuspend () && ufsCancelWanted (gPower.abortKind) && reg (0x18) == 0xc64 && !gHostHeld && m.doorbells == rings);
   puts ("PASS: off, a sleep and a command while the timer takes the link down: the enter ends first, no doorbell meets a link that stays "
         "in Hibern8; an enter that never ends cancels the sleep");
+}
+
+static size_t at (const char *event, size_t from = 0)
+{
+  const auto it = std::find (m.events.begin () + long (from), m.events.end (), event);
+  assert (it != m.events.end ());
+  return size_t (it - m.events.begin ());
+}
+
+// W-671: the resets below HCE.
+static void wholeReset ()
+{
+  start ();
+  assert (hostAhitSet (1000) == 0);
+  assert (gSnap.phy.ok && gSnap.version == 0x60020000 && gSnap.spare == m.spareBoot && has ("PHY read; hw 60020000 spare 00040001"));
+  // Another thread polls its command, the interrupt and the counters come by while the core is held: nobody touches a register (io).
+  unsigned polled = 0;
+  m.onCoreReset = [&] {
+    HardwareTransferPort port = { ufsSlot (1), 0, 0 };
+    assert (port.doorbell () == 1 && port.interrupt () == kUfsSyntheticRequeue && !hostRegistersEnter ());
+    char line[1024];
+    hostRecoverFormat (line, sizeof (line), 5, [] (uint64_t t) { return t; });
+    assert (strstr (line, "ahit=00000000 ah8_cfg=00000000"));
+    ++polled;
+  };
+  m.events.clear ();
+  gLogOpen = true;   // a window that takes writes
+  assert (hostRecoverTest (2) == 0 && gRecover.resetOk == 1 && polled == 1 && !gRegisterUsers);
+  // Linux's order, each once: the pin, HCE 0, the core, the PHY, HCE 1, the link, the device (NOP OUT), the power mode.
+  const size_t order[] = { at ("device"), at ("hce0"), at ("core"), at ("phy"), at ("hce1"), at ("linkstartup"), at ("nop"), at ("pmc") };
+  assert (std::is_sorted (std::begin (order), std::end (order)));
+  assert (at ("sync") < at ("device"));   // the device's cache on the medium before its pin
+  assert (m.devicePulses == 1 && m.corePulses == 1 && m.phyStarts == 1 && m.resets == 1 && m.linkStartups == 1 && m.pmcs == 1);
+  assert (m.pin == 1 && !(m.bcr & 1) && m.clockRegisterWrites == 0);
+  for (auto &p : m.phyBoot) assert (m.phy[p.first] == p.second);
+  for (auto &v : m.vendorBoot) assert (reg (v.first) == v.second);
+  assert (reg (0x284c) == m.spareBoot);
+  // The device has the timeouts it had: 0x1fff 0xffff 0x7fff, not what the user data reads back as.
+  for (auto &p : m.peerBoot) assert (m.peer[p.first] == p.second);
+  assertHealthy (0xfe8);
+  // Commands after it: none lost, no further reset.
+  const auto before = gRecover.recoveries;
+  for (unsigned k = 0; k < 256; ++k) readOk (1000 + k);
+  assert (gRecover.recoveries == before && !m.stuck);
+
+  gLogOpen = false;
+
+  // Before 6.2 Linux leaves the start-up mode register alone.
+  start ();
+  reg (0xe4) = 0x60010000;
+  assert (hostAhitSet (1000) == 0 && hostRecoverTest (2) == 0 && reg (0x284c) == 0);
+  assertHealthy (0xfe8);
+  puts ("PASS: a host reset in Linux's order: device pin, HCE 0, core reset, PHY with the boot firmware's 155 values, HCE 1, link "
+        "start-up, NOP OUT, fDeviceInit, power mode; the device's six timeouts as at boot; no register read while the core is in reset; "
+        "256 reads after it without a loss");
+}
+
+static void wholeResetFaults ()
+{
+  // The PHY never gets ready: two attempts, bounded, no link start-up on it.
+  start (Fault::PhyNotReady);
+  assert (hostAhitSet (1000) == 0);
+  const uint64_t t0 = m.now;
+  assert (hostRecoverTest (2) == 5 && m.linkStartups == 0 && m.corePulses == 2 && m.now - t0 < 1000000);
+  assert (has ("FAILED at PHY: PCS ready did not come"));
+  assertQuarantined ();
+  // A refused link start-up begins again from the controller's stop (Linux: four in all), the device's pin once.
+  start (Fault::StartupRefused, 3);
+  assert (hostAhitSet (1000) == 0);
+  assert (hostRecoverTest (2) == 0 && m.linkStartups == 4 && m.corePulses == 4 && m.phyStarts == 4 && m.devicePulses == 1);
+  assertHealthy (0xfe8);
+  // HCE that does not read 0: the core's reset stops the controller.
+  start (Fault::HceStuck);
+  assert (hostAhitSet (1000) == 0);
+  assert (hostRecoverTest (2) == 0 && m.corePulses == 1);
+  assertHealthy (0xfe8);
+  // A device that starts slowly after its pin: the second NOP OUT.
+  start (Fault::LateDevice, 1);
+  assert (hostAhitSet (1000) == 0);
+  assert (hostRecoverTest (2) == 0 && m.clears == 1 && m.resets == 1);
+  assertHealthy (0xfe8);
+  // The SYNCHRONIZE CACHE before the test refused or never answered: said, and the reset goes on.
+  for (Fault sync : { Fault::SyncCheck, Fault::SyncTimeout }) {
+    start (sync, 100);
+    assert (hostAhitSet (1000) == 0);
+    gLogOpen = true;
+    assert (hostRecoverTest (2) == 0 && m.resets == 1 && has ("SYNCHRONIZE CACHE before the reset failed"));
+    gLogOpen = false;
+    assertHealthy (0xfe8);
+  }
+  // A register access that never ends: the core is not reset under it.
+  start ();
+  assert (hostAhitSet (1000) == 0);
+  gRegisterUsers = 1;
+  assert (hostRecoverTest (2) == 5 && m.corePulses == 0 && has ("a register access in progress did not end"));
+  gRegisterUsers = 0;
+  assertQuarantined ();
+  // No PHY values, nothing to reset with: auto-hibernate stays off and the test refuses with the link untouched.
+  for (bool mapped : { false, true }) {
+    start ();
+    gTestResetUnmapped = !mapped;
+    if (mapped) m.phy[ufs_core_reset::kPhyPower] = 0;
+    hostAhitBringUp (kAhitDefaultMs);
+    assert (reg (0x18) == 0 && !hostRecoverArmed () && has ("2 of 2 device attributes, PHY not read"));
+    assert (hostRecoverTest (2) == 45 && m.resets == 0 && m.devicePulses == 0);
+    assertHealthy (0);
+  }
+  puts ("PASS: a host reset's faults: the PHY not ready, a refused start-up (again from the stop), HCE stuck, a device that starts late, "
+        "a register access that does not end, no PHY values; each bounded");
 }
 
 static void heal ()
@@ -406,6 +516,8 @@ int main ()
   stopRule ();
   bringUp ();
   inTheMiddle ();
+  wholeReset ();
+  wholeResetFaults ();
   heal ();
   sleepAndTest ();
   return 0;
