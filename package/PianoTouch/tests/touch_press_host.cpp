@@ -4,6 +4,7 @@
 // peak went 402 -> 745 and whose area 9 -> 21 nodes while the finger rested. Every place between the nodes is tried. What is
 // printed is what the change is judged by; the checks are its bounds. tooling/k27/build-native-piano-touch.sh runs it.
 // RestingFinger.h is not a model: a person's finger that holds a place (W-598), its decoded positions through the tracker.
+// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. touch_press_host.cpp -o /tmp/touch_press_host && /tmp/touch_press_host
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

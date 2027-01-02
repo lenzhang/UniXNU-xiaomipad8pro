@@ -2,7 +2,7 @@
 // AWDL goes down while frames are on their way (W-579): PianoAwdlQueues.cpp and the received Action frames' ring as they are,
 // against a model of the two Apple families. Every order of a frame, a packet, a pass of the work loop and the steps of the
 // teardown has to end without a use of a packet that has no buffer and with each packet given back once.
-//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Ihostkit -I.. awdl_teardown_host.cpp
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Ihostkit -I.. awdl_teardown_host.cpp -o /tmp/awdl_teardown_host && /tmp/awdl_teardown_host
 //
 // The model's rules are read from macOS 27.3.1 (26C91), IOSkywalkFamily and IO80211Family:
 //   - allocatePacket() gives a packet without a buffer, prepareWithQueue() attaches it, the end of the packet detaches it;

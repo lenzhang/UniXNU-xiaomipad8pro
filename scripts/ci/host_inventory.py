@@ -26,12 +26,12 @@ package('NativeGopDisplay', 'gop_color_block gop_dp_head gop_frame_info gop_gpu_
         'gop_swapinfo_hold gop_timed_present gop_vblank_teardown gop_video_role '
         'gop_power_shot_model gop_vbl_nightshift_stress')
 package('PianoDpu', 'dpu_dp_scanout dpu_dp_smmu dpu_flip_ring dpu_initial_mode dpu_vblank_client '
-        'dpu_idle dpu_mode_switch dpu_panel dpu_slice_interactions dpu_snapshot')
+        'dpu_idle dpu_mode_switch dpu_panel dpu_scaler dpu_slice_interactions dpu_snapshot')
 package('PianoCdsp', 'cdsp_plan rpmh')
 package('PianoIR', 'enc', 'c')
 package('PianoIR', 'ir gpi setpower')
 package('PianoPolicy', 'sched')
-package('PianoPower', 'critical wake_on_plug')
+package('PianoPower', 'critical cx_holders wake_on_plug')
 package('PianoThermal', 'cpu_icc dram_hold governor_delivery junction schedutil stall_watch stepwise cluster_votes full_idle')
 package('PianoUsbHost', 'ucsi xhcihost')
 package('PianoWifi', 'addba_churn awdl_control awdl_core awdl_engine awdl_ring irq_sleep msix wifi_link_quality datapath datapath_vht pcie_sleep')
@@ -97,7 +97,7 @@ fastrpc = 'package/PianoFastrpc/tests/run-fastrpc-host.sh'
 members(fastrpc, 'package/PianoFastrpc/tests', 'fastrpc_host.cpp')
 SUITES['package/PianoFastrpc/tests/process_host.cpp'] = (fastrpc, 'process-suite.sh')
 members('tooling/native/fastrpc/tests/sanitize.sh', 'tooling/native/fastrpc/tests', 'fastrpc_port_host.cpp dspqueue_host.cpp rpcmem_free_host.c')
-for name in ('charge_parity', 'charge_state', 'chargerdata_acsync', 'loan_settle', 'xiaomi_orig_replay',
+for name in ('battery_heat', 'charge_parity', 'charge_state', 'chargerdata_acsync', 'loan_settle', 'xiaomi_orig_replay',
              'fwset_mca', 'mipps_mca', 'power_buck_health_stress', 'pps_buck_hv2_audit'):
     SUITES[f'package/PianoPower/tests/{name}_host.cpp'] = ('package/PianoPower/tests/run-charge-host.sh', name + '_host')
 for name in ('duplex_timing_model_host', 'audio_glink_spkprot_stress_host'):
@@ -174,7 +174,7 @@ def native(path, tmp):
             sources.append('package/PianoDpu/DpuDpScanout.cpp')
     elif suite == 'bootmenu-guard':
         includes.extend(['firmware/bootmenu/guard', 'package/include'])
-    elif suite in ('ramblock-gpt', 'PianoSleep'):
+    elif suite in ('ramblock-gpt', 'PianoSleep', 'PianoPower'):
         includes.append('package/include')
     elif suite == 'benchmarks-modes':
         flags.extend(['-framework', 'CoreFoundation', '-framework', 'CoreGraphics', '-framework', 'IOKit'])
