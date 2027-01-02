@@ -3,6 +3,7 @@
 """Run with nice -n 19. All block, nvmem, DT and package state is synthetic."""
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -64,6 +65,19 @@ class BootSwitchTests(unittest.TestCase):
         self.sdam.write_bytes(b"Z" * 128)
         self.cli("next", "macos", ok=False)
         self.assertEqual(self.sdam.read_bytes(), b"Z" * 128)
+
+    def test_without_a_password_only_a_restart_into_another_system(self):
+        as_user = dict(self.env, PKEXEC_UID="1000")
+
+        def run(command):
+            done = subprocess.run([self.bin, *command.split()], env=as_user, capture_output=True, text=True)
+            return done.returncode, "use sudo" in done.stderr
+        for command in ("default linux", "clear-attempts", "dump", "boot-stage", "list", "next menu", "next fastboot",
+                        "next macos --no-reboot", f"next macos --nvram-file {self.disk}"):
+            self.assertEqual(run(command), (2, True), command)
+        for entry in sorted(LINUX.glob("*.desktop")):
+            command = re.search(r"^Exec=/usr/bin/pkexec /usr/bin/boot-switch (.*)$", entry.read_text(), re.M)[1]
+            self.assertFalse(run(command)[1], command)
 
     def test_temporary_start_preserves_pending_request_and_guard(self):
         self.cli("next", "fastboot")
