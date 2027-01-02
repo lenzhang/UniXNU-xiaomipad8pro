@@ -3,7 +3,8 @@
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """Pre-reboot macOS staging for zero-Wi-Fi Maintenance Linux OS updates (W-392).
 
-Runs inside running macOS (Python 3.9+ stdlib only) using macOS's active Wi-Fi and system proxy:
+Runs inside running macOS, with the Python and the standard library of the kit (tooling/update/python), using macOS's active Wi-Fi and
+system proxy:
   1. Resolves the target release from GitHub Releases (or --from DIR|URL / --version TAG).
   2. Downloads and SHA-256-verifies PREBUILT-SHA256SUMS, prebuilt-manifest.json, installer.img,
      all 4 piano-prebuilt-*.tar.zst archives, all pinned remote UEFI recipe modules, and Apple's
@@ -14,10 +15,12 @@ Runs inside running macOS (Python 3.9+ stdlib only) using macOS's active Wi-Fi a
      self-update reboot and allowing Maintenance Linux to complete the upgrade 100% offline.
 """
 import argparse
+from compression import zstd
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
+import io
 import json
 import lzma
 import os
@@ -32,16 +35,12 @@ import tarfile
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
 from xml.parsers.expat import ExpatError
 import zlib
-
-try:
-    import tomllib
-except ModuleNotFoundError:
-    tomllib = None
 
 RELEASES_API = 'https://api.github.com/repos/lenzhang/UniXNU-xiaomipad8pro/releases'
 DEFAULT_RELEASE_BASE = 'https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download'
@@ -479,7 +478,7 @@ def inspect_installer_image(image_path):
     }
 
 
-# ---- setup archive UEFI recipe reader (works with zstd OR macOS/Windows bsdtar) -----------------------------
+# ---- setup archive UEFI recipe reader -----------------------------------------------------------------------
 
 def read_setup_uefi_rows(setup_archive, manifest=None):
     """Return [(url, sha256, bytes)] of remote UEFI modules required by piano-prebuilt-setup.tar.zst."""
@@ -488,47 +487,14 @@ def read_setup_uefi_rows(setup_archive, manifest=None):
     setup_archive = Path(setup_archive)
     recipe = None
     has_image = False
-    try:
-        from compression import zstd as _py_zstd
-    except ImportError:
-        _py_zstd = None
-    if _py_zstd is not None:
-        import io as _io
-        with tarfile.open(fileobj=_io.BytesIO(_py_zstd.decompress(setup_archive.read_bytes())), mode='r:') as tar:
-            for member in tar.getmembers():
-                if not member.isfile():
-                    continue
-                if member.name == 'setup/uefi.img':
-                    has_image = True
-                elif member.name == 'setup/uefi.recipe.json':
-                    recipe = json.loads(tar.extractfile(member).read().decode('utf-8'))
-    else:
-        zstd_bin = shutil.which('zstd', path=os.environ.get('PATH', os.defpath) + ':/usr/local/bin:/opt/homebrew/bin')
-        if zstd_bin:
-            proc = subprocess.Popen([zstd_bin, '-d', '-q', '-c', str(setup_archive)], stdout=subprocess.PIPE)
-            try:
-                with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
-                    for member in tar:
-                        if not member.isfile():
-                            continue
-                        if member.name == 'setup/uefi.img':
-                            has_image = True
-                        elif member.name == 'setup/uefi.recipe.json':
-                            recipe = json.loads(tar.extractfile(member).read().decode('utf-8'))
-            finally:
-                proc.stdout.close()
-                rc = proc.wait()
-            if rc != 0:
-                raise StageError(f'{setup_archive.name}: zstd exited with {rc}')
-        else:
-            tar_bin = '/usr/bin/tar' if Path('/usr/bin/tar').is_file() else (shutil.which('tar') or 'tar')
-            listing = subprocess.check_output([tar_bin, '-tf', str(setup_archive)], text=True).splitlines()
-            names = {line.strip() for line in listing}
-            if 'setup/uefi.img' in names:
+    with tarfile.open(fileobj=io.BytesIO(zstd.decompress(setup_archive.read_bytes())), mode='r:') as tar:
+        for member in tar.getmembers():
+            if not member.isfile():
+                continue
+            if member.name == 'setup/uefi.img':
                 has_image = True
-            elif 'setup/uefi.recipe.json' in names:
-                raw = subprocess.check_output([tar_bin, '-xOf', str(setup_archive), 'setup/uefi.recipe.json'])
-                recipe = json.loads(raw.decode('utf-8'))
+            elif member.name == 'setup/uefi.recipe.json':
+                recipe = json.loads(tar.extractfile(member).read().decode('utf-8'))
     if has_image or not recipe:
         return []
     rows = []
@@ -539,7 +505,7 @@ def read_setup_uefi_rows(setup_archive, manifest=None):
     return rows
 
 
-# ---- Apple CDN IPSW range fetcher (Python 3.9+ stdlib only) -------------------------------------------------
+# ---- Apple CDN IPSW range fetcher ---------------------------------------------------------------------------
 
 def _apple_range(url, start, end, total=None, proxies=None):
     hdrs = {'Accept-Encoding': 'identity', 'User-Agent': 'fetch-inputs/1', 'Range': f'bytes={start}-{end}'}
@@ -842,16 +808,8 @@ def env_directory(version, cmdline):
 
 
 def installer_directory(menu_text):
-    if tomllib is not None:
-        entry = next((e for e in tomllib.loads(menu_text).get('entry', ()) if e.get('id') == INSTALLER_ID), None)
-        return entry and str(PurePosixPath('/EFI/UniXNU', entry['path']).parent).lstrip('/')
-    blocks = re.split(r'^(?=[ \t]*\[)', menu_text, flags=re.M)
-    for blk in blocks:
-        if re.search(rf'^\s*id\s*=\s*["\']{INSTALLER_ID}["\']', blk, re.M):
-            m = re.search(r'^\s*path\s*=\s*["\']([^"\']+)["\']', blk, re.M)
-            if m:
-                return str(PurePosixPath('/EFI/UniXNU', m.group(1)).parent).lstrip('/')
-    return None
+    entry = next((e for e in tomllib.loads(menu_text).get('entry', ()) if e.get('id') == INSTALLER_ID), None)
+    return entry and str(PurePosixPath('/EFI/UniXNU', entry['path']).parent).lstrip('/')
 
 
 def set_installer(text, directory, cmdline):
@@ -872,14 +830,13 @@ def set_installer(text, directory, cmdline):
             else:
                 blocks[at] = blocks[at].replace(lines['id'], lines['id'] + line)
     updated = ''.join(blocks)
-    if tomllib is not None:
-        want_dict = dict(want)
-        old_t, new_t = tomllib.loads(text), tomllib.loads(updated)
-        others = lambda menu: [e for e in menu.get('entry', ()) if e.get('id') != INSTALLER_ID]  # noqa: E731
-        if ([e for e in new_t.get('entry', ()) if e.get('id') == INSTALLER_ID] != [want_dict]
-                or others(new_t) != others(old_t)
-                or dict(new_t, entry=0) != dict(old_t, entry=0)):
-            raise StageError('could not update maint-linux entry in unixnu.toml cleanly')
+    want_dict = dict(want)
+    old_t, new_t = tomllib.loads(text), tomllib.loads(updated)
+    others = lambda menu: [e for e in menu.get('entry', ()) if e.get('id') != INSTALLER_ID]  # noqa: E731
+    if ([e for e in new_t.get('entry', ()) if e.get('id') == INSTALLER_ID] != [want_dict]
+            or others(new_t) != others(old_t)
+            or dict(new_t, entry=0) != dict(old_t, entry=0)):
+        raise StageError('could not update maint-linux entry in unixnu.toml cleanly')
     return updated
 
 

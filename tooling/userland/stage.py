@@ -138,6 +138,7 @@ DIRS = {'/Library/LaunchDaemons': 'daemon', '/Library/LaunchAgents': 'agent', '/
         '/usr/local/libexec/piano-fastrpc': 'file',
         '/usr/local/libexec/piano-unlock': 'file',
         '/usr/local/libexec/piano-update': 'file',   # standalone pack installer and manifest reader
+        **{f'/usr/local/libexec/piano-update/python{part}': 'file' for part in ('', '/bin', '/lib', '/lib/python3.14/lib-dynload')},
         '/private/etc/bluetool': 'file',   # what BlueTool looks for before it updates a controller's serial flash
         '/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610': 'file',   # the built-in panel's desktop sizes
         '/Library/Preferences/SystemConfiguration': 'file',   # DiskArbitration system configuration plist (unit piano-diskarbitration)

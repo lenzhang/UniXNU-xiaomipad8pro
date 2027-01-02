@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The Python of piano-update on the tablet (build beside this, docs/tablet-update.md): CPython for arm64 macOS of python-build-standalone,
+# as published. A new version: also the names with its number in configs/userland.toml, the texts in NOTICE, and
+# tooling/update/tests/test_python_kit.py.
+
+[python]
+version = "3.14.11"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"
+filename = "cpython-3.14.11+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"
+sha256 = "31560ea435133f1f81691492e56a84471e618ce242a835eb87e24c79c57c993c"

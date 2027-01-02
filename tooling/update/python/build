@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2027, Leo Zhang. All rights reserved.
+"""The Python that piano-update brings along (/usr/local/libexec/piano-update/python): macOS has none, /usr/bin/python3 only offers to
+install the Command Line Tools.
+
+    build OUT     python.lock.toml's Python as OUT/bin/python3, OUT/lib/pythonXY.zip and OUT/lib/pythonX.Y/lib-dynload/*
+
+The programs are the published files, byte for byte, with the ad hoc signature they have; the kit's trust cache lists them as it lists
+ours (tooling/userland/stage.py). The zip is the standard library without LEFT_OUT, compiled by that same Python: no .pyc is ever written
+on the tablet. Of lib-dynload the kit has what configs/userland.toml names; test_python_kit.py knows when a script needs more.
+The pinned archive is kept in $PIANO_PYTHON_INPUTS (default out/piano-python-inputs)."""
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+sys.path.insert(0, str(REPO / 'tooling/installer'))
+import build_inputs  # noqa: E402
+
+PIN = tomllib.loads((HERE / 'python.lock.toml').read_text())['python']
+MINOR = PIN['version'].rpartition('.')[0]
+LEFT_OUT = ('__phello__ _pyrepl ctypes curses dbm doctest.py ensurepip idlelib lib-dynload multiprocessing pydoc.py pydoc_data site-packages '
+            'sqlite3 test tkinter turtle.py turtledemo unittest venv wsgiref xmlrpc').split()
+# Run by the pinned Python, whose bytecode it is. The entries are not compressed: the archives of a release are.
+PACK = '''
+import sys, zipfile
+from importlib._bootstrap_external import _code_to_hash_pyc
+from pathlib import Path
+library, out, left_out = Path(sys.argv[1]), sys.argv[2], set(sys.argv[3:])
+with zipfile.ZipFile(out, 'w') as pack:
+    for path in sorted(library.rglob('*.py')):
+        name = path.relative_to(library)
+        if left_out.isdisjoint(name.parts) and not name.name.startswith('_sysconfigdata'):
+            code = compile(path.read_bytes(), str(name), 'exec', dont_inherit=True, optimize=2)
+            pack.writestr(zipfile.ZipInfo(f'{name}c'), _code_to_hash_pyc(code, bytes(8), False))
+'''
+
+
+def main():
+    out = Path(sys.argv[1])
+    inputs = Path(os.environ.get('PIANO_PYTHON_INPUTS') or REPO / 'out/piano-python-inputs')
+    inputs.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp) / 'python.tar.gz'
+        with open(inputs / '.lock', 'w') as lock:   # two builds at once fetch it once
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            build_inputs.stage_file(PIN, inputs, archive)
+        with tarfile.open(archive) as tar:
+            tar.extractall(tmp, filter='data')
+        program, library = Path(tmp) / 'python/bin/python3', Path(tmp) / f'python/lib/python{MINOR}'
+        (out / 'bin').mkdir(parents=True, exist_ok=True)
+        shutil.copy(program, out / 'bin')
+        shutil.copytree(library / 'lib-dynload', out / f'lib/python{MINOR}/lib-dynload', dirs_exist_ok=True)
+        subprocess.run([program, '-IB', '-c', PACK, library, out / f'lib/python{MINOR.replace(".", "")}.zip', *LEFT_OUT], check=True)
+
+
+if __name__ == '__main__':
+    main()

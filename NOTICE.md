@@ -1146,6 +1146,14 @@ These changes adapt `onepluspad-2pro-macos`. Each directory's UPSTREAM record id
 | `tooling/native/piano-sleepd/` and `tooling/native/piano-monitor-app/{Panel/PianoControlCenterCore.swift,Panel/PianoControlCenterStore.swift,Onboarding/*,Panel/tests/onboarding_cc_tests.swift}` | BSD-2-Clause-Patent, Copyright (c) 2026 OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved. See `tooling/native/piano-sleepd/{LICENSE,NOTICE}`, `tooling/native/piano-monitor-app/Panel/NOTICE.full-panelui-1227.md`, and `LICENSES/BSD-2-Clause-Patent.txt`. | `GuangYiDing/OPPO-Pad-Mini-macOS-Release` `c35cf89582a94cb484649b448839ea98672d941d` (`tools/tablet/opd-sleepd/opd-sleepd.c`, `tools/tablet/OPDTouchControl/{OPDLiquidGlassUI.swift,OPDPopoverView.swift}`, `tools/tablet/OPDTouchControl/Onboarding/*`), adapted to Piano's IOKit `NativeGopDisplay`/`PianoDpu` display-power events, `piano-power-settings` XPC plist toggle, ProMotion 60/120/144Hz panel presets, Touch/OSK/Unlock bridges, and 6-screen `hello / 你好` first-login onboarding. |
 | `tooling/native/piano-monitor-app/Feedback/{PianoLogRecorder,PianoDiagCore,PianoLogSanitizer}.swift`, `tooling/native/piano-monitor-app/Feedback/tests/feedback_tests.swift` (its crash fixtures) and the redaction rules in `tooling/installer/feedback.py` | BSD-2-Clause-Patent, Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved. See `tooling/native/piano-monitor-app/Panel/NOTICE.full-panelui-1227.md` and `LICENSES/BSD-2-Clause-Patent.txt`. | `GuangYiDing/OPPO-Pad-Mini-macOS-Release` `c35cf89582a94cb484649b448839ea98672d941d` (`tools/tablet/OPDTouchControl/{OPDLogRecorder,OPDDiagCore,OPDLogSanitizer}.swift`, `tests/diag_core_swift_test.swift`): the local flight recorder, crash grouping and redaction of a problem report, adapted to Piano's sysctls, previous-boot console, names and feedback inbox |
 
+## The Python of the online update
+
+`tooling/update/python/build` fetches CPython 3.14.11 (PSF licence) for arm64 macOS as
+[python-build-standalone](https://github.com/astral-sh/python-build-standalone) 20261215 publishes it, by SHA-256. The tablet gets its
+program, 15 of its modules and its standard library, unchanged but for what is left out. Inside are OpenSSL 3.5.10 (Apache-2.0), expat,
+mimalloc and HACL* (MIT), liblzma (0BSD) and Zstandard (BSD-3-Clause). The texts are in `tooling/update/python/NOTICE`, which is installed
+beside it.
+
 ## Face unlock
 
 `tooling/native/piano-unlock/Face/` and `Plugin/PianoFaceHud.swift` (W-441). The networks in `face.model` are YuNet (MIT, Copyright (c)

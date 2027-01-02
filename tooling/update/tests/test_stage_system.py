@@ -25,15 +25,20 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
-sys.path[:0] = [str(HERE.parent), str(REPO / 'tooling/installer')]
+sys.path[:0] = [str(HERE), str(HERE.parent), str(REPO / 'tooling/installer')]
 import assembly  # noqa: E402
 import macos_release  # noqa: E402
 import stage_system  # noqa: E402
+from test_python_kit import install_kit  # noqa: E402
 import transfer  # noqa: E402
 
 TOOL = HERE.parent / 'piano-update.sh'
 ENV_MOD = runpy.run_path(str(REPO / 'tooling/installer/build-environment'))
 HOOK_MOD = runpy.run_path(str(REPO / 'tooling/installer/boot-hook.py'))
+# A macOS as a user has it: without Homebrew, python.org's Python, Xcode and the Command Line Tools. Apple's stubs are there and lead nowhere.
+STOCK_MACOS = ['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny file-read* process-exec* ' + ' '.join(
+    f'(subpath "{path}")' for path in ('/opt/homebrew', '/usr/local', '/Library/Frameworks/Python.framework', '/Library/Developer',
+                                       '/Applications/Xcode.app', '/usr/bin/python3', '/usr/bin/xcrun')) + ')']
 
 
 def sha256_bytes(data):
@@ -333,6 +338,7 @@ class StageSystemTest(unittest.TestCase):
         # Note: NO /Volumes/Shared directory exists on fresh v1.2.0 tablets! Hidden ESP is used instead.
         esp_hidden = mac / 'Volumes/ESP'
         shutil.copytree(self.esp, esp_hidden)
+        install_kit(mac)
 
         bin_dir = self.root / 'bin'
         bin_dir.mkdir()
@@ -367,7 +373,7 @@ class StageSystemTest(unittest.TestCase):
         # 1) Low battery (<30% on Battery Power) is refused before staging or setting bootflag.
         (self.root / 'battery').write_text("Now drawing from 'Battery Power'\n -InternalBattery-0\t22%; discharging\n")
         low = subprocess.run(
-            ['sh', str(TOOL), 'stage-system', '--restart', '--from', str(local_rel), '--no-apple-kernel'],
+            [*STOCK_MACOS, 'sh', str(TOOL), 'stage-system', '--restart', '--from', str(local_rel), '--no-apple-kernel'],
             env=env, capture_output=True, text=True,
         )
         self.assertNotEqual(low.returncode, 0)
@@ -379,7 +385,7 @@ class StageSystemTest(unittest.TestCase):
         (esp_hidden / 'EFI/UniXNU/Cache/uefi').mkdir(parents=True)
         (esp_hidden / 'EFI/UniXNU/Cache/uefi' / self.uefi_sha).write_bytes(self.uefi_blob)
         ok = subprocess.run(
-            ['sh', str(TOOL), 'stage-system', '--restart', '--from', str(local_rel), '--no-apple-kernel'],
+            [*STOCK_MACOS, 'sh', str(TOOL), 'stage-system', '--restart', '--from', str(local_rel), '--no-apple-kernel'],
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)

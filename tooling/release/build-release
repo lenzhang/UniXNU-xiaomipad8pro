@@ -24,7 +24,7 @@ Everything is made from REV, except what [release] of the pipeline's site file (
   kext_sdk, boot_dtb, iomfb_abi, research    the kext SDK, the boot device tree, out/k27/iomfb-abi, and UNIXNU_RESEARCH
   apple_kc, apple_trust    Apple's collection and trust cache of the macOS the release installs
   vendor_firmware          the Linux port's firmware folder. Only for the trial link, which stays in the work directory
-  ui_inputs      the pinned inputs of tooling/installer/ui
+  ui_inputs      the pinned inputs of tooling/installer/ui and tooling/update/python
   work           the work directory (checkouts, caches, logs, the trial link)
   accepted       optional: ["SHA256 why", ...], the files the owner lets out although the last check finds a key or a name in them
 
@@ -421,7 +421,8 @@ class Release:
         self.run([sys.executable, 'tooling/userland/stage.py', '--live', live, '--installed-trust', self.set['apple_trust'],
                   '--carry', carried, '--no-npu-runtime',
                   *(part for path in sorted((bundle / 'Contents/MacOS').iterdir()) for part in ('--carry-file', f'{place}/{path.name}={path}'))],
-                 'userland', {'PIANO_CAMERA_PACKAGE': str(package), 'PIANO_UNIT_CACHE': str(self.cache / 'userland-units')})
+                 'userland', {'PIANO_CAMERA_PACKAGE': str(package), 'PIANO_UNIT_CACHE': str(self.cache / 'userland-units'),
+                             'PIANO_PYTHON_INPUTS': str(self.set['ui_inputs'])})
         shown = (live / 'staging/files/piano-monitor-app/Resources/VERSION').read_text().splitlines()[0].strip()
         if shown != self.version:
             raise Red(f'Piano Monitor says {shown}, not {self.version}')

@@ -30,6 +30,7 @@ OWN_SHARED_MNT=''
 U=$R/Volumes/Shared/piano-update
 STATE=$R/private/var/db/piano-userland
 KEY=$R/Library/Preferences/com.unixnu.piano.update-key.pub
+PYTHON=$R/usr/local/libexec/piano-update/python/bin/python3    # ours (tooling/update/python): macOS brings none
 MIN_BATTERY=30      # percent without a charger, as onepluspad-2pro-macos 8ba1bacd (tools/installer/tablet.py) asks before it writes
 
 cleanup_mounts() {
@@ -67,27 +68,6 @@ released() {    # released VERSION: it runs, and the installer on the tablet put
 
 stage() {       # stage DIR: the userland stage's name, the hash of its own list
   [ -f "$1/SHA256SUMS" ] && shasum -a 256 "$1/SHA256SUMS" | cut -d' ' -f1
-}
-
-python3_usable() {
-  cand=$1
-  [ -n "$cand" ] && [ -x "$cand" ] || return 1
-  if [ "$cand" = /usr/bin/python3 ] && [ -x /usr/bin/xcode-select ] && ! /usr/bin/xcode-select -p >/dev/null 2>&1; then
-    return 1
-  fi
-  return 0
-}
-
-find_python3() {
-  for cand in "${PIANO_PYTHON3:-}" /opt/homebrew/bin/python3 /usr/local/bin/python3 \
-              /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
-              "$(command -v python3 2>/dev/null || :)" /usr/bin/python3; do
-    if python3_usable "$cand"; then
-      printf '%s\n' "$cand"
-      return 0
-    fi
-  done
-  return 1
 }
 
 esp_fat_tool() {
@@ -344,8 +324,7 @@ recover_migrated_shared_files() {
 
 grow_macos_container_if_needed() {
   [ -z "$R" ] && [ "$(id -u)" = 0 ] || return 0
-  py=$(find_python3) || return 0
-  grow_target=$("$py" - <<'PY' 2>/dev/null
+  grow_target=$("$PYTHON" -IB - <<'PY' 2>/dev/null
 import plistlib, subprocess
 raw = subprocess.check_output(['/usr/sbin/diskutil', 'apfs', 'list', '-plist'], stderr=subprocess.DEVNULL, timeout=60)
 pl = plistlib.loads(raw)
@@ -393,10 +372,9 @@ post_update_housekeeping() {
       bridge_dev=$(df /Volumes/Shared 2>/dev/null | awk 'NR==2 {print $1}')
       diskutil unmount /Volumes/Shared >/dev/null 2>&1 || umount /Volumes/Shared >/dev/null 2>&1 || :
       helper=$(stage_helper_path || :)
-      py=$(find_python3 || :)
-      if [ -n "$bridge_dev" ] && [ -n "$helper" ] && [ -n "$py" ]; then
+      if [ -n "$bridge_dev" ] && [ -n "$helper" ]; then
         raw_dev=$(printf '%s' "$bridge_dev" | sed 's#^/dev/disk#/dev/rdisk#')
-        "$py" "$helper" --relabel-esp "$raw_dev" PIANOESP >/dev/null 2>&1 || :
+        "$PYTHON" -IB "$helper" --relabel-esp "$raw_dev" PIANOESP >/dev/null 2>&1 || :
       fi
     fi
   elif [ -d "$R/Volumes/Shared" ]; then
@@ -815,8 +793,7 @@ stage_system() { # stage_system [--version TAG] [--from DIR|URL] [--apple] [--no
     [ -f "$here_dir/stage_system.py" ] && helper=$here_dir/stage_system.py
   fi
   [ -f "$helper" ] || die 'missing stage_system.py helper'
-  py=$(find_python3) || die 'python3 is not available (install Python 3 or Xcode Command Line Tools)'
-  "$py" "$helper" "$@" || exit $?
+  "$PYTHON" -IB "$helper" "$@" || exit $?
   if [ "$do_restart" = 1 ]; then
     ask || die 'this tablet'\''s boot_a or kernel does not know the maintenance request yet (docs/tablet-update.md, first installation)'
     sync

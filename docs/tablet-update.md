@@ -80,6 +80,11 @@ From the Mac, with the tablet connected as for any install:
 
 ## What to know
 
+- macOS has no Python (`/usr/bin/python3` only offers to install the Command Line Tools), so `piano-update` brings its own in
+  `/usr/local/libexec/piano-update/python` and uses no other: CPython as python-build-standalone publishes it, pinned by SHA-256 in
+  `tooling/update/python/python.lock.toml`, with only the modules our scripts need (22 MB, 9 MB in the archive). Its programs are in the
+  kit's trust cache like all others. HTTPS is checked against macOS's own `/etc/ssl/cert.pem`. A script that needs one more module:
+  `tests/test_python_kit.py` says which.
 - After an update everything staged in `EFI/UniXNU/Cache` on the hidden ESP goes, except `uefi/`: the UEFI modules under their
   SHA-256 (175 files, 7.5 MB), nearly the same from version to version. Both the maintenance Linux and macOS leave them; the next
   `stage-system` checks each one, downloads only what is missing and drops what the new recipe does not name.

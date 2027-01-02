@@ -153,6 +153,7 @@ tooling/release/test-rehearse-release.py  # macOS tools, headers or an arm64 com
 tooling/update/tests/run.sh  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac
 tooling/update/tests/test_enhancement.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac
 tooling/update/tests/test_piano_update.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac
+tooling/update/tests/test_python_kit.py  # runs the tablet's own Python, arm64 macOS; fetches it from GitHub the first time
 tooling/update/tests/test_stage_system.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac
 tooling/userland/battery_history/test_history.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac
 tooling/userland/icloud/tests/test_account_agents.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac

@@ -1109,6 +1109,150 @@ cflags = ["-std=c11"]
 dest = "/usr/local/libexec/piano-update/piano-esp-fat"
 mode = "0755"
 
+# The Python that runs stage_system.py and piano-update's own few lines: macOS has none. Fetched and trimmed by tooling/update/python/build.
+[[unit.file]]
+source = "tooling/update/python/NOTICE"
+build = "copy"
+dest = "/usr/local/libexec/piano-update/python/NOTICE"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/bin/python3"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/bin/python3"
+mode = "0755"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python314.zip"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python314.zip"
+mode = "0644"
+trust = false   # no program: the standard library, compiled
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/_blake2.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/_blake2.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/_lzma.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/_lzma.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/_posixsubprocess.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/_posixsubprocess.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/_random.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/_random.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/_scproxy.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/_scproxy.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/_socket.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/_socket.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/_struct.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/_struct.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/_zstd.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/_zstd.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/binascii.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/binascii.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/grp.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/grp.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/math.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/math.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/pyexpat.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/pyexpat.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/select.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/select.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/unicodedata.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/unicodedata.cpython-314-darwin.so"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["python3", "tooling/update/python/build", "out/piano-python"]
+output = "out/piano-python/lib/python3.14/lib-dynload/zlib.cpython-314-darwin.so"
+inputs = ["tooling/update/python/build", "tooling/update/python/python.lock.toml"]
+dest = "/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/zlib.cpython-314-darwin.so"
+mode = "0644"
+
 [[unit]]
 name = "piano-iconcache-sync"
 about = "GPU-driver-keyed invalidation for persistent IconServices and Dock icon caches: hashes every installed ABI-named NativeAdrenoMetal / libpiano_a830_direct binary once per boot (LaunchOnlyOnce) against /private/var/db/piano-userland/iconcache-sync/driver.sha256; unchanged driver touches nothing, while a driver upgrade clears poisoned /Library/Caches/com.apple.iconservices.store and per-user IconServices/Dock caches and kickstarts loaded cache holders; kill switch iconcache-sync/off"
