@@ -180,6 +180,36 @@ void registerCxHolders() {
     monitor.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&monitor);
 }
+// ---- the gears of the DRAM and everyone's votes (DdrStats.h; docs/drivers/ddr-gears.md) ----
+// machdep.piano_ddr_gears (root, read only). Nothing is mapped or sent before someone reads it; a reading takes a fifth of a second.
+int sysctlDdrGears(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return pianoobserve::readOnly(req,[](pianoobserve::Text &t){
+        static Window ram;
+        static uint32_t before[ddrstats::kWords], now[ddrstats::kWords], votes[ddrstats::kWords];   // off the small kernel stack
+        static uint32_t busy;
+        uint32_t free = 0;
+        if (!__atomic_compare_exchange_n(&busy, &free, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {t.add("status=busy\n"); return;}
+        auto look = [](const char *message, uint32_t (&words)[ddrstats::kWords]) {
+            const int sent = cxSend(message);
+            for (uint32_t i = 0; i < ddrstats::kWords; ++i) words[i] = rd(ram, ddrstats::kTable + 4 * i);
+            return sent;
+        };
+        if (!mapWindow(ram, ddrstats::kBase, ddrstats::kBytes)) t.add("status=unmapped\n");
+        else {
+            const int first = look(ddrstats::kSync, before);
+            IOSleep(200);
+            const int second = look(ddrstats::kSync, now), third = look(ddrstats::kVotes, votes);
+            t.add("ddr-gears version=1 sent=%d/%d/%d\n", first, second, third);
+            if (!ddrstats::gears(t, before, now)) t.add("  no table\n");
+            if (!third) ddrstats::votes(t, votes);
+        }
+        __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
+    });
+}
+void registerDdrGears() {
+    static struct sysctl_oid oid;
+    pianoobserve::registerReadOnly(oid, "piano_ddr_gears", 0, sysctlDdrGears);
+}
 void registerObserve() {
     static struct sysctl_oid oid[4];
     static const char *const names[]={"piano_glink_fifo","piano_smem_state","piano_smem_crash","piano_glink_owner"};

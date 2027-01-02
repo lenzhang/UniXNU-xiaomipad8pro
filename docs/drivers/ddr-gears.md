@@ -131,4 +131,8 @@ firmware's log has the error, and macOS starts as before. What ran before it, XB
 The drivers' own limit stays: `piano-ddr-skip` takes out one gear in the middle, which the always-on processor has no message for, and the same few
 lines keep our votes right when the message was not taken.
 
+**Reading it**: `sudo sysctl -n machdep.piano_ddr_gears` (PianoPower, `DdrStats.h`) has the time at each gear since the start, in the last fifth of a
+second too (`now_ms`), and the vote of every processor; voter 2 is macOS. It asks the always-on processor only when it is read. With a limit no gear
+above it may have a `now_ms`; their `total_ms` is from before DarwinBoot.
+
 Not proved: that this tablet carries the mark, or that a lower gear cures it. The log of its next run says both.

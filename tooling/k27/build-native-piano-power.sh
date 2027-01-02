@@ -20,6 +20,9 @@ if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" -I "$D/package/include" \
   "$P/tests/cx_holders_host.cpp" -o "$T/cx_holders_host"   # machdep.piano_cx_holders: the AOP's log of who held CX in a sleep
 "$T/cx_holders_host" || { echo "Error: CX holder log host tests failed" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" -I "$D/package/include" \
+  "$P/tests/ddr_stats_host.cpp" -o "$T/ddr_stats_host"   # machdep.piano_ddr_gears: the DRAM's gears and everyone's votes
+"$T/ddr_stats_host" || { echo "Error: DRAM gear table host tests failed" >&2; exit 1; }
 # The IPCC receive doorbell as an interrupt (AdspIpcc.h, piano-adsp-irq=1): the handler's drain over a fake RECV_ID
 # register (a wake ends the wait at once, a foreign doorbell wakes nobody, 32 per entry, strays/storm and the misses
 # fall back to the ladder), the wait's bound and the verdict's truth table.

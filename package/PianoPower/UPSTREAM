@@ -255,3 +255,6 @@ No donor board, SUPERVOOC or battery values.
 Linux (Xiaomi's GPL-2.0 kernel for this SoC, drivers/soc/qcom/sys_pm_vx.c) and this tablet's stock device tree (qcom,sys-pm-sun):
 facts only, for CxHolders.h (W-522): the address and layout of the AOP's low-power monitor log, its two messages and the order of its
 clients' names. No code is taken.
+
+Linux drivers/soc/qcom/qcom_stats.c, and Xiaomi's qcom_stats.ko and aop.mbn of OS3.0.303: facts only, for DdrStats.h (W-613): the place and
+layout of the AOP's DRAM gear table, the two messages that refresh it and the order of the votes behind it. No code is taken.

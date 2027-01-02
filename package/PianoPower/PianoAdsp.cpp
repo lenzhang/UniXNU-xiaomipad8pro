@@ -61,6 +61,7 @@ extern "C" { uint32_t piano_aoss_mailbox_owner; }
 #include "AdspObserve.h"
 #include "AdspTrace.h"
 #include "CxHolders.h"
+#include "DdrStats.h"
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
 #include <PianoRpmhVote.h>
@@ -1796,6 +1797,7 @@ extern "C" void piano_adsp_start(void) {
     if (gTraceEnabled) registerObserve();
     registerSleepStats();   // machdep.piano_rpmh_subsys: read only, on every boot
     registerCxHolders();    // machdep.piano_cx_monitor and _holders: off until asked for
+    registerDdrGears();     // machdep.piano_ddr_gears: asks the AOP only when it is read
     if (gTraceEnabled) say("[sens-trace1] ev=armed cap=64-per-port-per-boundary doorbells=64-per-direction trigger=first-514");
     if (gKnobs.delay > 600) gKnobs.delay = 600;
     if (gKnobs.map > 2) gKnobs.map = 0;
