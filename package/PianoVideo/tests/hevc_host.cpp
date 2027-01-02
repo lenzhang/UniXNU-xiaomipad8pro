@@ -69,8 +69,8 @@ static void configSeiUnit() {
       auto bad=au;
       bad[0]=0xff;
       assert(!c::normalize(bad.data(),bad.size(),output.data(),size,cfg,prepend));
-      bad=au;bad.push_back(0);
-      assert(!c::normalize(bad.data(),bad.size(),output.data(),size+1,cfg,prepend));
+      bad=au;bad.push_back(0);   // less than a length field behind the last unit: left out (vt_webkit_cases.h)
+      assert(c::normalize(bad.data(),bad.size(),output.data(),size+1,cfg,prepend)==size);
       assert(std::all_of(output.begin() + size, output.end(), [](uint8_t byte) { return byte == 0xa5; }));
     }
   }
@@ -255,7 +255,8 @@ static void unit() {
       bad = au; bad[6] &= 0x7f; assert(c::accessUnit(bad.data(), bad.size(), cfg));
       bad = au; append(bad, f.slice()); assert(c::accessUnit(bad.data(), bad.size(), cfg));
       bad = au; bad[3] = 255; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
-      bad = au; bad.push_back(0); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+      bad = au; bad.push_back(0); assert(c::accessUnit(bad.data(), bad.size(), cfg));
+      bad.insert(bad.end(), {0, 0, 1}); assert(!c::accessUnit(bad.data(), bad.size(), cfg));   // a unit of one byte that is not there
       bad = au; append(bad, Bytes{80, 1, 0x80}); assert(c::accessUnit(bad.data(), bad.size(), cfg)); // suffix SEI
       bad = au; append(bad, f.sps); assert(c::accessUnit(bad.data(), bad.size(), cfg));
       bad.clear(); append(bad, Bytes{78, 1, 5, 1, 0, 0x80}); bad.insert(bad.end(), au.begin(), au.end()); assert(c::accessUnit(bad.data(), bad.size(), cfg)); // opaque prefix SEI

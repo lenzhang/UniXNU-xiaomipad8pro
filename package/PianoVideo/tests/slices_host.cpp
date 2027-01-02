@@ -80,6 +80,7 @@ static void roundTrip(const codec::Config &c, const Bytes &au, unsigned slices, 
   codec::Picture pic;
   CHECK(codec::accessUnit(au.data(), au.size(), c, &pic, cap) && pic.idr && pic.decodeFrames == 1);
   CHECK(!codec::normalize(au.data(), au.size(), out.data(), cap - 1, c, true));
+  std::fill(out.begin(), out.end(), uint8_t(0xa5));   // a refused copy may have begun
   for (bool prepend : {false, true}) {
     const unsigned skip = prepend ? 0 : c.parameterBytes();
     const auto n = codec::normalize(au.data(), au.size(), out.data(), cap, c, prepend);

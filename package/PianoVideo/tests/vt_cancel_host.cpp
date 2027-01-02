@@ -4060,6 +4060,7 @@ static void cadenceAndTiming(){
 }
 #include "vt_pipeline_cases.h"
 #include "vt_answer_cases.h"
+#include "vt_webkit_cases.h"
 
 // W-543: a caller that leaves kVTDecodeFrame_EnableAsynchronousDecompression clear reads its picture as soon as
 // VTDecompressionSessionDecodeFrame returns; VideoToolbox has no wait of its own behind the decoder call, so the dfrm reply
@@ -5520,6 +5521,7 @@ int main(int argc,char **argv){
   if(argc==2&&!std::strcmp(argv[1],"sample-pool")){samplePoolCases();epochCases();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"sync-caller")){synchronousCallerCase(false);synchronousCallerCase(true);return 0;}
   if(argc==2&&!std::strcmp(argv[1],"answers")){answersSuite();return 0;}
+  if(argc==2&&!std::strcmp(argv[1],"webkit")){webKitSuite();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"serial")){serialSwitchCase();return 0;}
   if(argc==2){pipelineCase(argv[1]);return 0;}
 
@@ -5571,6 +5573,7 @@ int main(int argc,char **argv){
   failureCases();
   failedFinishCase();
   answersSuite();
+  webKitSuite();
   foreignSurfaceCase(false);foreignSurfaceCase(true);
   retainedPoolCase(false);retainedPoolCase(true);
   serialDirectCloseCase();serialDirectCloseCase(true,true);serialDirectCloseCase(false);serialDirectCloseCase(true,true,true);

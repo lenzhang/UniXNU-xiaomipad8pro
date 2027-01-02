@@ -563,6 +563,39 @@ needs a picture still tracked after the call). Now the caller's own flag decides
 the window above. The rule by name stays as it was. Tests: `vt_cancel_host sync-caller`; on a Mac or the tablet
 `tooling/native/video-sync-call.m`, which a Mac passes with both wallpapers' movies. The tablet has not run it yet.
 
+**Video in web pages (W-637).** What WebKit 7626 does with our decoder, read from its source (tag `WebKit-7626.1.17.10.8`), and where a
+picture can stand while the sound goes on. Report dc5bd713 (v1.3.11) had 86 decoders and 30,648 frames, no error and no lost answer; a
+refused frame was not counted then.
+
+- Media Source: `VideoMediaSampleRenderer` decodes one sample at a time for a video and sends the next only behind the answer
+  (`m_isDecodingSample`). All videos of the GPU process share one serial queue, which also opens and closes decoders. About 100 to 166 ms
+  of pictures are decoded ahead. So one frame without an answer stops the picture for good, and a slow open or close stops all of them.
+- A plain file goes through AVFoundation, which sends several frames at once. The report's completion trace shows this path: for 48 of
+  its 59 pictures a later frame had been consumed before the picture came.
+- -12903 and -12911 make WebKit open a new decoder and go on from the last key frame. Any other error except
+  `kVTVideoDecoderReferenceMissingErr` ends the video; the page then loads it again, which looks like a start from the beginning.
+
+| State | Ours | v1.3.11 | Now |
+| --- | --- | --- | --- |
+| an accepted frame gets no answer | session failure with a held or synchronous call (W-641); WebKit's calls are asynchronous and answered at once, so it hardly met this (inferred) | yes | repaired |
+| a good sample is refused with -12909 | one to three bytes behind the last unit | yes | repaired (W-637) |
+| a sample without a picture, or cut off | refused with -12909, as Apple's decoder on a Mac (measured) | as Apple | as Apple |
+| the size or the codec changes | `dcan` says no; flush, new decoder, release of the old one | works | host test `webkit` |
+| a seek, or a layer shown again | pictures up to the place are decoded without output, one by one; the picture stands meanwhile. 1080p takes about 2 ms of the core at 240 MHz (calculated) | works | host test `webkit` |
+| a jump to a CRA picture in a running session | its RASL pictures are decoded with the wrong references; Apple's decoder drops them with -17694 (measured). WebKit asks for no output of them (inferred) | yes | open, harmless |
+| a decoder is opened | about 70 to 95 ms for a 4K stream; about 300 ms for the first of a boot, with the firmware load (measured, console). Longer than WebKit's pictures ahead | yes | open |
+| the GPU is late | the decoder is done, the desktop's picture is late (below) | yes | open |
+
+A length field is four bytes for most streams; fewer bytes than that behind the last unit are no unit. Apple's decoder takes such a
+picture, H.264 and HEVC; we refused it. They are left out now, as is an empty unit. `refused-samples` in `machdep.piano_video_vt_state`
+counts refused frames and names the newest: codec, size, reason, status, bytes, frames before it, process. Tests: `vt_cancel_host webkit`;
+on a tablet `tooling/native/piano-video-page`.
+
+The same report and Stage Manager: of 100,980 timed pictures the GPU driver counts 13,118 as late (13 %). WindowServer took 456 s of GPU
+time, 4.5 ms for each, WebKit's GPU process 63 s; the display ran at 144 Hz, 6.9 ms a picture. In 49 of 87 samples over 18 minutes
+the GPU was at 1050 MHz or more; it reached 91.5 °C and its limit went down to 967 MHz. The display itself dropped 6 of 100,745. So the
+frames lost at a window switch fit the GPU's time (inferred); the counters do not say at which moment a picture was late.
+
 **Every accepted frame is answered (W-641).** In VideoToolbox 27.3 (read from the binary) an error in the `dfrm` reply only ends
 the DecodeFrame call. The picture stays tracked and the session's count of outstanding frames stays up; only a `Demt`, or a
 transport error, which the guest completes itself, takes it down. Until 2027-01-02 a failed or cancelled session answered a held

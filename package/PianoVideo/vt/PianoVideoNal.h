@@ -75,12 +75,12 @@ struct Sets {
   }
   bool same(const Sets &s) const { return bytes && bytes == s.bytes && !memcmp(data, s.data, bytes); }
 };
-// ISO 14496-15. AVC also arrives with short length fields. A missing
-// length byte or a length extending past the snapshot invalidates the AU.
+// ISO 14496-15. AVC also arrives with short length fields. A length extending past the snapshot invalidates the AU. Fewer bytes
+// behind a unit than a length field has are no unit: they are left out, as by Apple's decoder on a Mac (measured, W-637).
 template <class Unit> inline bool each(const uint8_t *p, uint32_t n, Unit unit, unsigned length = 4) {
   if (!p || n > MaxAu || !length || length > 4) return false;
   for (uint32_t at = 0; at != n;) {
-    if (n - at < length) return false;
+    if (n - at < length) return at != 0;
     uint32_t bytes = 0;
     for (unsigned i = 0; i < length; ++i) bytes = bytes << 8 | p[at++];
     if (bytes > n - at) return false;
@@ -97,7 +97,7 @@ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t c
                           const Sets *sets, unsigned length, Keep keep, Edit edit) {
   uint32_t at = sets ? sets->bytes : 0;
   if (cap > MaxAu) cap = MaxAu;
-  if (!out || at > cap || (length == 4 && n > cap - at)) return 0;
+  if (!out || at > cap) return 0;
   if (sets) memcpy(out, sets->data, at);
   bool fits = true;
   const bool whole = each(p, n, [&](const uint8_t *unit, uint32_t bytes) {

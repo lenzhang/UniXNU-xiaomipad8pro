@@ -76,7 +76,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   one-second limit; an H.264 stream that does not begin with a key picture is refused at once. A problem report made right after it helps
   (`W-641`).
 - **Videos in Safari, on pages with many short videos, sometimes stand still while the sound goes on, or begin again**. Neither Safari nor the
-  video decoder reported an error in the one report there is, and the cause is not known (`W-637`).
+  video decoder reported an error in the one report there is, and the cause is not known (`W-637`). One fault that ends a web video is repaired on
+  the host (a few stray bytes behind a picture), and reports now count refused pictures; whether this was the cause is not proven.
 - **The Bilibili client uses much power for a video**: while its home window is open, it redraws at the display's rate all the time. Minimise
   that window and switch the comments off: about 7.5 W became about 5.5 W, measured on tablet 1 (`W-533`).
 - **Noise from the speakers in Soda Music** (`W-599`). Open; it did not happen on our tablet. If you hear it, please send a problem report while

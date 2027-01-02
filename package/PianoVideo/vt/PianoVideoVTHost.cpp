@@ -114,6 +114,12 @@ struct VtStats {
   const char *rejection="none";
   uint32_t lastRejectedCodec=0, lastRejectedWidth=0, lastRejectedHeight=0, lastRejectedHevc=0;
   int lastRejectedPid=0;
+  // refused-samples (W-637): dfrm and dtil calls that returned an error, and the newest of them. VideoToolbox gives that error to
+  // the client at once: -12903 makes WebKit start a new session, -12909 ends the page's video. sampleDecision is a literal.
+  uint64_t refusedSamples=0;
+  const char *sampleDecision="none";
+  uint32_t sampleCodec=0, sampleWidth=0, sampleHeight=0, sampleBytes=0, sampleBehind=0;
+  int sampleStatus=0, samplePid=0;
   // last-failed (W-641): the stream of the newest session that ended in an error, the pictures it gave before that, its first
   // sample (NAL type of the picture, bytes as submitted) and the samples taken.
   uint32_t failedCodec=0, failedWidth=0, failedHeight=0, failedBits=0, failedProfile=0, failedLevel=0, failedDpb=0, failedPictures=0,
@@ -2154,6 +2160,10 @@ int admitSample(Session *s,const Header &h,const uint8_t *m,uint32_t n,uint32_t 
   // in one message (the next gap for high-rate 4K IDR pictures). Errors only, so not at the picture rate.
   if(error){
     if(r.decision&&!strcmp(r.decision,"sample-not-qualified")&&r.bytes>contract::auCapBytes())++gVt.refusedAuCap;
+    ++gVt.refusedSamples;
+    gVt.sampleDecision=r.decision?r.decision:"-";gVt.sampleStatus=error;gVt.samplePid=s->client->pid;
+    gVt.sampleCodec=s->selectedCodec;gVt.sampleWidth=s->config.s.width;gVt.sampleHeight=s->config.s.height;
+    gVt.sampleBytes=r.bytes;gVt.sampleBehind=s->frames.accepted;
     piano_log::logf("PianoVideoVT: ", "%s refused request %llu message-bytes %u sample-bytes %u au-cap %u decision %s status %d pid %d token %lld flags %u\n",
       s->grid?"dtil":"dfrm",h.request,n,r.bytes,contract::auCapBytes(),r.decision?r.decision:"-",error,s->client->pid,(long long)r.token,h.flags);
   }
@@ -2361,6 +2371,13 @@ void piano_video_vt_report(char *text,unsigned long size){
     const unsigned long named=strlen(text);
     if(v.lastRejectedHevc&&named+1<size)snprintf(text+named,size-named,"last-rejected-hevc profile %u chroma %u bits %u\n",
       v.lastRejectedHevc>>16,(v.lastRejectedHevc>>8)&255,v.lastRejectedHevc&255);
+  }
+  if (v.refusedSamples) {
+    const unsigned long used=strlen(text);
+    const uint32_t f=v.sampleCodec;
+    if(used+1<size)snprintf(text+used,size-used,"refused-samples %llu last %c%c%c%c %ux%u decision %s status %d bytes %u behind %u pid %d\n",
+      (unsigned long long)v.refusedSamples,char(f>>24),char((f>>16)&255),char((f>>8)&255),char(f&255),v.sampleWidth,v.sampleHeight,
+      v.sampleDecision,v.sampleStatus,v.sampleBytes,v.sampleBehind,v.samplePid);
   }
   if (v.failedCodec) {
     const unsigned long used=strlen(text);

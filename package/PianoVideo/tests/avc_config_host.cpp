@@ -193,11 +193,9 @@ static bool sent(const codec::Config &cfg, const Bytes &sample, Bytes *out) {
   if (!codec::accessUnit(exact.get(), uint32_t(sample.size()), cfg, &picture)) return false;
   for (bool first : {true, false}) {
     const uint32_t body = grown(sample, cfg.avc), bytes = body + (first ? cfg.parameterBytes() : 0);
-    // Four-byte lengths require space for the original packet, including empty units.
-    const uint32_t capacity = bytes + (lengthOf(cfg.avc) == 4 ? uint32_t(sample.size()) - body : 0);
-    std::unique_ptr<uint8_t[]> stream(new uint8_t[capacity]), tight(new uint8_t[capacity - 1]);
-    CHECK2(codec::normalize(exact.get(), uint32_t(sample.size()), stream.get(), capacity, cfg, first) == bytes);
-    CHECK2(!codec::normalize(exact.get(), uint32_t(sample.size()), tight.get(), capacity - 1, cfg, first));
+    std::unique_ptr<uint8_t[]> stream(new uint8_t[bytes]), tight(new uint8_t[bytes - 1]);
+    CHECK2(codec::normalize(exact.get(), uint32_t(sample.size()), stream.get(), bytes, cfg, first) == bytes);
+    CHECK2(!codec::normalize(exact.get(), uint32_t(sample.size()), tight.get(), bytes - 1, cfg, first));
     codec::Picture again; CHECK2(codec::normalized(stream.get(), bytes, cfg, &again) && again.idr == picture.idr);
     if (out) out->assign(stream.get(), stream.get() + bytes);
   }
@@ -214,7 +212,9 @@ static void unit(const char *name, const codec::Config &cfg, const std::vector<B
     const unsigned type = n.front() & 31;
     picture |= type == 1 || type == 5;
   }
-  const bool whole = padding.size() % lengthOf(cfg.avc) == 0 && padding == Bytes(padding.size(), 0);
+  // Empty units, and behind them less than a length field of anything (vt_webkit_cases.h).
+  const size_t empty = padding.size() / lengthOf(cfg.avc) * lengthOf(cfg.avc);
+  const bool whole = std::all_of(padding.begin(), padding.begin() + long(empty), [](uint8_t byte) { return !byte; });
   const bool accepted = sent(cfg, sample, &out);
   CHECK2(accepted == (picture && whole) && (!accepted || out == expected));
   for (size_t n = 0; n < sample.size(); n += 1 + n / 16) (void)sent(cfg, Bytes(sample.begin(), sample.begin() + long(n)), nullptr);

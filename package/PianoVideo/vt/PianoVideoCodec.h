@@ -262,9 +262,9 @@ inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   // Inspect normalized test output. Native submission uses the queued visibility.
   for (uint32_t i = 0; i + 4 < n; ++i) {
     if (nal::be32(p + i) != 1) continue;
-    i += 4;
-    const uint32_t t = c.isHevc() ? decode::hevc::type(p + i) : p[i] & 31;
-    if (c.isHevc() ? (!decode::hevc::base(p + i, n - i) || (t > 9 && (t < 16 || t > 21))) : (t != 1 && t != 5)) continue;
+    const uint8_t *unit = p + i + 4;
+    const uint32_t t = c.isHevc() ? decode::hevc::type(unit) : unit[0] & 31;
+    if (c.isHevc() ? (!decode::hevc::base(unit, n - i - 4) || (t > 9 && (t < 16 || t > 21))) : (t != 1 && t != 5)) continue;
     if (picture) {
       *picture = Picture{};
       picture->nalType = t;
