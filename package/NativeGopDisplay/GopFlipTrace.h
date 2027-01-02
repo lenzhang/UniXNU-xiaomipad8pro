@@ -324,8 +324,8 @@ struct Ring {
   }
 };
 
-// The kinds of the four slots as four letters: - none, b base, c cursor, o other, v video (writes 5 bytes with the terminator).
-constexpr char kKindLetters[8] = {'-', 'b', 'c', 'o', 'v', '?', '?', '?'};
+// The kinds of the four slots as four letters: - none, b base, c cursor, o other, v video, p a frame on a part of the panel (writes 5 bytes with the terminator).
+constexpr char kKindLetters[8] = {'-', 'b', 'c', 'o', 'v', 'p', '?', '?'};
 static inline void kindsText(uint16_t slotKinds, char *out)
 {
   for (unsigned slot = 0; slot < 4; ++slot) out[slot] = kKindLetters[(slotKinds >> (3 * slot)) & 7];
