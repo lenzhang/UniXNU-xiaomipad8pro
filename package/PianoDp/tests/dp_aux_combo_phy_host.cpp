@@ -1105,16 +1105,15 @@ void testTrainingFailures()
     const auto plug = event(4, true);
     DpDiscovery result;
     const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
-    CHECK(result.training.attempts == 1 && f.statusFaults.empty());
+    // Its late answer is waited for; no answer fails this rate, and the sink that still takes writes is trained at the next.
+    CHECK(status == DpDiscoveryStatus::Trained && f.statusFaults.empty());
     CHECK(f.dpcd[0x102] == 0 && f.regs[kState] == 0);
     if (fault == Fault::None) {
-      CHECK(status == DpDiscoveryStatus::Trained && f.statusReads == 5);
-      CHECK(engine.close());
+      CHECK(result.training.attempts == 1 && f.statusReads == 5);
     } else {
-      CHECK(status == DpDiscoveryStatus::TrainError && result.training.status == DpTrainStatus::AuxError);
-      CHECK(result.training.auxStatus == (fault == Fault::Nack ? DpAuxStatus::Nack : DpAuxStatus::Defer));
-      CHECK(f.statusReads == kAuxAttempts && !engine.sendVideo());
+      CHECK(result.training.attempts == 2 && f.statusReads == kAuxAttempts + 2);
     }
+    CHECK(engine.close());
     checkUsbRestored(f, combo);
   }
 }
@@ -1994,8 +1993,9 @@ void directDp(unsigned pin, bool flip)
   port.retired();
 
   for (auto fault : {Fault::Nack, Fault::NoIrq}) {
-    port.wire.statusFaults.assign(1, fault);
+    port.wire.statusFaults.assign(12, fault);   // at every rate and lane count
     CHECK(port.pan(pin) == DpDiscoveryStatus::TrainError && !port.aux.active());
+    port.wire.statusFaults.clear();
     CHECK(port.pass(false) == DpDiscoveryStatus::Ignored);   // the sleep finds nothing to close
     CHECK(port.pan(pin, false) == DpDiscoveryStatus::Ignored);
   }

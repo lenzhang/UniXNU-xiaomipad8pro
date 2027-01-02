@@ -321,8 +321,8 @@ struct StressSink {
         CHECK(pattern == Pattern::Tps1 || pattern == Pattern::Tps2);
         if (size == 1) {
           CHECK(!bytes[0] && ++attempt.stops == 1);
-          // A different cleanup fault must not overwrite the original status-read error.
-          if (faultAt == FaultAt::StatusRead) return Aux::IoError;
+          // The sink is gone. A different cleanup fault must not overwrite the original error.
+          if (faultAt == FaultAt::StatusRead || faultAt == FaultAt::PatternWrite) return Aux::IoError;
           return faultAt == FaultAt::PatternStop ? fault : Aux::Ack;
         }
         CHECK(size == 1 + attempt.link.lanes && bytes[0] == (pattern == Pattern::Tps1 ? 0x21 : 0x22));

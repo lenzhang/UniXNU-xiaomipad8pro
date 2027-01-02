@@ -255,10 +255,9 @@ struct TrainAttempt {
     const uint8_t linkConfig[] = {uint8_t(result.link.rateKhz / 27000),
                                   uint8_t(result.link.lanes | (caps.enhancedFraming ? 0x80 : 0))};
     const uint8_t coding[] = {uint8_t(caps.downspread ? 0x10 : 0), 1}; // 0.5% spread, 8b/10b coding
-    if (!write(kLinkConfig, linkConfig, sizeof linkConfig) || !write(kDownspreadCtrl, coding, sizeof coding))
-      return DpTrainStatus::AuxError;
-
-    DpTrainStatus status = phase(DpTrainingPattern::Tps1);
+    DpTrainStatus status = DpTrainStatus::AuxError;
+    if (write(kLinkConfig, linkConfig, sizeof linkConfig) && write(kDownspreadCtrl, coding, sizeof coding))
+      status = phase(DpTrainingPattern::Tps1);
     if (status == DpTrainStatus::Trained) status = phase(caps.eqPattern);
 
     // A failed AUX transaction may already have reached the sink. Retire its
@@ -274,6 +273,8 @@ struct TrainAttempt {
       result.auxStatus = stopped;
       return DpTrainStatus::AuxError;
     }
+    // A sink that still answers failed this rate only (dp_ctrl.c msm_dp_ctrl_on_link).
+    if (status == DpTrainStatus::AuxError && stopped == DpAuxStatus::Ack) return DpTrainStatus::ClockRecoveryFailed;
     return status;
   }
 };

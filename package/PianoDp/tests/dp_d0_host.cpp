@@ -721,7 +721,10 @@ struct Sink {
   {
     ++writes;
     if (addr == 0x102 && size == 1 && data[0] == 0) ++disableWrites;
-    if (const auto fault = inject(true, addr, size); fault != Aux::Ack) return fault;
+    if (const auto fault = inject(true, addr, size); fault != Aux::Ack) {
+      attempt += addr == 0x100;
+      return fault;
+    }
     if (addr == 0x100 && size == 2 && attempt < script.size()) {
       const DpLink link = script[attempt++].link;
       CHECK(uint32_t(data[0]) * 27000 == link.rateKhz);
@@ -1013,18 +1016,29 @@ static void testTrainErrors()
     sink.caps[2] = 3;
     CHECK(trainDpLink(sink, 4).status == Train::InvalidCaps && !sink.writes);
   }
-  for (const auto &fault : {Fault{false, 0, Pattern::Disabled, Aux::Nack},
-                            Fault{true, 0x100, Pattern::Disabled, Aux::Timeout},
+  {
+    Sink sink{};
+    sink.faults = {{false, 0, Pattern::Disabled, Aux::Nack}};
+    const auto result = trainDpLink(sink, 4);
+    CHECK(result.status == Train::AuxError && result.auxStatus == Aux::Nack && !result.attempts && !sink.writes);
+  }
+  // A sink that answers again is trained at the next rate; one that does not ends it.
+  for (const auto &fault : {Fault{true, 0x100, Pattern::Disabled, Aux::Timeout},
                             Fault{true, 0x107, Pattern::Disabled, Aux::Nack},
                             Fault{true, 0x102, Pattern::Tps1, Aux::Nack},
                             Fault{false, 0x202, Pattern::Tps1, Aux::ShortTransfer},
                             Fault{false, 0x202, Pattern::Tps3, Aux::Timeout}}) {
-    Sink sink{{{kDpHbr2Khz, 4}}};
-    sink.faults.push_back(fault);
+    Sink sink{{{kDpHbr2Khz, 4}}, {{kDpHbrKhz, 4}}};
+    sink.faults = {fault};
     const auto result = trainDpLink(sink, 4);
-    CHECK(result.status == Train::AuxError && result.auxStatus == fault.result && result.attempts <= 1);
-    CHECK(sink.current == Pattern::Disabled && sink.faults[0].used);
-    CHECK(sink.disableWrites == unsigned(fault.pattern != Pattern::Disabled));
+    CHECK(result.status == Train::Trained && result.attempts == 2 && result.link.rateKhz == kDpHbrKhz);
+    CHECK(sink.current == Pattern::Disabled && sink.faults[0].used && sink.disableWrites == 2);
+
+    Sink gone{{{kDpHbr2Khz, 4}}};
+    gone.faults = {fault, {true, 0x102, fault.pattern, Aux::Timeout, 1}};
+    const auto ended = trainDpLink(gone, 4);
+    CHECK(ended.status == Train::AuxError && ended.auxStatus == fault.result && ended.attempts == 1);
+    CHECK(gone.current == Pattern::Disabled && gone.disableWrites == 1);
   }
   {
     Sink sink{{{kDpHbr2Khz, 4}}};
