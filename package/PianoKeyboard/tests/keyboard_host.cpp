@@ -344,7 +344,8 @@ static void testPointer()
   touchpad(tp, 0, {{kTouch, 5, 510, 505}});
   p.touch(tp, 1040, out);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 1090, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+  CHECK(p.touch(tp, 1090, out) == 0 && p.tapHeld() && p.taps() == 1);   // W-618: the click is held
+  CHECK(p.takeHeldTap(out) == 2 && out[0][0] == 1 && out[1][0] == 0);
   // A palm (touching, no confidence) is ignored.
   touchpad(tp, 0, {{1 | 2, 6, 500, 500}});
   CHECK(p.touch(tp, 2000, out) == 0);
@@ -995,7 +996,8 @@ static void testSameCountContactReplacement()
   touchpad(tp, 0, {{kTouch, 5, 700, 500}});
   CHECK(p.touch(tp, 1110, out) == 0);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 1120, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+  CHECK(p.touch(tp, 1120, out) == 0 && p.tapHeld() && p.taps() == 1);
+  CHECK(p.takeHeldTap(out) == 2 && out[0][0] == 1 && out[1][0] == 0);
 
   PointerConfig config;
   config.gestures = true;
@@ -1028,7 +1030,8 @@ static void testFreshTouchAfterReplacement()
   touchpad(tp, 0, {{kTouch, 3, 2000, 500}});
   CHECK(p.touch(tp, 1340, out) == 0);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 1350, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+  CHECK(p.touch(tp, 1350, out) == 0 && p.tapHeld() && p.taps() == 1);
+  CHECK(p.takeHeldTap(out) == 2 && out[0][0] == 1 && out[1][0] == 0);
 
   // The new finger can track as soon as the typing guard expires, and a followed palm ends its drag immediately.
   p.keyTyped(1400);
@@ -1070,11 +1073,12 @@ static void testFreshTouchAfterReplacement()
   touchpad(tp, 0, {{kTouch, 7, 500, 500}});
   CHECK(p.touch(tp, 2200, out) == 0);
   touchpad(tp, 0, {{kTipUp, 7, 500, 500}, {kTouch, 8, 1300, 500}});
-  CHECK(p.touch(tp, 2230, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 2);
+  CHECK(p.touch(tp, 2230, out) == 0 && p.tapHeld() && p.taps() == 2);
   Gesture ended;
   CHECK(p.takeGesture(&ended) && ended.tap == 1 && ended.ms == 30 && ended.x0 == 500);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 2250, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 3);
+  CHECK(p.touch(tp, 2250, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 3);   // the first held click, now
+  CHECK(p.takeHeldTap(out) == 2 && out[0][0] == 1 && out[1][0] == 0);   // and the tap just made, on its turn
   CHECK(p.takeGesture(&ended) && ended.tap == 1 && ended.ms == 20 && ended.x0 == 1300);
 }
 
@@ -1150,7 +1154,8 @@ static void testTapsAndTyping()
   touchpad(tp, 0, {{kTouch, 1, 1000, 1000}});
   p.touch(tp, 0, out);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 90, out) == 2 && out[0][0] == 1 && out[1][0] == 0);
+  CHECK(p.touch(tp, 90, out) == 0 && p.tapHeld());
+  CHECK(p.takeHeldTap(out) == 2 && out[0][0] == 1 && out[1][0] == 0);
   // tap=0: no click.
   PointerConfig noTap;
   noTap.tap = false;
@@ -1273,7 +1278,8 @@ static void testRestingThumb()
     touchpad(tp, 0, {{kTouch, 1, 1000, 1000}});
     p.touch(tp, 0, out);
     touchpad(tp, 0, {});
-    CHECK(p.touch(tp, 200, out) == 2 && out[0][0] == 1);
+    CHECK(p.touch(tp, 200, out) == 0 && p.tapHeld());
+    CHECK(p.takeHeldTap(out) == 2 && out[0][0] == 1);
     touchpad(tp, 0, {{kTouch, 2, 1000, 1000}});
     p.touch(tp, 1000, out);
     touchpad(tp, 0, {});
@@ -1283,7 +1289,8 @@ static void testRestingThumb()
     touchpad(tp, 0, {{kTouch, 3, 1120, 1000}});
     p.touch(tp, 2050, out);
     touchpad(tp, 0, {});
-    CHECK(p.touch(tp, 2110, out) == 2 && out[0][0] == 1 && p.taps() == 2);
+    CHECK(p.touch(tp, 2110, out) == 0 && p.tapHeld() && p.taps() == 2);
+    CHECK(p.takeHeldTap(out) == 2 && out[0][0] == 1);
   }
   {   // the veto: asked with the tap's duration; true drops the tap (nothing sent, the gesture says so), false lets it through
     PointerConfig c;
@@ -1299,7 +1306,8 @@ static void testRestingThumb()
     touchpad(tp, 0, {{kTouch, 1, 1000, 1000}});
     p.touch(tp, 1000, out);
     touchpad(tp, 0, {});
-    CHECK(p.touch(tp, 1100, out) == 2 && out[0][0] == 1 && gVetoAsked == 2 && p.taps() == 1);
+    CHECK(p.touch(tp, 1100, out) == 0 && p.tapHeld() && gVetoAsked == 2 && p.taps() == 1);
+    CHECK(p.takeHeldTap(out) == 2 && out[0][0] == 1);
     CHECK(p.takeGesture(&g) && !g.vetoed && g.tap == 1);
     // a press is never asked about: it is not a tap
     touchpad(tp, 1, {{kTouch, 1, 1000, 1000}});
