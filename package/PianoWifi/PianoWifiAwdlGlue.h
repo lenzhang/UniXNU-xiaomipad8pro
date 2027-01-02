@@ -372,11 +372,11 @@ extern "C" int piano_wifi_airlink_available(void)
   return avail;
 }
 
-extern "C" int piano_wifi_airlink_request_create(const uint8_t mac[6], uint32_t role)
+extern "C" int piano_wifi_airlink_request_create(const char *parent, const uint8_t mac[6], uint32_t role)
 {
-  if (!gAirLinkCreateLock || !mac) return ENODEV;
+  if (!gAirLinkCreateLock || !parent || !mac) return ENODEV;
   IOLockLock(gAirLinkCreateLock);
-  const int rc = gAirLinkCreateFn ? gAirLinkCreateFn(gAirLinkCreateCtx, mac, role) : ENODEV;
+  const int rc = gAirLinkCreateFn ? gAirLinkCreateFn(gAirLinkCreateCtx, parent, mac, role) : ENODEV;
   IOLockUnlock(gAirLinkCreateLock);
   return rc;
 }

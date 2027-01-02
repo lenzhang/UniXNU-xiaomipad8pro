@@ -874,7 +874,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     if (powerSetAccepted) armAssociation();
   }
   if (a.effects & kDoVirtualIfCreate) {
-    a.error = piano_wifi_airlink_request_create(a.virtualIfMac, a.virtualIfRole);
+    a.error = piano_wifi_airlink_request_create(fIfName, a.virtualIfMac, a.virtualIfRole);
     note80211("%s: PianoWifiVirtualIfCreateV1 SET94 role=%u -> %d", fIfName, unsigned(a.virtualIfRole), a.error);
   }
   IOLockLock(fLock);

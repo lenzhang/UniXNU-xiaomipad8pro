@@ -84,6 +84,7 @@ SUBCLASS_CONTRACTS = {
         'base': 'IO80211InfraProtocol',
         'required_overrides': frozenset({
             22,   # free
+            293,  # getBSDInterface (en0's ifnet while the shadow takes its name, null otherwise)
             366,  # postMessage (no-op on shadow interface without Skywalk/WCL)
             367,  # postMessageOutOfOrder
             381,  # linkState (reports live PianoWifi en0 STA link state)
@@ -98,7 +99,7 @@ SUBCLASS_CONTRACTS = {
             439,  # getAssocState (reports live PianoWifi en0 STA association state)
         }),
         'allowed_overrides': frozenset({
-            22, 366, 367, 381, 382, 383, 385, 386, 387, 388, 389, 390, 439,
+            22, 293, 366, 367, 381, 382, 383, 385, 386, 387, 388, 389, 390, 439,
         }),
     },
 }
@@ -273,6 +274,7 @@ RETURN_TYPES = {
     'getTotalRxUnicastFrames(apple80211_tracker_stats&)': 'void',
     'reportsPerInterfacePeerCacheLimits()': 'bool',
     # IOSkywalk* / IO80211VirtualInterface introduced virtuals
+    'getBSDInterface() const': '__ifnet *',
     'enable(unsigned int)': 'IOReturn',
     'disable(unsigned int)': 'IOReturn',
     'initBSDInterfaceParameters(ifnet_init_eparams*, sockaddr_dl**)': 'SInt32',
@@ -1508,8 +1510,8 @@ def self_test(abi):
         bad[1] = (base_info['slots'][1][2], bad[1][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
         cases['parent deleting destructor in slot 1'] = bad
 
-        # 11. Missing required overrides (e.g. enable/disable/configureIfnet, getLogPipes 429, getAssocState 439)
-        req_slots = (272, 273, 492) if cls_name == 'PianoAwdlInterface' else (439 if cls_name == 'PianoAwdlInfra' else 429,)
+        # 11. Missing required overrides (e.g. enable/disable/configureIfnet, getLogPipes 429, getBSDInterface 293, getAssocState 439)
+        req_slots = (272, 273, 492) if cls_name == 'PianoAwdlInterface' else (293, 439) if cls_name == 'PianoAwdlInfra' else (429,)
         for req_slot in req_slots:
             bad = dict(good)
             bad[req_slot] = (base_info['slots'][req_slot][2], bad[req_slot][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)

@@ -22,6 +22,9 @@ Evidence here is source and host tests. Radio behaviour, transfers and sleep are
 1. PianoWifi at level 8 registers `piano-awdl` and its MAC address; PianoAwdl matches it and registers its controller. Nothing is
    allocated on the radio.
 2. `sharingd` asks `wifip2pd`, which sends en0 `VIRTUAL_IF_CREATE` (IOC 94, 32 bytes: version 0 or 1, address, role 6).
+   macOS ends `wifip2pd` when it is idle. One that was started again takes the `awdl0` it finds only when its parent
+   (`VIRTUAL_IF_PARENT`) is en0, so the shadow interface takes the name of the interface the request came in on
+   (`PianoAwdlInfra::adoptBSDName`, W-654); with an empty name every request ended after 30 s and AirDrop stayed away.
    `PianoWifi80211` hands it to PianoAwdl's handler; `awdl0` appears. `CARD_CAPABILITIES` bit 32 is set while the handler is
    registered. NAN stays off.
 3. Enabling `awdl0` wakes the radio thread. The bridge creates virtual device 1, a second *station* device, starts it on AWDL's

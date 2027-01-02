@@ -13,6 +13,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <libkern/c++/OSData.h>
+#include <net/if.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/errno.h>
@@ -116,7 +117,7 @@ private:
   void stopReporting();
   bool startFailed(const char *stage);
 
-  static int onVirtualIfCreate(void *ctx, const uint8_t mac[6], uint32_t role);
+  static int onVirtualIfCreate(void *ctx, const char *parent, const uint8_t mac[6], uint32_t role);
   static void onCreateWake(OSObject *owner, IOInterruptEventSource *source, int count);
   static IOReturn retireInterfaceAction(OSObject *owner, void *, void *, void *, void *);
 
@@ -137,6 +138,7 @@ private:
   bool stopping_ = false;
   bool pendingCreate_ = false;
   uint8_t pendingMac_[6]{};
+  char pendingParent_[IFNAMSIZ]{};
 
   PianoAwdlInfra *infraInterface_ = nullptr;
   PianoAwdlInterface *awdlInterface_ = nullptr;
@@ -428,10 +430,10 @@ IOReturn PianoAwdlController::getHardwareAddress(IOEthernetAddress *address)
 
 // Handoff invoked by PianoWifi80211 on SET VIRTUAL_IF_CREATE (IOC 94).
 // Always dispatches asynchronously onto getWorkLoop() so awdl0 activation never nests in the ioctl.
-int PianoAwdlController::onVirtualIfCreate(void *ctx, const uint8_t mac[6], uint32_t role)
+int PianoAwdlController::onVirtualIfCreate(void *ctx, const char *parent, const uint8_t mac[6], uint32_t role)
 {
   auto *self = static_cast<PianoAwdlController *>(ctx);
-  if (!self || !mac || role != piano_awdl::kAwdlRole || !piano_awdl::isNonZeroMac(mac)) {
+  if (!self || !parent || !mac || role != piano_awdl::kAwdlRole || !piano_awdl::isNonZeroMac(mac)) {
     return EINVAL;
   }
   if (__atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE) || !self->createLock_ || !self->createWake_) {
@@ -439,6 +441,7 @@ int PianoAwdlController::onVirtualIfCreate(void *ctx, const uint8_t mac[6], uint
   }
   IOLockLock(self->createLock_);
   memcpy(self->pendingMac_, mac, sizeof(self->pendingMac_));
+  strlcpy(self->pendingParent_, parent, sizeof(self->pendingParent_));
   self->pendingCreate_ = true;
   IOLockUnlock(self->createLock_);
   self->createWake_->interruptOccurred(nullptr, nullptr, 0);
@@ -451,10 +454,12 @@ void PianoAwdlController::onCreateWake(OSObject *owner, IOInterruptEventSource *
   if (!self || __atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE) || !self->createLock_) return;
 
   uint8_t mac[6]{};
+  char parent[IFNAMSIZ]{};
   IOLockLock(self->createLock_);
   const bool doCreate = self->pendingCreate_;
   if (doCreate) {
     memcpy(mac, self->pendingMac_, sizeof(mac));
+    strlcpy(parent, self->pendingParent_, sizeof(parent));
     self->pendingCreate_ = false;
   }
   IOLockUnlock(self->createLock_);
@@ -473,6 +478,14 @@ void PianoAwdlController::onCreateWake(OSObject *owner, IOInterruptEventSource *
 
   IOWorkLoop *loop = self->getWorkLoop();
   if (!loop) return;
+
+  // The name must be there before awdl0 is published: wifip2pd reads VIRTUAL_IF_PARENT as soon as it matches, and a wifip2pd that
+  // was started again takes the awdl0 it finds only when its parent is en0.
+  if (!self->infraInterface_->adoptBSDName(parent)) {
+    IOLog("PianoAwdlController: no BSD interface %s to parent awdl0\n", parent);
+    self->setProperty("PianoAwdlCreateError", uint32_t(kIOReturnNotAttached), 32);
+    return;
+  }
 
   auto *iface = new PianoAwdlInterface;
   if (!iface) {

@@ -5,11 +5,17 @@
 #include "PianoAwdlInfra.h"
 #include "PianoAwdlRadio.h"
 
+#include <string.h>
+
 namespace {
 
 // Exported non-virtual setter in 26C5035r IO80211Family (sets _ivars->_role).
 extern "C" void appleSetInterfaceRole(IO80211SkywalkInterface *iface, unsigned int role)
     __asm__("__ZN23IO80211SkywalkInterface16setInterfaceRoleEj");
+
+// Non-virtual in 26C91 IO80211Family: names itself after getBSDInterface() once and keeps that name.
+extern "C" const char *appleBSDName(IO80211SkywalkInterface *iface)
+    __asm__("__ZN23IO80211SkywalkInterface10getBSDNameEv");
 
 constexpr unsigned int kInfraInterfaceRole = 1u;
 
@@ -29,6 +35,24 @@ bool PianoAwdlInfra::initShadow(IO80211Controller *controller)
 void PianoAwdlInfra::detachShadow()
 {
   __atomic_store_n(&controller_, static_cast<IO80211Controller *>(nullptr), __ATOMIC_RELEASE);
+}
+
+// en0 belongs to PianoWifiEthernet. The shadow lends its ifnet to the naming call only, so no Skywalk
+// path (reportLinkStatus, enable, setLinkLayerAddress) can reach en0 through the shadow.
+bool PianoAwdlInfra::adoptBSDName(const char *name)
+{
+  ifnet_t ifp = nullptr;
+  if (ifnet_find_by_name(name, &ifp) != 0) return false;
+  namingIfnet_ = ifp;
+  const bool named = strcmp(appleBSDName(this), name) == 0;
+  namingIfnet_ = nullptr;
+  ifnet_release(ifp);
+  return named;
+}
+
+__ifnet *PianoAwdlInfra::getBSDInterface() const
+{
+  return namingIfnet_;
 }
 
 void PianoAwdlInfra::free()
