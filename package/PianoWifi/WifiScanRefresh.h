@@ -75,6 +75,22 @@ struct WifiScanRefresh {
     activeNamed_ = false;
   }
 
+  // A scan that was cut off, by something other than a join: the station left or lost its access point, or the radio stops.
+  // It did not hear the channels, so it is no answer (W-645): no cooldown follows it, and the next ask goes on the air.
+  // `again` (the station left, the radio stays on): who waited for it waits for one more, on the idle radio, under the same
+  // ticket; that scan's end, or its own wait, settles them. A scan for names gave its names up: it ends here.
+  void cut(uint64_t now, bool again) {
+    if (!active_) return;
+    if (again && notify_ && !activeNamed_ && !pending_) {
+      pending_ = active_;
+      deadline_ = now + kWaitMs;
+    } else {
+      settled = active_;
+    }
+    active_ = 0;
+    activeNamed_ = false;
+  }
+
   // Level 6 scanned on the new radio before handing it over to the station.
   void initialScan(uint64_t now, bool committed) {
     if (committed) published = ++serial_;

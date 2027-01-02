@@ -43,7 +43,9 @@ python3 "$P/tests/latewifi_sources.py" "$O/gen/latewifi.inc"
 python3 "$P/tests/awdl_transfer_sources.py" "$O/gen/awdl_transfer.inc"
 # The held log's helper, likewise (tests/log_worker_host.cpp).
 python3 "$P/tests/log_worker_sources.py" "$O/gen/log_worker.inc"
-for t in latewifi_host log_worker_host bringup_host pcie_sleep_host msix_host irq_sleep_host awdl_bridge_host awdl_radio_host awdl_transfer_host net_host wmi_host he_host sae_host rejoin_regdb_model_host tx_pull_host wifi_reo_wmi_stress_host addba_churn_host wifi_conn_monitor_host dp_host dp_cache_host datapath_host datapath_vht_host dma_layout_host; do
+# The scan slot and the front end's completions, around a leave (tests/scan_leave_host.cpp).
+python3 "$P/tests/scan_leave_sources.py" "$O/gen/scan_leave.inc"
+for t in latewifi_host scan_leave_host log_worker_host bringup_host pcie_sleep_host msix_host irq_sleep_host awdl_bridge_host awdl_radio_host awdl_transfer_host net_host wmi_host he_host sae_host rejoin_regdb_model_host tx_pull_host wifi_reo_wmi_stress_host addba_churn_host wifi_conn_monitor_host dp_host dp_cache_host datapath_host datapath_vht_host dma_layout_host; do
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoWifi host tests failed ($t)" >&2; exit 1; }

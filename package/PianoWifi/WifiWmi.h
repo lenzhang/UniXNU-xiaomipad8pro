@@ -1324,6 +1324,21 @@ inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect
   return removed;
 }
 
+// The station heard its access point until the association ended, but only a scan stamps the list: without this the entry is
+// as old as the last scan, and the first scan after a leave would drop it as expired if it missed one beacon (W-645).
+inline void scanHeardUntilNow(ScanList &list, const uint8_t *bssid, uint64_t nowNs)
+{
+  for (uint32_t i = 0; i < list.count; ++i) {
+    ScanEntry &e = list.entries[i];
+    bool same = true;
+    for (unsigned k = 0; k < 6 && same; ++k) same = e.bssid[k] == bssid[k];
+    if (!same) continue;
+    e.heardRound = list.round;
+    if (nowNs) e.heardNs = nowNs;
+    return;
+  }
+}
+
 inline uint32_t scanFinishRefresh(ScanList &list, bool completed, const uint8_t *suspect, const uint8_t *keepBssid,
                                   bool swept = false, uint64_t nowNs = 0)
 {

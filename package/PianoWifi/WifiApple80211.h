@@ -1133,6 +1133,8 @@ struct State {
   bool sae = false;              // the SAE lane's switch (piano-wifi-sae), read before each request: the three capability bits
                                  // marked for the lane (kCapBits) are advertised exactly while it is on
   uint64_t nowNs = 0;             // the request's time (mach_continuous_time in ns): the scan records' TIMESTAMP
+  uint8_t leftBssid[6] = {};      // the access point of the association that ended last, heard until leftNs: its entry in the
+  uint64_t leftNs = 0;            // list is only as new as the last scan (bssHeardNs)
 };
 
 // The entry is the associated network's: its scan record carries the negotiated link. False while not associated, whatever
@@ -1143,6 +1145,16 @@ inline bool joinedBss(const State &s, const Bss &b)
   for (unsigned i = 0; i < 6; ++i)
     if (b.bssid[i] != s.association.bssid[i]) return false;
   return true;
+}
+
+// When an entry was last heard: 0 (now) for the joined network, whose beacons the station follows; the end of the association
+// for the one it left, so that a leave does not take the network out of the list (W-645); the scan's own stamp for the others.
+inline uint64_t bssHeardNs(const State &s, const Bss &b)
+{
+  if (!b.heardNs || joinedBss(s, b)) return 0;
+  for (unsigned i = 0; i < 6; ++i)
+    if (b.bssid[i] != s.leftBssid[i]) return b.heardNs;
+  return s.leftNs > b.heardNs ? s.leftNs : b.heardNs;
 }
 
 // A successful SET19 must notify even when it repeats the boot-on state:
@@ -1158,6 +1170,12 @@ inline bool powerEventRequired(const State &s, bool power, bool acceptedSet = fa
 inline Association observeAssociation(State &s, const Association &next, bool power, bool emit)
 {
   const Association old = s.eventAssociation;
+  bool left = s.association.associated && !next.associated;
+  for (unsigned i = 0; i < 6; ++i) left = left || (s.association.associated && s.association.bssid[i] != next.bssid[i]);
+  if (left) {
+    for (unsigned i = 0; i < 6; ++i) s.leftBssid[i] = s.association.bssid[i];
+    s.leftNs = s.nowNs;
+  }
   s.association = next;
   s.associationCapability = 0;
   s.associationRsnLength = 0;
@@ -1840,10 +1858,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     uint64_t heardNs = 0;
     while (!s.cacheCleared && s.cursor < s.scan.count) {
       const Bss &b = s.scan.bss[s.cursor];
-      heardNs = b.heardNs;
-      bool joined = heardNs && s.association.associated;
-      for (unsigned i = 0; joined && i < 6; ++i) joined = b.bssid[i] == s.association.bssid[i];
-      if (joined) heardNs = 0;
+      heardNs = bssHeardNs(s, b);
       if (!scanExpired(heardNs, s.nowNs)) break;
       ++s.cursor;
     }
@@ -1933,12 +1948,13 @@ inline void scanReqInfo(const Req &rq, const UserIo &io, ScanAsk &ask, uint8_t *
   if (rq.length >= typeAt + 4) ask.scanType = word(typeAt);
 }
 
-// Whether an access point of the list says the name (a network that hides its name says none).
-inline bool scanListNames(const ScanSnapshot &list, const uint8_t *name, uint32_t length)
+// Whether an access point of the list says the name (a network that hides its name says none). Only an entry SCAN_RESULT would
+// hand over counts: one that is too old answers nobody, so its name is probed for (W-645).
+inline bool scanListNames(const State &s, const uint8_t *name, uint32_t length)
 {
-  for (uint32_t i = 0; i < list.count; ++i) {
-    const Bss &b = list.bss[i];
-    if (b.hidden || b.ssidLength != length) continue;
+  for (uint32_t i = 0; i < s.scan.count; ++i) {
+    const Bss &b = s.scan.bss[i];
+    if (b.hidden || b.ssidLength != length || scanExpired(bssHeardNs(s, b), s.nowNs)) continue;
     bool same = true;
     for (uint32_t k = 0; k < length && same; ++k) same = b.ssid[k] == name[k];
     if (same) return true;
@@ -1958,7 +1974,7 @@ inline uint32_t scanAskProbes(const State &s, const ScanAsk &ask, ScanAsk &probe
   probe.scanType = ask.scanType;
   if (!scanAskLive(s, ask)) return 0;
   for (uint32_t k = 0; k < ask.nameCount && k < kScanNamesMax; ++k) {
-    if (scanListNames(s.scan, ask.names[k], ask.nameLength[k])) continue;
+    if (scanListNames(s, ask.names[k], ask.nameLength[k])) continue;
     probe.nameLength[probe.nameCount] = ask.nameLength[k];
     for (uint32_t i = 0; i < kSsidMax; ++i) probe.names[probe.nameCount][i] = ask.names[k][i];
     ++probe.nameCount;

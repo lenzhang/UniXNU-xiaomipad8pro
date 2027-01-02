@@ -1136,6 +1136,8 @@ void PianoWifi80211::scanDoneTick(thread_call_param_t p, thread_call_param_t)
   const auto ready = self->fScanCompletions.take(status.epoch, now, retryAt, status.settled);
   const bool notify = ready.current && self->fState->power;
   if (ready.current) {
+    // A list the radio published since the cache was cleared (a leave may ask for that) is a new one.
+    if (status.published && status.published != self->fScanNotified) self->fState->cacheCleared = false;
     self->refreshScanLocked();
     self->fState->cursor = 0;
   }
@@ -1166,6 +1168,7 @@ void PianoWifi80211::syncScanPublication()
   piano_wifi_assoc_scan_status(&status);
   const bool changed = fState->power && !fScanCompletions.pending() && status.published && status.published != fScanNotified;
   if (changed) {
+    fState->cacheCleared = false;
     if (fState->cursor) fScanDeferred = true;
     else refreshScanLocked();
   }
@@ -1341,7 +1344,10 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   bool powerChanged = false;
   bool changed = false, associatedChanged = false, authorizedChanged = false, resultChanged = false, bssidChanged = false,
        ssidChanged = false, stateChanged = false;
+  uint64_t nowNs = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   IOLockLock(fLock);
+  fState->nowNs = nowNs;   // an association that ends here was heard until now
   powerChanged = powerEventRequired(*fState, raw.power != 0, powerSetAccepted);
   old = observeAssociation(*fState, raw, emit);
   // wifi6-he: the radio's own HE capability words for GET 570, taken only when the association's PHY kind says HE (the

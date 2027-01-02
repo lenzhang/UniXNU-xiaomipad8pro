@@ -758,6 +758,42 @@ reconnection with DHCP/gateway/DNS still require the unattended wifi-power3 thre
 power runs stopped before association; they did not qualify disconnect cycles. No result is
 claimed for the installed system by this change.
 
+### A leave in the middle of a scan (`W-645`, 2027-01-02, host-tested only)
+
+Seen on tablet 1: the menu was opened, which starts a scan, and half a second later the joined network was clicked, which leaves it.
+For the next eight seconds the list stayed empty and both clicks on the saved network failed. Wi-Fi off and on helped. In airportd's log
+(**measured**) each scan in that time came back after 0.10 s with 0 results, and the driver's scan counter stood still.
+
+Three rules met. Each is right by itself:
+
+| Rule | What it did here | Now |
+|---|---|---|
+| After a scan the radio rests 8 s, and asks are answered from the list (`WifiScanRefresh.h`) | the scan the leave had cut off counted as one, so the radio was not asked again | `cut()`: a scan that was cut off starts no rest. Who waited for it waits for one more scan on the idle radio, once, under the same ticket |
+| An entry older than 120 s is not handed over (`WifiScanAge.h`); the joined network always is | the last scan was five minutes old, and with the leave the joined network lost its exception: nothing was left | the network that was left counts as heard until the leave, in the front end (`bssHeardNs`) and in the radio's list (`scanHeardUntilNow`). From then on it ages like any other |
+| A scan for a name the list does not say sends that name out, rest or not (`WifiNameScan.h`) | the old entry counted as "the list says it", although nobody was given it | only an entry that would be handed over counts |
+
+A leave may also ask for an empty cache. That ends now with the next list the radio publishes, not only with the next request.
+
+What stays: after a whole scan, asks within 8 s are answered at once. A radio that refuses its scans is asked once in 8 s. A join that
+waits stops a running scan, and the 8 s still follow, so that no scan falls into the handshake and DHCP (`W-020`). Nothing was added that
+repeats by itself and no timer.
+
+Linux (**source**, 7.4-rc2): `cfg80211` has no such rest. A cancelled scan is reported as aborted, and an aborted one does not flush the table
+(`net/wireless/scan.c` `___cfg80211_scan_done`; `ath12k` sets the flag in its clean-up of the scan device). The beacons of the joined network
+refresh its entry (`net/mac80211/mlme.c` `ieee80211_rx_bss_info`) and it is not expired while it is joined. A join cancels a running scan there
+too. What Apple's own driver does was not looked at.
+
+The same hole was open when the access point went away during a scan, and for a click on another network whose entry was older than 120 s;
+both are closed by the same lines. A wake is not affected (**source**): it starts with an empty list and its own scan.
+
+Not changed: beside an association a scan of every channel needs more than the 4.5 s its asker waits (**measured**: 4.50 s, the scan still
+running). The first look at the menu after some quiet minutes can therefore show only the joined network until the scan ends and the list is
+announced.
+
+Host test: [scan_leave_host.cpp](../../package/PianoWifi/tests/scan_leave_host.cpp) runs the driver's own scan slot through the log's sequence.
+Tablet row, over USB, beside `piano-cwscan`: `sudo bash piano-wifi-rejoin.sh 10 150`
+([source](../../tooling/native/piano-wifi-rejoin.sh); 30 minutes, or about one without arguments).
+
 ### Desktop power handoff
 
 The boot-ON guard keeps startup policy OFF requests from parking the radio before

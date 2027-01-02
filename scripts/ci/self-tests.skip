@@ -213,6 +213,7 @@ package/PianoWifi/tests/awdl_transfer_host.cpp            # HEADER: awdl_transfe
 package/PianoWifi/tests/latewifi_host.cpp                 # HEADER: latewifi_sources.py generates the included source slice
 package/PianoWifi/tests/log_worker_host.cpp               # HEADER: log_worker_sources.py generates the included source slice
 package/PianoWifi/tests/primary_host.cpp                  # HEADER: primary_sources.py generates the included source slice
+package/PianoWifi/tests/scan_leave_host.cpp               # HEADER: scan_leave_sources.py generates the included source slice
 package/SoftwareAES/tests/native_aes_host.cpp             # HEADER: tooling/k27/build-native-software-aes.sh prepares the kernel header stand-ins
 tooling/firmware/tests/full-bootbar-1227/handoff.c        # ARGS: run by tooling/firmware/tests/full-bootbar-1227/run.py
 tooling/k27/tests/full_launch_1227.c                      # ARGS: run by tooling/k27/tests/full_launch_1227.py

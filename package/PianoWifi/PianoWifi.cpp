@@ -8508,12 +8508,26 @@ void settleFailedBgScan(uint64_t now)
   IOLockUnlock(gScanLock);
 }
 
-void cancelBgScan(uint64_t now)
+// A scan that ends without a published list. `late`: the radio's own failure (it refused the scan or did not finish it); the
+// cooldown follows, as it does when a waiting join needs the channel: its list stands, and the first seconds of the new link
+// belong to the handshake and DHCP. Anything else cut it off: it is no answer, and the next ask goes on the air (W-645).
+// `left`: the user's leave, after which the idle radio scans for who waited.
+void settleCutBgScan(uint64_t now, bool late, bool left = false)
+{
+  const bool join = WifiUserControl::joinRequested(gUserControl.read()) && joinRequest().canStart(now);
+  IOLockLock(gScanLock);
+  if (late || join) gScanRefresh.finished(now, false);
+  else gScanRefresh.cut(now, left);
+  IOLockUnlock(gScanLock);
+}
+
+void cancelBgScan(uint64_t now, bool left = false)
 {
   if (gBgScan != kBgScanSent) return;
   if (!gBgScanFlight.stopBy) {
+    const bool late = !gBgScanFlight.done && now >= gBgScanFlight.deadline;
     gBgScanFlight.cancel(now);
-    settleFailedBgScan(now);
+    settleCutBgScan(now, late, left);
   }
   if (!gBgScanFlight.shouldStop(now) || gChipDead || gLink.step == kLinkStopped) return;
   WmiWriter w;
@@ -8579,7 +8593,7 @@ __attribute__((noinline)) void nameScanTurn(IOService *owner, uint64_t now, Scan
   if (!stopped) {
     committed = ran && publishScan(owner, scan, false, true, false, idle);   // settles the ticket when it commits
     if (committed) gLink.scan = scan;
-    else settleFailedBgScan(nowMs());
+    else settleCutBgScan(nowMs(), !ran);
   }
   note("level 7: PianoWifiNamedScanV1 done after %llu ms: %u name(s), %u leg(s), %u ended, %u refused%s; %u probe answer(s), "
        "%u network(s) in the list, %s", (unsigned long long)(now - began), names, legs, ran, refused,
@@ -8625,8 +8639,8 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
       gLink.scan = scan;
       gBgScanResetList = false;
       if (heard || swept) gBgSuspectSet = false;
-    } else {
-      settleFailedBgScan(nowMs());
+    } else if (!gBgScanFlight.stopBy) {   // cancelBgScan settled the one it stopped
+      settleCutBgScan(nowMs(), !completed);
     }
     note("PianoWifiScanRefreshV1 scan %u %s after %llu ms: %u network(s), %u expired, %s",
          gBgScanIdNow, completed ? "completed" : "did not complete", (unsigned long long)(now - gBgScanAt),
@@ -9294,7 +9308,7 @@ __attribute__((noinline)) void stopFirmwareScan(uint32_t id)
 
 void userStopScans()
 {
-  cancelBgScan(nowMs());
+  cancelBgScan(nowMs(), !radioStopping());
   if (gSta.scanAsked && !gSta.scanDone) stopFirmwareScan(gSta.scanId);
   if (gBgScan != kBgScanSent) gBgScan = kBgScanNone;
   gBgScanNext = gBgScanSendBy = 0;
@@ -9678,6 +9692,7 @@ int level7(IOService *owner)
   }
   const uint64_t finishedAt = nowMs();
   cancelBgScan(finishedAt);
+  if (gSta.associatedAt) scanHeardUntilNow(gLink.scan, gSta.bssid, gArgs.sleepScans ? scanTimeNs() : 0);
   publishStationState();
   recordAppleJoin(generation, 2, finishedAt);
   // an end that was not ours (the firmware's beacon miss, the access point's deauthentication or disassociation, a kickout with

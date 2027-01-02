@@ -1065,8 +1065,8 @@ static void testScanAsks()
   CHECK(scanAskProbes(r.st, ask, probe) == 2 && probe.nameLength[0] == 13 &&
         std::memcmp(probe.names[0], "office-hidden", 13) == 0 && probe.nameLength[1] == 4 &&
         std::memcmp(probe.names[1], "gone", 4) == 0 && probe.scanType == 1);
-  CHECK(scanListNames(r.st.scan, ask.names[0], 4) && !scanListNames(r.st.scan, ask.names[1], 13));
-  CHECK(!scanListNames(r.st.scan, reinterpret_cast<const uint8_t *>("hom"), 3));   // a prefix is another name
+  CHECK(scanListNames(r.st, ask.names[0], 4) && !scanListNames(r.st, ask.names[1], 13));
+  CHECK(!scanListNames(r.st, reinterpret_cast<const uint8_t *>("hom"), 3));   // a prefix is another name
   // the held results (type 3) and a radio that is off probe for nothing; a scan for every network has no name to probe for
   ask.scanType = kScanTypeCached;
   CHECK(scanAskProbes(r.st, ask, probe) == 0 && !scanAskLive(r.st, ask));
