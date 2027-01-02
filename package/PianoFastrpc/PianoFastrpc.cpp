@@ -372,6 +372,15 @@ int sysctlFastrpcState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         t.used = text.used;
     });
 }
+// machdep.piano_fastrpc_reserve_mb (root writes, until the next start): pf_dma_set_reserve_mb.
+int sysctlFastrpcReserve(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int mb = (int)pf_dma_reserve_mb();
+    const int error = sysctl_handle_int(oid, &mb, 0, req);
+    if (error || !req->newptr) return error;
+    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    return mb < 0 ? EINVAL : pf_dma_set_reserve_mb((uint32_t)mb);
+}
+
 // machdep.piano_fastrpc_processes (root only): a line per DSP process, empty without one.
 int sysctlFastrpcProcesses(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return pianoobserve::readOnly(req, [](pianoobserve::Text &t) {
@@ -414,6 +423,16 @@ bool PianoFastrpc::start(IOService *provider) {
     pianoobserve::registerReadOnly(stateOid, "piano_fastrpc_state", 0, sysctlFastrpcState);
     pianoobserve::registerReadOnly(processesOid, "piano_fastrpc_processes", 0, sysctlFastrpcProcesses);
     pianoobserve::registerReadOnlyPublic(readyOid, "piano_fastrpc_ready", 0, sysctlFastrpcReady);
+    static struct sysctl_oid reserveOid;        // filled in here: its parent and handler are signed pointers on arm64e
+    reserveOid.oid_parent = &sysctl__machdep_children;
+    reserveOid.oid_number = OID_AUTO;
+    reserveOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    reserveOid.oid_name = "piano_fastrpc_reserve_mb";
+    reserveOid.oid_handler = sysctlFastrpcReserve;
+    reserveOid.oid_fmt = "I";
+    reserveOid.oid_descr = "RAM in MiB that NPU memory leaves free (4096 at the start, at least 2560)";
+    reserveOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&reserveOid);
     registerService();
     return true;
 }

@@ -1110,8 +1110,13 @@ static void dma_run()
         CHECK(dma_reads_whole(arena));
         facts = pf_dma_facts();
         pf_dma_state_text(text, sizeof text, &facts);
-        CHECK(!strcmp(text, "dma bytes=51511296 high=51511296 limit=18537897984 failed=0 no_address=0 maps=2 unmaps=0 blocks=25 read_only=0\n"
+        CHECK(!strcmp(text, "dma bytes=51511296 high=51511296 limit=18537897984 failed=0 no_address=0 maps=2 unmaps=0 blocks=25 read_only=0 total=20422234112\n"
                             "smmu bank=81 banks=10 faults=0 fsr=0 fsynr0=0 fault_address=0\n"));
+        // machdep.piano_fastrpc_reserve_mb: what is refused, and that only total follows.
+        CHECK(pf_dma_reserve_mb() == 4096 && pf_dma_set_reserve_mb(2559) == EINVAL && pf_dma_set_reserve_mb(24717201408ull / (1 << 20) + 1) == EINVAL);
+        CHECK(pf_dma_facts().total == facts.total && !pf_dma_set_reserve_mb(2560) && pf_dma_reserve_mb() == 2560);
+        CHECK(pf_dma_facts().total == facts.total + (1536ull << 20) && pf_dma_facts().limit == facts.limit && pf_dma_facts().bytes == facts.bytes);
+        CHECK(!pf_dma_set_reserve_mb(4096) && pf_dma_facts().total == facts.total);
         pf_dma_pages_text(text, sizeof text, &facts);
         CHECK(!strcmp(text, "pages 2m=0 64k=0 4k=51204096 last_2m=0 last_64k=0 last_4k=24989696 searches=0 misses=0 paused=0 "
                             "none=1 search_ms=0 last_search_ms=0\n"));
@@ -1239,7 +1244,7 @@ static void dma_run()
         facts = pf_dma_facts();
         CHECK(facts.failed == 2 && facts.no_address == 2 && facts.maps == 56 && facts.unmaps == 0);
         pf_dma_state_text(text, sizeof text, &facts);
-        CHECK(!strncmp(text, "dma bytes=3724668928 high=3791908864 limit=18537897984 failed=2 no_address=2 maps=56 unmaps=0 blocks=1773 read_only=0\n", 118));
+        CHECK(!strncmp(text, "dma bytes=3724668928 high=3791908864 limit=18537897984 failed=2 no_address=2 maps=56 unmaps=0 blocks=1773 read_only=0 ", 118));
         for (PfBufferMemory *b : all) CHECK(b->iova >= PF_IOVA_BASE && b->iova + b->bytes() <= PF_IOVA_END);
         CHECK(dma_reads_whole(arena) && dma_reads_whole(all.front()) && dma_reads_whole(all.back()));
         const uint64_t run = all[3]->iova;
@@ -2443,6 +2448,22 @@ static void dma_budget()
         CHECK(!pf_dma_budget_charge(&b, 4096));         // no import: the old limit, to the page
         CHECK(pf_dma_budget_charge_import(&b, b.total - b.limit));
         CHECK(!pf_dma_budget_charge_import(&b, 4096));
+        // The reserve set by root: total follows, limit and what is charged stay. Raised over what is in use it leaves nothing, and
+        // no difference wraps; what is given back counts again.
+        constexpr uint64_t ram24 = 24717201408ull;
+        pf_dma_budget_init(&b, ram24);
+        const uint64_t limit = b.limit, total = b.total;
+        CHECK(pf_dma_budget_charge_import(&b, cost) && pf_dma_budget_charge(&b, total - cost));
+        CHECK(!pf_dma_budget_charge(&b, 4096) && !pf_dma_budget_charge_import(&b, 4096));
+        pf_dma_budget_reserve(&b, ram24, 2560);
+        CHECK(b.limit == limit && b.total == total + (1536ull << 20) && b.used == total);
+        CHECK(pf_dma_budget_charge(&b, 1536ull << 20) && !pf_dma_budget_charge(&b, 4096));
+        pf_dma_budget_reserve(&b, ram24, 8192);
+        CHECK(b.total < b.used && !pf_dma_budget_charge(&b, 4096) && !pf_dma_budget_charge_import(&b, 4096));
+        pf_dma_budget_return_import(&b, cost);
+        CHECK(pf_dma_budget_charge(&b, 4096) && b.limit == limit);
+        pf_dma_budget_reserve(&b, 1ull << 30, 2560);
+        CHECK_EQ(b.total, 0);
         for (const uint64_t ram : {0ull, 4ull << 30, 8ull << 30, 16ull << 30}) {
             pf_dma_budget_init(&b, ram);
             CHECK_EQ(b.total, ram > 4ull << 30 ? ram - (4ull << 30) : 0);

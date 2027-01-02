@@ -251,7 +251,12 @@ The budget for ordinary buffers and writable imports is unchanged: 3/4 of the RA
 Read-only imports may also use what is between that and the RAM minus 4 GiB, because 18.6 GB do not fit 3/4 of 24 GB. Both share
 the RAM minus 4 GiB. So a 24 GB tablet takes an 18.6 GB file, and **a 16 GB tablet takes at most 12 GiB**; there the
 program has to import parts of the file and release them. `machdep.piano_fastrpc_state` shows `read_only=`, the bytes of read-only
-imports with their tables, after `blocks=`.
+imports with their tables, after `blocks=`, and `total=`, what both together may reach.
+
+A program that keeps much memory on the DSP beside a large file can ask for more: `sudo sysctl machdep.piano_fastrpc_reserve_mb=3072`
+leaves 3 GiB to everything else and not 4. Any value from 2560 MiB up to the RAM is taken, until the next start. It moves `total=`
+alone, for what is allocated from then on; `limit=` and existing buffers stay. The default of 4096 is a cautious choice, not a
+measured need; less than that can make macOS swap or end apps, so measure with the apps that are really open.
 
 The new selectors are on the connection that every other NPU call uses. A process that cannot open it gets nothing new.
 

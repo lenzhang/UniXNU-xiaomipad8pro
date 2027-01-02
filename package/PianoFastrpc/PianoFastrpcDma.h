@@ -25,6 +25,10 @@ unsigned pf_dma_bank_count();
 // error, an unmap and a read of the state look.
 void pf_dma_check_fault();
 PfDmaFacts pf_dma_facts();
+// The RAM in MiB that buffers and read-only imports together leave to everything else. Setting it: errno, EINVAL outside
+// PF_DMA_RESERVE_MB_LEAST..the RAM. It counts for what is allocated from then on.
+uint32_t pf_dma_reserve_mb();
+int pf_dma_set_reserve_mb(uint32_t mb);
 // The driver's: the SMMU did not confirm that a buffer's translation is gone. No lock is held.
 void pf_dma_unconfirmed();
 

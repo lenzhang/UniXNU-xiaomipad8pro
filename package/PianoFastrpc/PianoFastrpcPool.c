@@ -69,15 +69,24 @@ void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes) {
     /* Across all banks leave at least 4 GiB and at least a quarter of managed RAM to the OS and other
      * clients. That still allows three full 3.5 GiB windows at 16 GiB and five at 24 GiB. Divide before
      * multiplying and saturate the subtraction on small machines. */
-    const uint64_t reserve = 4ull << 30;
-    const uint64_t available = managed_bytes > reserve ? managed_bytes - reserve : 0;
-    const uint64_t cap = managed_bytes / 4 * 3;
-    *budget = (PfDmaBudget){(available < cap ? available : cap) & ~(PF_POOL_ALIGN - 1), 0, 0,
-                            available & ~(PF_POOL_ALIGN - 1), 0};
+    const uint64_t cap = managed_bytes / 4 * 3 & ~(PF_POOL_ALIGN - 1);
+    *budget = (PfDmaBudget){0};
+    pf_dma_budget_reserve(budget, managed_bytes, PF_DMA_RESERVE_MB);
+    budget->limit = budget->total < cap ? budget->total : cap;
+}
+
+void pf_dma_budget_reserve(PfDmaBudget *budget, uint64_t managed_bytes, uint32_t reserve_mb) {
+    const uint64_t reserve = (uint64_t)reserve_mb << 20;
+    budget->total = (managed_bytes > reserve ? managed_bytes - reserve : 0) & ~(PF_POOL_ALIGN - 1);
+}
+
+/* What total still has: nothing when the reserve was raised over what is in use. */
+static uint64_t budget_left(const PfDmaBudget *budget) {
+    return budget->total > budget->used ? budget->total - budget->used : 0;
 }
 
 int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes) {
-    if (bytes > budget->limit - (budget->used - budget->imported) || bytes > budget->total - budget->used) return 0;
+    if (bytes > budget->limit - (budget->used - budget->imported) || bytes > budget_left(budget)) return 0;
     budget->used += bytes;
     if (budget->used > budget->high_water) budget->high_water = budget->used;
     return 1;
@@ -88,7 +97,7 @@ void pf_dma_budget_return(PfDmaBudget *budget, uint64_t bytes) {
 }
 
 int pf_dma_budget_charge_import(PfDmaBudget *budget, uint64_t bytes) {
-    if (bytes > budget->total - budget->used) return 0;
+    if (bytes > budget_left(budget)) return 0;
     budget->used += bytes;
     budget->imported += bytes;
     if (budget->used > budget->high_water) budget->high_water = budget->used;

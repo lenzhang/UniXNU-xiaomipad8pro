@@ -123,6 +123,7 @@ typedef struct {
     uint64_t bytes, high, limit;
     uint64_t failed, no_address, maps, unmaps, faults, fault_address;
     uint64_t read_only;                    /* of bytes: read-only imports with their tables. They may pass limit (PfDmaBudget) */
+    uint64_t total;                        /* what bytes may reach with them: the RAM but piano_fastrpc_reserve_mb */
     /* The driver's own buffers by what the SMMU maps them with: 2 MiB block entries, groups of 16 entries with the contiguous
        bit, single 4 KiB entries. now: all live ones, the processes' arenas included; last: the newest of 2 MiB or more. */
     struct PfDmaPages {uint64_t m2, k64, k4;} now, last;
@@ -138,12 +139,12 @@ static inline int pf_dma_state_text(char *out, size_t capacity, const PfDmaFacts
     if (!f->translating) return snprintf(out, capacity, "dma off\n");
     return snprintf(out, capacity,
              "dma bytes=%llu high=%llu limit=%llu failed=%llu no_address=%llu maps=%llu unmaps=%llu blocks=%u "
-             "read_only=%llu\n"
+             "read_only=%llu total=%llu\n"
              "smmu bank=%u banks=%u faults=%llu fsr=%#x fsynr0=%#x fault_address=%#llx\n",
              (unsigned long long)f->bytes, (unsigned long long)f->high, (unsigned long long)f->limit,
              (unsigned long long)f->failed, (unsigned long long)f->no_address,
              (unsigned long long)f->maps, (unsigned long long)f->unmaps, f->blocks,
-             (unsigned long long)f->read_only,
+             (unsigned long long)f->read_only, (unsigned long long)f->total,
              f->bank, f->banks, (unsigned long long)f->faults, f->fsr, f->fsynr0, (unsigned long long)f->fault_address);
 }
 

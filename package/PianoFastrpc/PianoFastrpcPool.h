@@ -60,7 +60,11 @@ typedef struct {
  * limit holds for everything but read-only imports, as before they existed. Those are pages of a file that its owner has
  * normally wired already, so they may also use the rest up to total, all managed RAM but 4 GiB: a file of 18.6 GB fits a
  * 24 GB tablet, and what the OS keeps is the same 4 GiB as on a 16 GB one. */
+#define PF_DMA_RESERVE_MB 4096u               /* what total leaves, unless root asks for another amount */
+#define PF_DMA_RESERVE_MB_LEAST 2560u         /* the least that was asked for; nobody has measured macOS with less */
 void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes);
+/* total for what comes from now on; limit, and what is charged already, stay. It can end up below used: then nothing more is charged. */
+void pf_dma_budget_reserve(PfDmaBudget *budget, uint64_t managed_bytes, uint32_t reserve_mb);
 int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes);
 void pf_dma_budget_return(PfDmaBudget *budget, uint64_t bytes);
 int pf_dma_budget_charge_import(PfDmaBudget *budget, uint64_t bytes);

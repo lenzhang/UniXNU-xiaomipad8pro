@@ -103,6 +103,8 @@ void maintainPages(uint64_t pages, PfCacheOp op, PageAt pageAt) {
 constexpr uint64_t kSmmuBytes = 0x100000;
 IOLock *gLock;
 PfDmaBudget gBudget;
+uint64_t gRam;                      // the managed memory the budget is made of
+uint32_t gReserveMb;
 PfIova gSpace[PF_CLIENTS];                  // one 3.5 GiB 32-bit space per compute-cb bank
 fastrpcsmmu::Bank gBanks[PF_CLIENTS];       // the SMMU state of each bank
 uint64_t *gRoots[PF_CLIENTS];               // each bank walks its root table from the start on, so it is never freed
@@ -280,9 +282,29 @@ bool pf_dma_init(uint64_t ram) {
     gFacts = {};
     gMissed = 0;
     pf_dma_budget_init(&gBudget, ram);
+    gRam = ram;
+    gReserveMb = PF_DMA_RESERVE_MB;
     if (!gSearchLock) gSearchLock = IOLockAlloc();
     if (gSearchLock) gLock = IOLockAlloc();     // last: the state text can be read from here on
     return gLock != nullptr;
+}
+
+uint32_t pf_dma_reserve_mb() {
+    if (!gLock) return PF_DMA_RESERVE_MB;
+    IOLockLock(gLock);
+    const uint32_t mb = gReserveMb;
+    IOLockUnlock(gLock);
+    return mb;
+}
+
+int pf_dma_set_reserve_mb(uint32_t mb) {
+    if (!gLock) return ENXIO;
+    if (mb < PF_DMA_RESERVE_MB_LEAST || mb > gRam >> 20) return EINVAL;
+    IOLockLock(gLock);
+    gReserveMb = mb;
+    pf_dma_budget_reserve(&gBudget, gRam, mb);
+    IOLockUnlock(gLock);
+    return 0;
 }
 
 unsigned pf_dma_bank_count() {
@@ -389,6 +411,7 @@ PfDmaFacts pf_dma_facts() {
     facts.high = gBudget.high_water;
     facts.limit = gBudget.limit;
     facts.read_only = gBudget.imported;
+    facts.total = gBudget.total;
     uint64_t blocks = 0;
     for (unsigned b = 0; b < PF_CLIENTS; ++b) blocks += gSpace[b].used;
     facts.blocks = (unsigned)blocks;
