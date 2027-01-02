@@ -120,9 +120,23 @@ struct FeedbackTests {
 
     let tail = PianoDiagSources.wholeLines(Data("psk=secretvalue\nstack\n".utf8), limit: 15)
     check(tail == "stack\n", "a bounded read never keeps half a secret")
-    let start = Date()
-    _ = plain.sanitize(String(repeating: "ab12", count: 500_000))
-    check(Date().timeIntervalSince(start) < 10, "one endless word takes time in proportion")
+    // The single-endless-word path must stay linear (PianoLogSanitizer.swift:112), never O(n^2).
+    // An absolute wall-clock bound flakes on a loaded CI runner, so assert proportionality instead:
+    // quadruple the input and a linear path about quadruples (~4x), a quadratic one about 16x.
+    // Best-of-three drops scheduling jitter; a 10x ceiling sits well between 4x and 16x.
+    func sanitizeBest(_ repeats: Int) -> Double {
+      var best = Double.greatestFiniteMagnitude
+      for _ in 0..<3 {
+        let word = String(repeating: "ab12", count: repeats)
+        let at = Date()
+        _ = plain.sanitize(word)
+        best = min(best, Date().timeIntervalSince(at))
+      }
+      return best
+    }
+    let tN = max(sanitizeBest(500_000), 0.0005)
+    let t4N = sanitizeBest(2_000_000)
+    check(t4N < tN * 10, "one endless word takes time in proportion (4x input: \(t4N)s vs \(tN)s)")
   }
 
   static func reports() {
