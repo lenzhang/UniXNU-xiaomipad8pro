@@ -348,6 +348,8 @@ struct FeedbackTests {
     check(display[0].contains("BEGINSWITH \"PianoKeyboard: touch gesture \""), "the cover trackpad's touches, and no key")
     for name in ["play", "owner_stats", "amps"] { check(PianoLogRecorder.sysctls.contains("machdep.piano_audio_" + name), "piano_audio_\(name) is asked for") }
     check(display.contains { $0.hasPrefix("eventMessage BEGINSWITH \"NativeGopDisplay: set_block\"") }, "not a line per refused colour block")
+    // W-637: 130 of these a second left 24 s of the last five minutes in a report of a video that stood still.
+    check(display.contains { $0.hasPrefix("eventMessage BEGINSWITH \"SID: 0x0 task: \"") }, "not two lines a picture about surface 0")
     for secret in secrets + ["9f8e7d6c", "privateInput", "PianoTouchKeyboard", "renamed.ips"] { check(!everything.lowercased().contains(secret.lowercased()), "\(secret) is in the bundle") }
     check(!listing.contains(NSUserName()) && listing.contains(" 0 "), "no owner in the archive")
     recorder.cancelRepro()
