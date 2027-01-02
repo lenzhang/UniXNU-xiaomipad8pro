@@ -19,6 +19,7 @@ template <class T> constexpr T clamp(T x, T lo, T hi) { return x < lo ? lo : x >
 constexpr uint8_t kTip = 1u << 0, kBarrel = 1u << 1, kUpperBarrel = 1u << 2;
 constexpr int32_t kXMax = kPenPixels60 * 100 - 1, kYMax = kPenPixels40 * 100 - 1;   // the landscape panel in 1/100 pixel
 constexpr int32_t kPressureMax = 8191, kTiltMax = 60;
+constexpr int32_t kTabletTiltFull = 90;   // degrees at a tablet event's full scale, not the pen's 60: IOHIDEventService.cpp's (apple-oss IOHIDFamily)
 
 struct PenAxes {
   uint8_t flags = 0;

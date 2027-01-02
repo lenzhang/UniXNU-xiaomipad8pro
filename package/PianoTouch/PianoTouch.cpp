@@ -584,9 +584,9 @@ void PianoPenService::post(const stylus::PenEvent &pen)
                     (axes.flags & kBarrel ? NX_TABLET_BUTTON_PENLOWERSIDEMASK : 0) |
                     (axes.flags & kUpperBarrel ? NX_TABLET_BUTTON_PENUPPERSIDEMASK : 0);
     point.pressure = UInt16(axes.pressure * 65535 / kPressureMax);
-    // The full range is the pen's; y grows away from the user, unlike the panel's.
-    point.tilt.x = SInt16(axes.tiltX * 32767 / kTiltMax);
-    point.tilt.y = SInt16(-axes.tiltY * 32767 / kTiltMax);
+    // y grows away from the user, unlike the panel's.
+    point.tilt.x = SInt16(axes.tiltX * 32767 / kTabletTiltFull);
+    point.tilt.y = SInt16(-axes.tiltY * 32767 / kTabletTiltFull);
     point.deviceID = 1;
     out.payload.location.x = SInt32(unitFloat(uint32_t(pen.sample.point.x), kXMax));
     out.payload.location.y = SInt32(unitFloat(uint32_t(pen.sample.point.y), kYMax));

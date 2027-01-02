@@ -762,6 +762,12 @@ static void testHover()
   for (int i = 0; i < 20; ++i) same.at(534, 2400, 60, 0);
   same.kinds(&e);
   CHECK(std::abs(asFloat(e.back().payload.location.y) - 0.25f) < 0.007f && toward > 5000 && pointOf(e.back()).tilt.y == -toward);
+  // As far as this pen tells, 60 degrees, is two thirds of the 90 that are a tablet event's full scale.
+  Rig flat;
+  flat.connect();
+  for (int i = 0; i < 20; ++i) flat.at(534, 2400, 0, 200);
+  flat.kinds(&e);
+  CHECK(pointOf(e.back()).tilt.x == 32767 * 2 / 3);
 }
 
 // A stroke: Bluetooth's force makes the press, and its end the lift.
