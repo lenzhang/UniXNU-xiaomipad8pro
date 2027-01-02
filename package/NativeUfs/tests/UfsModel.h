@@ -24,6 +24,7 @@ enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow, Over
                    // HIBERN8 and the command stays the controller's (its doorbell bit set)
   LinkLost,        // a doorbell finds the link gone: IS.ULLS (fatal), the link down, the command stuck
   Stuck,           // a command is accepted and never completes (no status bit at all): a timeout
+  Slow,            // a command is accepted and completes 5 s later (a device busy inside, no error anywhere)
   StuckAll,        // as Stuck for every command, NOP OUT included, after a host reset too: unrecoverable
   FatalOnce,       // a doorbell sets IS.SBFES (fatal), the command stuck
   SpuriousUhes,    // a command completes, and IS.UHES is left set with UPMCRS 0 (a misread rule, not a broken link)
@@ -78,7 +79,8 @@ struct Model {
   uint64_t enterDone = 0;                      // autoHibernating: when the controller's own enter ends (0 none)
   unsigned faultLeft = 0;                      // faults of the kinds above still to inject (0 with such a fault: always)
   bool hce = true, linkUp = true, deviceInit = true;
-  uint32_t gear = 5, stuck = 0, uaPending = 0;
+  uint32_t gear = 5, stuck = 0, uaPending = 0, slow = 0;
+  uint64_t slowUntil = 0;
   unsigned resets = 0, linkStartups = 0, pmcs = 0, clears = 0, dmeSets = 0, peerSets = 0, initSets = 0, uaReported = 0;
   std::map<uint32_t, uint32_t> dme, peer, dmeBoot, peerBoot;
   std::map<unsigned, uint32_t> vendorBoot;
@@ -162,7 +164,7 @@ static uint8_t *dmaData (uint64_t address, uint64_t bytes, bool write = false)
 static void hostStateLost ()
 {
   m.hce = m.linkUp = false;
-  m.stuck = 0;
+  m.stuck = m.slow = 0;
   for (unsigned r : { 0x18U, 0x20U, 0x24U, 0x30U, 0x34U, 0x4cU, 0x50U, 0x54U, 0x58U, 0x60U }) m.registers[r / 4] = 0;
   for (auto &v : m.vendorBoot) m.registers[v.first / 4] = 0;
   m.dme.clear ();
@@ -364,6 +366,7 @@ static void doorbell (uint32_t value)
   assert (ucd == gSlotGeom[slot].ucdPhys);
   if (m.fault == Fault::Fatal) { reg (0x20) = 0x20000; return; }
   if (cmdIsData (slot) && faultFires (Fault::Stuck)) { m.stuck |= value; return; }
+  if (cmdIsData (slot) && faultFires (Fault::Slow)) { m.slow = value; m.slowUntil = m.now + 5000000; return; }
   reg (0x58) &= ~value;
   if (m.fault == Fault::Timeout) return;
   uint8_t *cmd = dmaData (ucd, kUcdStride), *rsp = cmd + kRspOffset;
@@ -548,6 +551,7 @@ static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *)
   if (op == 0) {
     autoHibernatingStep ();
     if (address == 0x20 && m.exitAt && m.now >= m.exitAt) { reg (0x20) |= 0x20; m.exitAt = 0; }
+    if (m.slow && m.now >= m.slowUntil) { const uint32_t late = m.slow; m.slow = 0; m.released = true; doorbell (late); }
     return m.registers.at (address / 4);
   }
   if (op == 1) {

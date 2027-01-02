@@ -162,9 +162,17 @@ static void linkLostAndTimeout ()
   const uint64_t t0 = m.now;
   readOk ();
   assert (gRecover.resetOk == 1 && gRecover.linkOk == 0 && m.stuck == 0 && has ("command timeout (timeout)"));
-  assert (m.now - t0 < 1500000);   // the 1 s command timeout and the reset
+  assert (m.now - t0 > kScsiTimeoutUs && m.now - t0 < kScsiTimeoutUs + 500000);   // Linux's command timeout and the reset
   assertHealthy (0);
-  puts ("PASS: a link lost (fatal ULLS) and a command timeout with the link up: host reset and requeue, never the link tier");
+  // A device busy inside for 5 s answers late, without an error anywhere: waited for, nothing reset (W-671).
+  start (Fault::Slow, 1);
+  assert (hostAhitSet (1000) == 0);
+  const uint64_t t1 = m.now;
+  readOk ();
+  assert (gRecover.recoveries == 0 && m.resets == 0 && gRecover.requeued == 0 && m.now - t1 > 5000000 && m.now - t1 < 6000000);
+  assertHealthy (0xfe8);   // auto-hibernate stays on
+  puts ("PASS: a link lost (fatal ULLS) and a command timeout with the link up: host reset and requeue, never the link tier; an answer "
+        "after 5 s is waited for");
 }
 
 static void twoInFlight ()
@@ -216,7 +224,7 @@ static void bounded ()
   assert (hostAhitSet (1000) == 0);
   const uint64_t t0 = m.now;
   assert (hostRead4k (0, 3, 1, out.data ()) == kIOReturnTimeout);
-  assert (gRecover.failed == 1 && gRecover.resetOk == 0 && m.resets == 2 && gPanics == 0 && m.now - t0 < 4000000);
+  assert (gRecover.failed == 1 && gRecover.resetOk == 0 && m.resets == 2 && gPanics == 0 && m.now - t0 < kScsiTimeoutUs + 4000000);
   assert (has ("NOT recovered (host reset: no NOP IN at NOP OUT)"));
   assertQuarantined ();
   // A link start-up that never finds the device.
