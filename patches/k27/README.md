@@ -806,7 +806,7 @@ kernel's own code and controls: `tooling/k27/test-k27-fault-cost.py`. Row for th
 
 ### Faults of the base that the sister projects repaired (0240 to 0247)
 
-W-654 compared every fix of the OnePlus Pad 2 Pro and the OPPO Pad Mini projects since 2026-12-27 with this tree. These eight faults were
+W-654 compared every fix of the OnePlus Pad 2 Pro and the OPPO Pad Mini projects since 2026-12-27 with this tree. These faults were
 here too. Host test with the kernel's own code and controls: `tooling/k27/test-k27-upstream-0102.py`. Not run on a tablet yet.
 
 - [0240](0240-k27-the-cache-is-written-back-when-many-pages-stop-being-cacheable.patch): pages that stop being cacheable have their cache lines written back also when they come as a UPL or a list. Before, old lines could
@@ -816,8 +816,6 @@ here too. Host test with the kernel's own code and controls: `tooling/k27/test-k
   on it before. Pages further out are refused as they were. OnePlus `7382ae60`; test in `test-k27-user-pages.py`.
 - [0243](0243-k27-a-compressed-file-that-could-not-be-read-is-asked-again.patch): a failed read of a compressed file's flags or header is done again, up to four times, and never kept. Before, the file was
   empty for everybody until its vnode went. `sysctl kern.decmpfs_failed_looks` counts the failures. OPPO pull request 522, open there.
-- [0244](0244-k27-external-power-ends-the-low-battery-condition.patch): a connected charger ends the low battery condition, which only a completed sleep ended. Hazard: battery; PianoPower sets the
-  condition again when the cells are empty and the charger is gone, and 0188 still ends a sleep that the charger overtakes. OnePlus `fb8f5aa1`.
 - [0245](0245-k27-a-question-who-holds-a-queue-names-no-owner.patch): libdispatch's question who holds a queue changes nothing in the kernel. 0156 noted a tentative owner, for which no thread was
   asked for any more. OPPO's patch 0054, origin OnePlus `529fb4024`.
 - [0246](0246-k27-the-switches-of-the-kernels-own-tests-only-with-debug.patch): the sysctls of Apple's own kernel tests that every program could write are built with `DEBUG` only. OnePlus `1582f39d`.

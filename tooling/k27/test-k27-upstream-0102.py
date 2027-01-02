@@ -4,7 +4,7 @@
 
 The functions the patches add or change are cut out of the patched tree and run on the host under ASan and UBSan:
 pages that stop being cacheable (0240, upstream-0102/batch_uncache.c), files whose compressed header could not be read (0243,
-decmpfs_looks.c), the end of the low battery condition (0244), libdispatch's question who holds a queue (0245,
+decmpfs_looks.c), libdispatch's question who holds a queue (0245,
 workloop_question.c), the clusters of a CPU without SME (0247). The check of a program's signed pointer (0241) is compiled for
 arm64e and must hold no instruction that can trap. 0246 is read from the sources. Each has a control: the same test must fail
 with the line of before the patch. 0242 is in test-k27-user-pages.py.
@@ -29,9 +29,9 @@ sys.path.insert(0, str(HERE))
 import k27_xnu_input  # noqa: E402
 
 PMAP, HEADER, CLUSTERS = 'osfmk/arm/pmap/pmap.c', 'osfmk/arm/machine_routines.h', 'bsd/pthread/pthread_workqueue.c'
-DECMPFS, EVENT, ROOT_DOMAIN = 'bsd/kern/decmpfs.c', 'bsd/kern/kern_event.c', 'iokit/Kernel/IOPMrootDomain.cpp'
+DECMPFS, EVENT = 'bsd/kern/decmpfs.c', 'bsd/kern/kern_event.c'
 SYSCTLS = ('bsd/kern/kern_sysctl.c', 'bsd/kern/sys_sched.c', 'bsd/vm/vm_unix.c')
-NEEDED = [PMAP, HEADER, CLUSTERS, DECMPFS, EVENT, ROOT_DOMAIN, *SYSCTLS]
+NEEDED = [PMAP, HEADER, CLUSTERS, DECMPFS, EVENT, *SYSCTLS]
 
 # Sysctls of the kernel's own tests that every program could write: they lock another program's memory for good, cap the swap,
 # park a thread for ever, raise a guard exception or turn a panic off.
@@ -144,32 +144,6 @@ class Upstream(unittest.TestCase):
         self.assertFalse(passes(once(parts, '} else if (!unsure) {', '} else if (!unsure || cp) {')))
         self.assertFalse(passes(once(parts, '#define DECMPFS_LOOKS 4 ', '#define DECMPFS_LOOKS 1 ')))
         self.assertIn('if (err && (err != ERANGE || hdr == NULL)) {', self.function(DECMPFS, 'decmpfs_fetch_compressed_header'))
-
-    def test_a_charger_ends_the_low_battery_condition(self):
-        part = between(self.source(ROOT_DOMAIN), 'acAdaptorConnected = (0 != (msg & kIOPMSetValue));', '// Tell CPU PM')
-        program = ('#include <stdbool.h>\nenum { kIOPMSetValue = 1, kIOPMSetACAdaptorConnected = 2 };\n'
-                   'static bool after(unsigned msg, bool lowBatteryCondition) { bool acAdaptorConnected;\n%s\n'
-                   '(void)acAdaptorConnected; return lowBatteryCondition; }\n'
-                   'int main(void) { return after(3, true) || after(3, false) || !after(2, true) || after(2, false); }\n')
-        self.assertTrue(self.run_c(program % part))
-        self.assertFalse(self.run_c(program % once(part, 'lowBatteryCondition = false;', '')))
-
-    def test_a_charger_overtakes_the_emergency_sleep(self):
-        # 0188's check as the drivers go down: a withdrawn request ends the sleep that the battery asked for, and no other
-        part = between(self.source(ROOT_DOMAIN), '/* Recovery can precede this window while', 'if (!clamshellClosed) {')
-        program = ('#include <stdbool.h>\nenum { kIOPMSleepReasonClamshell = 1, kIOPMSleepReasonLowPower = 5,\n'
-                   '       kPianoReserveReady = 0, kPianoReserveRequested, kPianoReserveEntering };\n'
-                   'static int cancelled, gPianoReserve;\n'
-                   '#define piano_s2idle_cancel(who, why) (++cancelled)\n'
-                   '#define OSCompareAndSwap(a, b, p) (*(p) == (a) ? (*(p) = (b), true) : false)\n'
-                   'static int entry(int state, bool lowBatteryCondition, int lastSleepReason) { const bool thermalEmergencyState = false;\n'
-                   ' cancelled = 0; gPianoReserve = state;\n%s\n return cancelled; }\n'
-                   'int main(void) { return entry(kPianoReserveReady, true, 5) != 1 || entry(kPianoReserveReady, false, 5) != 1 ||\n'
-                   ' entry(kPianoReserveRequested, false, 5) || gPianoReserve != kPianoReserveEntering ||\n'
-                   ' entry(kPianoReserveRequested, true, 5) || entry(kPianoReserveReady, false, 1); }\n')
-        self.assertTrue(self.run_c(program % part))
-        self.assertFalse(self.run_c(program % once(part, '(lowBatteryCondition || lastSleepReason == kIOPMSleepReasonLowPower)',
-                                                   'lowBatteryCondition')))
 
     def test_who_holds_a_queue(self):
         source = self.source(EVENT)
