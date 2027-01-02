@@ -180,7 +180,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     "piano_bt_poll_state", "piano_bt_firmware",
     "piano_audio_play", "piano_audio_owner_stats", "piano_audio_amps", "piano_audio_spk_state", "piano_audio_mic_route_state", "piano_power_crit_state",
     "piano_power_charge", "piano_keyboard_auth",
-    "piano_touch_pen",
+    "piano_touch_pen", "piano_camera_af_state", "piano_camera_rate",
     "piano_sleep", "piano_sleep_sched", "piano_boot_guard", "piano_last_halt", "piano_mem",
   ].map { "machdep." + $0 }
   private static let systemSysctls = ["kern.version", "kern.osversion", "kern.osproductversion", "kern.bootargs", "hw.model"]
