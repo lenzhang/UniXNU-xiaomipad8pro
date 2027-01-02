@@ -13,7 +13,7 @@ The installed base is the c17 daily ESP record's line and its k27 0066 ADT tail
 INSTALL17.md), pinned below as BASE_LINE / BASE_TAIL with the ledger-19 clock fix applied: the frozen
 piano-rtc-offset=1794397906 (the counter's 2026-11-11 zero point, stale after the 2026-11-23 full-drain
 re-zero) is dropped and piano-rtc=1 kept, so k27 0060 dates the boot from the PMIC's SDAM offset cell
-(3695 B and 177 tokens after adding the renamed ArmCpu selector). The stage-2 set adds external supply wake to the REA tokens
+(3757 B and 180 tokens: the c17 line, the renamed ArmCpu selector and the three VT encoder switches piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=1). The stage-2 set adds external supply wake to the REA tokens
 (piano-sleep-state=3 piano-sleep-wake=23 piano-llcc-island-live=1 piano-gpu-suspend=1
 piano-wcn-sleep-release=1 piano-dark-idle=15 piano-sleep-sched=1). The CPU overrides select the 105 C junction trip, enable WALT and arm per-core clock measurement.
 The prune fits the profile below its 3900 B target and the kernel's 4095 B limit (PIANO_BOOT_ARGS_SIZE - 1).
@@ -128,7 +128,8 @@ BASE_TAIL = (
     'piano-gpu-skin-table=1 piano-policy-lid-arm=1 piano-policy-lid-sleep-ac=0 piano-usb-net-txflow=1 '
     'native-gop-display-night-shift=1 piano-dpu-clean-skip=1 piano-dpu-modes=120 data-store-write-back=1 '
     'piano-power-ps-fields=1 piano-power-ps-health=1 piano-ir=2 piano-power-cp=1 piano-power-mipps=1 '
-    'piano-power-cp-mca=1 piano-power-cp-auto=1 piano-power-cp-full=1 piano-bootguard-clear=1')
+    'piano-power-cp-mca=1 piano-power-cp-auto=1 piano-power-cp-full=1 piano-bootguard-clear=1 '
+    'piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=1')
 
 # The REA's ONE change: the stage-2 + sched deep-sleep set on the daily line (each replaces its name's
 # token when the base carries it: piano-sleep-state 1 -> 3).
