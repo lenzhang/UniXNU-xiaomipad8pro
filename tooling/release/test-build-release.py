@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import lzma
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -23,6 +24,7 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 LOADER = importlib.machinery.SourceFileLoader('build_release', str(HERE / 'build-release'))
 build = importlib.util.module_from_spec(importlib.util.spec_from_loader('build_release', LOADER))
 LOADER.exec_module(build)
@@ -68,7 +70,7 @@ class Versions(unittest.TestCase):
 
     def git(self, *command):
         return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t.invalid', *command], cwd=self.repo, check=True,
-                              capture_output=True, text=True).stdout.strip()
+                              env=GIT_ENV, capture_output=True, text=True).stdout.strip()
 
     def commit(self, version):
         (self.repo / 'VERSION').write_text(version + '\n')
@@ -170,8 +172,8 @@ class Initramfs(unittest.TestCase):
                 (repo / name).parent.mkdir(parents=True, exist_ok=True)
                 (repo / name).write_text(name)
             (repo / (names[1] + '.license')).write_text('no image of build-environment has this')
-            subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
-            subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
+            subprocess.run(['git', 'init', '-q'], cwd=repo, env=GIT_ENV, check=True)
+            subprocess.run(['git', 'add', '.'], cwd=repo, env=GIT_ENV, check=True)
             image = {build.SOURCE + name: (0o100644, name.encode()) for name in names} | {build.SOURCE + 'README.md': (0o100644, b'old')}
             self.assertEqual(build.changed_environment(image, repo), [])
             (repo / names[1]).write_text('other')
