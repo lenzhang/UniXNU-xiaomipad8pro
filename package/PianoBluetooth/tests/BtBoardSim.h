@@ -224,7 +224,8 @@ struct Board {
   }
   // The controller's in-band bytes. With RX a plain input (the system sleep) a byte of its own is an edge of gpio27, and it sends
   // only while the host's RTS pad is low.
-  unsigned rxEdges = 0, rfrLag = 0, rfrLate = 0;
+  unsigned rxEdges = 0, rfrLag = 0, rfrLate = 0, breaks = 0;
+  uint64_t padLeft = 0;
   uint64_t rfrLateAt = 0;
   uint64_t lateFrom = 0;
   void inBand()
@@ -363,7 +364,17 @@ struct Board {
       return;
     }
     if (win == kWinTlmm) {
+      const bool had = pinIsEngine(27);
       tlmm[off] = v;
+      // An assumption that fits the tablet (W-639, 2027-01-03: framing lost after every real sleep, never after the test's 100 ms): in a
+      // long sleep the controller lets go of its TX, and the pad without a pull is low. A receiver that already runs when the pad
+      // comes back with its pull-up reads that low as a break: one 0x00.
+      if (had && !pinIsEngine(27)) padLeft = us;
+      if (!had && pinIsEngine(27) && us - padLeft >= 1000000 && padLeft && sActive && clocked() && !loopback()) {
+        rxFifo.push_back(0);
+        sIrq |= 1u << 11;
+        ++breaks;
+      }
       tick();
       return;
     }

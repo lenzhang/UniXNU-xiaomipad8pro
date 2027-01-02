@@ -43,6 +43,7 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
 - From level 2 the driver joins the power tree. At level 5 a system sleep leaves the controller its power, links and accept list, and the
   held file goes on (W-639, `BtSleep.h`). In its in-band sleep a keyboard or mouse wakes the tablet through gpio27 (kernel patch 0238). A
   controller that stays awake, as on a tablet on 2027-01-02, is held by flow control instead and wakes nothing.
+  At the wake the receiver starts only after the pads are the UART's again; before, it lost the framing at every real wake (§6h).
   `machdep.piano_bt_park_test` has the last park's line; root writes 1 there for one without a system sleep. For a controller that is not running or does not
   answer after the sleep, and at the daemon's POSIX H4 close, the teardown is BT_EN low,
   UART stopped, Bluetooth's clock and rail ownership dropped; Wi-Fi keeps its own. A sleep that cut the power, or a fault, retires the daemon's

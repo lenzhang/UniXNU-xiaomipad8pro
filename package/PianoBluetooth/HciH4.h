@@ -11,6 +11,9 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#ifndef KERNEL   // the kernel has its snprintf from libkern, which the driver includes first
+#include <stdio.h>
+#endif
 
 namespace pianobt {
 
@@ -183,12 +186,35 @@ class H4ControllerRx {
       decoder_.feed(raw + seen_, 1, [&](uint8_t type, const uint8_t *packet, size_t bytes) {
         if (type == kH4Event && controllerFailed(packet, bytes))
           fault_ = packet[0] == kEvHardwareError ? Fault::hardware : Fault::vendor;
+        if (fault_ == Fault::hardware) byte_ = bytes > 2 ? packet[2] : 0;
       });
+      if (decoder_.lost()) {
+        fault_ = Fault::framing;
+        byte_ = raw[seen_];
+        for (run_ = 1; seen_ + run_ < have && raw[seen_ + run_] == byte_; ++run_) {}
+      }
+      if (fault_ == Fault::none) ++good_;
       ++seen_;
-      if (decoder_.lost()) fault_ = Fault::framing;
     }
     return ready();
   }
+
+  // Which failure, for the log: the controller's own code, or the byte that starts no packet and how often it came in a row. No other
+  // byte of the stream.
+  int describe(char *out, size_t cap) const
+  {
+    switch (fault_) {
+    case Fault::hardware: return snprintf(out, cap, "Hardware Error, code %02x", byte_);
+    case Fault::vendor: return snprintf(out, cap, "the controller's crash event");
+    case Fault::framing: return snprintf(out, cap, "lost framing, %u x %02x where a packet starts", unsigned(run_), byte_);
+    case Fault::none: break;
+    }
+    return snprintf(out, cap, "none");
+  }
+
+  // The bytes before the failing one (framing) or before the end of the failing event, since the stream began or went on after a sleep.
+  uint64_t good() const { return good_; }
+  void mark() { good_ = 0; }
 
   // The caller compacts only the part of the safe prefix actually consumed.
   void consume(size_t taken) { seen_ -= taken; }
@@ -196,13 +222,16 @@ class H4ControllerRx {
   {
     decoder_.reset();
     seen_ = 0;
+    good_ = 0;
     fault_ = Fault::none;
   }
 
  private:
   H4Decoder decoder_;
-  size_t seen_ = 0;
+  size_t seen_ = 0, run_ = 0;
+  uint64_t good_ = 0;
   Fault fault_ = Fault::none;
+  uint8_t byte_ = 0;
 };
 
 // The host's LE Set Event Mask (0x2001), rewritten to what this controller can do (docs/drivers/bluetooth.md 8.5). Adapted from

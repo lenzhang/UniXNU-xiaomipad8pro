@@ -1637,6 +1637,16 @@ void PianoBluetooth::transportFault(int error)
   // owns the hardware teardown and the system-sleep rail release.
   if (hwCancelled(nullptr) || !qbt_transport_fault(EIO, kOperBaud)) return;
   using Fault = H4ControllerRx::Fault;
+  // Read before the teardown: what failed, where in the stream, and the receiver's latched status (GP_IRQ 0..3, bits 9..12: parity,
+  // framing and break in qcom_geni_serial.c).
+  char what[128];
+  if (error == kBtRxFault) {
+    const int n = gControllerRx.describe(what, sizeof what);
+    snprintf(what + n, sizeof what - size_t(n), ", %llu bytes after the start or the last sleep, UART status %08x",
+             (unsigned long long)gControllerRx.good(), detail::seRd(gB.port, kSIrqStatus));
+  } else {
+    snprintf(what, sizeof what, "%s", bringupErrorName(error));
+  }
   if (error == kBtRxOverrun) {
     setProperty("piano-bt-h4-rx-overruns", ++fRxOverruns, 64);
   } else if (error == kBtRxFault) {
@@ -1651,7 +1661,7 @@ void PianoBluetooth::transportFault(int error)
   const bool stopped = stopController(PowerOff::runtime);
   fBootError = EIO;
   setProperty("piano-bt-state", stopped ? "transport fault: off until the next open" : "transport fault: teardown incomplete");
-  note("bt-path1: H4 fault (%s), endpoint unavailable%s", bringupErrorName(error), stopped ? "" : ", teardown incomplete");
+  note("bt-path1: H4 fault (%s), endpoint unavailable%s", what, stopped ? "" : ", teardown incomplete");
   if (!hwCancelled(nullptr)) qbt_transport_fault_finished();
 }
 
@@ -2351,6 +2361,7 @@ bool PianoBluetooth::parkController()
 void PianoBluetooth::resumeController()
 {
   const uint64_t t0 = nowUs();
+  gControllerRx.mark();
   int error = btResume(gB, gHw, bringupOptions(4, false));
   if (error) {
     if (hwCancelled(nullptr)) return;   // the next sleep or a shutdown has the teardown

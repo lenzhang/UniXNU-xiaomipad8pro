@@ -303,6 +303,15 @@ static void retired(void)
     assert(qbt_transport_park() && bt_tty_session_resume(&bt_tty.session));
     faulted();
     ends();
+    /* Measured on a tablet on 2027-01-03: the resume was good, the stream went on, and 1 ms later its framing was lost. */
+    began();
+    assert(qbt_transport_park());
+    pass(350000);
+    wake(0);
+    assert(!put(complete, sizeof complete, 0) && bt_tty.session.wake == kBtTtyWakeNone);
+    pass(1);
+    faulted();
+    ends();
     /* The same after the writes' 30 s were over, with both results. */
     for (unsigned i = 0; i < 2; ++i) {
         began();

@@ -313,6 +313,27 @@ static void testControllerRx()
     }
   }
 
+  // The log's words: which failure, and where.
+  const auto says = [&](Bytes raw, const char *words, uint64_t before, bool mark) {
+    H4ControllerRx rx;
+    char text[56];
+    CHECK(rx.inspect(good.data(), good.size()) == good.size() && rx.good() == good.size());
+    rx.consume(good.size());
+    if (mark) rx.mark();
+    (void)rx.inspect(raw.data(), raw.size());
+    CHECK(rx.describe(text, sizeof text) == int(std::strlen(words)) && !std::strcmp(text, words));
+    CHECK(rx.good() == before + (mark ? 0 : good.size()));
+    rx.reset();
+    CHECK(!rx.good() && rx.describe(text, sizeof text) == 4 && !std::strcmp(text, "none"));
+  };
+  for (const bool mark : {false, true}) {
+    says({0, 4, 0x10, 1, 0}, "lost framing, 1 x 00 where a packet starts", 0, mark);
+    says({kIbsWakeAck, 0, 0, 0, 4}, "lost framing, 3 x 00 where a packet starts", 1, mark);
+    says({4, 0x0e, 1, 0, 0x80}, "lost framing, 1 x 80 where a packet starts", 4, mark);
+    says({4, 0x10, 1, 0x42, 0}, "Hardware Error, code 42", 3, mark);
+    says({4, 0xff, 2, 1, 9}, "the controller's crash event", 4, mark);
+  }
+
   // Even the longest event stays private until the last parameter. A
   // crash signature at a different offset is ordinary vendor data.
   for (bool crash : {false, true}) {

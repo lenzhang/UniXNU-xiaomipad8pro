@@ -309,6 +309,44 @@ static void held(int ibs, unsigned lag)
   CHECK(chip.wakeInds == wakes + (ibs == 1 ? 2 : 0));   // WAKE_IND only where SLEEP_IND went before
 }
 
+// A linked headset: packets come during the whole sleep and at each step of the UART's way back. The daemon's strict decoder sees none
+// missing and no byte more, at each of two sleeps, whichever way the controller slept.
+static Board *gStepBoard;
+static std::set<int> gSteps;
+static void heldEverywhere(bool inBand)
+{
+  Tablet t;
+  t.b.chip.neverSleeps = !inBand;
+  gStepBoard = &t.b;
+  gSteps.clear();
+  t.hw.step = [](void *, int step, const char *) {
+    gSteps.insert(step);
+    gStepBoard->chip.events.push_back({gStepBoard->chip.chipBaud, kKey});
+    gStepBoard->tick();
+  };
+  H4ControllerRx rx;
+  Bytes want;
+  const unsigned resets = t.b.chip.resets, lost = t.b.lostEvents;
+  for (unsigned i = 0; i < 2; ++i) {
+    if (inBand) CHECK(t.park() == kBtOk);
+    else CHECK(t.park() == kBtNoSleep && t.hold() == kBtOk);
+    for (unsigned s = 0; s < 350; ++s) {
+      if (s % 10 == 0) {
+        t.event(kKey);
+        want += h4(kKey);
+      }
+      t.hw.msleep(t.hw.ctx, 1000);
+    }
+    CHECK(t.resume() == kBtOk && !gB.port.hostAsleep);
+    CHECK((gSteps == std::set<int>{kStepClocks, kStepSeCheck, kStepSource, kStepSeInit, kStepPins}));
+    for (size_t s = 0; s < gSteps.size(); ++s) want += h4(kKey);
+    t.pump(250);   // asleep in band, it asks again only after 100 ms
+    CHECK(t.host == want && t.b.chip.resets == resets && t.b.lostEvents == lost && !t.b.garbage && !t.b.breaks);
+    rx.reset();
+    CHECK(rx.inspect(t.host.data(), t.host.size()) == t.host.size() && rx.fault() == H4ControllerRx::Fault::none);
+  }
+}
+
 static void heldBurst()
 {
   // It has ten milliseconds of packets to send when it is held: it stops at the line, and the rest comes after the sleep.
@@ -589,6 +627,7 @@ int main()
   refusals();
   for (const int ibs : {1, 0})
     for (const unsigned lag : {0u, 16u}) held(ibs, lag);
+  for (const bool inBand : {false, true}) heldEverywhere(inBand);
   heldBurst();
   heldFull();
   heldFaults();

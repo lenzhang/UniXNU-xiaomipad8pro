@@ -867,6 +867,7 @@ inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
 
 // ================================================================================================================ level 3
 // RESUME: after a park (BtSleep.h). The raw stream goes on, so RFR stays not ready until its owner can take it, and nothing is drained.
+// So the receiver starts after the pads are the engine's: what it makes of an input without its pad would be the stream's next byte.
 inline int uartUp(Bringup &b, const Hw &hw, const Options &o, bool resume = false)
 {
   UartState &u = b.uart;
@@ -964,7 +965,8 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o, bool resume = fals
 
   // The engine: Linux's port set-up and line settings (planUart), polled; the receiver started. With loopback when the self test
   // runs (the pins are not the engine's yet, so nothing reaches the controller).
-  announce(hw, kStepSeInit, "SE6: FIFO mode, packing, 115200 8N1, hardware flow control, polled; the receiver started");
+  announce(hw, kStepSeInit, resume ? "SE6: FIFO mode, packing, 8N1 at the speed before the sleep, hardware flow control, polled"
+                                       : "SE6: FIFO mode, packing, 115200 8N1, hardware flow control, polled; the receiver started");
   UartOptions uo;
   uo.baud = o.uartBaud;
   uo.hwFlow = true;
@@ -984,7 +986,7 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o, bool resume = fals
   p.flow = true;
   p.evHead = p.evCount = 0;
   p.dec.reset();
-  portStartRx(p);
+  if (!resume) portStartRx(p);
   if (stop(kStepSeInit)) return u.error;
 
   if (o.loopback) {
@@ -1014,7 +1016,8 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o, bool resume = fals
   }
 
   // The pins to the engine: CTS/RTS pull-down, TX/RX pull-up, 2 mA, function 1 (qup2_se6). Then the line as the engine sees it.
-  announce(hw, kStepPins, "gpio24..27 to qup2_se6 (the DT's pulls, 2 mA); the line state; what the controller sent drained");
+  announce(hw, kStepPins, resume ? "gpio24..27 to qup2_se6 (the DT's pulls, 2 mA); then the receiver started, nothing drained"
+                                    : "gpio24..27 to qup2_se6 (the DT's pulls, 2 mA); the line state; what the controller sent drained");
   for (unsigned i = kPinCts; i <= kPinRx; ++i) {
     const Pin &pin = kPins[i];
     hw.write(hw.ctx, kWinTlmm, pin.gpio * kTlmmStride, pinConfig(pin.pull, pin.function, kUartDriveMa, false),
@@ -1027,7 +1030,10 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o, bool resume = fals
   hw.udelay(hw.ctx, 200);
   u.ios = hw.read(hw.ctx, kWinSe, kGeniIos);
   u.step = kStepPins;
-  if (resume) return kBtOk;
+  if (resume) {
+    portStartRx(p);
+    return kBtOk;
+  }
   p.raw = nullptr;
   for (unsigned i = 0; i < 4; ++i) u.drained += unsigned(portPoll(p));
   p.evHead = p.evCount = 0;

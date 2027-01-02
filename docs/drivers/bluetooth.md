@@ -537,6 +537,34 @@ The sister projects end no process. yzddmr6/onepluspad-2pro-macos (6ee14162) let
 (#261, #424) keeps the file, starts the controller again and then hands bluetoothd an invented HCI Hardware Error event, which it says makes
 it connect its devices again. That would be gentler, but it depends on a receive thread that still runs, and is not tried here.
 
+**Lost framing at the wake (2027-01-03).** Measured on a tablet (v1.3.12-rc8, parked way): after each of four real sleeps of 71 s and more, with
+and without a link, the controller was "back after the sleep" in 3 to 6 ms, and the first read after it ended in `H4 fault`.
+`piano-bt-h4-framing-losses` counted all four; hardware errors, vendor crashes and overruns stayed 0. `piano_bt_park_test=1` (100 ms down, no system
+sleep) never failed.
+
+- Not the cause (read in the code): a resume drains nothing at step 306; RTS stays not ready until the whole UART is up; the speed is the
+  3.2 Mbit/s from before the sleep (the step's text said 115200, now corrected); the decoder keeps its place over the sleep.
+- What differed from the references: our receiver was started at step 304, and the pads became the UART's only at step 306. In yzddmr6's `uartResume` and in
+  Linux (`geni_se_resources_on` selects the pins, `start_rx` comes later) the pads come first. Now ours does so too: pads, 200 µs, receiver, RTS ready.
+- Inferred, not proven: in a longer sleep the controller lets go of its TX. Our parked gpio27 has no pull, so the line is low, and the
+  receiver took the pad's return for a break, one `00`. That fits that 100 ms is not enough. The simulator models it this way.
+- No byte is discarded and nothing is tried again. Linux logs such a byte (`Frame reassembly failed`), drops that buffer and goes on; here
+  it stays a fault, because what was lost with it is not known.
+
+The fault line now says which it was: `bt-path1: H4 fault (lost framing, 1 x 00 where a packet starts, 0 bytes after the start or the last
+sleep, UART status 08000800), endpoint unavailable` (an example), or `Hardware Error, code NN`, or `the controller's crash event`. The byte is the one
+that should have been a packet type; no other byte of the stream is logged. In the status, bits 9 to 12 are parity, framing and break.
+
+| The line says | It means |
+|---|---|
+| `N x 00`, 0 bytes, bit 11 or 12 set | a break on the line: the receiver still sees the line low after the pads are back |
+| another value, 0 bytes | a piece of a packet: bytes were lost at the stop before the sleep or at the start after it |
+| more than 0 bytes | the stream was good after the wake and broke later |
+
+The shared PMU lock that Wi-Fi held in that log is harmless. The 1 ms is ours and only for the optional release at a teardown; Linux waits on a mutex
+without a limit. "Nothing changed" means that the rails stay on and only Bluetooth's ownership is dropped. The next open checks every rail again
+with the usual limit, and the last owner's release turns them off.
+
 **Why nothing wakes the tablet while it is parked.** With RTS high the controller sends nothing, so gpio27 does not move. Its own RTS
 (gpio24) says only that it can receive; H4 has no line for "I have something". With RTS low its first byte would move gpio27, but all it
 sends until the UART runs again is lost, and the resume takes far longer than an event, which is some tens of microseconds. The framing could be found
@@ -598,6 +626,7 @@ parked this way (its `docs/CAPABILITIES.en.md`).
 | The controller's sleep (first; no system sleep) | `sudo sysctl machdep.piano_bt_park_test=1; sleep 3; sysctl -n machdep.piano_bt_park_test`, ten times without a device and ten times with one | `way=in-band` or `way=parked` each time, never `cut`; `n=` up by 1, the device goes on |
 | A retired file (no system sleep) | `pgrep -x bluetoothd; sudo sysctl machdep.piano_bt_park_test=2; sleep 20; pgrep -x bluetoothd; sysctl -n machdep.piano_bt_poll_state`, twice, at least 30 s apart | another pid each time, `ended=` up by 1, the log line above; a linked mouse comes back by itself; bluetoothd below 5 % CPU a minute later |
 | Links over a sleep | a mouse or headphones linked, sleep 5 min, wake by the power key, then the same after 60 min | log: `the controller keeps its power`, `the controller is back after the sleep`; the device goes on or reconnects by itself within seconds; `holds=` up by 1, `retired=` and `cut=` unchanged |
+| AirPods over a sleep | AirPods linked, music on, sleep 20 s, wake by the power key, music goes on; the same after 5 min | `the controller is back after the sleep` without an `H4 fault` after it; `piano-bt-h4-framing-losses` absent or unchanged, `ended=` unchanged; music goes on without connecting by hand |
 | A short sleep (this and the rows below but Drain: only if `way=in-band`) | display off, wait 60 s, press a key | the display lights; log: `the controller keeps its power`, `piano-sleep: … by bluetooth`, `the controller is back after the sleep`; the next key types; `holds=` up by 1, `retired=` unchanged |
 | A long sleep | the same after 60 minutes, the keyboard asleep itself by then | the same; the keyboard may need a second key while it reconnects |
 | Drain | one hour asleep with the keyboard off, and one with Bluetooth off | the two differ by less than 0.1 % of the battery; the first is no worse than about 0.35 %/h |
