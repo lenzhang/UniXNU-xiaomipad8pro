@@ -188,7 +188,8 @@ are tracked in the [hardware backlog](BACKLOG-hardware.md) and [CI guide](ci.md#
 - 27.3's `/usr/share/firmlinks` adds `/pkg`, which k27's fixed list of ten firmlinks lacks (`/pkg` is then the read-only system's
   empty directory); a one-line kernel change if something writes there.
 - The UniXNU profile's root list keeps more kexts (IOGPUFamily, the USB device/host stacks, IOBluetoothFamily, IO80211Family,
-  EndpointSecurity, AppleHIDKeyboard ...); this line keeps the 27.0.1 line's set, whose drivers stand in for the hardware ones.
+  EndpointSecurity, AppleHIDKeyboard ...); this line kept the 27.0.1 line's set then, whose drivers stand in for the hardware ones.
+  EndpointSecurity and others came later: `tooling/kc/kc-keep.txt`.
 - The 27.0.1 seed with the 27.3 system skips the Data migration of an update; a fresh 27.3 seed is step 6.
 
 ## 6. Historical dual-boot entry on the installed ESP (2026-11-13)

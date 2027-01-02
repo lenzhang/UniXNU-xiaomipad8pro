@@ -91,3 +91,9 @@ yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2
 yzddmr6/onepluspad-2pro-macos pull request 858 at 490580ff615646c17072fccf57d9bae7520f336d (BSD-2-Clause-Patent)
   added com.apple.iokit.IOUserEthernet to kernel/config/desktop-kc-keep.txt: vmnet, the network of a virtual machine
   (tooling/native/piano-vm), makes its interface with it. kc-keep.txt takes it.
+
+yzddmr6/onepluspad-2pro-macos at 6544300dadba1bdb82b40c69c8ecd38451fa62d1 and fb47694a300438899c5e001203c158c0c64b5e85 (BSD-2-Clause-Patent)
+  added com.apple.iokit.EndpointSecurity to kernel/config/desktop-kc-keep.txt. kc-keep.txt takes it.
+  tools/build-support/kc/kc-hooks.py and tests/build/test_kc_hooks.py are check-mac-hooks.py and tests/test-check-mac-hooks.py.
+  Piano's changes: the header is the pinned one with our patches unless one is given, a missing input or a collection without a
+  policy is no pass, and release builds run it on the linked collection.

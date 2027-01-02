@@ -170,7 +170,6 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 ## Not available
 
 - **Infrared remote control**: sending is off, because it never worked on a tablet.
-- **Apple's background malware scans (XProtect)**: they need a system component this port does not have.
 - **The NPU for every Core ML model**: Live Text and lifting a subject from its background use it, other models run on the CPU or GPU.
 
 ## Not a fault

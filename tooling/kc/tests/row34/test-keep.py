@@ -41,7 +41,7 @@ class KeepTests(unittest.TestCase):
     def test_the_list_names_each_root_once(self):
         self.assertEqual(len(KEEP), len(set(KEEP)))
         self.assertLessEqual(set(SEVEN), set(KEEP))
-        self.assertFalse([name for name in KEEP if 'endpointsecurity' in name.lower()])
+        self.assertIn('com.apple.iokit.EndpointSecurity', KEEP)     # xprotectd ends at once without it (W-665)
 
     def test_every_file_system_of_apples_collection_is_kept_or_has_a_reason(self):
         # com.apple.filesystems.* of the 27.3.1 mac17j collection (26C91). Its table and the reasons: tooling/kc/README.md.

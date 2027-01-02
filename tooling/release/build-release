@@ -505,6 +505,9 @@ class Release:
         bundle, = (self.stage / 'userland').glob('*.bundle')
         self.run([sys.executable, 'tooling/kc/check-kexts-fit.py', self.stage / 'native-kexts', '--base', self.set['apple_kc'], '--kernel', kernel], 'fit')
         self.run([sys.executable, 'tooling/k27/check-piano-bootargs-kc.py', self.kc, '--kc'], 'link-checks', env)
+        # The kernel has this commit's patches (kernel()): its header is the pinned one with them.
+        self.run([sys.executable, 'tooling/kc/check-mac-hooks.py', self.kc], 'link-checks',
+                 {**env, 'K27_BASELINE_DIR': str(self.set['kernel_baseline']), 'PIANO_PIPELINE_CONFIG': str(self.site.path)})
         self.run([sys.executable, 'tooling/k27/check-gpu-abi-match.py', '--kc', self.kc, '--nam', bundle], 'link-checks', env)
         log(f'trial link and its checks in {time.time() - started:.0f} s')
 

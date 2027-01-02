@@ -27,3 +27,15 @@ NTFS is in neither collection. macOS 27 still has `ntfs.util`, but no extension 
 NTFS either.
 
 `filesystems-fileset-features.json` and `netfs-fileset-features.json` check a linked collection for them.
+
+## EndpointSecurity
+
+`com.apple.iokit.EndpointSecurity` is kept for `xprotectd`, macOS's watch for malware, and for security programs of other makers.
+It brings no library of its own (AMFI and quarantine are kept anyway) and takes 0x368 bytes of `__DATA`. All 536 kernel symbols it
+reaches are in our kernel (26C5035r and 26C91). It needs k27 0248.
+
+Three of its 93 hooks (slots 47 to 49 of `mac_policy_ops`: a thread's state is set, an exception is delivered, a signal handler is
+installed) are newer than our kernel's sources, which never call them. A security program gets no events of these three kinds.
+
+`python3 tooling/kc/check-mac-hooks.py KC` compares the type of every hook of every extension with our kernel's header. Release builds
+run it on the collection they link; run it on Apple's collection of a new macOS version first.

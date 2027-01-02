@@ -178,6 +178,8 @@ driver's firmware empty by its symbol and refuses a touch driver with one tablet
 
 Before the kexts are packed, link them once with the collection the tablets have: `python3 tooling/kc/check-kexts-fit.py KEXTDIR`
 ([Space](kc-space.md#2-the-measuring-tool-toolingk27kc-spacepy)). A release whose kexts do not fit stops the installer on every tablet.
+`python3 tooling/kc/check-mac-hooks.py KC` compares the security hooks of Apple's extensions in a linked collection with our kernel's: one
+of another type stops the kernel at its first call. `build-release` runs both.
 
 Before publishing or testing a packed `DIST` directory on hardware, run
 [rehearse-release.py](../tooling/release/rehearse-release.py):

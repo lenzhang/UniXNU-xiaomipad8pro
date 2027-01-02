@@ -191,9 +191,10 @@ job back without a userland update.
 - `com.apple.mobileactivationd`: crashes while validating factory identity data that only Apple hardware carries; its clients can
   otherwise wait through repeated launches.
 - `com.apple.prngseedd`: no Secure Enclave; `seputil` exits and launchd starts it again every 10 s.
-- `com.apple.security.xprotectd` and `com.apple.endpointsecurity.endpointsecurityd`: held while `EndpointSecurityDriver` is absent.
-  The missing driver is a kernel-panic hazard, and the jobs also respawn after their immediate failures. Keep both off on the
-  current collection.
+- `com.apple.security.xprotectd` and `com.apple.endpointsecurity.endpointsecurityd`: held only while `EndpointSecurityDriver` is
+  absent, as in the collections up to v1.3.11, where both end at once and are started again. Since v1.3.12 (`W-665`, k27 0248) the
+  collection has the driver, and both jobs are released at the next start. `xprotectd` then runs all the time. `endpointsecurityd`
+  is loaded but does not run until a security program of another maker is installed, as on any Mac.
 - `com.apple.fairplayd` and `com.apple.lskdd`: held only while `com_apple_driver_FairPlayIOKit` is absent, avoiding their 10 s
   failure loops. A collection with that driver releases both automatically.
 - `com.apple.AppSSODaemon` and `com.apple.security.cryptexd`: each ends at every start (pad1, 2026-12-28). The login window waits for
@@ -778,7 +779,7 @@ where it lives).
 
 All five are event-driven user-facing services with no idle timer of their own. The genuinely noisy, broken or useless jobs keep
 their suppression, before and after: `passd` (piano-passd-policy), `mobileactivationd` (force-enabled bootout), the labels the boot
-quiet policy still holds and `xprotectd`. Battery history uses the stock power log services.
+quiet policy still holds. Battery history uses the stock power log services.
 Fresh desktop seeds drop inherited disables for `com.apple.PerfPowerServices` and
 `com.apple.PerfPowerServicesExtended`. On retained Data, PianoHelper runs `piano-battery-history`
 once to retire the old desktop set or the disabled pair. An isolated disable stays in place.

@@ -17,8 +17,8 @@
 com.apple.watchdogd  # no IOWatchdog on this board: traps at every start, and the kernel panics when a running one is stopped
 com.apple.mobileactivationd  # crashes validating a factory identity (UIK, UCRT) only Apple hardware carries; lskdd and App Store hang on it
 com.apple.prngseedd  # seputil finds no Secure Enclave and exits; started again every 10 s
-com.apple.security.xprotectd EndpointSecurityDriver  # EndpointSecurity is absent and its clients can panic the kernel; xprotectd also respawns every 10 s
-com.apple.endpointsecurity.endpointsecurityd EndpointSecurityDriver  # same absent driver and kernel-panic hazard; exits 35, started again every 30-70 s
+com.apple.security.xprotectd EndpointSecurityDriver  # ends at once without the driver, which kernel collections before v1.3.12 lack; started again every 10 s
+com.apple.endpointsecurity.endpointsecurityd EndpointSecurityDriver  # same driver: exit 35, started again every 30-70 s
 com.apple.fairplayd com_apple_driver_FairPlayIOKit  # exits without the FairPlay driver; started again every 10 s (360 an hour)
 com.apple.lskdd com_apple_driver_FairPlayIOKit  # same driver: exit 92 every 10 s
 com.apple.AppSSODaemon  # aborts at every start (PlatformSSOCore takes a NULL string); the login window waits for it behind the boot logo
