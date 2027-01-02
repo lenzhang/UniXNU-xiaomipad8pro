@@ -627,6 +627,15 @@ def display_scale_tests(tmp, plan):
           [(1800, 1202), (1600, 1068), (1400, 935), (1200, 801), (1000, 668)],
           'HiDPI point dimensions, including all three odd pixel heights')
 
+    # The maker's measured matrix for both panels, XYZ to panel RGB (lcm_array, /odm/etc/mdss_dsi_p81_*_vid_mi.xml). Each primary and
+    # the white, taken through it from the override's numbers, must be that one channel of the panel, and all three equally.
+    lcm = ((3.18020013778823, -1.33485852025382, -0.525944903273713), (-0.738722345742797, 1.61454541467235, 0.0634813982173785),
+           (0.018280308219805, -0.0692271509463269, 0.855379964771293))
+    for color, want in (('Red', (1, 0, 0)), ('Green', (0, 1, 0)), ('Blue', (0, 0, 1)), ('White', (1, 1, 1))):
+        x, y = (override.get(f'Display{color}Point{axis}', 0) for axis in 'XY')
+        rgb = [sum(a * b for a, b in zip(row, (x, y, 1 - x - y))) for row in lcm]
+        check(all(abs(have / max(max(rgb), 1e-9) - w) < 0.002 for have, w in zip(rgb, want)), f"the panel's measured {color.lower()} is told to ColorSync")
+
 
 def charge_default_tests(tmp):
     rig = Rig(tmp, '/bin/sh')

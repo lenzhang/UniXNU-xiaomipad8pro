@@ -8,6 +8,25 @@
     <integer>1552</integer>
     <key>DisplayProductID</key>
     <integer>1970170734</integer>
+    <!-- The panel's own colours. With an override that leaves them out, macOS writes the panel's profile with sRGB's primaries,
+         and sRGB content is shown too saturated. Source: the matrix the maker measured for this panel (XYZ to panel RGB,
+         lcm_array in /odm/etc/mdss_dsi_p81_35_02_0b_dualdsi_dsc_vid_mi.xml, the same in the file of the 42_02_0a panel), inverted. -->
+    <key>DisplayRedPointX</key>
+    <real>0.6791</real>
+    <key>DisplayRedPointY</key>
+    <real>0.3103</real>
+    <key>DisplayGreenPointX</key>
+    <real>0.2871</real>
+    <key>DisplayGreenPointY</key>
+    <real>0.6652</real>
+    <key>DisplayBluePointX</key>
+    <real>0.1499</real>
+    <key>DisplayBluePointY</key>
+    <real>0.0366</real>
+    <key>DisplayWhitePointX</key>
+    <real>0.296</real>
+    <key>DisplayWhitePointY</key>
+    <real>0.3157</real>
     <!-- GopModes.h panel eighths, in backing pixels. Leave IOGFlags unset
          so WindowServer keeps the generated modes alongside these sizes. -->
     <key>scale-resolutions</key>

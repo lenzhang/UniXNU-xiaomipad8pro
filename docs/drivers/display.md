@@ -236,6 +236,13 @@ runs the swap queue and user client; the driver supplies `swap_begin`/`program_h
 `native-display-8bit-scanout-design.md` §1), `fb-gpu=1` (GPU copy fallback), `dpu=2` (readout only), `dpu-scanout=2`
 (direct, off by default), `backlight=1`. Gamut sRGB (P3 gives the unscannable `'b3a8'`).
 
+The driver's own attributes still say sRGB. What macOS writes into the panel's colour profile comes from the display override
+(`tooling/userland/display/DisplayProductID-756e6b6e`): `/usr/libexec/colorsync.displayservices` reads `Display{Red,Green,Blue,White}PointX/Y`
+and replaces a stored profile whose tags differ. The numbers are the maker's measurement of this panel, the inverse of `lcm_array` in
+`/odm/etc/mdss_dsi_p81_35_02_0b_dualdsi_dsc_vid_mi.xml` (the `42_02_0a` panel's file has the same): red 0.679/0.310, green 0.287/0.665,
+blue 0.150/0.037, white 0.296/0.316. The maker's own sRGB table for the panel (`disp0/…/miLut_0.txt`) sends full red as 3387/124/55 of
+4095; without the override's numbers macOS sent 4095/0/0.
+
 ### 7. Kernel archive / component
 
 `components`: `GopFramebuffer` (pinned), board glue `build-gop-legacy-display-27.py` as in UniXNU-sheng
