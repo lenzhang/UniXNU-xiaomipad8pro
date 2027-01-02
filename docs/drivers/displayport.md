@@ -28,8 +28,18 @@ the UPSTREAM records of PianoDpu, PianoDp, NativeGopDisplay, PianoAudio and Pian
 ### Mirroring (`W-580`, 2027-01-01; host-tested, not yet run on the tablet)
 
 With "Mirror for" on, the external display keeps its own mode. WindowServer draws the desktop once more for it, scaled by the GPU, into
-two pictures of its size ("CA Clone Surface"), and hands them over as the whole frame. Our output neither scales nor turns anything, and
-a 3:2 desktop on a 16:9 display has bars at its sides, drawn by WindowServer.
+two pictures ("CA Clone Surface"). Our output neither scales, places nor turns anything, so it has to be told to send them at the size
+of the mode: the display publishes `FullFrameRequired` = 1 in `IOMFBNumLayers` (`W-593`; the panel does not). A 3:2 desktop on a 16:9
+display then has bars at its sides, drawn by WindowServer.
+
+Without the key (v1.3.9 and older) the pictures have only the size that fits, 1618 x 1080 on a 1920 x 1080 display, with a place on the
+screen for the display hardware to put them. The driver takes a desktop only at the size of the mode, so the external display is black
+while it mirrors. An extended desktop has the size of the mode anyway.
+
+The key does not change how an extended desktop is drawn. Besides mirroring, Core Animation (QuartzCore 27.3, 26C60) reads it for display
+rotation and overscanned modes, which we do not publish; for the HDR metadata of a display in a Dolby Vision or PQ mode, and ours are
+8-bit RGB; and for the gain map of an HDR photo, where a layer with one no longer counts as covering what is below it: more drawing, the
+same picture.
 
 In a user's recording (v1.3.7, 1920 x 1080) mirroring ran for about 35 s, and in that time a picture ended 19 times in the GPU wait
 limit, each 1.8 to 1.9 s after the one before; the external display got one to sixteen pictures in 10 s. No display, link or memory error
