@@ -153,6 +153,24 @@ void framing()
   reject(many);
 }
 
+// Iris codes whole macroblocks and names the rest in the SPS, on the right as at the bottom (Linux iris_hfi_gen2_command.c,
+// crop offsets of the bitstream port). Only the crop of the session's own size is its picture.
+void cropping()
+{
+  const auto accepted = [](uint32_t width, uint32_t height, const uint8_t *set, size_t bytes) {
+    Geometry g;
+    assert(g.configure(width, height));
+    AvcFraming encoder;
+    encoder.expect(AvcHigh, Level50, g);
+    const auto idr = annex({NalView(set, bytes), pps, idr0});
+    Bytes out(idr.size() + 64);
+    return encoder.convert(idr.data(), idr.size(), out.data(), out.size()).sync;
+  };
+  assert(accepted(1920, 1080, sps, sizeof sps) && accepted(1400, 934, sps1400, sizeof sps1400));
+  for (const auto [width, height] : {std::pair{1408u, 934u}, {1400u, 944u}, {1402u, 934u}, {1398u, 934u}, {1400u, 932u}})
+    assert(!accepted(width, height, sps1400, sizeof sps1400));
+}
+
 void copyBiPlanar(uint32_t width, uint32_t height, bool uvFirst, bool tenBit = false)
 {
   Geometry g;
@@ -270,6 +288,7 @@ void bgraEdges()
 int main()
 {
   framing();
+  cropping();
   bgraEdges();
   copyBiPlanar(1920, 1080, false);
   copyBiPlanar(320, 240, true);

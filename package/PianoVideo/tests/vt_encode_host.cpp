@@ -151,6 +151,7 @@ Bytes accessUnit(bool first)
   // Use the selected level with the size-specific test parameter sets. A slice
   // header names its picture's sets and frame, never the picture's size, so the slices stay the 1080p fixture's.
   const auto &sets = iris.preparedGeometry.width == 3840 ? encfixture::sets4k
+                     : iris.preparedGeometry.width == 1400 ? encfixture::sets1400
                      : iris.preparedGeometry.width == 1280 ? encfixture::sets720 : encfixture::sets1080p;
   const bool fullRange = iris.preparedSettings.fullRange;
   if (first) {
@@ -254,6 +255,7 @@ int piano_video_native_encoder_prepare(uint32_t sid,const enc::Settings *setting
   assert(settings->codec == iris.encoderCodec);
   // 1280x720 is narrow for both codecs; 3840x2160 only with the codec's wide flag (piano_video_native_wide_*).
   assert((width == geometry.width && height == geometry.height) || (width == 1280 && height == 720) || (width == 640 && height == 480) ||
+         (width == 1400 && height == 934) ||
          (((settings->codec == enc::CodecEncodeHevc && iris.wideHevc) ||
            (settings->codec == enc::CodecEncodeAvc && iris.wideAvc)) && (width == 3840 || width == 4096) && height == 2160));
   if (!enc::admitted(*settings)) return kErrArgument;
@@ -521,7 +523,7 @@ struct Harness {
     put32(dimensions.data()+4, height);
     parameter(b, cc(",vdi"), cc("=wxh"), dimensions);
     assert(!send(b));
-    expectAttributes(width, height, tenBit, true);
+    expectAttributes(width & ~1u, height & ~1u, tenBit, true);
     expect(cc("esta"), 0);
   }
   void expectAttributes(uint32_t width, uint32_t height, bool tenBit, bool starting = false) {
@@ -708,7 +710,7 @@ void bootOverrides()
   }
   iris.args = Enabled;
   Harness h;
-  assert(!h.send(h.createRequest(cc("avc1"), "paravirtualized:com.unixnu.pianovideo.encoder.avc")));
+  assert(!h.send(h.createRequest(cc("avc1"), "paravirtualized:" PIANO_VT_ENCODER_AVC)));
   h.expect(cc("+enc"), vtencode::Unsupported);
 }
 
@@ -1589,10 +1591,31 @@ void directIOSurfaceSize(unsigned width, unsigned height) {
   }
 }
 
+// An odd size becomes the even one below it, as on a Mac (measured there: 1401x935 gives a 1400x934 stream). VideoToolbox hands over
+// pictures of the size the attributes name.
+void oddSize() {
+  for (const auto [width, height] : {std::pair{1401u, 935u}, {1401u, 934u}, {1400u, 935u}}) {
+    iris.args = Enabled;
+    Harness h;
+    h.create(false, nullptr, width, height);
+    h.control(cc("epfr"), 0);
+    assert(iris.preparedGeometry.width == 1400 && iris.preparedGeometry.height == 934);
+    const EncoderSurfaceFixture pixels(1400, 934, enc::k420v, 128, false, false, &iris.preparedGeometry);
+    paddedSource = &pixels;
+    assert(!h.send(h.frame(), SurfaceID));
+    h.expect(cc("efrm"), 0);
+    const auto [id, sample] = h.emission(0, true);
+    assert(!sample.empty() && !h.ack(id));
+    h.close();
+  }
+  paddedSource = nullptr;
+}
+
 void directIOSurfaceInput() {
   const bool wide = iris.wideAvc;
   iris.wideAvc = true;
   directIOSurfaceSize(1280, 720);
+  directIOSurfaceSize(1400, 934);   // no multiple of 16 on either side: cropped on the right and at the bottom
   directIOSurfaceSize(1920, 1080);
   directIOSurfaceSize(3840, 2160);
   iris.wideAvc = wide;
@@ -2237,6 +2260,7 @@ int main(int argc, char **argv)
   convertedInput();
   paddedIOSurfaceInput();
   directIOSurfaceInput();
+  oddSize();
   planarFullRangeInput();
   ownedSourceInput();
   probePressure(false);

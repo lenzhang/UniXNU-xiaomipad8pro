@@ -11,12 +11,13 @@ extern "C" unsigned pmap_cache_attributes(ppnum_t);
 #endif
 #include "../VideoEncodeHEVC.h"
 #include "PianoVideoVTContract.h"
+#include "PianoVideoVTEncoderNames.h"
 
 namespace pianovideo::vtencode {
 using namespace vtwire;
 using namespace enc;
-constexpr char HostID[] = "com.unixnu.pianovideo.encoder.avc";
-constexpr char HevcHostID[] = "com.unixnu.pianovideo.encoder.hevc";
+constexpr char HostID[] = PIANO_VT_ENCODER_AVC;
+constexpr char HevcHostID[] = PIANO_VT_ENCODER_HEVC;
 constexpr int Unsupported = -12900, ReadOnly = -12901, Parameter = -12902, InvalidSession = -12903,
               Allocation = -12904, Malfunction = -12912, Busy = -12915;
 constexpr uint32_t Version = 6, MessageLimit = 0x4000, Continuation = 0x10;

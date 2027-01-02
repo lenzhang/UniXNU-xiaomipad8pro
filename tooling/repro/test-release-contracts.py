@@ -167,7 +167,7 @@ class ManifestContracts(unittest.TestCase):
                                  or stage.BUNDLED_AGENT.fullmatch(dest)
                                  or stage.view_job(dest)
                                  or (dest.startswith(('/Applications/', '/Library/PreferencePanes/', '/Library/Input Methods/',
-                                                       '/Library/Security/SecurityAgentPlugins/'))
+                                                       '/Library/Security/SecurityAgentPlugins/', '/Library/Video/Plug-Ins/'))
                                      and '/Contents/' in dest and '/Contents/MacOS/' not in dest))
                     job = entry['kind'] in ('agent', 'daemon')
                     self.assertEqual(entry['mode'], '0644' if job or data_file else '0755')

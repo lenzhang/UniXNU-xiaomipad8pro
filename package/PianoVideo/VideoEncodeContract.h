@@ -332,7 +332,7 @@ public:
         if (bool(s.color & kColorFullRange) != fullRange || s.profile != profileIdc || s.level != levelIdc ||
             s.codedWidth != expected.codedWidth ||
             s.codedHeight != expected.codedHeight || s.width != expected.width || s.height != expected.height ||
-            s.left || s.top || s.right || s.bottom != expected.codedHeight - expected.height)
+            s.left || s.top)   // the sizes above leave right and bottom no choice: the padding to whole macroblocks
           return {};
         memcpy(incoming.sps, p, n);
         incoming.spsBytes = n;

@@ -156,6 +156,9 @@ HAL_PLUGINS = '/Library/Audio/Plug-Ins/HAL'
 HAL_BUNDLE_FILE = re.compile(r'/Library/Audio/Plug-Ins/HAL/[A-Za-z0-9_-]+\.driver/Contents/(?:Info\.plist|(?:MacOS|Resources|_CodeSignature)/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)')
 AUTH_PLUGINS = '/Library/Security/SecurityAgentPlugins'
 AUTH_PLUGIN_FILE = re.compile(r'/Library/Security/SecurityAgentPlugins/[A-Za-z0-9_-]+\.bundle/Contents/(?:Info\.plist|(?:MacOS|Resources|_CodeSignature)/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)')
+# An encoder bundle's files (VideoToolbox scans this directory; unit piano-video-encoders), sealed like the two above.
+VIDEO_PLUGINS = '/Library/Video/Plug-Ins'
+VIDEO_PLUGIN_FILE = re.compile(r'/Library/Video/Plug-Ins/[A-Za-z0-9_-]+\.bundle/Contents/(?:Info\.plist|(?:MacOS|_CodeSignature)/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)')
 # The device's own CDSP files PianoFastrpc opens (package/PianoFastrpc/PianoFastrpcPlan.h, PF_LIBDIR_STAGED: the unsigned PD's
 # shell and the libc++ pair, the driver's second library directory when piano-fastrpc-libdir's has none). Only the owner's
 # local copy of the stock dsp_a set may use these Data destinations (add_npu_runtime): the bytes are never in this checkout,
@@ -416,7 +419,7 @@ def load_manifest(path, on=(), off=()):
     ready_files = {f['dest']: f for unit in units if not unit['planned'] for f in unit['files']}
     bundles = {dest.split('/Contents/', 1)[0] for dest in ready_files
                if dest.startswith(('/Applications/', '/Library/PreferencePanes/', '/Library/Input Methods/',
-                                   f'{AUTH_PLUGINS}/')) and '/Contents/' in dest}
+                                   f'{AUTH_PLUGINS}/', f'{VIDEO_PLUGINS}/')) and '/Contents/' in dest}
     for bundle in sorted(bundles):
         seal = f'{bundle}/Contents/{CODE_RESOURCES}'
         if seal not in ready_files:
@@ -481,7 +484,7 @@ def dest_kind(dest):
     if not WORD.fullmatch(dest) or not base or base.startswith('.') or '..' in dest.split('/'):
         return None
     return DIRS.get(parent) or ('file' if GPU_BUNDLE_FILE.fullmatch(dest) or HAL_BUNDLE_FILE.fullmatch(dest) or
-                                AUTH_PLUGIN_FILE.fullmatch(dest) or
+                                AUTH_PLUGIN_FILE.fullmatch(dest) or VIDEO_PLUGIN_FILE.fullmatch(dest) or
                                 CAMERA_BUNDLE_FILE.fullmatch(dest) or PREFPANE_FILE.fullmatch(dest) or SETTINGS_APP_FILE.fullmatch(dest) or
                                 REMOTE_APP_FILE.fullmatch(dest) or RECOGNIZEME_FILE.fullmatch(dest) or BUNDLED_AGENT.fullmatch(dest) or
                                 dest in NPU_DATA or dest == NPU_SKEL else None)
@@ -506,7 +509,7 @@ def check_file(f, unit, problems):
         problems.append(f'{where}: dest must be a file directly in {", ".join(DIRS)}, or a Metal plugin bundle\'s '
                         f'({GPU_BUNDLES}/<name>.bundle/Contents/Info.plist, MacOS/<file>, Resources/<file>), or a HAL plug-in\'s '
                         f'({HAL_PLUGINS}/<name>.driver/Contents/Info.plist, MacOS/<file>, Resources/<file>, _CodeSignature/<file>), or an '
-                        f'authorization plugin\'s ({AUTH_PLUGINS}/<name>.bundle/Contents/...), or a '
+                        f'authorization plugin\'s ({AUTH_PLUGINS}/<name>.bundle/Contents/...), or an encoder bundle\'s ({VIDEO_PLUGINS}/<name>.bundle/Contents/...), or a '
                         f'preference pane\'s (/Library/PreferencePanes/<name>.prefPane/Contents/...) or the settings app\'s or the '
                         f'remote app\'s (/Applications/PianoRemote.app/Contents/...), or the touch keyboard\'s ({INPUT_METHOD}/Contents/...)')
         kind = 'file'

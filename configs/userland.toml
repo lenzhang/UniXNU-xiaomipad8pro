@@ -401,8 +401,36 @@ dest = "/usr/local/bin/piano-torch"
 mode = "0755"
 
 [[unit]]
+name = "piano-video-encoders"
+about = "Leads the names Mac apps ask VideoToolbox's encoders by (Apple's H.264 and HEVC hardware encoders, and the low latency ones) to the tablet's encoder (GitHub #65, docs/drivers/video.md section 21); a bundle of names that encodes nothing itself"
+default_on = true
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-video-encoders/build.sh", "out/piano-video-encoders"]
+output = "out/piano-video-encoders/PianoVideoEncoders.bundle/Contents/MacOS/PianoVideoEncoders"
+inputs = ["tooling/native/piano-video-encoders/*.*", "package/PianoVideo/vt/PianoVideoVTEncoderNames.h"]
+dest = "/Library/Video/Plug-Ins/PianoVideoEncoders.bundle/Contents/MacOS/PianoVideoEncoders"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-video-encoders/Info.plist"
+build = "copy"
+dest = "/Library/Video/Plug-Ins/PianoVideoEncoders.bundle/Contents/Info.plist"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-video-encoders/build.sh", "out/piano-video-encoders"]
+output = "out/piano-video-encoders/PianoVideoEncoders.bundle/Contents/_CodeSignature/CodeResources"
+inputs = ["tooling/native/piano-video-encoders/*.*", "package/PianoVideo/vt/PianoVideoVTEncoderNames.h"]
+dest = "/Library/Video/Plug-Ins/PianoVideoEncoders.bundle/Contents/_CodeSignature/CodeResources"
+mode = "0644"
+trust = false
+
+[[unit]]
 name = "vtenc-probe"
-about = "Iris E2 check (docs/drivers/video-encode-e2-analysis.md): vtenc-probe --list | [--codec avc|hevc] [--require-hw] [--format 420v|420f|BGRA]; public VTCompressionSession encode plus decode-back, one VTENC line per result; nothing runs unless invoked"
+about = "Iris E2 check (docs/drivers/video-encode-e2-analysis.md): vtenc-probe --list | [--codec avc|hevc] [--require-hw] [--format 420v|420f|BGRA]; public VTCompressionSession encode plus decode-back, one VTENC line per result; --asks: every way a Mac app asks for an encoder, PASS when each gets a Mac's answer; nothing runs unless invoked"
 default_on = true
 
 [[unit.file]]

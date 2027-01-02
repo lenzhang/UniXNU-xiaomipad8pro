@@ -481,7 +481,7 @@ mkdirs() {
 
 # bundle_dirs DEST: the directories of DEST's plugin bundle, from DEST's parent up to the bundle root (none outside a bundle)
 bundle_dirs() {
-  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Library/Security/SecurityAgentPlugins/*.bundle/*|/Library/PreferencePanes/*.prefPane/*|/Applications/PianoCamera.app/*|/Applications/PianoTabletSettings.app/*|/Applications/PianoMonitor.app/*|/Applications/RecognizeMe.app/*|"/Library/Input Methods/PianoTouchKeyboard.app"/*) ;; *) return 0 ;; esac
+  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Library/Security/SecurityAgentPlugins/*.bundle/*|/Library/Video/Plug-Ins/*.bundle/*|/Library/PreferencePanes/*.prefPane/*|/Applications/PianoCamera.app/*|/Applications/PianoTabletSettings.app/*|/Applications/PianoMonitor.app/*|/Applications/RecognizeMe.app/*|"/Library/Input Methods/PianoTouchKeyboard.app"/*) ;; *) return 0 ;; esac
   bd=$(dirname "$1")
   while [ "$bd" != / ]; do
     echo "$bd"

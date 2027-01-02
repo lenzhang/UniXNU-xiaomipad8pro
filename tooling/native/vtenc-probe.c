@@ -11,6 +11,7 @@
 //   vtenc-probe [--codec avc|hevc] [--size WxH] [--fps N] [--frames N]
 //               [--format 420v|420f|BGRA|p010] [--require-hw] [--no-hw] [--encoder ID]
 //               [--props none|app] [--force-idr N] [--supported] [--out FILE]
+//   vtenc-probe --asks    every way a Mac app asks for an encoder, against the answers of a Mac (docs/drivers/video.md section 21)
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -359,8 +360,95 @@ static int encode(int argc, char **argv)
   return pass ? 0 : 1;
 }
 
+// --asks: one session and one frame for every way an application asks (GitHub #65). Each row names the encoder a Mac answers with
+// (measured on an M5 Pro, macOS 27.2.1). Ours may carry VideoToolbox's "paravirtualized:" in front, and must be a hardware encoder
+// where the Mac's is one; a Mac calls its low latency encoder no hardware one, so that is only printed.
+typedef struct { int frames, error; CMVideoDimensions size; } Answer;
+static void answered(void *ref, void *frame, OSStatus st, VTEncodeInfoFlags flags, CMSampleBufferRef sb)
+{
+  (void)frame; (void)flags;
+  Answer *a = ref;
+  if (st || !sb) { a->error = st ? st : -1; return; }
+  a->frames++;
+  a->size = CMVideoFormatDescriptionGetDimensions(CMSampleBufferGetFormatDescription(sb));
+}
+
+static bool ask(const char *question, bool hevc, int w, int h, OSType fmt, CFStringRef key1, CFTypeRef value1, CFStringRef key2,
+                const char *macId, bool macHardware)
+{
+  const void *keys[] = {key1, key2}, *values[] = {value1, kCFBooleanTrue};
+  CFDictionaryRef spec = CFDictionaryCreate(NULL, keys, values, key2 ? 2 : 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  VTCompressionSessionRef s = NULL;
+  Answer a = {0};
+  char id[256] = "-";
+  OSStatus submit = 0;
+  bool hardware = false;
+  const OSStatus created = VTCompressionSessionCreate(NULL, w, h, hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, spec, NULL, NULL,
+                                                      answered, &a, &s);
+  CFRelease(spec);
+  if (!created) {
+    CFTypeRef v = NULL;
+    VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    if (!VTSessionCopyProperty(s, kVTCompressionPropertyKey_EncoderID, NULL, &v)) text(v, id, sizeof id);
+    if (v) CFRelease(v);
+    v = NULL;
+    VTSessionCopyProperty(s, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &v);
+    hardware = v == kCFBooleanTrue;
+    if (v) CFRelease(v);
+    CVPixelBufferRef frame = make_frame(w, h, fmt, 0);
+    submit = frame ? VTCompressionSessionEncodeFrame(s, frame, CMTimeMake(0, 60), kCMTimeInvalid, NULL, NULL, NULL) : -1;
+    if (!submit) submit = VTCompressionSessionCompleteFrames(s, kCMTimeInvalid);
+    VTCompressionSessionInvalidate(s);   // no callback after this: the answer is this function's
+    CFRelease(s);
+    if (frame) CVPixelBufferRelease(frame);
+  }
+  const char *prefix = "paravirtualized:", *bare = strncmp(id, prefix, strlen(prefix)) ? id : id + strlen(prefix);
+  const bool good = !created && !submit && !a.error && a.frames == 1 && a.size.width == (w & ~1) && a.size.height == (h & ~1) &&
+                    !strcmp(bare, macId) && (hardware || !macHardware);
+  line("ask", "%s codec=%s %s: create=%d submit=%d frames=%d error=%d size=%dx%d hw=%d encoder=%s", good ? "ok  " : "FAIL", hevc ? "hevc" : "avc",
+       question, (int)created, (int)submit, a.frames, a.error, a.size.width, a.size.height, hardware, id);
+  return good;
+}
+
+static int asks(void)
+{
+  const CFStringRef need = kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+                    want = kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+                    low = kVTVideoEncoderSpecification_EnableLowLatencyRateControl, name = kVTVideoEncoderSpecification_EncoderID;
+  const OSType nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, full = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+               p010 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, bgra = kCVPixelFormatType_32BGRA;
+  int good = 0, all = 0;
+  for (int hevc = 0; hevc < 2; ++hevc) {
+    const char *hw = hevc ? "com.apple.videotoolbox.videoencoder.ave.hevc" : "com.apple.videotoolbox.videoencoder.ave.avc";
+    const char *rt = hevc ? "com.apple.videotoolbox.videoencoder.hevc.rtvc" : "com.apple.videotoolbox.videoencoder.h264.rtvc";
+    CFStringRef hwName = CFStringCreateWithCString(NULL, hw, kCFStringEncodingASCII);
+    const struct { const char *question; int w, h; OSType fmt; CFStringRef key1; CFTypeRef value1; CFStringRef key2; const char *id; bool hardware; } rows[] = {
+      {"hardware required", 1920, 1080, nv12, need, kCFBooleanTrue, NULL, hw, true},
+      {"hardware required, full range", 1920, 1080, full, need, kCFBooleanTrue, NULL, hw, true},
+      {"hardware required, 10 bit", 1920, 1080, p010, need, kCFBooleanTrue, NULL, hw, true},
+      {"hardware required, 3200x2136 BGRA", 3200, 2136, bgra, need, kCFBooleanTrue, NULL, hw, true},
+      {"hardware required, 2800x1868", 2800, 1868, nv12, need, kCFBooleanTrue, NULL, hw, true},
+      {"hardware required, 2560x1708", 2560, 1708, nv12, need, kCFBooleanTrue, NULL, hw, true},
+      {"hardware required, 1400x934", 1400, 934, nv12, need, kCFBooleanTrue, NULL, hw, true},
+      {"hardware required, 1401x935", 1401, 935, bgra, need, kCFBooleanTrue, NULL, hw, true},
+      {"Apple's name of the encoder", 1920, 1080, nv12, name, hwName, NULL, hw, true},
+      {"Apple's name, hardware required", 1920, 1080, nv12, name, hwName, need, hw, true},
+      {"low latency", 1920, 1080, nv12, low, kCFBooleanTrue, NULL, rt, false},
+      {"low latency, hardware required", 1920, 1080, nv12, low, kCFBooleanTrue, need, rt, false},
+      {"low latency, hardware wanted, BGRA", 1920, 1080, bgra, low, kCFBooleanTrue, want, rt, false},
+      {"low latency, 1400x934", 1400, 934, nv12, low, kCFBooleanTrue, NULL, rt, false},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; ++i, ++all)
+      good += ask(rows[i].question, hevc, rows[i].w, rows[i].h, rows[i].fmt, rows[i].key1, rows[i].value1, rows[i].key2, rows[i].id, rows[i].hardware);
+    CFRelease(hwName);
+  }
+  line("result", "%s %d of %d asks answered as a Mac answers them", good == all ? "PASS" : "FAIL", good, all);
+  return good == all ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
+  if (argc == 2 && !strcmp(argv[1], "--asks")) return asks();
   if (argc > 1 && !strcmp(argv[1], "--list")) return list_encoders();
   return encode(argc, argv);
 }

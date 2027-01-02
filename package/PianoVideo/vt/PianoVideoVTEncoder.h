@@ -907,7 +907,8 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     if (s.configured || s.estaRequest) return answer(InvalidSession);
     if (!dimensions) return answer(Parameter);
     enc::Geometry g;
-    const int rc = admitDimensions(s.settings.codec, be32(dimensions), be32(dimensions + 4),
+    // 4:2:0 has no odd size: a Mac's encoder takes the even one below it, and the attributes ask VideoToolbox for pictures of that size.
+    const int rc = admitDimensions(s.settings.codec, be32(dimensions) & ~1u, be32(dimensions + 4) & ~1u,
                                    s.isHevc() ? piano_video_native_wide_hevc() : piano_video_native_wide_avc(), g);
     if (rc) return answer(rc);
     s.geometry = g;

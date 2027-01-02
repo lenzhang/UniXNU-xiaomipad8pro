@@ -1,5 +1,8 @@
 # Iris E1 720p/1080p scaling and VideoToolbox E2 contract analysis
 
+> Dated analysis. The encoder has been on by default since 2026-12-27, and it is published under Apple's names since W-651
+> ([video.md section 21](video.md#21-how-a-mac-app-asks-for-an-encoder-w-651)). "Opt-in", "daily" and `com.unixnu.pianovideo.encoder.*` below are the state of 2026-11.
+
 The 2026-11-27 audit used the macOS 27.3 arm64e cache and Linux Iris
 **K = `yzddmr6/linux-sm8750-piano b5100d5f2e0bb80e1191d521a48596674608eb3d`**.
 The 2026-11-28 host follow-up audits the opt-in encoder peer on branch

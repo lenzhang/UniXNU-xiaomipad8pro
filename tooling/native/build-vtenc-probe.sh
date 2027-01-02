@@ -14,5 +14,6 @@ xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
 "$O" --list | grep -q 'VTENC encoder codec=avc1'
 "$O" --encoder com.apple.videotoolbox.videoencoder.h264 --frames 12 --force-idr 6 | tee /dev/stderr | grep -q 'VTENC result PASS'
 "$O" --encoder com.apple.videotoolbox.videoencoder.h264 --frames 6 --format BGRA | grep -q 'VTENC result PASS'
+{ "$O" --asks || true; } | tail -1   # PASS on a Mac with a hardware encoder; a virtual one has none
 codesign -dvvv "$O" 2>&1 | grep -E '^CDHash='
 printf 'Built %s\n' "$O"

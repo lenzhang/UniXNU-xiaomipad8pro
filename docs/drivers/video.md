@@ -18,10 +18,11 @@
   [November 26 RAM results](../results-2026-11-26.md#efi-memory-battery-and-video) · [4K admission and qualification on both units](video-4k-qualification.md)
 
 See the [pending AVC cancellation analysis for `ram16g-hevc1`](video-hevc-cancel.md).
-The opt-in E1 H.264 encode self-test is host-tested and built for arm64e. Tablet qualification is pending.
-[E1 integration and qualification](video-encode-e1.md) · [Hardware backlog, B10](../BACKLOG-hardware.md#2-backlog-b1b15)
+The hardware encoder for H.264 and HEVC is on by default since 2026-12-27; no boot argument is needed
+([arguments](#6-boot-args), [how an app asks for it](#21-how-a-mac-app-asks-for-an-encoder-w-651)).
+[E1 integration and qualification, the earlier proof](video-encode-e1.md) · [Hardware backlog, B10](../BACKLOG-hardware.md#2-backlog-b1b15)
 
-The [bounded VT encoder](#19-bounded-vt-avc-encoder) is opt-in and has host-side
+The [bounded VT encoder](#19-bounded-vt-avc-encoder) has host-side
 coverage for AVC framing, IOSurface copy, ownership, and teardown.
 
 ## Wide decoder admission and timing
@@ -301,8 +302,9 @@ collapsed, votes dropped; on = nothing until the next session.
 |---|---|---|
 | `piano-video` | 6 | `6` enables native sessions |
 | `piano-video-vt` | 1 | attach the native VT frontend |
-| `piano-video-enc=1` | 0 | enable Iris encoding through the VT session (§19) |
-| `piano-video-vt-enc=1` | 0 | select the VT AVC encoder peer when `piano-video-enc=1` and the VT service is enabled |
+| `piano-video-enc` | 1 (since 2026-12-27) | Iris encoding through the VT session (§19). Only a disable needs an argument: any value but a literal `1`, such as `piano-video-enc=0`, turns it off, and one disable wins over every other occurrence |
+| `piano-video-vt-enc` | 1 (since 2026-12-27) | publish the encoders to VideoToolbox; the same rule, and off whenever `piano-video-enc` is |
+| `piano-video-enc-hevc` | 1 (since 2026-12-27) | publish the HEVC encoder too (§20); the same rule, and off whenever one of the two above is |
 | `piano-video-mmcx-floor=VLVL` | 0x140 | the MMCX vote is never below this and never lowered under it (NOM_L1: the boot display's need); 0 only once a native display votes its own |
 | `piano-video-codecs=MASK` | 1 | bit 0 offers `vp09` and bit 1 offers `av01`. VP9 appears in `decs` when the native driver is ready. Chrome calls `VTRegisterSupplementalVideoDecoderIfAvailable('vp09')` before its hardware probe. The PV inventory and `dcap` advertise hardware acceleration for VP9 profile 0. Root can change bit 0 with `machdep.piano_video_vp9_offer`. |
 | `piano-video-vp9-native` | 1 | routes offered VP9 to the native decoder. The wide reservation admits limited-range 8-bit profile 0 through 4096×2160 at Level 5.1 with 60 fps and workload checks. A value of 0 selects the diagnostic stub for new sessions. Live control is `machdep.piano_video_vp9_native`. |
@@ -707,19 +709,21 @@ The native VideoToolbox encoder and its public VideoToolbox probes replace the b
 
 ### 19. Bounded VT AVC encoder
 
-At level 6 with the VT service published and a successful boot reservation,
-`piano-video-enc=1 piano-video-vt-enc=1` enables encoder inventory and dispatch
-and suppresses the E1 worker. Both switches default to zero and require a
-single literal enable token each. With either switch off, `encs` version 6
+At level 6 with the VT service published and a successful boot reservation the
+encoder inventory and dispatch are on. No argument is needed: `piano-video-enc`
+and `piano-video-vt-enc` default to 1 (§6), and adding them with the value 1
+changes nothing. With either switch off, `encs` version 6
 reports an empty array and encoder requests are refused.
 
 - Inventory publishes one `avc1` record with host ID
-  `com.unixnu.pianovideo.encoder.avc`, rating 400, and a truthful
+  `com.apple.videotoolbox.videoencoder.ave.avc` (why Apple's name: §21), rating 400, and a truthful
   `VTSupportedProfileArray`: the five admitted H.264 profiles (Baseline,
   Constrained Baseline, Main, High, Constrained High) at AutoLevel plus the
   level-specific names through 5.2 (33 entries, so VideoToolbox filters
   before selection). `esta` admits 128×128 through 4096×2160 (the coded
-  geometry is the codec-aligned crop; the sizing closure is the Linux
+  geometry is the codec-aligned crop, which H.264 writes as frame cropping on
+  the right and at the bottom; an odd side becomes the even one below it, as on
+  a Mac; the sizing closure is the Linux
   `iris_vpu33_buf_size` restated as pure functions). Sizes beyond the 256 MiB
   backing's 1920×1080 envelope need the RAM16G wide reservation and return
   -12915, so VideoToolbox degrades to software for that session. Frame rate
@@ -762,10 +766,9 @@ application selection matrix still require runtime qualification.
 
 ### 20. Experimental VT HEVC Main encoder
 
-Add `piano-video-enc-hevc=1` to the two encoder switches above to publish
-`hvc1` in the version 6 inventory as
-`com.unixnu.pianovideo.encoder.hevc`. The HEVC switch defaults to zero. Each
-of the three switches requires a single literal enable token.
+With the two encoder switches above, `piano-video-enc-hevc` (default 1, §6)
+publishes `hvc1` in the version 6 inventory as
+`com.apple.videotoolbox.videoencoder.ave.hevc`.
 
 - The HEVC path admits 96×96 through 3840×2160 at the client's frame rate
   (1–60; non-integral hints run at the nearest integral rate), linear
@@ -807,3 +810,47 @@ closure against the Linux-derived tables through 4K/DCI, sample framing at
 negotiation. The macOS host test also builds a CoreMedia sample from the
 emitted format record and NAL data. Iris firmware output, stock 27.3 PV
 reconstruction and application throughput require runtime qualification.
+
+### 21. How a Mac app asks for an encoder (W-651)
+
+GitHub #65 (UU Remote) and a probe on tablet 1 on 2027-01-02: an app that only requires a hardware encoder got ours, but three other ways
+to ask failed. A Mac answers all of them (measured on an M5 Pro, macOS 27.2.1).
+
+| The app asks | Before | Cause |
+|---|---|---|
+| `EnableLowLatencyRateControl` | create -12902 | VideoProcessing allows low latency only when the list of encoders has `com.apple.videotoolbox.videoencoder.ave.avc` or `.ave.hevc`, with or without `paravirtualized:` in front. Ours was listed under a name of our own |
+| `EncoderID` = `...ave.avc` / `...ave.hevc` | create -12908 | the ID is compared whole. Apple's record of these names (AppleVideoEncoder.bundle) is valid only with Apple's encoder in the IORegistry, and VideoToolbox puts `paravirtualized:` in front of every name a host publishes |
+| H.264 1400x934 | frame -12912 | our own check of the firmware's SPS allowed no cropping on the right and none at the bottom but 1080's. The firmware was right: coded 1408x944, cropped to the picture, as Linux asks it to |
+
+**The names.** PianoVideo publishes Apple's two names (`vt/PianoVideoVTEncoderNames.h`), which appear as `paravirtualized:<name>`, as in Apple's
+own virtual Macs. This opens the low latency gate.
+
+**PianoVideoEncoders.bundle** (`tooling/native/piano-video-encoders`, installed in `/Library/Video/Plug-Ins`, which VideoToolbox scans in every
+process) leads four names without the prefix to the same encoder: `ave.avc`, `ave.hevc`, `h264.rtvc`, `hevc.rtvc`. It encodes nothing. All
+four have rating -1: VideoToolbox takes them only by name, so an app that asks for nothing special gets the encoder exactly as before.
+
+- *Why it is accepted.* VideoToolbox takes an encoder bundle only when its signature satisfies `anchor apple` (or an Apple certificate).
+  Security's rule for that is also true for code whose CDHash is in the trust cache (AMFI call 95; `reqinterp.cpp`, `inTrustCache`), and
+  `stage.py` puts both slices there. A stock Mac ignores the bundle. The service's sandbox profile permits that call.
+- *Why not Apple's low latency encoder.* Apple's `h264.rtvc` is a wrapper: it opens `ave.avc` with `IsWrappedEncoder` and drives it picture by
+  picture with private options (`SliceQP`, `UserQpMap`, `POCLsb`, `MarkCurrentFrameAsLTR`). Over another encoder it gave 0 of 5 frames. Our
+  two `rtvc` records have a higher `CMClassImplementationVersion`, and the registry prefers that one whatever folder it is in.
+- *What is not there.* Low latency's extras (temporal layers, long-term reference pictures, a QP ceiling) are properties ours refuses with
+  -12900; an app that insists on them will not be content. Apple's wrapper under its other codec type, `ftvc` (FaceTime), is not replaced.
+  Sizes below 128x128 (H.264) and 96x96 (HEVC) go to the software encoder; a Mac's hardware takes 64x64.
+
+**Evidence.** The three errors came back on a Mac with "running in a guest" answered yes and our names in the list. There, with the trust cache
+answer supplied by a debugger, the bundle built from this source was loaded with 27.3's scan option, took low latency over, and gave 5 of 5
+H.264 frames, also at 1400x934. For HEVC the session was made, but no encoder on that Mac can stand in for ours with low latency, so its
+frames are unproven. The 27.3 facts (the folder, the option, the version rule, the order of the arguments) are from the binary. **Pending on a tablet.**
+
+**Tablet row.** `vtenc-probe --asks` asks in 28 ways, one frame each, and prints `VTENC result PASS` only when every one gets a Mac's answer.
+
+**What can be lost until a restart.** `machdep.piano_video_vt_state` and the kernel log tell them apart:
+
+- *The encoder itself.* After a video core that could not be stopped, or a quarantined session, admission ends until the next boot: the list is
+  empty in every process started later.
+- *The list in a process.* VideoToolbox reads it once per process. An app that looked while the list was empty (early in the boot, or a core
+  being restarted) has no hardware encoder until that app starts again; the system need not be restarted.
+- *Not lost:* `encoder-held` counts sessions that are running and is given back when each closes, also when the app dies. `encoder-parked-aerial`
+  counts moving wallpapers stopped to make room; they return by themselves.

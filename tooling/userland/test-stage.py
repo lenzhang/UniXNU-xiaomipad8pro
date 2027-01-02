@@ -231,6 +231,41 @@ def manifest_tests(tmp):
           'install.sh puts PianoUnlock.bundle in place under umask 077 and its seal holds: ' + done.stdout[-300:])
     check({p.stat().st_mode & 0o777 for p in [placed_unlock, *placed_unlock.rglob('*')] if p.is_dir()} == {0o755},
           'PianoUnlock.bundle directories are 0755')
+    # The bundle of encoder names: sealed, both slices trusted (VideoToolbox takes it by the trust cache alone), its records the driver's names.
+    encoders = names['piano-video-encoders']
+    encoder_bundle = '/Library/Video/Plug-Ins/PianoVideoEncoders.bundle'
+    encoder_inside = [f'{encoder_bundle}/Contents/{name}' for name in ('Info.plist', 'MacOS/PianoVideoEncoders', '_CodeSignature/CodeResources')]
+    check(encoders['on'] and sorted(f['dest'] for f in encoders['files']) == sorted(encoder_inside) and
+          all(stage.dest_kind(d) == 'file' for d in encoder_inside) and
+          not any(map(stage.dest_kind, ('/Library/Video/Plug-Ins/x', f'{encoder_bundle}/x', f'{encoder_bundle}/Contents/../Info.plist'))),
+          'piano-video-encoders: the encoder bundle and nothing else')
+    scoped = dict(plan, units=[encoders])
+    built = stage.build_all(scoped, tmp)
+    program = next(f for f, _ in built if f['dest'] == encoder_inside[1])
+    check(sorted(program['slice_cdhashes']) == ['arm64', 'arm64e'], 'PianoVideoEncoders: the CDHash of each slice goes to the trust cache')
+    encoder_root = tmp / 'encoder-root'
+    done = sh(['sh', '-c', 'umask 077 && cp -R "$1/." "$2" && sh "$2/install.sh" --live && sh "$2/install.sh" --check', 'sh',
+               str(write_tree(tmp / 'encoder-tree', stage.staging_tree(scoped, built))), str(tmp / 'encoder-stage')], timeout=180,
+              capture_output=True, text=True, env={**os.environ, 'PIANO_USERLAND_ROOT': str(encoder_root), 'PIANO_USERLAND_NOCHOWN': '1'})
+    placed_encoder = encoder_root / encoder_bundle[1:]
+    check(done.returncode == 0 and sh(['codesign', '--verify', '--strict', str(placed_encoder)], timeout=30).returncode == 0 and
+          {p.stat().st_mode & 0o777 for p in [placed_encoder, *placed_encoder.rglob('*')] if p.is_dir()} == {0o755},
+          'install.sh puts PianoVideoEncoders.bundle in place under umask 077, its seal holds, its directories are 0755: ' + done.stdout[-300:])
+    records = {r['CMClassImplementationID'].removeprefix('com.apple.videotoolbox.videoencoder.'): r for r in
+               plistlib.loads((placed_encoder / 'Contents/Info.plist').read_bytes())['CMClassImplementations']}
+    published = re.findall(r'^#define PIANO_VT_ENCODER_\w+ "com\.apple\.videotoolbox\.videoencoder\.([a-z.]+)"$',
+                           (D / 'package/PianoVideo/vt/PianoVideoVTEncoderNames.h').read_text(), re.M)
+    check(published == ['ave.avc', 'ave.hevc'] and sorted(records) == ['ave.avc', 'ave.hevc', 'h264.rtvc', 'hevc.rtvc'] and
+          all(r['CMFactoryFunction'] == 'PianoVideoEncoderCreate' and r['CMMatchingInfo']['VTRating'] == -1 for r in records.values()) and
+          all(records[n]['CMMatchingInfo'].get('VTIsHardwareAccelerated') is True for n in published),
+          "the bundle has the driver's two names and the two low latency ones, taken by name only")
+    low = Path('/System/Library/PrivateFrameworks/VideoProcessing.framework/Versions/A/PlugIns/Codecs/VCPRealtimeEncoder.bundle/Contents/Info.plist')
+    if low.is_file():
+        apple = {r['CMClassImplementationID'].removeprefix('com.apple.videotoolbox.videoencoder.'): r for r in
+                 plistlib.loads(low.read_bytes())['CMClassImplementations']}
+        check(all(records[n]['CMClassImplementationVersion'] > apple[n]['CMClassImplementationVersion'] and
+                  records[n]['CMMatchingInfo'] == apple[n]['CMMatchingInfo'] for n in ('h264.rtvc', 'hevc.rtvc')),
+              "the low latency records win over Apple's by their version")
     # A kit without the unit: the login rule is the stock one again before the plugin goes, and the plugin stays if that fails.
     other = dict(plan, units=[names['piano-job-lists']])
     other_stage = write_tree(tmp / 'unlock-without', stage.staging_tree(other, stage.build_all(other, tmp)))
@@ -2068,6 +2103,7 @@ def live_tests(tmp):
                                  'unicodedata zlib').split()),
                               '/usr/local/bin/piano-unlock-ctl', '/usr/local/libexec/piano-unlockd', '/usr/local/libexec/piano-unlock/piano-facecam',
                               '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock',
+                              '/Library/Video/Plug-Ins/PianoVideoEncoders.bundle/Contents/MacOS/PianoVideoEncoders',
                               '/usr/local/libexec/piano-wallpaper-sync',
                               '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
                               '/usr/local/bin/piano-bench', '/usr/local/bin/piano-metal-bench', '/usr/local/bin/piano-mem-bw',
@@ -2107,7 +2143,8 @@ def live_tests(tmp):
                   '/usr/local/libexec/piano-osk',
                   '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
                   '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor'}
-        wrong = {d: a for d, a in archs.items() if a != ('arm64e' if d in arm64e else 'arm64')}
+        both = {'/Library/Video/Plug-Ins/PianoVideoEncoders.bundle/Contents/MacOS/PianoVideoEncoders'}  # apps of either kind load it
+        wrong = {d: a for d, a in archs.items() if a.split() != (['arm64', 'arm64e'] if d in both else ['arm64e'] if d in arm64e else ['arm64'])}
         check(archs and not wrong, f'each staged Mach-O matches its declared arm64/arm64e slice: {wrong}')
         code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed, '--no-carry')
         again = json.loads((tmp / 'real/live/live.json').read_text())
