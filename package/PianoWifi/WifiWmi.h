@@ -1000,7 +1000,8 @@ inline bool heCapBodyComplete(const uint8_t *cap, uint32_t bytes)
   return bytes >= need;
 }
 
-inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe)
+// `whole`: the elements end where the frame does, so what it does not carry the network does not have.
+inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe, bool *whole = nullptr)
 {
   if (!frame || length < kDot11HeaderBytes + kDot11BeaconFixedBytes) return false;
   const uint32_t control = frame[0];
@@ -1100,6 +1101,7 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
     }
     at += 2 + bytes;
   }
+  if (whole) *whole = at == length;
   return true;
 }
 
@@ -1114,8 +1116,8 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx, uint64_t heardNs 
     return nullptr;
   }
   ScanEntry found;
-  bool isProbe = false;
-  if (!wmiParseBeacon(found, rx.frame, rx.bytes, isProbe)) {
+  bool isProbe = false, whole = false;
+  if (!wmiParseBeacon(found, rx.frame, rx.bytes, isProbe, &whole)) {
     ++list.ignored;
     return nullptr;
   }
@@ -1143,7 +1145,8 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx, uint64_t heardNs 
     if (!same) continue;
     // An access point that uses its BSSID for another network name (a renamed router, a hotspot set up again) is another
     // network: the entry is replaced whole, so that no name, security, DTIM period or PHY element of the old one stays.
-    if (have.ssidLength && !have.hidden && found.ssidLength && !found.hidden) {
+    const bool bothNamed = have.ssidLength && !have.hidden && found.ssidLength && !found.hidden;
+    if (bothNamed) {
       bool sameSsid = have.ssidLength == found.ssidLength;
       for (unsigned k = 0; sameSsid && k < found.ssidLength; ++k) sameSsid = have.ssidRaw[k] == found.ssidRaw[k];
       if (!sameSsid) {
@@ -1176,13 +1179,15 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx, uint64_t heardNs 
     }
     have.capability = found.capability;
     have.ht = have.ht || found.ht;
-    if (found.security.rsn || found.security.wpa1) have.security = found.security;
-    if (found.security.rsn || found.rsnxeLength || found.rsnxeMalformed) {
+    // A whole beacon of the named network says all of its security: one that went from WPA2 to open drops the old elements.
+    const bool allSaid = bothNamed && !isProbe && whole;
+    if (allSaid || found.security.rsn || found.security.wpa1) have.security = found.security;
+    if (allSaid || found.security.rsn || found.rsnxeLength || found.rsnxeMalformed) {
       have.rsnxeLength = found.rsnxeLength;
       have.rsnxeMalformed = found.rsnxeMalformed;
-      for (uint32_t i = 0; i < found.rsnxeLength; ++i) have.rsnxe[i] = found.rsnxe[i];
+      for (unsigned k = 0; k < sizeof have.rsnxe; ++k) have.rsnxe[k] = found.rsnxe[k];
     }
-    if (found.rsnElementLength) {
+    if (allSaid || found.rsnElementLength) {
       have.rsnElementLength = found.rsnElementLength;
       for (unsigned k = 0; k < sizeof have.rsnElement; ++k) have.rsnElement[k] = found.rsnElement[k];
     }

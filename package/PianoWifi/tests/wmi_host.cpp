@@ -2760,11 +2760,33 @@ static void testScanAddRenameAndHidden()
         3, 1, 36,
         5, 4, 0, 3, 0, 0,   // TIM (DTIM period = 3)
         48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0,
+        PIANO_WIFI_RSNXE_ID, 1, 0x20,   // SAE hash-to-element
     };
     const auto fOld = buildFrame(wpa2Ies);
     ScanEntry *e = scanAdd(list, makeRx(fOld, -40));
     CHECK(e && list.count == 1 && e->ssidLength == 6 && std::memcmp(e->ssidRaw, "OldNet", 6) == 0);
     CHECK(e->security.rsn && e->rsnElementLength > 0 && e->dtimPeriod == 3);
+
+    // The same name without security: only a whole, named beacon says that OldNet has none any more.
+    const std::vector<uint8_t> bareIes = {0, 6, 'O', 'l', 'd', 'N', 'e', 't', 3, 1, 36};
+    const auto secured = [&](const std::vector<uint8_t> &frame) {
+      return scanAdd(list, makeRx(frame)) == e && e->security.rsn && e->security.akm == (1u << kRsnAkmPsk) &&
+             e->security.pairwise == (1u << kRsnCipherCcmp) && e->rsnElementLength == 22 &&
+             e->rsnElement[0] == kDot11ElementRsn && e->rsnxeLength == 3 && !e->rsnxeMalformed;
+    };
+    CHECK(secured(buildFrame(bareIes, kDot11SubtypeProbeResponse, kDot11CapEss)));
+    CHECK(secured(buildFrame({0, 0}, kDot11SubtypeBeacon, kDot11CapEss)));
+    auto cut = buildFrame(bareIes, kDot11SubtypeBeacon, kDot11CapEss);
+    cut.push_back(kDot11ElementRsn);   // an element without its length, then without its body
+    CHECK(secured(cut));
+    cut.push_back(20);
+    CHECK(secured(cut));
+    for (const uint8_t cap : {uint8_t(kDot11CapEss), uint8_t(kDot11CapEss | kDot11CapPrivacy)}) {   // open, then WEP
+      CHECK(scanAdd(list, makeRx(buildFrame(bareIes, kDot11SubtypeBeacon, cap))) == e && list.count == 1);
+      CHECK(!e->security.rsn && !e->security.wpa1 && !e->security.akm && !e->security.pairwise && e->capability == cap);
+      CHECK(!e->rsnElementLength && !e->rsnElement[0] && !e->rsnxeLength && !e->rsnxe[0] && !e->rsnxeMalformed);
+      CHECK(secured(fOld));
+    }
 
     const std::vector<uint8_t> openIes = {0, 6, 'N', 'e', 'w', 'N', 'e', 't', 3, 1, 36};
     const auto fNew = buildFrame(openIes, kDot11SubtypeBeacon, 0x01);
