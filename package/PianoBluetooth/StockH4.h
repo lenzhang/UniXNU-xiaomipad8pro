@@ -59,6 +59,16 @@ class StockH4 {
   bool wideVoice() const { return wideVoice_; }
   // LE links the controller holds now.
   unsigned leLinks() const { return leLinks_; }
+  // The daemon's word for the link that carries sound: it raises the link's priority when a stream starts and lowers it at the
+  // end. The controller has no such command (it gets Unknown HCI Command, as before); BtAudioWatch.h counts between the two.
+  struct LinkPriority {
+    uint32_t words;      // how many times it was said
+    uint16_t handle;
+    bool high;
+  };
+  const LinkPriority &linkPriority() const { return linkPriority_; }
+  // An advertisement is on air, ours or the host's own.
+  bool advertising() const { return madvOnAir_ || madvHostAdv_; }
   // What the controller waits for on the host's behalf: the devices in its filter accept list, and a connection being made.
   unsigned awaited() const { return accept_ + connecting_; }
   // Time for the multi-advertising rotation: the worker's monotonic milliseconds.
@@ -814,6 +824,9 @@ class StockH4 {
   {
     const uint8_t a = n ? p[0] : 0, b = n >= 2 ? p[1] : 0, credits = channel.credits();
     const bool srs = op == kSrs;
+    // Write High Priority Connection: handle, priority. Broadcom's 0xfc57 (Android's HCI_BRCM_SET_ACL_PRIORITY) or SRS 02 01.
+    if (const unsigned at = srs && a == 2 && b == 1 ? 2 : 0; (at || op == 0xfc57) && n >= at + 3)
+      linkPriority_ = {linkPriority_.words + 1, uint16_t(le16(p + at) & 0xfff), p[at + 2] != 0};
     if ((op == 0xfe29 && n >= 3) || (srs && a == 4 && ((b == 1 && n >= 11) || (b == 0x39 && n >= 20)))) {
       if (startScan(op, p, n, channel.scanning())) return true;
     }
@@ -980,6 +993,7 @@ class StockH4 {
   unsigned leLinks_ = 0, accept_ = 0;
   bool connecting_ = false;
   Stats stats_ = {};
+  LinkPriority linkPriority_ = {};
   bool wideVoice_ = false;
   enum Codec : uint8_t { Unasked, NoMsbc, Msbc } codec_ = Unasked;
   struct Wide {

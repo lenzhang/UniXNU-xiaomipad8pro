@@ -9,6 +9,7 @@
 #include "WifiProfile.h"
 #include "WifiSta.h"
 #include "WifiNameScan.h"
+#include "WifiScanLog.h"
 #include "WifiScanRefresh.h"
 #include "WifiUserControl.h"
 #include <cstdio>
@@ -2138,6 +2139,43 @@ static void testNameScan()
   CHECK(n && commandNames(out, n) == (std::vector<std::string>{"lab"}));
 }
 
+// W-638: when the last scans ran and when they were on the band that Bluetooth shares.
+static void testScanLog()
+{
+  const auto text = [](const WifiScanLog &log, uint64_t now) {
+    char line[WifiScanLog::kLine];
+    const size_t n = log.format(line, sizeof line, now);
+    CHECK(n == std::strlen(line));
+    return std::string(line);
+  };
+  WifiScanLog log;
+  log.visit(5, 2412);   // no scan runs: a channel event or an end of an older one says nothing
+  log.end(6);
+  CHECK(text(log, 7) == "now-ms=7 scans=0 running=0");
+  log.begin(1000);
+  log.visit(1010, 2412);
+  log.visit(1320, 2437);
+  log.visit(1640, 2472);
+  log.visit(1950, 5180);
+  CHECK(text(log, 2000) == "now-ms=2000 scans=1 running=1 | 1000+? 2g 1010+630");
+  log.end(3100);
+  log.end(3200);
+  log.visit(3300, 2412);
+  log.begin(9000);      // a 5 GHz leg
+  log.visit(9010, 5500);
+  log.end(9500);
+  CHECK(text(log, 9600) == "now-ms=9600 scans=2 running=0 | 1000+2100 2g 1010+630 | 9000+500");
+  const uint64_t late = 9999999999999ull;
+  for (unsigned i = 0; i < 8; ++i) {
+    log.begin(late);
+    log.visit(late, 2412);
+    log.visit(2 * late, 2472);
+    log.end(2 * late);
+  }
+  const std::string many = text(log, 2 * late);
+  CHECK(many.find("scans=10 ") != std::string::npos && many.find("| 9000+") == std::string::npos && many.size() + 1 < WifiScanLog::kLine);
+}
+
 // The front end's ticket for a scan for names (WifiScanRefresh.h requestNamed): it goes on the air inside the refresh
 // cooldown, pools a later named ask into the same ticket, does not ride a running scan (that scan carries no names), settles
 // when its scan ended (or its deadline passed), and is cleared by an invalidation.
@@ -2214,6 +2252,7 @@ int main()
     CHECK(!join.managedPhase(9, 20603, true));
   }
   testNameScan();
+  testScanLog();
   testNamedRefresh();
   testDescNamespaces();
   testUserStopCycles();

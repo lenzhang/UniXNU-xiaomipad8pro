@@ -32,6 +32,9 @@ extern volatile uint32_t qbt_bt_poll_backoff;
 /* The worker's poll counters (current interval, wake-ups a second, transitions), published about once a second: read-only
  * machdep.piano_bt_poll_state. */
 void qbt_transport_set_poll_state(const char *line);
+/* Where a headset's sound got lost (BtAudioWatch.h): read-only machdep.piano_bt_audio_link. */
+#define QBT_AUDIO_LINK_LINE 800   /* BtAudioWatch::kLine */
+void qbt_transport_set_audio_link(const char *line);
 /* The NVM the last climb loaded (name, size, FNV-1a 32, board id, override): read-only machdep.piano_bt_nvm. */
 void qbt_transport_set_nvm(const char *line);
 uint64_t qbt_bt_uptime_ms(void);

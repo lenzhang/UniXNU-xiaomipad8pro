@@ -2,12 +2,14 @@
 // Offline stock H4 endpoint. Only invented handles and payloads.
 // linkReady's packets and expectations are adapted from yzddmr6/onepluspad-2pro-macos
 // 8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/bluetooth/tests/{hci_shim.cpp,h4_att_mtu_replay.cpp}.
+#include <cstdio>
 #include "StockH4.h"
+#include "BtAudioWatch.h"
 #include "BtTtySession.h"
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace pianobt;
@@ -1082,6 +1084,118 @@ static void workerSleep()
   CHECK(p.coex.suppressPending() == 0u && p.coex.hostTxReady());
 }
 
+// W-638: the daemon's word for the link with the sound, and where a stream's packets got lost.
+static void audioWatch()
+{
+  Port p;
+  const auto word = [&] { return p.endpoint.linkPriority(); };
+  // Both dialects, both ways. The answer stays what it was: the chip has no such command.
+  p.send(command(0xfdd0, {2,1,0x03,0x20,1,0,1,1}));
+  p.reply();
+  CHECK(p.host == answer(0xfdd0, 1, 1, {2,1}) && word().words == 1 && word().handle == 3 && word().high);
+  p.reset();
+  CHECK(p.send(command(0xfdd0, {2,1,3,0,0,0,1,0})).empty() && word().words == 2 && !word().high);
+  p.reply();
+  CHECK(p.send(command(0xfc57, {0x0b,0,2})).empty() && word().words == 3 && word().handle == 11 && word().high);
+  p.reply();
+  for (const Bytes &other : {Bytes{2,1,3,0}, Bytes{1,2,3,0,1}, Bytes{2,3,3,0,1}}) {   // too short, and two others
+    CHECK(p.send(command(0xfdd0, other)).empty() && word().words == 3);
+    p.reply();
+  }
+  CHECK(p.send(command(0xfc57, {11,0})).empty() && word().words == 3);
+
+  const BtAudioWatch::Radio scan{true, false, false, 1}, quiet{false, true, true, 0};
+  const auto text = [](const BtAudioWatch &w, uint64_t now) {
+    char line[BtAudioWatch::kLine];
+    const size_t n = w.format(line, sizeof line, now);
+    CHECK(n == std::strlen(line));
+    return std::string(line);
+  };
+  const auto sound = [](BtAudioWatch &w, uint64_t now, uint16_t handle = 3) {
+    const uint8_t packet[] = {uint8_t(handle), 0x20, 2, 0, 9, 9};
+    w.onHost(kH4Acl, packet, sizeof packet, now);
+  };
+  const auto done = [&](BtAudioWatch &w, uint64_t now, uint8_t count, uint8_t handle = 3) {
+    const uint8_t event[] = {0x13, 9, 2, 0x40, 0, 5, 0, handle, 0, count, 0};
+    w.onController(kH4Event, event, sizeof event, now, scan);
+  };
+  const auto flush = [](BtAudioWatch &w, uint64_t now, const BtAudioWatch::Radio &radio, uint8_t handle = 3) {
+    const uint8_t event[] = {0x11, 2, handle, 0};
+    w.onController(kH4Event, event, sizeof event, now, radio);
+  };
+  BtAudioWatch w;
+  sound(w, 10);      // before the daemon's word nothing counts
+  flush(w, 20, scan);
+  CHECK(!w.publish(30) && text(w, 30) == "stream=0 streams=0 on-ms=0 packets=0 lost=0 bursts=0 feed=0@0/0 hold=0@0/0 wire=0@0/0 air=0@0/0");
+  w.priority(3, true, 1000);
+  CHECK(w.on() && w.publish(1000) && !w.publish(1999) && w.publish(2000));
+  // One packet every 30 ms, done 10 ms later.
+  for (uint64_t t = 2000; t < 2300; t += 30) {
+    sound(w, t);
+    sound(w, t + 1, 0x40);   // another link's
+    done(w, t + 10, 1);
+  }
+  CHECK(text(w, 2300) == "stream=1 streams=1 on-ms=1300 packets=10 lost=0 bursts=0 feed=30@2030/0 hold=0@0/0 wire=0@0/0 air=10@2010/0");
+  // The report of GitHub #64: three packets lost at .761, .789 and .876 while the controller had sound in its hands.
+  for (uint64_t t : {2300, 2330, 2360, 2390, 2420}) sound(w, t);
+  flush(w, 2461, scan);
+  flush(w, 2470, scan, 0x40);
+  CHECK(w.publish(2461) && w.lostPackets() == 1);
+  done(w, 2462, 1);
+  flush(w, 2489, scan);
+  flush(w, 2576, quiet);
+  done(w, 2577, 4);
+  CHECK(text(w, 2600) == "stream=1 streams=1 on-ms=1600 packets=15 lost=3 bursts=1 feed=30@2030/0 hold=0@0/0 wire=0@0/0 "
+                         "air=162@2462/2 | 2461:3 in 115 air 161 [scan le1]");
+  // Nothing in its hands: the silence of an empty controller is no gap. More done than sent does no harm.
+  done(w, 5000, 200);
+  CHECK(text(w, 5000).find("air=162@2462/2 ") != std::string::npos);
+  // A late feed, and a pause that is none.
+  sound(w, 5001);
+  sound(w, 5101);
+  sound(w, 7101);
+  CHECK(text(w, 7101).find("feed=100@5101/1 ") != std::string::npos);
+  // Host bytes behind a command of ours; a slow write.
+  w.held(true, 7200);
+  w.held(true, 7222);   // still the same wait
+  w.held(false, 7225);
+  w.held(false, 7300);
+  w.wrote(3, 7300);
+  CHECK(text(w, 7300).find("hold=25@7225/1 wire=3@7300/0 ") != std::string::npos);
+  // The losses of a second event, and only the last eight stay.
+  for (unsigned i = 0; i < 9; ++i) flush(w, 10000 + 1000 * i, quiet);
+  const std::string many = text(w, 20000);
+  CHECK(std::count(many.begin(), many.end(), '|') == 8);
+  CHECK(many.find("bursts=10 ") != std::string::npos && many.find(" 10000:") == std::string::npos &&
+        many.find(" | 11000:1 in 0 air ") != std::string::npos && many.find(" | 18000:1 in 0 air ") != std::string::npos &&
+        many.substr(many.size() - 13) == "[adv ch6 le0]");
+  // The end: the other link's word is not ours; a second start is a second stream; a lost link ends it.
+  w.priority(5, false, 20000);
+  w.priority(3, true, 20000);
+  CHECK(w.on());
+  w.priority(3, false, 21000);
+  CHECK(!w.on() && w.publish(21000) && !w.publish(99000) && text(w, 30000).find("stream=0 streams=1 on-ms=20000 ") == 0);
+  sound(w, 21001);
+  w.priority(3, true, 31000);
+  const uint8_t gone[] = {5, 4, 0, 3, 0, 0x13};
+  w.onController(kH4Event, gone, sizeof gone, 32000, scan);
+  CHECK(!w.on() && text(w, 40000).find("stream=0 streams=2 on-ms=21000 ") == 0);
+  // Cut short it still ends with a zero. The longest line fits.
+  char small[20];
+  CHECK(w.format(small, sizeof small, 0) == 19 && std::strlen(small) == 19);
+  BtAudioWatch full;
+  const uint64_t late = 9999999999999ull;
+  full.priority(3, true, 1);
+  full.held(true, 1);
+  full.held(false, late);
+  full.wrote(late, late);
+  for (unsigned i = 0; i < 9; ++i) {
+    sound(full, late + 5000 * i);
+    for (unsigned k = 0; k < 2; ++k) flush(full, late + 5000 * i + 900 * k, {true, true, true, 16});
+  }
+  CHECK(text(full, 2 * late).size() + 1 < BtAudioWatch::kLine);
+}
+
 int main()
 {
   toggles();
@@ -1097,5 +1211,6 @@ int main()
   sleepWithDevices();
   madv();
   workerSleep();
-  std::puts("stock_h4_host: 13 groups passed");
+  audioWatch();
+  std::puts("stock_h4_host: 14 groups passed");
 }

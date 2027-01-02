@@ -123,6 +123,7 @@
 #include "WifiSta.h"
 #include "WifiNameScan.h"
 #include "WifiAssocSnapshot.h"
+#include "WifiScanLog.h"
 #include "WifiScanRefresh.h"
 #include "WifiUserControl.h"
 #include "WifiSurvey.h"
@@ -4589,6 +4590,17 @@ int sysctlReg11dState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   return SYSCTL_OUT(req, line, n + 1);
 }
 struct sysctl_oid gOidReg11dState;
+// machdep.piano_wifi_scans (W-638, WifiScanLog.h): when the last scans ran and when they were on 2.4 GHz.
+WifiScanLog gScanLog;
+int sysctlScans(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  char line[WifiScanLog::kLine];
+  WifiScanLog copy;
+  memcpy(&copy, &gScanLog, sizeof copy);   // a snapshot; the ladder's thread is the only writer
+  const size_t n = copy.format(line, sizeof line, nowMs());
+  return SYSCTL_OUT(req, line, n + 1);
+}
+struct sysctl_oid gOidScans;
 
 // A raw Apple80211 power request does not identify user intent. Root can arm
 // physical OFF explicitly; this is one-way for the rest of this boot.
@@ -5238,6 +5250,15 @@ void registerPsSysctl()
                               "code applied, the refusals by kind (no identity)";
   gOidReg11dState.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gOidReg11dState);
+  gOidScans.oid_parent = &sysctl__machdep_children;
+  gOidScans.oid_number = OID_AUTO;
+  gOidScans.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidScans.oid_name = "piano_wifi_scans";
+  gOidScans.oid_handler = sysctlScans;
+  gOidScans.oid_fmt = "A";
+  gOidScans.oid_descr = "PianoWifi's last eight scans beside a network: begin, length and the time on 2.4 GHz, in ms (no identity)";
+  gOidScans.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidScans);
 }
 
 void registerJoinSysctl()
@@ -5481,10 +5502,12 @@ bool bgScanEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   if (!wmiParseScanEvent(ev, payload, length) || ev.scanId < kBgScanId || ev.scanId >= kAssocScanPassBase) return false;
   if (gBgScan != kBgScanSent || ev.scanId != gBgScanIdNow) return true;
   if (ev.type & (kWmiScanEvStarted | kWmiScanEvForeignChannel)) gBgScanFlight.started = true;
+  if (ev.type & kWmiScanEvForeignChannel) gScanLog.visit(nowMs(), ev.freq);
   if (gBgScanFlight.collecting() && (ev.type & kWmiScanEvForeignChannel)) gBgScanCoverage.visit(gBgScanRequest, ev.freq);
   if (!gBgScanFlight.done && (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed))) {
     gBgScanFlight.done = true;
     gBgScanFlight.completed = wmiScanCompleted(ev);
+    gScanLog.end(nowMs());
   }
   return true;
 }
@@ -8533,6 +8556,7 @@ __attribute__((noinline)) void nameScanTurn(IOService *owner, uint64_t now, Scan
         gBgScanRequest = next;
         gBgScanAt = sendAt;
         gBgScanFlight.begin(sendAt + next.maxScanTimeMs + 500);
+        gScanLog.begin(sendAt);
         gBgScanCoverage.begin(next);
         nameScanSent(gNameScan);
         note("level 7: PianoWifiNamedScanV1 %s leg, active, %u channel(s): submitted", kind == 1 ? "5 GHz" : "2.4 GHz",
@@ -8681,6 +8705,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
       gBgScanFlight.done = true;
     } else {
       gBgScanFlight.begin(sendAt + request.maxScanTimeMs + 500);
+      gScanLog.begin(sendAt);
       gBgScanCoverage.begin(request);
     }
     gBgScan = kBgScanSent;
@@ -8691,6 +8716,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
   gBgScan = rc == 1 ? kBgScanSent : kBgScanOver;
   if (rc == 1) {
     gBgScanFlight.begin(sendAt + request.maxScanTimeMs + 500);
+    gScanLog.begin(sendAt);
     gBgScanCoverage.begin(request);
     if (gBgScanResetList) renew(scan);
     else scan = gLink.scan;

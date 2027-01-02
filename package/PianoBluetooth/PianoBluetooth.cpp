@@ -61,6 +61,7 @@
 #include "../common/PianoIrq.h"
 #include "BtBringup.h"
 #include "BtHostConfig.h"
+#include "BtAudioWatch.h"
 #include "BtIdleWait.h"
 #include "Address.h"
 #include "qbt_transport.h"
@@ -1029,6 +1030,7 @@ class PianoBluetooth : public IOService {
   void transportResult();
   void replayHost(unsigned commandMs);
   void resetTransportStream();
+  void audioLink();
   void forgetHost();
   bool stopController(PowerOff reason);
   int flushRx();
@@ -1095,6 +1097,8 @@ class PianoBluetooth : public IOService {
   uint64_t fRadioLoggedAt = 0, fRadioLoggedReports = ~0ull;
   uint64_t fRadioLoggedClassic = 0;   // bt-classic2: the classic answers already logged
   H4AudioStats fAudio;         // bt-audio1: ACL/SCO carriage, credits, the synchronous set-up
+  BtAudioWatch fWatch;         // W-638: where a headset's sound got lost (machdep.piano_bt_audio_link)
+  uint32_t fPriorityWords = 0;
   uint64_t fAudioChanges = 0, fAudioLoggedAt = 0, fAudioLoggedTraffic = ~0ull, fAudioEventLines = 0;
   // piano-bt-wbs=1 (the wideband lane's detection; no byte changes): the mSBC/CVSD links the controller confirmed and the
   // H2-framed 60-byte SCO rx packets it shipped, for the piano-bt-h4-wbs property.
@@ -1346,6 +1350,20 @@ void PianoBluetooth::resetTransportStream()
   fLeScanClamp.reset();
   fScoSplit.reset();
   fAudio.reset();
+  fWatch.stop(nowUs() / 1000);
+  fPriorityWords = gStock.linkPriority().words;
+  audioLink();
+}
+
+// The counters of BtAudioWatch.h for machdep.piano_bt_audio_link: at once for news, each second while a stream runs.
+void PianoBluetooth::audioLink()
+{
+  const uint64_t now = nowUs() / 1000;
+  if (!fTransport || !fWatch.publish(now)) return;
+  static_assert(BtAudioWatch::kLine == QBT_AUDIO_LINK_LINE);
+  static char line[BtAudioWatch::kLine];   // the worker's stack is small; fLock is held
+  fWatch.format(line, sizeof line, now);
+  qbt_transport_set_audio_link(line);
 }
 
 void PianoBluetooth::transportResult()
@@ -1543,6 +1561,9 @@ int PianoBluetooth::flushRx()
         if (!packet) return;
         ++fRxPackets;
         fAudio.onController(type, packet, bytes);
+        fWatch.onController(type, packet, bytes, nowUs() / 1000,
+                            {fLeScanClamp.scanning(), gStock.advertising(),
+                             __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0, gStock.leLinks()});
         if (qbt_bt_wbs == 1) wbsObserve(type, packet, bytes);
         CommandComplete cc;
         if (type == kH4Event && parseCommandComplete(packet, bytes, cc)) {
@@ -1692,18 +1713,27 @@ int PianoBluetooth::pump()
       if (!packet) return;
       ++fTxPackets;
       fAudio.onHost(type, packet, bytes);
+      fWatch.onHost(type, packet, bytes, nowUs() / 1000);
       if (type == kH4Command) fHostConfig.observe(packet, bytes);
       if (qbt_bt_trace_enabled && fTxPackets <= 24 && type == kH4Command && bytes >= 3)
         note("bt-reset-phase: HCI TX queued opcode=%04x bytes=%zu", le16(packet), bytes);
     });
     if (fAudio.changes() != fAudioChanges) audioStats(true);
+    const uint64_t writeUs = nowUs();
     if (const int error = send(gTransportTxClamp, m)) return error;
+    fWatch.wrote((nowUs() - writeUs) / 1000, nowUs() / 1000);
     if (qbt_bt_trace_enabled && !fFirstTx) {
       fFirstTx = true;
       note("bt-reset-phase: runtime UART first TX bytes=%u", n);
     }
   }
   if (!gStock.ownsTx()) qbt_transport_tx_done();
+  if (const StockH4::LinkPriority &word = gStock.linkPriority(); word.words != fPriorityWords) {
+    fPriorityWords = word.words;
+    fWatch.priority(word.handle, word.high, nowUs() / 1000);
+  }
+  fWatch.held(qbt_transport_tx_pending() && !gStock.wireWork(fLeScanClamp, true), nowUs() / 1000);
+  audioLink();
   if (nowUs() >= fNextStats) {
     fNextStats = nowUs() + 5000000;
     fPublishedTraffic = traffic();

@@ -79,6 +79,9 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **The wallpaper cannot be changed or downloaded, and dictation and voices do not download** up to v1.3.7. Changed since v1.3.8,
   verified on a tablet with a 605 MB wallpaper (`W-530`).
 - **Large apps such as WPS Office and System Settings take about 1 to 1.7 seconds to open again.**
+- **Bluetooth headphones may crackle for a moment while a video plays** (GitHub #64). In the one report we have, the chip gave up a few sound
+  packets that it could not get across in time; why is not known yet. The version after v1.3.12 counts this: right after a crackle, send a problem
+  report (`W-638`).
 - **Microphone during a Bluetooth call, and left and right in Bluetooth headphones**, were wrong in November and were not measured
   again. Tell us what you hear.
 - **Wi-Fi without a password, or with a login page, drops about every 11 seconds** up to v1.3.9. Changed since v1.3.10 (`W-603`); not verified

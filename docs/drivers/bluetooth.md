@@ -235,6 +235,57 @@ air mode (its eSCO features list CVSD + transparent), so once the daemon offers 
 the kext lane above is already complete — `piano-bt-audio-sync` will show `air=03`, the HAL is expected to
 publish a 16 kHz `-tsco` route, and that live call closes the lane.
 
+### AirPods crackle while a video plays (W-638, GitHub #64, 2027-01-02)
+
+**State: where the sound is lost is known for one crackle, what took the air is not. Nothing is repaired. The driver now counts, so
+that the next report can name it. Host tests only.**
+
+What the report shows, and how each point is known:
+
+- **Lost in the air (log).** bluetoothd wrote "A2DP packet flushed: L2CAP (chip) flush occured" three times within 115 ms, 32 seconds
+  into a stream: three of five packets in a row, about 30 ms of sound each. It was the only such event in the 65 seconds of sound the
+  log covers. The controller says this (HCI event `0x11`) when its flush timeout ends, and that clock runs from the packet's first
+  transmission over the air (Core Specification Vol 4 Part E 6.19). A wait in the host or on the UART cannot cause it.
+- **The headphones' buffer cannot hide it (inferred).** The latency was 161 to 216 ms, more than the gap, but dropped packets never come.
+- **What it did not line up with (log and counters).** No LE scan command of the host, no CPU clock or heat limit, no sleep, no Wi-Fi
+  disconnect, no UART overflow, backpressure or timeout. Wi-Fi was on 5 GHz and had scanned twice in 22 minutes.
+- **What else was on 2.4 GHz (counters).** An LE scan (30 of each 300 ms), the pen's LE link, advertising, perhaps AirDrop's Wi-Fi
+  (its state is not in the report). Interference in the room or a body between the two are just as possible.
+
+What the references tell the chip (disassembly of HyperOS 3.0.303, sources of Linux and Android):
+
+- **The daemon's failed command** ("status 701" is 700 + HCI status 1, Unknown HCI Command) is Write High Priority Connection, which it
+  sends when a stream starts and ends, in the dialect of the Broadcom chip it believes in: SRS `0xfdd0 02 01 handle priority`, or
+  `0xfc57` in the older form. Android's stack has such a command for Broadcom, Synaptics and Unisoc chips and sends a Qualcomm chip **nothing** in its place. So
+  there is nothing to translate it to, and our answer stays. We take the word as the mark of a stream's start and end.
+- **Coexistence.** HyperOS's Wi-Fi driver is told by its firmware when A2DP runs, and only shortens its passive scan on 2.4 GHz, when it
+  is connected on 2.4 GHz and the chip cannot use both bands at once; neither holds here. ath12k sends no coexistence command
+  ([wifi-bt-coex.md](wifi-bt-coex.md)). Linux also switches asynchronous SBS off; this is about two radios on 5 and 6 GHz, not Bluetooth's
+  band. We have it as `piano-wifi-sbs=0`, off by default, and no reason here to change it.
+- **HyperOS sends sound past the HCI** (A2DP offload), so its timing says nothing about ours.
+
+**How to read the two lines** in the next report. Both use the uptime in ms; `now-ms=` is the time of reading. No name, no address.
+
+```
+machdep.piano_bt_audio_link: now-ms=N stream=1 streams=1 on-ms=64000 packets=2100 lost=3 bursts=1
+  feed=41@N/0 hold=12@N/0 wire=4@N/0 air=161@N/2 | 1932761:3 in 115 air 161 [scan adv le1]
+machdep.piano_wifi_scans: now-ms=N scans=2 running=0 | 1932000+3100 2g 1932010+630
+```
+
+| Word | Meaning | If it is large |
+| --- | --- | --- |
+| `feed=` | longest time between two sound packets from macOS, when, how many over 60 ms | bluetoothd or the CPU was late |
+| `hold=` | longest wait of host bytes for the answer to a command of our own; counts over 20 ms | our advertising rotation or a scan start is in the way |
+| `wire=` | longest single UART write; counts over 20 ms | our transport |
+| `air=` | longest time in which the controller, with sound in its hands, reported nothing done; counts over 60 ms | the radio |
+| after a bar | one event: when, how many packets were lost, within how many ms, the silence before it, what else was on: LE `scan`, `adv`ertising, AirDrop on channel 6 (`ch6`), LE links (`le`) | compare its time with the Wi-Fi scans |
+
+A `2g` window over an event's time means a Wi-Fi scan on Bluetooth's band. `lost=0` with an audible crackle means the sound was not lost
+here: look at `feed=`, `hold=` and `wire=` first, then above the HCI. The same flags at each event, and few events with that
+part switched off, is the proof that would justify a change.
+
+**Not verified:** the lines on a tablet, and any effect one of these radios has on the sound.
+
 ## Fix-image gate
 
 **HOLD under OWNER-1037.** The transport changes are host-only evidence. On the installed `v13.1y12u` Bluetooth stack,
