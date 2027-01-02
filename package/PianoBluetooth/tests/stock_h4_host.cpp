@@ -689,6 +689,46 @@ static void interruptedFile()
   CHECK(port.send(reset) == reset);
 }
 
+// bluetoothd's advertisement filters (W-672): Broadcom's LE_META 0xfce9, which this controller does not have. Each gets Unknown HCI
+// Command, and bluetoothd then scans without a filter, so it still finds every device. Success would promise a filter that is not
+// there. A paired LE keyboard comes back through the accept list and a pending connection, standard commands that go out as they are.
+static void filters()
+{
+  Port p;
+  const Bytes meta[] = {
+    {0x1e},                      // RESET_ADV_MATCHING_RULES
+    {0x35, 2},                   // CONFIG_ADV_MATCHING_ADDRESS_LIST, clear
+    {0x38, 0, 0xa6, 0, 1, 2},    // ADD_ADV_MATCHING_RULE_ENHANCED
+    {1, 0xab, 0x10, 0x24, 0},    // ENA_FEATURES
+    {5, 2, 2},                   // ADV_PCF_FEATURE_SEL
+  };
+  for (const Bytes &m : meta) {
+    p.host.clear();
+    CHECK(p.send(command(0xfce9, m)).empty());   // nothing of it on the wire
+    p.reply();
+    CHECK(p.host == answer(0xfce9, 1, 1, {m[0], m.size() > 1 ? m[1] : uint8_t(0)}));
+  }
+  p.host.clear();
+  const Bytes plain[] = {
+    command(0x2041, {0,0,1,0,0xe0,1,0x30,0}),                  // 30 of 300 ms, passive, filter policy 0: every advertiser
+    command(0x2042, {1,1,0,0,0,0}),
+    command(0x2042, Bytes(6)),
+    command(0x2011, {1,1,2,3,4,5,0xc6}),                       // LE Add Device To Filter Accept List
+  };
+  for (const Bytes &c : plain) {
+    CHECK(p.send(c) == c);
+    const uint16_t op = le16(&c[1]);
+    p.reply(answer(op));
+    CHECK(p.host == answer(op));
+    p.host.clear();
+  }
+  // LE Create Connection to that list, whoever of it comes first: it waits in the controller.
+  const Bytes wait = command(0x200d, {0x60,0,0x30,0,1,0,0,0,0,0,0,0,0,6,0,12,0,0,0,0x48,0,0,0,0,0}), started{4,0x0f,4,0,1,0x0d,0x20};
+  CHECK(p.send(wait) == wait);
+  p.reply(started);
+  CHECK(p.host == started);
+}
+
 // bluetoothd sets up no link and no accept list again while its file lives (W-630). So the file goes on over a sleep only with a
 // controller that kept its power, and with it both; a cut always ends it, whatever the controller had.
 static void sleeps()
@@ -1250,6 +1290,7 @@ int main()
 {
   toggles();
   replies();
+  filters();
   eventMask();
   linkReady();
   counters();
@@ -1263,5 +1304,5 @@ int main()
   workerSleep();
   audioWatch();
   linkWatch();
-  std::puts("stock_h4_host: 15 groups passed");
+  std::puts("stock_h4_host: 16 groups passed");
 }
