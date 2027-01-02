@@ -26,6 +26,8 @@ def section(start, end, body=source):
 
 
 methods = section('void PianoDp::connectStream()', 'void PianoDp::handle(')
+# The display's mode request, from the stream lock on.
+set_mode = section('IOReturn PianoDp::callPlatformFunction(', '\n}\n').rpartition('    return kIOReturnSuccess;\n  }\n')[2]
 port_pass = section('void PianoDp::portPass(', 'void PianoDp::runSurvey(')
 state = section('  bool fRoute = false, fRefused = false;', '  const char *fLevelWhy')
 setup = section('  if (fStreamLock) {\n    fAux = &aux;', '  static const PianoPortClient client')
@@ -37,6 +39,7 @@ with tempfile.TemporaryDirectory(prefix='dp-connect-retry-') as temporary:
     subprocess.run([sys.executable, str(root / 'tooling/dp/dp-phy-tables.py'), 'header', str(root / 'data/dp'),
                     str(build / 'DpQmpTables.h')], check=True)
     (build / 'DpConnectMethods.inc').write_text(port_pass + methods)
+    (build / 'DpSetMode.inc').write_text(set_mode + '\n')
     (build / 'DpWorkerSetup.inc').write_text(setup)
     (build / 'DpWorkerTick.inc').write_text(work)
     (build / 'DpWorkerState.inc').write_text(state)

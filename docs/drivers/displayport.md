@@ -129,6 +129,10 @@ The sister project's rule is that a display that refused a mode is another displ
 - If the link went down during the change (`kIOReturnOffline`), the mode is not to blame and stays in the list.
 - If the previous mode did not come back either, the display stays away until there is a picture to show.
 
+One cause of such an error was ours alone: `PianoDp` answered busy when its worker had the stream lock at that moment, which it has during a port
+pass and while it reads the monitor's state one second after every start. A mode change now waits for the lock. The worker never waits for the
+display's work loop, where the change stands.
+
 ## Who owns the port (2026-12-27; host-tested, not yet run on the tablet)
 
 `PianoUsbHost` owns the USB-C port on one thread, and `PianoDp` gets its turn there: a pass function it registers with

@@ -726,7 +726,9 @@ IOReturn PianoDp::callPlatformFunction(const OSSymbol *name, bool wait, void *p1
     r->result = Result::ok;
     return kIOReturnSuccess;
   }
-  if (!IOLockTryLock(fStreamLock)) return kIOReturnBusy;
+  // Waits for the worker's pass or its look at the monitor: macOS takes any error as a mode the display refuses, and blanks it. The worker
+  // never waits for the display's work loop, which stands here.
+  IOLockLock(fStreamLock);
   r->result = Result::offline;
   const IOReturn status = switchStreamMode(*r);
   IOLockUnlock(fStreamLock);

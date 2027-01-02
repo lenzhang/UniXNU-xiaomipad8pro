@@ -46,7 +46,17 @@ using IOReturn = int;
 enum { kIOReturnSuccess, kIOReturnBusy, kIOReturnNotReady, kIOReturnOffline, kIOReturnBadArgument,
        kIOReturnIOError, kIOReturnAborted };
 struct IOLock { bool held = false; };
-void IOLockLock(IOLock *lock) { CHECK(!lock->held); lock->held = true; }
+void (*lockHolder)(IOLock *);   // who has the lock and lets go of it, once
+void IOLockLock(IOLock *lock)
+{
+  if (auto *holder = lockHolder; holder && lock->held) {
+    lockHolder = nullptr;
+    holder(lock);
+  }
+  CHECK(!lock->held);
+  lock->held = true;
+}
+[[maybe_unused]] bool IOLockTryLock(IOLock *lock) { return !lock->held && (lock->held = true); }
 void IOLockUnlock(IOLock *lock) { CHECK(lock->held); lock->held = false; }
 void IOSimpleLockLock(IOLock *lock) { IOLockLock(lock); }
 void IOSimpleLockUnlock(IOLock *lock) { IOLockUnlock(lock); }
@@ -425,12 +435,13 @@ class PianoDp {
   IOReturn switchStreamMode(Request &);
   IOReturn chooseMode(Request &request)
   {
-    IOLockLock(fStreamLock);
-    switching = true;
-    const auto status = switchStreamMode(request);
-    switching = false;
-    IOLockUnlock(fStreamLock);
-    return status;
+    struct Switching {
+      bool &on;
+      explicit Switching(bool &flag) : on(flag) { on = true; }
+      ~Switching() { on = false; }
+    } mark(switching);
+    auto *r = &request;
+#include "DpSetMode.inc"
   }
   static void portPass(void *, const PianoPortDisplay *);
   bool closeRoute(DpAuxEngine &);
@@ -824,7 +835,10 @@ void switchMode()
   dp.disconnectBusy = true;
   CHECK(dp.chooseMode(request) == kIOReturnBusy && dp.fSession.current(generation) && dp.fStreamOnline);
   dp.disconnectBusy = false;
-  CHECK(dp.chooseMode(request) == kIOReturnSuccess && request.head.timingId == hd);
+  // The worker reads the monitor at that moment, one second after the start: the change waits for it (W-658).
+  dp.streamLock.held = true;
+  lockHolder = [](IOLock *lock) { lock->held = false; };
+  CHECK(dp.chooseMode(request) == kIOReturnSuccess && request.head.timingId == hd && !lockHolder && !dp.streamLock.held);
   CHECK(request.head.mode == kTest1080p60 && request.head.generation == dp.published && dp.published > generation);
   CHECK(!dp.fSession.current(generation) && dp.disconnects == 1 && dp.attempts.back().width == 1920);
   CHECK(dp.aux.trained() && !dp.aux.closes);
