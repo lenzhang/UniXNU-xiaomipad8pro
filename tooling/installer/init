@@ -187,7 +187,7 @@ python3 /opt/piano/src/tooling/installer/touch.py </dev/null >/run/piano/touch.l
             installer-mark
         else
             keep-picture --text
-            echo "The installer has stopped ($code):"; tail -n 40 /run/piano/setup.log
+            echo "The installer has stopped ($code): $(piano-installer-ui --version)"; tail -n 40 /run/piano/setup.log
             sleep 10
         fi
     done

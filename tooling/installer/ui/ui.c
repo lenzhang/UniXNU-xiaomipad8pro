@@ -5,6 +5,7 @@
 /* Screens of the installer. Geometry is in units of 0.89 px of the 3200x2136 panel (239x163 mm, about
  * 15 units/mm), 2400 to its height: touch targets are at least 120 units (about 8 mm). Colours are the donor's
  * boot menu's, the face is Noto Sans CJK SC. */
+#include <glob.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -517,6 +518,161 @@ void ui_touch_notice(int number)
     draw_notice();
 }
 
+/* ---- the line that says what is running ---- */
+
+static cJSON *cur;
+static char cur_screen[32];
+static lv_obj_t *version_line;
+
+static unsigned char *read_file(const char *path, size_t *size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    size_t n = 0, room = 0;   // a file of /proc or /sys does not say how long it is
+    unsigned char *d = NULL;
+    for (;;) {
+        if (n + 1 >= room) {
+            unsigned char *more = realloc(d, room = room ? 2 * room : 1 << 16);
+            if (!more)
+                break;
+            d = more;
+        }
+        size_t got = fread(d + n, 1, room - n - 1, f);
+        if (!got)
+            break;
+        n += got;
+    }
+    fclose(f);
+    if (d)
+        d[n] = 0;
+    *size = n;
+    return d;
+}
+
+/* The text of a file of the image or of the kernel; PIANO_UI_ROOT is where a test keeps them. To be freed. */
+static char *system_file(const char *name)
+{
+    char path[512];
+    size_t size;
+    const char *at = getenv("PIANO_UI_ROOT");
+    snprintf(path, sizeof path, "%s%s", at ? at : "", name);
+    return (char *)read_file(path, &size);
+}
+
+static void add(char *out, size_t size, const char *before, const char *s)
+{
+    size_t n = strlen(out);
+    if (s && *s)
+        snprintf(out + n, size - n, "%s%s", n ? before : "", s);
+}
+
+static void add_version(char *out, size_t size, const char *before, const char *s)
+{
+    char v[40];
+    if (!s || !*s)
+        return;
+    snprintf(v, sizeof v, "%s%s", *s >= '0' && *s <= '9' ? "v" : "", s);
+    add(out, size, before, v);
+}
+
+static void add_model(char *out, size_t size)
+{
+    char a[64], path[300], *s = system_file("/proc/meminfo");
+    unsigned long long n = 0;
+    char *at = s ? strstr(s, "MemTotal:") : NULL;
+    if (at && sscanf(at, "MemTotal: %llu", &n) == 1) {   // what the kernel has of 8, 12, 16 or 24 GB
+        snprintf(a, sizeof a, "%d GB", (int)((double)n * 1024 / 4e9 + 0.5) * 4);
+        add(out, size, " · ", a);
+    }
+    free(s);
+    const char *root_at = getenv("PIANO_UI_ROOT");
+    snprintf(path, sizeof path, "%s/dev/disk/internal", root_at ? root_at : "");
+    ssize_t len = readlink(path, a, sizeof a - 1);
+    if (len <= 0)
+        return;
+    a[len] = 0;
+    char *disk = strrchr(a, '/');
+    snprintf(path, sizeof path, "/sys/class/block/%s/size", disk ? disk + 1 : a);
+    s = system_file(path);
+    if (s && sscanf(s, "%llu", &n) == 1 && n) {
+        int gb = 128;
+        while (gb < 4096 && (double)n * 512 / 1e9 > gb * 1.1)
+            gb *= 2;
+        snprintf(a, sizeof a, gb < 1024 ? "%d GB" : "%d TB", gb < 1024 ? gb : gb / 1024);
+        add(out, size, " / ", a);
+    }
+    free(s);
+}
+
+static void add_panel(char *out, size_t size)
+{
+    char path[400], *s;
+    glob_t found;
+    const char *at = getenv("PIANO_UI_ROOT");
+    snprintf(path, sizeof path, "%s/sys/class/misc/nvt-thp-*/device/panel_vendor", at ? at : "");
+    if (glob(path, 0, NULL, &found) == 0) {
+        size_t n;
+        s = (char *)read_file(found.gl_pathv[0], &n);
+        for (char *c = s; c && *c; c++)
+            *c = *c >= 'a' && *c <= 'z' ? *c - 32 : (*c >= 'A' && *c <= 'Z') ? *c : 0;
+        if (s && strlen(s) < 8)
+            add(out, size, " · ", s);
+        free(s);
+    }
+    globfree(&found);
+}
+
+/* Where the installer is, by the names its log has: "download 3/5", "error download", "wifi"; "start" before the server's first page. */
+static void add_state(char *out, size_t size)
+{
+    char a[80];
+    snprintf(a, sizeof a, "%s", *cur_screen ? cur_screen : "start");
+    if (!strcmp(a, "error") && jstr(cur, "step"))
+        snprintf(a, sizeof a, "error %s", jstr(cur, "step"));
+    if (!strcmp(a, "progress")) {
+        const cJSON *step, *steps = cJSON_GetObjectItemCaseSensitive(cur, "steps");
+        int n = 0;
+        cJSON_ArrayForEach(step, steps) {
+            n++;
+            if (jstr(step, "state") && !strcmp(jstr(step, "state"), "active") && jstr(step, "id"))
+                snprintf(a, sizeof a, "%s %d/%d", jstr(step, "id"), n, cJSON_GetArraySize(steps));
+        }
+    }
+    add(out, size, " · ", a);
+}
+
+/* For the photo of a screen: the version, which build of it (as its folder on the ESP has it), the tablet's model and the page. Made here
+ * from files of the image, so that it is there without the server too. Nothing in it belongs to one tablet or one user. */
+void ui_version(char *out, size_t size)
+{
+    char *s = system_file("/etc/piano-installer.json"), build[8] = "";
+    cJSON *own = s ? cJSON_Parse(s) : NULL;
+    const char *from = jstr(cur, "version_from"), *to = jstr(cur, "version_to");
+    *out = 0;
+    add_version(out, size, "", from);
+    add_version(out, size, " → ", jstr(own, "version"));
+    cJSON_Delete(own);
+    free(s);
+    s = system_file("/proc/cmdline");
+    char *at = s ? strstr(s, "piano.initrd_sha256=") : NULL;
+    if (at)
+        snprintf(build, sizeof build, "%s", at + strlen("piano.initrd_sha256="));
+    free(s);
+    add(out, size, " · ", build);
+    add_version(out, size, " → ", to);
+    add_model(out, size);
+    add_panel(out, size);
+    add_state(out, size);
+}
+
+static void draw_version(void)
+{
+    char a[256];
+    ui_version(a, sizeof a);
+    lv_label_set_text(version_line, a);
+}
+
 static void frame(int follow)
 {
     lv_obj_t *l = text(root, T(S_HEADER), F44, C_MUTED, 0);
@@ -525,6 +681,12 @@ static void frame(int follow)
     box(root, 0, 138, W, 2, C_BDR, -1, 0, 0);
     l = text(root, T(S_FOOTER), follow ? F44 : F36, C_MUTED, 0);
     lv_obj_align(l, LV_ALIGN_BOTTOM_LEFT, M, follow ? -48 : -46);
+    version_line = text(root, "", F44, C_MUTED, 0);
+    lv_label_set_long_mode(version_line, LV_LABEL_LONG_MODE_DOTS);   // one line, never into the picture on the right
+    lv_obj_set_height(version_line, lv_font_get_line_height(font[F44]));
+    lv_obj_set_style_max_width(version_line, PX(follow ? 1620 : W - 2 * M), 0);
+    lv_obj_align(version_line, LV_ALIGN_BOTTOM_LEFT, M, -116);
+    draw_version();
     if (follow) {
         lv_obj_t *row = stack(root, LV_FLEX_FLOW_ROW, 32);
         lv_obj_align(row, LV_ALIGN_BOTTOM_RIGHT, -M, -48);
@@ -550,8 +712,6 @@ static void frame(int follow)
 
 /* ---- state ---- */
 
-static cJSON *cur;
-static char cur_screen[32];
 static char sel_layout[64], sel_region[16];
 /* The systems of the selected layout, in the order of their partitions: what each gets, and the least it can. macOS is the last. */
 static struct { const char *id; int gb, least; } share[5];
@@ -2221,7 +2381,7 @@ static void build_progress(const cJSON *m)
     pg_battery = text(left, "", F44, C_FG, 0);
 
     pg_network = button(root, 1000, 140, T(S_CHANGE_NETWORK), 0, on_change_network, NULL);
-    lv_obj_align(pg_network, LV_ALIGN_BOTTOM_LEFT, M, -M);
+    lv_obj_align(pg_network, LV_ALIGN_BOTTOM_LEFT, M, -M - 20);
     pg_steps = box(root, 0, 0, 1232, LV_SIZE_CONTENT, C_IDLE, C_BDR, 2, 32);
     lv_obj_set_style_pad_all(pg_steps, 50, 0);
     lv_obj_set_flex_flow(pg_steps, LV_FLEX_FLOW_COLUMN);
@@ -2313,6 +2473,8 @@ static void build_error(const cJSON *m)
         lv_obj_set_style_pad_all(d, 36, 0);
         text(d, detail, F44, C_FG, inner_w - 72);
     }
+    if (jstr(m, "reason"))   // step, check or error, place in the source, time since the start: what the log has
+        text(card, jstr(m, "reason"), F44, C_MUTED, inner_w);
     const char *fb = jstr(m, "feedback");   // absent: no inbox, or no network
     if (!fb) {
         text(card, T(has_tail ? S_ERR_HELP_LOG : S_ERR_HELP), F44, C_MUTED, inner_w);
@@ -2370,6 +2532,7 @@ static void draw(const cJSON *m, int entering)
         return;
     if (!entering && !strcmp(s, "progress") && pg_steps) {
         update_progress(m);
+        draw_version();
         return;
     }
     drawing = 1;
@@ -2486,24 +2649,6 @@ int ui_locate(const char *s, lv_point_t *pt)
 {
     lv_obj_update_layout(root);
     return locate(root, s, pt);
-}
-
-static unsigned char *read_file(const char *path, size_t *size)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    unsigned char *d = n > 0 ? malloc((size_t)n) : NULL;
-    if (d && fread(d, 1, (size_t)n, f) != (size_t)n) {
-        free(d);
-        d = NULL;
-    }
-    fclose(f);
-    *size = (size_t)n;
-    return d;
 }
 
 int ui_init(lv_display_t *disp, const char *font_path, int english)

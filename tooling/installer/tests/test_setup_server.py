@@ -51,6 +51,8 @@ class Protocol(Case):
         self.assertNotIn('\n', line)
         message = json.loads(line)
         screen = message['screen']
+        other = [message.pop(key) for key in ('version_from', 'version_to') if key in message]   # the line at the bottom of an update's pages
+        self.assertTrue(screen != 'welcome' and all(isinstance(version, str) for version in other) if other else True, line)
         if screen == 'progress':
             self.assertTrue({'screen', *self.SCREENS[screen]} <= set(message))
             for key in ('stage', 'detail'):
@@ -60,8 +62,9 @@ class Protocol(Case):
             if 'fraction' in message:
                 self.assertEqual(message['percent'], int(message['fraction'] * 100 + 1e-9))
         elif screen == 'error':
-            allowed = {'screen', *self.SCREENS[screen], 'log_tail', 'feedback', 'stopped'}   # stopped: the last run died (test_stopped_run.py)
+            allowed = {'screen', *self.SCREENS[screen], 'log_tail', 'feedback', 'stopped', 'reason'}   # stopped: the last run died (test_stopped_run.py)
             self.assertIs(message.get('stopped', True), True)
+            self.assertNotEqual('reason' in message, 'stopped' in message, line)   # a failure always says its short reason
             self.assertIn(message.get('feedback', 'ready'), {'ready', 'sending', 'sent', 'failed', *(['offline'] if 'stopped' in message else [])})
             self.assertTrue({'screen', *self.SCREENS[screen]} <= set(message) <= allowed, line)
             if 'log_tail' in message:
@@ -352,6 +355,7 @@ class Protocol(Case):
         error = self.check(sent[-1])
         self.assertEqual((error['screen'], error['step'], error['log']), ('error', 'download', tablet.LOG))
         self.assertIn('HTTP 404', error['detail'])
+        self.assertRegex(error['reason'], r'^download · RuntimeError · test_setup_server\.py:\d+$')   # nothing of the message, no uptime here
         self.assertIn('HTTP 404', t.files()[tablet.LOG].decode())
         # Started again, the installer says it is unfinished and offers what that installation was given.
         again, shown = self.server(t, release=release)
@@ -371,6 +375,30 @@ class Protocol(Case):
         self.assertEqual(self.check(sent[-1]), dict(screen='done', mode='install', reboot_in=setup.REBOOT_SECONDS, reserved=[], note=None))
         # The retry carried on: the table and the ESP were not made twice.
         self.assertEqual([entry[0] for entry in t.log if entry[0] in ('table', 'mkfs.fat')], ['table', 'mkfs.fat'])
+
+    def test_the_photo_of_an_error_or_an_update_says_enough(self):
+        def reason(error, uptime=754):
+            try:
+                raise error
+            except type(error) as seen:
+                return setup.short_reason('download', seen, uptime)
+        place = r' · test_setup_server\.py:\d+ · up 12:34$'
+        for error, kind in ((OSError(28, 'No space left on device: /secret'), 'OSError 28'), (ValueError('secret'), 'ValueError'),
+                            (setup.subprocess.CalledProcessError(4, ['sgdisk', 'secret']), 'CalledProcessError 4'),
+                            (setup.urllib.error.URLError(OSError(101, 'secret')), 'URLError 101'),
+                            (tablet.Refusal('secret', 'partition-order', saw='secret'), 'partition-order')):
+            self.assertRegex(reason(error), '^download · ' + kind + place)
+        t = self.installed('macos')
+        server, sent = self.server(t)
+        server.online = lambda: True
+        server.esp['version'] = dict(version='0.0.9')
+        self.act(server, dict(action='mode', value='update'))
+        pages = [json.loads(line) for line in sent]
+        self.assertEqual(pages[-1]['version_from'], '0.0.9')
+        self.assertFalse([page for page in pages if page['screen'] == 'welcome' and 'version_from' in page])
+        server.esp['version'] = dict(version=server.release['version'])
+        server.send(server.confirm())
+        self.assertNotIn('version_from', json.loads(sent[-1]))   # a repair: one version
 
     def test_slot_b_refusal_and_restore_android_done_note_reboot_to_bootloader(self):
         t = self.tablet()
@@ -777,6 +805,7 @@ class Protocol(Case):
             confirm = self.check(sent[-1])
             self.assertEqual((confirm['screen'], confirm['mode'], confirm['target_version']),
                              ('confirm', 'update-installer', '1.1.0'))
+            self.assertEqual(json.loads(sent[-1])['version_to'], '1.1.0')
 
     def test_no_android_kernel_tablet_offers_non_android_layouts_and_installs_standalone_macos(self):
         t = self.tablet()

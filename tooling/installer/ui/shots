@@ -8,6 +8,7 @@
 
 shots OUTDIR [INPUTS]"""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,8 @@ import sys
 from PIL import Image
 
 UI = Path(__file__).resolve().parent
+sys.path.insert(0, str(UI))
+import sample_tablet  # noqa: E402
 
 
 def main():
@@ -24,15 +27,17 @@ def main():
     shots = out / 'shots'
     shots.mkdir(exist_ok=True)
     samples = [json.loads(line) for line in (UI / 'samples.jsonl').read_text().splitlines() if line.strip()]
+    env = dict(os.environ, **sample_tablet.make(out / 'tablet'))
     for lang in ('zh', 'en'):
-        feed, names = [], []
+        names = [shots / f'00-start-{lang}']   # before the server's first message
+        feed = ['{"wait":300}', json.dumps({'shot': f'{names[0]}.ppm'})]
         for i, msg in enumerate(samples):
             name = shots / f'{i + 1:02d}-{msg["screen"]}-{lang}'
             feed += [json.dumps(msg, ensure_ascii=False), '{"wait":300}', json.dumps({'shot': f'{name}.ppm'})]
             names.append(name)
         subprocess.run([out / 'host/piano-installer-ui', '--headless', '--lang', lang,
                         '--font', inputs / 'NotoSansCJKsc-Regular.otf'],
-                       input='\n'.join(feed) + '\n', text=True, check=True, stdout=subprocess.DEVNULL)
+                       input='\n'.join(feed) + '\n', text=True, check=True, env=env, stdout=subprocess.DEVNULL)
         for name in names:
             ppm = name.with_suffix('.ppm')
             Image.open(ppm).save(name.with_suffix('.png'), optimize=True)

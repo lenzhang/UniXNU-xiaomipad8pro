@@ -11,6 +11,9 @@ void ui_show(cJSON *msg);
 /* Writes one action line to stdout; takes ownership of msg. */
 void ui_send(cJSON *msg);
 
+/* The line every page has at its bottom: version, build, model, page. */
+void ui_version(char *out, size_t size);
+
 /* Whether the page waits for somebody. */
 int ui_asks(void);
 /* The line about a touch screen that does not work, on every page from now on; 0 takes it away. */

@@ -5,6 +5,7 @@
 /* Touch front end of the on-tablet installer. The backend writes one JSON state per line on
  * stdin and reads one JSON action per line from stdout.
  *
+ * --version prints the line every page has at its bottom, and ends.
  * Without --headless it draws on /dev/fb0 and reads touch from evdev. With --headless it renders
  * into memory and also takes test lines on stdin: {"tap":[x,y]}, {"press":[x,y]}, {"move":[x,y]}, {"release":1},
  * {"tap":"label"}, {"press":"label"}, {"key":"text"}, {"keycode":N}, {"touch":[[type,code,value],...],"ms":N} (the events of a touch
@@ -1020,7 +1021,7 @@ static void headless_init(void)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: piano-installer-ui [--headless] [--lang zh|en] [--font FILE]\n");
+    fprintf(stderr, "usage: piano-installer-ui [--headless] [--lang zh|en] [--font FILE] | --version\n");
     exit(2);
 }
 
@@ -1034,7 +1035,12 @@ int main(int argc, char **argv)
             lang = argv[++i];
         else if (!strcmp(argv[i], "--font") && i + 1 < argc)
             font = argv[++i];
-        else
+        else if (!strcmp(argv[i], "--version")) {
+            char line[256];
+            ui_version(line, sizeof line);
+            puts(line);
+            return 0;
+        } else
             usage();
     }
     lv_init();

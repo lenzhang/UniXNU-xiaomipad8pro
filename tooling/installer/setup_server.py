@@ -79,8 +79,23 @@ def stopped_by(step, error):
     innermost function of the installer."""
     if getattr(error, 'check', None):
         return log_line('stop', error.check, dict(step=step, **error.seen))
+    frame = innermost(error)
+    return log_line('stop', frame.name if frame else '-', dict(step=step, error=type(error).__name__))
+
+
+def innermost(error):
     frames = [frame for frame in traceback.extract_tb(error.__traceback__) if '/tooling/' in frame.filename]
-    return log_line('stop', frames[-1].name if frames else '-', dict(step=step, error=type(error).__name__))
+    return frames[-1] if frames else None
+
+
+def short_reason(step, error, uptime):
+    """For the photo of the error page: the step, the check or the kind of error with its number, the place in the source and the time
+    since the start, as the log has them. Never the message, which the page shows above it."""
+    numbers = (getattr(of, name, None) for of in (error, getattr(error, 'reason', None)) for name in ('errno', 'returncode', 'code'))
+    kind = getattr(error, 'check', None) or ' '.join((type(error).__name__, *[str(n) for n in numbers if isinstance(n, int)][:1]))
+    frame = innermost(error)
+    return ' · '.join((step, kind, *([f'{Path(frame.filename).name}:{frame.lineno}'] if frame else []),
+                       *([f'up {uptime // 60}:{uptime % 60:02d}'] if uptime is not None else [])))
 
 
 def kernel_lines(text):
@@ -192,9 +207,18 @@ class Server(tablet.Events, Network):
 
     # Messages.
 
+    def other_version(self, screen):
+        """What an update adds to the line at the bottom of its pages. The installer's own version the interface reads from the image."""
+        installed = ((getattr(self, 'esp', None) or {}).get('version') or {}).get('version')
+        if screen == 'welcome':   # nothing is chosen there
+            return {}
+        if self.mode == 'update' and installed and installed != self.release.get('version'):
+            return dict(version_from=installed)
+        return dict(version_to=self.target_release['version']) if self.mode == 'update-installer' and self.target_release else {}
+
     def send(self, message, remember=True):
         with self.lock:
-            self.send_line(json.dumps(message, separators=(',', ':')))
+            self.send_line(json.dumps(message | self.other_version(message['screen']), separators=(',', ':')))
         self.problem = message if message['screen'] == 'error' else None
         if remember and message['screen'] not in ('progress', 'error'):
             if not self.history or self.history[-1]['screen'] != message['screen']:
@@ -222,6 +246,13 @@ class Server(tablet.Events, Network):
     def resend(self):
         if self.current():
             self.send(self.current())
+
+    def uptime(self):
+        shell = self.options.get('shell')
+        try:
+            return int(float((shell.path('/proc/uptime') if shell else Path('/proc/uptime')).read_text().split()[0]))
+        except (OSError, ValueError, IndexError):
+            return None
 
     def report(self, text):
         self.log.write(time.strftime('%H:%M:%S ') + text + '\n')
@@ -820,7 +851,7 @@ class Server(tablet.Events, Network):
         self.problem_detail = str(error) or type(error).__name__
         detail = ' '.join(self.problem_detail.split())[:MAX_ERROR_DETAIL] or type(error).__name__
         tail = redact_log_tail(self.log.text())
-        self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None,
+        self.send(dict(screen='error', step=step, detail=detail, reason=short_reason(step, error, self.uptime()), log=tablet.LOG if self.esp_ready else None,
                        can_reboot_android=bool(self.can_reboot_android()), log_tail=tail or None,
                        **({'feedback': 'ready'} if self.can_send_feedback() else {})))
 

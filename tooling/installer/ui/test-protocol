@@ -15,6 +15,8 @@ import subprocess
 import sys
 
 UI = Path(__file__).resolve().parent
+sys.path.insert(0, str(UI))
+import sample_tablet  # noqa: E402
 
 
 W = 3595   # the panel's width in ui.c's units, each 0.89 px
@@ -42,6 +44,28 @@ def bar(gib):
 BACKSPACE = {'tap': at(W / 2 - 440, 1847)}
 PASSWORD = {'tap': at(2356, 540)}
 PROXY = {'tap': at(2506, 790)}
+
+
+def check_version_lines(command, samples, root):
+    """Every page says which version it is, in both languages, before the server's first message too; and without the files it reads,
+    the interface still runs."""
+    env = dict(os.environ, **sample_tablet.make(root))
+    steps = next(m for m in samples if m['screen'] == 'progress')['steps']
+    moved = [dict(next(m for m in samples if m['screen'] == 'progress'),
+                  steps=[dict(id=s['id'], state='done' if i < n else 'active' if i == n else 'pending') for i, s in enumerate(steps)])
+             for n in range(len(steps))]   # the page stays, its step changes
+    for lang in ('zh', 'en'):
+        feed = [{'tap': sample_tablet.line()}]
+        for page in samples + moved:
+            feed += [page, {'tap': sample_tablet.line(page)}]
+        run = subprocess.run([*command, '--lang', lang], input='\n'.join(json.dumps(x, ensure_ascii=False) for x in feed) + '\n',
+                             text=True, capture_output=True, env=env)
+        if run.returncode or run.stdout:
+            sys.exit(f'a page without its version line ({lang}): {run.stdout}{run.stderr[-500:]}')
+    for env, want in ((env, sample_tablet.line()), (dict(env, PIANO_UI_ROOT='/nonexistent'), 'start')):
+        said = subprocess.run([command[0], '--version'], text=True, capture_output=True, env=env, check=True).stdout.strip()
+        if said != want:
+            sys.exit(f'--version: {said!r}, not {want!r}')
 
 
 def main():
@@ -195,6 +219,7 @@ def main():
     ]
     lines = [m if isinstance(m, str) else json.dumps(m, ensure_ascii=False) for m in feed]
     command = [out / 'host/piano-installer-ui', '--headless', '--font', inputs / 'NotoSansCJKsc-Regular.otf']
+    check_version_lines(command, samples, out / 'tablet')
     run = subprocess.run(command, input='\n'.join(lines) + '\n', text=True, capture_output=True)
     got = [json.loads(line) for line in run.stdout.splitlines()]
     want = [
