@@ -302,6 +302,9 @@ struct handshake {
   bool igtk_have;                   // the IGTK this association has installed (its id and bytes), so an authenticated
   uint8_t igtk_id;                  // retransmission cannot reinstall it and reset the BIP replay protection
   uint8_t igtk_key[16];
+  bool tk_have, gtk_have;           // the same for the pairwise key and the group key: installing one again starts its packet
+  uint8_t gtk_index, gtk_len;       // numbers anew, so that numbers are used twice and old frames are taken (CVE-2017-13077,
+  uint8_t tk[16], gtk_key[32];      // -13078, -13080)
 };
 
 // Sends one message to the kext (header + body + optional tail); returns 0 or -errno.
@@ -384,6 +387,25 @@ static int install_igtk(send_fn send, void *ctx, struct handshake *h, uint8_t id
     memcpy(h->igtk_key, key, 16);
     h->igtk_id = id;
     h->igtk_have = true;
+  }
+  return rc;
+}
+
+// The group key, unless it is the one already installed (wpa_supplicant's "Not reinstalling already in-use GTK"). `again`: after a
+// new pairwise key the kext wants it in any case (netKeysSent). 0 on success.
+static int install_gtk(send_fn send, void *ctx, struct handshake *h, uint8_t index, const uint8_t *key, uint8_t len,
+                       uint64_t rsc, bool again)
+{
+  if (!again && h->gtk_have && h->gtk_index == index && h->gtk_len == len && memcmp(h->gtk_key, key, len) == 0) {
+    say("the group key (index %u) is the one already installed: not reinstalling it", index);
+    return 0;
+  }
+  int rc = send_key(send, ctx, h, 1, index, h->group ? h->group : 4, key, len, rsc);
+  if (rc == 0) {
+    memcpy(h->gtk_key, key, len);
+    h->gtk_index = index;
+    h->gtk_len = len;
+    h->gtk_have = true;
   }
   return rc;
 }
@@ -520,18 +542,25 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     if (!n) return -1;
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 3 (%zu bytes) checked, answered with message 4 (%zu bytes): %d", len, n, rc);
-    int r1 = send_key(send, ctx, h, 0, 0, h->pairwise ? h->pairwise : 4, tk, 16, 0);
-    int r2 = send_key(send, ctx, h, 1, gtk_index, h->group ? h->group : 4, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC));
+    // The access point repeats message 3 when message 4 was lost: the same pairwise key must not be installed again.
+    const bool repeated = h->tk_have && memcmp(h->tk, tk, 16) == 0;
+    int r1 = repeated ? 0 : send_key(send, ctx, h, 0, 0, h->pairwise ? h->pairwise : 4, tk, 16, 0);
+    if (!repeated && r1 == 0) {
+      memcpy(h->tk, tk, 16);
+      h->tk_have = true;
+    }
+    int r2 = install_gtk(send, ctx, h, gtk_index, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC), !repeated);
     wipe(gtk, sizeof gtk);
     int r3 = 0;
     if (igtk_len) {                                            // the IGTK: a BIP-CMAC-128 key (cipher 7), IPN as its RSC
       r3 = install_igtk(send, ctx, h, igtk_id, igtk, ipn);
       wipe(igtk, sizeof igtk);
     }
-    say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d%s%d", r1, gtk_index, gtk_len, r2,
-        igtk_len ? ", integrity group key (cipher 7) " : "", r3);
+    say("%s: pairwise %d, group (index %u, %zu bytes) %d%s%d", repeated ? "message 3 again, its pairwise key stays" : "keys handed over",
+        r1, gtk_index, gtk_len, r2, igtk_len ? ", integrity group key (cipher 7) " : "", r3);
     h->state = 2;
-    return ((!managed_akm(h->akm) || !rc) && r1 == 0 && r2 == 0 && r3 == 0) ? 1 : -1;   // a failed IGTK install must not open the link
+    if ((managed_akm(h->akm) && rc) || r1 || r2 || r3) return -1;   // a failed IGTK install must not open the link
+    return repeated ? 0 : 1;   // a repeated message 3: the port was asked to open with the first one
   }
   if (!(info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC)) {                      // group message 1 (a rekey)
     uint8_t mic[16];
@@ -554,7 +583,7 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     size_t n = build_key(out, h->key_ver, 2 | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck, cmac);
     if (!n) return -1;
     int rc = send_eapol(send, ctx, h, out, n);
-    int r2 = send_key(send, ctx, h, 1, gtk_index, h->group ? h->group : 4, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC));
+    int r2 = install_gtk(send, ctx, h, gtk_index, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC), false);
     wipe(gtk, sizeof gtk);
     int r3 = 0;
     if (igtk_len) {
@@ -1202,6 +1231,12 @@ static int self_test(void)
   n = build_key(f, 2, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk, 0);
   int before = m.eapol_tx;
   check(on_eapol(pmk, &h, f, n, model_send, &m) == 0 && m.eapol_tx == before, "a replayed message 3 is ignored");
+  // The access point did not hear message 4 and sends message 3 again with a higher counter: answered, and nothing installed again.
+  replay[7] = 3;
+  n = build_key(f, 2, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk, 0);
+  before = m.eapol_tx;
+  check(on_eapol(pmk, &h, f, n, model_send, &m) == 0 && m.eapol_tx == before + 1 && m.keys == 2,
+        "a repeated message 3 is answered with message 4 and installs neither key again");
   // Group rekey.
   uint8_t gtk2[16]; arc4random_buf(gtk2, 16);
   kl = 0; kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 2; kd[kl++] = 0;
@@ -1212,6 +1247,30 @@ static int self_test(void)
   n = build_key(f, 2, 2 | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED, replay, NULL, wk, (uint16_t)wkl, a.ptk, 0);
   check(on_eapol(pmk, &h, f, n, model_send, &m) == 0 && !memcmp(m.gtk_got, gtk2, 16) && m.key_group_index == 2 &&
         be16(m.last + K_INFO) == (2 | KI_MIC | KI_SECURE), "a group rekey answered with group message 2 and the new key (index 2)");
+  replay[7] = 5;
+  n = build_key(f, 2, 2 | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED, replay, NULL, wk, (uint16_t)wkl, a.ptk, 0);
+  before = m.eapol_tx;
+  check(m.keys == 3 && on_eapol(pmk, &h, f, n, model_send, &m) == 0 && m.eapol_tx == before + 1 && m.keys == 3,
+        "a repeated group message 1 is answered and does not install the key again");
+  // A new four-way in the same association: a new pairwise key, and the group key follows it although it is the same one.
+  replay[7] = 6;
+  arc4random_buf(m.anonce, 32);
+  n = build_key(f, 2, 2 | KI_PAIRWISE | KI_ACK, replay, m.anonce, NULL, 0, zero16, 0);
+  check(on_eapol(pmk, &h, f, n, model_send, &m) == 0, "message 1 of a pairwise rekey answered");
+  memcpy(a.snonce, m.last + K_NONCE, 32);
+  memcpy(a.anonce, m.anonce, 32);
+  derive_ptk(m.pmk, &a);
+  kl = sizeof rsn;
+  memcpy(kd, rsn, sizeof rsn);
+  kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 2; kd[kl++] = 0;
+  memcpy(kd + kl, gtk2, 16); kl += 16;
+  kd[kl++] = 0xdd; while (kl % 8) kd[kl++] = 0;
+  wkl = sizeof wk;
+  aes_wrap(a.ptk + 16, 16, kd, kl, wk, &wkl);
+  replay[7] = 7;
+  n = build_key(f, 2, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m.anonce, wk, (uint16_t)wkl, a.ptk, 0);
+  check(on_eapol(pmk, &h, f, n, model_send, &m) == 1 && m.keys == 5 && !memcmp(m.tk, a.ptk + 32, 16) && !memcmp(m.gtk_got, gtk2, 16),
+        "a pairwise rekey installs the new pairwise key and the group key after it");
 
   // ---- WPA3-SAE: the profile's grammar, the dragonfly exchange, the AKM 8 four-way ----
   static const uint8_t sae_text[] = "ssid=fixture\r\nsecurity=wpa3-sae\r\npsk=fixture-sae\r\n";
@@ -1652,12 +1711,12 @@ static int self_test(void)
         m8.igtk_keys == 1 && m8.igtk_key_index == 4 && m8.igtk_rsc == 0x060504030201ull && !memcmp(m8.igtk_got, gtki, 16),
         "three keys handed over: the pairwise, the group (index 1) and the IGTK (cipher 7, LE16 id 4, IPN as RSC)");
   // A retransmitted message 3 (a higher replay counter, the same IGTK) must not reinstall the key: the kext's BIP
-  // replay state (the IPN it holds) would be reset, reopening BIP replay. The pairwise and group keys go again.
+  // replay state (the IPN it holds) would be reset, reopening BIP replay. Nor do the pairwise and group keys go again.
   replay[7] = 3;
   n = build_key(f, 0, 2 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wk8, (uint16_t)wkl8, a8.ptk, 1);
   int igtk_before = m8.igtk_keys, keys_before = m8.keys;
-  check(on_eapol(pmk8, &h8, f, n, model_send, &m8) == 1 && m8.igtk_keys == igtk_before && m8.keys == keys_before + 2,
-        "a retransmitted message 3 does not reinstall the identical IGTK (the other keys go)");
+  check(on_eapol(pmk8, &h8, f, n, model_send, &m8) == 0 && m8.igtk_keys == igtk_before && m8.keys == keys_before,
+        "a retransmitted message 3 does not reinstall the identical IGTK, nor the other keys");
   // Message 3 without an IGTK KDE fails closed for AKM 8: the handshake is refused.
   {
     struct handshake h8c = h8;
@@ -1710,7 +1769,7 @@ static int self_test(void)
     struct handshake h8d = h8;
     h8d.state = 1;
     h8d.replay_seen = false;
-    h8d.igtk_have = false;
+    h8d.igtk_have = h8d.tk_have = h8d.gtk_have = false;
     m8.fail_igtk = 1;
     int keys_before2 = m8.keys;
     replay[7] = 7;
@@ -1748,8 +1807,9 @@ static int self_test(void)
   replay[7] = 5;
   n = build_key(f, 0, 2 | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED, replay, NULL, wk8, (uint16_t)wkl8, a8.ptk, 1);
   igtk_before = m8.igtk_keys;
-  check(on_eapol(pmk8, &h8, f, n, model_send, &m8) == 0 && m8.igtk_keys == igtk_before,
-        "a retransmitted group message 1 does not reinstall the identical IGTK");
+  keys_before = m8.keys;
+  check(on_eapol(pmk8, &h8, f, n, model_send, &m8) == 0 && m8.igtk_keys == igtk_before && m8.keys == keys_before,
+        "a retransmitted group message 1 does not reinstall the identical IGTK, nor the group key");
   // A wrong-MIC message 3 under AKM 8 is ignored.
   struct handshake h8b = h8;
   h8b.state = 1;

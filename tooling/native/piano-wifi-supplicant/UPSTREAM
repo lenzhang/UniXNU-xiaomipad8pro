@@ -14,3 +14,8 @@ Waits without a tick, 2027-01-02 · yzddmr6/onepluspad-2pro-macos 82d31ab1720e4d
 Reference: userland/wifi-services/sm8750-wifi-supplicant/sm8750-wifi-supplicant.c
 Destination: tooling/native/piano-wifi-supplicant/piano-wifi-supplicant.c (port_wait_ms, the poll before recv, their self-test)
 The idea only (block until a frame or the first deadline); written here for Piano's two deadlines. No source excerpts.
+
+A repeated key is not installed again, 2027-01-03 (W-654) · yzddmr6/onepluspad-2pro-macos 5138a8ef815d57b7033eb7831cd854c629459f0f
+Reference: drivers/soc/wifi/Sm8750Wifi/WifiNet.h (netKeysConsumeSamePairwise, in their driver)
+Destination: tooling/native/piano-wifi-supplicant/piano-wifi-supplicant.c (install_gtk, message 3, the self-test)
+The rule only, for the pairwise and the group key, where this client already had it for the integrity key. No source excerpts.
