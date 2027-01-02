@@ -35,10 +35,10 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   94.3 % of the time asleep, verified on a tablet in sleeps of 30 to 710 seconds; a whole night is not measured yet (`W-522`).
 - **After a sleep, AirDrop, Handoff and Find My may no longer see the tablet, and Bluetooth uses power for nothing**, until you restart,
   up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-534`).
-- **After a sleep a Bluetooth mouse or keyboard may not connect again**, until you restart. The tablet also sleeps about 15 seconds after
+- **After a sleep a Bluetooth mouse or keyboard may not connect again**, until you restart. On battery the tablet sleeps soon after
   its display goes off. Changed since v1.3.12; not verified with a real mouse or keyboard yet (`W-630`).
-- **A Bluetooth keyboard or mouse does not wake a sleeping tablet** up to v1.3.12. Changed in the next version; not verified on a tablet
-  yet (`W-639`).
+- **A Bluetooth keyboard or mouse does not wake a sleeping tablet.** Press the power key. The Bluetooth chip would have to go to its light
+  sleep by itself, and on our tablet it does not; the cause is being looked for (`W-639`).
 - **Connecting USB does not wake a sleeping tablet, and neither does a USB keyboard or mouse.** Press the power key or a key on the keyboard
   cover. With a USB device connected the tablet does not fall asleep by itself, and there its keys and movements light the display; only
   after a sleep you asked for do they do nothing (`W-639`).
