@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 3 Jan 2027 03:10:00 +0800
+Subject: [PATCH] k27 0249: VideoToolbox finds our plug-in in every sandbox
+
+SPDX-License-Identifier: APSL-2.0
+
+VideoToolbox searches two folders for codecs: the system's, which every
+sandbox may read, and /Library/Video/Plug-Ins, which most may not. Our bundle
+is in the second. Screen Sharing's avconferenced did not see it, and
+VideoToolbox runs a decoder from the video driver's own list inside the
+asking program, never in Apple's decoder service. So the request for HEVC
+4:4:4 went to the driver a second time and was refused (GitHub #71, W-668).
+
+A read-only union view before launchd, as 0074 mounts for the graphics driver,
+shows /Library/Video/Plug-Ins over /System/Library/Video/Plug-Ins. Only with
+sheng-gpu-addon=1 and when our bundle is installed.
+---
+ bsd/kern/kern_exec.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8457,6 +8457,31 @@ native_gpu_os_prepare(proc_t p, user_addr_t scratch)
+ 	    "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks" NATIVE_GPU_BUNDLE "/Contents/Info.plist",
+ 	    &native_gpu_os_link_stage, &native_gpu_os_link_status);
+ }
++/*
++ * piano 0249: /Library/Video/Plug-Ins over /System/Library/Video/Plug-Ins, the two folders VideoToolbox searches. On a Mac the system's
++ * codecs are in the second, which every sandbox may read; the first is closed to most, avconferenced (Screen Sharing, FaceTime) among
++ * them. There, VideoToolbox asked the video driver for what only our bundle answers, HEVC 4:4:4, and got no picture (W-668). Only when our
++ * bundle is installed; Apple's plug-ins stay visible under the view.
++ */
++volatile int native_video_plugins_stage = 0;
++volatile int native_video_plugins_status = -1;
++#define NATIVE_VIDEO_BUNDLE "/PianoVideoEncoders.bundle/Contents/Info.plist"
++static void
++native_video_plugins_prepare(proc_t p, user_addr_t scratch)
++{
++	static const char source[] = "/Library/Video/Plug-Ins", point[] = "/System/Library/Video/Plug-Ins";
++	vnode_t probe = NULLVP;
++	int error = vnode_lookup("/Library/Video/Plug-Ins" NATIVE_VIDEO_BUNDLE, 0, &probe, vfs_context_current());
++	if (error) {
++		native_video_plugins_status = error;
++	} else {
++		vnode_put(probe);
++		native_gpu_addon_mount(p, scratch, 0x600, source, sizeof(source), point, sizeof(point),
++		    "/System/Library/Video/Plug-Ins/VCPHEVC.bundle", "/System/Library/Video/Plug-Ins" NATIVE_VIDEO_BUNDLE,
++		    &native_video_plugins_stage, &native_video_plugins_status);
++	}
++	printf("piano-video-plugins: stage %d status %d\n", native_video_plugins_stage, native_video_plugins_status);
++}
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8491,6 +8516,7 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_addon2_stage, native_gpu_addon2_status,
+ 	    native_gpu_addon3_stage, native_gpu_addon3_status, native_gpu_os_stage, native_gpu_os_status,
+ 	    native_gpu_os_link_stage, native_gpu_os_link_status);
++	native_video_plugins_prepare(p, scratch);
+ }
+ 
+ #define NATIVE_OWNER_DATA_POINT "/System/Volumes/Data"   /* see native_owner_firmlinks_prepare */
+-- 
+UniXNU-piano

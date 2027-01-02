@@ -9,8 +9,8 @@
 // Rating -1: VideoToolbox never picks a record by itself, only by name.
 //
 // The third record is a decoder (GitHub #71, section 22): what stands behind the second HEVC decoder in PianoVideo's list, for streams the
-// chip has no mode for. It hands back Apple's own software decoder. Apple's decoder service finds it here by the name in the list, also
-// for a process that cannot read this folder. VTAllowSandboxedDecode: a program that can read it has the service decode as well.
+// chip has no mode for. It hands back Apple's own software decoder. VTAllowSandboxedDecode: Apple's decoder service does the decoding, not
+// the program. A program has to see this record for it, so the kernel shows this folder over the system's own plug-in folder (k27 0249).
 #include <VideoToolbox/VideoToolbox.h>
 
 #include "../../../package/PianoVideo/vt/PianoVideoVTEncoderNames.h"

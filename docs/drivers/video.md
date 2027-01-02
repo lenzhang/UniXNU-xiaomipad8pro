@@ -914,19 +914,35 @@ would make the other Mac send 4:2:0. `VTIsHardwareDecodeSupported` and the capab
 **What happens now.** When a decoder refuses a stream, `VTDecompressionSessionCreate` takes the next one of its list. For "hardware required" the
 list had one HEVC decoder. It has a second now, rating -1, so it comes after ours and after Apple's software decoder:
 
-1. PianoVideo publishes it next to its own (`softwareHevcEntry`, `vt/PianoVideoVTContract.h`). This list is the only one that reaches
-   `avconferenced`, whose sandbox hides `/Library/Video/Plug-Ins`. Its capabilities say what it is: 4:4:4, not hardware.
-2. VideoToolbox has every decoder of our list run in Apple's decoder service (`VTDecoderXPCService`), by name.
-3. The service may read the folder. There the name belongs to PianoVideoEncoders.bundle (section 21): version 2, which goes before the record
-   from the driver. `PianoVideoDecoderCreate` hands back Apple's own software decoder (`com.apple.videotoolbox.videodecoder.hevc.vcp`).
+1. PianoVideo publishes it next to its own (`softwareHevcEntry`, `vt/PianoVideoVTContract.h`). Its capabilities say what it is: 4:4:4, not
+   hardware.
+2. The same name belongs to PianoVideoEncoders.bundle (section 21), in version 2, which goes before the record from the driver.
+3. VideoToolbox has the bundle's decoder run in Apple's decoder service (`VTDecoderXPCService`). `PianoVideoDecoderCreate` hands back Apple's
+   own software decoder (`com.apple.videotoolbox.videodecoder.hevc.vcp`).
+
+**A program has to see the bundle.** A decoder that VideoToolbox knows only from the driver's list runs in the asking program, always:
+`vtRegisterVideoDecoderWithSpecificationArgumentWithInfoKeysAndValues` gives each of them `AllowSandboxedDecode` = false, whatever the driver
+says. Then the second request ends in the driver too, which refuses it as it refused the first. That is what v1.3.12-rc11 did in
+`avconferenced` (Screen Sharing, FaceTime): its sandbox may not read `/Library/Video/Plug-Ins`. VideoToolbox searches one other folder,
+`/System/Library/Video/Plug-Ins`, and every sandbox may read `/System`. So the kernel shows the first folder over the second, before launchd
+starts: a read-only union view like the graphics driver's (k27 0249, with `sheng-gpu-addon=1` and only when the bundle is installed). Apple's
+own plug-ins stay visible. At the start the kernel prints `piano-video-plugins: stage 5 status 0`; 5 means that both are there. Files changed
+under the view are certain to show after a restart.
+
+Two things change with it. Apple's encoder names of section 21 now also work in programs with a sandbox (-12908 before). And VideoToolbox
+checks a decoder from `/Library` against the trust cache before it lists it, but not one from `/System`: a decoder that someone with root
+rights put in `/Library/Video/Plug-Ins` is listed without that check. What may be loaded as code is still decided by the kernel.
+
+A link in place of the folder would do the same without a new kernel, but the installers up to v1.3.12 refuse a linked folder, so a return to
+an earlier version would stop half-way.
 
 4:2:0 stays on the chip, which is always asked first. The second decoder takes whatever HEVC the chip refuses: 4:4:4, 4:2:2, or 4:2:0 at a
 moment when no video core is free. A program that insisted on hardware got an error for these. A program that did not insist gets Apple's software
-decoder as before. Without the bundle, the second request ends in the driver too and is refused as before.
+decoder as before.
 
 **What it costs.** 3840x2160 at 60 in 4:4:4, as four strips of 3840x544 at 68 Mbit/s: 1.6 processor cores of an M5 Pro, and 1.0 to 1.3 ms a strip at
-full speed, where 4.17 ms is enough (measured with Apple's software decoder). Two to three of the tablet's eight cores is an estimate; the tablet
-row measures it. A 4:4:4 picture costs power and warmth that a 4:2:0 picture does not.
+full speed, where 4.17 ms is enough (measured with Apple's software decoder). On tablet 1 it is 3.2 of its eight cores, without a lost picture.
+A 4:4:4 picture costs power and warmth that a 4:2:0 picture does not.
 
 **The green strip.** With 4:2:0 and four strips, the bottom quarter stayed green. The decoder is not the cause. VideoProcessing copies the strips
 into one picture of 2160 rows, and the fourth ends at row 2176. An Apple GPU writes the part that lies inside; our Metal driver refused the whole
@@ -935,4 +951,10 @@ copy (read from its source). That belongs to DirectMetal and reaches a tablet wi
 **Evidence.** On a Mac whose hardware decoder was kept from the test program, with the bundle loaded from `/Library/Video/Plug-Ins`' place in
 VideoToolbox's search: "hardware required" gave -12913 without the record and 60 of 60 pictures with it, also through VideoProcessing's own
 session, which Screen Sharing uses. `hevc_software_host` decodes a 3840x544 tile of each kind and checks the pixels;
-`vt_cancel_host` and `test-stage.py` check the two records. **The whole way, through the driver's list and the service, is pending on a tablet.**
+`vt_cancel_host` and `test-stage.py` check the two records, `tooling/k27/test-video-plugins-view.py` the view.
+
+On tablet 1 with v1.3.12-rc11: a program without a sandbox that insists on hardware decoded 2400 of 2400 pictures. In `avconferenced`'s sandbox
+it got -12910, and the driver's log named the program itself, not the service, as the one that asked. With the folder's name exchanged in the
+test program for one with Apple's 20 plug-ins and ours, the same program in the same sandbox got its picture, 4:2:0 stayed on the chip, and the
+list kept its 44 decoders; with an empty folder it failed as before. CoreFoundation's bundle search found Apple's bundles and ours in the
+existing view over `/System/Library/Extensions` from inside that sandbox. **The view itself is pending on a tablet.**

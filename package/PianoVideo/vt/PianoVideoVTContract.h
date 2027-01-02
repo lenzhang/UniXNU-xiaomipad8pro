@@ -73,8 +73,8 @@ inline int inventoryEntry(vtwire::Plist &p,bool hevc,bool wide = false,bool hevc
   return p.dict(keys,values,6);
 }
 // The second HEVC decoder of the list (docs/drivers/video.md section 22): for what the chip has no mode for, 4:4:4 above all.
-// VideoToolbox goes down the list while a decoder refuses the stream, and our list is the only one that reaches a process whose
-// sandbox hides /Library/Video/Plug-Ins (avconferenced). The name leads Apple's decoder service to PianoVideoEncoders.bundle there.
+// VideoToolbox goes down the list while a decoder refuses the stream. The name belongs to PianoVideoEncoders.bundle, whose record goes
+// before this one where a process sees the bundle (k27 0249 shows it to every sandbox). Without it the request comes back here: refused.
 // Rating -1: after our decoder and after Apple's own software decoder. The capabilities say what it is, a software decoder.
 inline int softwareHevcEntry(vtwire::Plist &p) {
   const int type=p.string("hvc1"),profile=p.integer(4),hardware=p.string("VTIsHardwareAccelerated"),no=p.boolean(false);

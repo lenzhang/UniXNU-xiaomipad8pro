@@ -821,3 +821,9 @@ here too. Host test with the kernel's own code and controls: `tooling/k27/test-k
 - [0248](0248-k27-a-service-port-connection-is-checked-not-announced.patch): the security policies can refuse when a program connects to a service, as in macOS 27. The sources declare that
   hook without a result, and the type is part of a pointer's signature: with Apple's EndpointSecurity extension loaded, the first connection stopped the kernel. `tooling/kc/check-mac-hooks.py`
   compares the type of every hook of every extension; this was the only one that differed in 26C5035r and 26C91. OnePlus `6544300d`, `fb47694a`.
+
+### VideoToolbox finds our plug-in in every sandbox (0249)
+
+- [0249](0249-k27-videotoolbox-finds-our-plug-in-in-every-sandbox.patch): a read-only union view of `/Library/Video/Plug-Ins` over `/System/Library/Video/Plug-Ins` before launchd, mounted by 0074's
+  function with `sheng-gpu-addon=1`, only when `PianoVideoEncoders.bundle` is installed. Screen Sharing's `avconferenced` may not read the first folder, so its HEVC 4:4:4 never reached
+  Apple's software decoder (`W-668`, [video.md](../../docs/drivers/video.md) section 22). Host test: `tooling/k27/test-video-plugins-view.py`. Not run on a tablet yet.
