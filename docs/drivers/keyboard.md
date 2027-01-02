@@ -195,6 +195,10 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
   - Cost: the driver does not know the setting, so everybody has it: who taps and points on from the same place within 0.3 s drags.
   - **Tablet row** (a person, no boot argument): on the desktop, tap, put the finger down again at once and move: a selection frame that ends
     with the lift. Then a double tap on a folder opens it, and a tap followed by a two-finger scroll only scrolls. Kernel log: `a drag after a tap`.
+- **Clicks at the start of a scroll** (W-618, open). In the same report three clicks came from the plain pointer device, without a movement, 132, 82
+  and 5 ms before the multitouch device had two fingers. Slides of two fingers made up of steady contacts do not do that here (400,000 random ones,
+  way over 2 mm: about 15 left clicks), so one contact ended or pressed first: a finger that bounced, a new contact number, or a light press. Every touch
+  is logged now (it was one in twenty after the first hundred) and a problem report has the lines: read the one before the `2 fingers` line.
 - **After a three-finger drag** (W-539, 2027-01-01; host-tested, not run on a tablet). With Accessibility's three-finger drag on, macOS keeps the
   button down after the lift so that the hand can be set down again, and a one-finger move in that time dragged the window on
   (*user report*: three of five one-finger starts came 390, 438 and 489 ms after the lift).

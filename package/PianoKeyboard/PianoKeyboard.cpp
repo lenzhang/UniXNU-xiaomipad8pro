@@ -1873,7 +1873,7 @@ void PianoKeyboard::dispatch(const Report &r)
         note("gesture %u: three-finger swipe %s: %s", fSwipesSent, swipeName(swipe), rc ? "handleReport FAILED" : "sent");
     }
     Gesture g;
-    if (fPointer.takeGesture(&g) && (fPointer.gestures() <= 100 || fPointer.gestures() % 20 == 0))
+    if (fPointer.takeGesture(&g))   // every one: a problem report carries these lines, and a false click is one touch among hundreds (W-618)
       note("touch gesture %u: %u finger%s, %u ms, (%d,%d) -> (%d,%d), travel %u, %u moves, %u scrolls%s%s%s%s%s%s%s%s",
            fPointer.gestures(), g.most, g.most == 1 ? "" : "s", g.ms, g.x0, g.y0, g.x1, g.y1, g.travel, g.moves, g.scrolls,
            !g.pressed ? "" : g.pressButton == 2 ? ", pressed (right)" : ", pressed (left)",
