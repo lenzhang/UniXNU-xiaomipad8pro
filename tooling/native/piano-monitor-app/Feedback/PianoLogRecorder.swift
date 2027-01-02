@@ -42,6 +42,7 @@ struct PianoDiagSources {
   var menuInput: () -> String? = PianoDiagSources.readMenuInput
   var torch: () -> String? = PianoDiagSources.readTorch
   var backlight: () -> String? = PianoDiagSources.readBacklight
+  var touchMode: () -> Int32? = PianoDiagSources.readTouchMode
   var run: (String, [String], Int, TimeInterval) -> String = PianoDiagSources.runBounded
   var version = PianoDiagSources.releaseVersion()
 
@@ -52,6 +53,13 @@ struct PianoDiagSources {
     var bytes = [UInt8](repeating: 0, count: length)
     guard sysctlbyname(name, &bytes, &length, nil, 0) == 0 else { return nil }
     return String(decoding: bytes.prefix(length).prefix { $0 != 0 }, as: UTF8.self)
+  }
+
+  /// What a finger on the glass is now: 0 a touch, 1 a trackpad's finger. A number, which readSysctl cannot tell.
+  static func readTouchMode() -> Int32? {
+    var mode: Int32 = 0
+    var length = MemoryLayout<Int32>.size
+    return sysctlbyname(PianoTouchModeBridge.sysctlName, &mode, &length, nil, 0) == 0 && length == MemoryLayout<Int32>.size ? mode : nil
   }
 
   /// How touch and the cover's keyboard did in the start menu (docs/uefi-keyboard-input-analysis.md). Only this property:
@@ -317,7 +325,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
       if !text.isEmpty { files.append((clean.sanitize(name), clean.sanitize(text))) }
     }
 
-    let states = readSysctls()
+    let touch = sources.touchMode().map { [(name: PianoTouchModeBridge.sysctlName, value: $0 == 1 ? "1 (触控板模式)" : "\($0) (直接触摸)")] } ?? []
+    let states = readSysctls() + touch
     let menu = sources.menuInput().map { [("piano-menu", $0)] } ?? []
     let torch = sources.torch().map { [("PianoTorch", $0)] } ?? []
     add("sysctls.txt", Self.render(Self.systemSysctls.compactMap { name in sources.sysctl(name).map { (name, $0) } } + menu + torch + states))
@@ -411,7 +420,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     if !meta.contact.isEmpty { text += "- 联系昵称：\(meta.contact)\n" }
     text += "- 版本：UniXNU \(meta.piano_version.isEmpty ? "-" : meta.piano_version) · macOS \(meta.macos_build) · 内存 \(meta.ram_tier) · \(meta.storage_tier)\n"
     if meta.repro_duration_sec > 0 { text += "- 复现录制：\(meta.repro_duration_sec) 秒\n" }
-    text += "- 内核崩溃：\(meta.panic_count)\n- GPU：\(firstLine("piano_gpu_state"))\n- GPU 恢复：\(firstLine("piano_gpu_recovery"))\n- 播放：\(firstLine("piano_audio_play"))\n- 上次关机：\(firstLine("piano_last_halt"))\n"
+    text += "- 内核崩溃：\(meta.panic_count)\n- GPU：\(firstLine("piano_gpu_state"))\n- GPU 恢复：\(firstLine("piano_gpu_recovery"))\n- 播放：\(firstLine("piano_audio_play"))\n- 屏幕手指：\(firstLine("piano_touch_mode"))\n- 上次关机：\(firstLine("piano_last_halt"))\n"
     if let dock = value["pen-dock"], !dock.isEmpty { text += "- 触控笔充电位：\(dock)\n" }
     if !meta.crash_headlines.isEmpty { text += "\n## 崩溃与卡死\n" + meta.crash_headlines.map { "- \($0)\n" }.joined() }
     if !dropped.isEmpty { text += "\n因大小限制未附上：\(dropped.joined(separator: "、"))\n" }

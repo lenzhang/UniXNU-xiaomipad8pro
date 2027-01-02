@@ -188,6 +188,7 @@ struct FeedbackTests {
     sources.sysctl = { tablet[$0] }
     sources.menuInput = { kMenuInput }
     sources.torch = { kTorch }
+    sources.touchMode = { 1 }
     sources.backlight = { tablet["backlight"] }
     sources.run = { tool, arguments, _, _ in tablet.run(tool, arguments) }
     sources.version = "1.3.1"
@@ -310,6 +311,8 @@ struct FeedbackTests {
     check(bundle.summary.contains("\n- 播放：speaker running; hal-late 783 frames 178448\n"), "playback's counters are in the summary")
     // W-614: a pen without power at the dock.
     check(bundle.summary.contains("\n- 触控笔充电位：driver=1 phase=stopped docked=1 attached=0 address=none stop=bus error=-6 chip_answer_ms=none supply_errors=0 bus_errors=4\n"), "why the pen's charger stopped is in the summary: \(bundle.summary)")
+    // W-615: "the pointer jumps about" came from a tablet in trackpad mode, and only the name of a device in the log told.
+    check(bundle.summary.contains("\n- 屏幕手指：1 (触控板模式)\n"), "what a finger on the glass does is in the summary")
     for name in ["meta.json", "sysctls.txt", "ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl", "last-console.txt", "pen-pair.txt", "crash-summary.txt", "processes.txt",
                  "repro.txt", "pictures.txt", "log-repro.txt", "reports/WeChat-2026-12-21-0609.ips"] { check(files[name] != nil, "\(name) is there") }
     check(files["repro.txt"]!.contains("recoveries 1") && files["repro.txt"]!.contains("recoveries 2") && files["repro.txt"]!.contains("WeChat-2026"), "what the recording changed")
