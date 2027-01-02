@@ -557,6 +557,16 @@ class HostInstallTest(unittest.TestCase):
             changed = changed if depth else set()
         self.assertEqual(stale, [])
 
+    def test_11e_the_answers_of_fastboot_do_not_end_install_cmd_or_make_the_tablet_another_one(self):
+        # Tried on Windows 11 (GitHub #62): "%V:~0,1%" of an empty V is no first letter but a syntax error, which ends the script, and a
+        # control character after the name made "piano" another tablet.
+        text = INSTALL_CMD.read_text('utf-8')
+        reading = text[text.index('\n:parse_gv_line\n'):text.index('\n:gv_slot_value\n')]
+        self.assertLess(reading.index('if not defined GVL_V goto :eof'), reading.index('%GVL_V:~'))
+        for name, value in (('product', 'piano'), ('unlocked', 'yes')):
+            self.assertIn(f'findstr /i /r /c:"{name}:.*{value}" "%TMP_OUT%" >nul\nif errorlevel 1 (\n', text)
+        self.assertNotRegex(text, r'"%(PRODUCT_RAW|UNLOCKED_RAW|SLOT)%"==')
+
     def test_11d_only_these_labels_of_install_cmd_are_reached_from_the_line_above(self):
         """The batch part does not run here. A block put between a step and the label of the next one would take every start along."""
         reached, before = [], ''

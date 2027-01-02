@@ -20,8 +20,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **In the installer, one tap can type several characters** up to v1.3.10. Changed since v1.3.11 (`W-606`, GitHub #55): the new installer starts
   and draws right on tablet 1, with no false touches; typing with a real finger is not verified yet.
 - **A tablet with replaced memory crashes about 33 s after the installed system starts** and ends in Fastboot (one 24 GB / 1 TB tablet, GitHub #58),
-  up to v1.3.10. Since v1.3.11 the memory's faulty speeds are off before macOS is loaded (`W-613`); not verified on a tablet yet, and whether it
-  ends the restarts has to be seen on that tablet.
+  up to v1.3.10. Since v1.3.11 the memory's faulty speeds are off before macOS is loaded (`W-613`): verified on tablet 1, which starts
+  normally and never used the speed above its limit; whether it ends the restarts has to be seen on that tablet.
 - **A Focus Pen Pro gets no power at the side of a tablet with HyperOS 4**, so it cannot be paired (GitHub #57), up to v1.3.10. Since
   v1.3.11 the chip that charges the pen is looked for up to three times, as HyperOS does now (`W-614`); whether that was the cause is open.
 - **8 GB / 128 GB tablets**: the storage errors of earlier installers are addressed in `v1.3.7`, but nobody has told us yet that an
@@ -93,10 +93,12 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 
 ## Display, touch and pen
 
-- **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since v1.3.11 (`W-615`); not verified on a
-  tablet yet.
+- **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since v1.3.11 (`W-615`): verified on
+  tablet 1 with a program acting as the lifting finger, not with a real one yet.
 - **With two fingers on the keyboard cover's trackpad, a slide sometimes clicks** (`W-618`). Open; the cause is not known. Reports of v1.3.11 carry
   a line for every touch: please send one when it happens.
+- **The screen stays black after a change of the refresh rate that failed, about 2 s after a start** (one tablet, once, v1.3.10, GitHub #62): hold the power
+  button to restart; the next start is normal. Being looked into (`W-627`).
 - **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
 - **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Repaired since v1.3.10 (`W-609`); verified on tablet 1.
 - **The on-screen keyboard comes up by itself in Maps, Weather and other programs made with UIKit** up to v1.3.9. Changed since v1.3.10

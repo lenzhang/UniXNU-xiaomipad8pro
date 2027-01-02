@@ -342,7 +342,9 @@ if not defined PRODUCT_RAW (
     echo [警告] fastboot 没有返回机型（product 为空）：继续启动，平板上的安装程序会再次核对机型。
     goto :product_ok
 )
-if /i not "%PRODUCT_RAW%"=="piano" (
+rem The whole answer is looked at: a byte that the lines above leave at the end of the name makes it no other tablet (GitHub #62).
+findstr /i /r /c:"product:.*piano" "%TMP_OUT%" >nul
+if errorlevel 1 (
     echo [错误] 目标设备不是 Xiaomi Pad 8 Pro ^(piano^)！（读取到的 product: %PRODUCT_RAW%）
     echo        This is not a Xiaomi Pad 8 Pro, piano. Nothing was written to the tablet: connect the right tablet.
     echo        为避免误操作其他设备，已中止启动。
@@ -357,7 +359,8 @@ if not defined UNLOCKED_RAW (
     echo [警告] fastboot 没有返回解锁状态（unlocked 为空）：继续启动；若未解锁，平板会拒绝启动镜像，不会写入任何数据。
     goto :unlocked_ok
 )
-if /i not "%UNLOCKED_RAW%"=="yes" (
+findstr /i /r /c:"unlocked:.*yes" "%TMP_OUT%" >nul
+if errorlevel 1 (
     echo [错误] Bootloader 尚未解锁！（读取到的 unlocked: %UNLOCKED_RAW%）
     echo        The bootloader is locked. Nothing was written to the tablet: unlock it with the official Xiaomi tool, then run this again.
     echo        请先完成小米官方 Bootloader 解锁：
@@ -377,8 +380,9 @@ call :getvar current-slot SLOT_RAW
 set "SLOT=%SLOT_RAW%"
 if not defined SLOT goto :slot_unknown
 if "%SLOT:~0,1%"=="_" set "SLOT=%SLOT:~1%"
-if /i "%SLOT%"=="a" goto :slot_ok
-if /i not "%SLOT%"=="b" goto :slot_unknown
+if not defined SLOT goto :slot_unknown
+if /i "%SLOT:~0,1%"=="a" goto :slot_ok
+if /i not "%SLOT:~0,1%"=="b" goto :slot_unknown
 
 echo [警告] 当前活动槽位为 B（读取到的 current-slot: %SLOT_RAW%），说明 HyperOS OTA 系统当前安装在 B 槽。
 echo        注意：仅用 fastboot 切换活动槽位并不会把 HyperOS 移到 A 槽，直接装双系统会导致 HyperOS 无法启动！
@@ -421,7 +425,8 @@ call :getvar current-slot SLOT_AFTER_RAW
 set "SLOT=%SLOT_AFTER_RAW%"
 if not defined SLOT goto :slot_switch_failed
 if "%SLOT:~0,1%"=="_" set "SLOT=%SLOT:~1%"
-if /i "%SLOT%"=="a" goto :slot_ok
+if not defined SLOT goto :slot_switch_failed
+if /i "%SLOT:~0,1%"=="a" goto :slot_ok
 
 :slot_switch_failed
 echo [错误] 切换后复查活动槽位仍不是 A！（读取到的 current-slot: %SLOT_AFTER_RAW%）
@@ -757,6 +762,8 @@ if /i "%GVL_K:~0,13%"=="(bootloader) " (
     call :trim GVL_K
 )
 call :trim GVL_V
+rem A line without a value, as "< waiting for any device >": cmd cannot take the first letter of nothing, and the script would end here.
+if not defined GVL_V goto :eof
 rem The name slot-unbootable:a has a colon of its own: its last letter is at the start of the value.
 if /i "%GVL_K%:%GVL_V:~0,1%"=="%GV_KEY%" goto :gv_slot_value
 if /i "%GVL_K%"=="%GV_KEY%" set "GV_VAL=%GVL_V%"
