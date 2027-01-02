@@ -1008,6 +1008,25 @@ class Core(unittest.TestCase):
             self.served(d, self.sim(d, cid, "ok", x, ANECORE_SIM_OPEN=files(bundle), **ident), x)
             self.served(d, self.sim(d, cid, "ok", x), x)              # a later load, the file no longer open: the entry knows the model
 
+    def test_ml_program_found_by_the_function_its_client_names(self):
+        """A function not named main (GitHub #70): only the model that defines it is the client's, whatever else is open."""
+        x = [0.25 * i - 1 for i in range(64)]
+        with tempfile.TemporaryDirectory() as d:
+            cid, bundle = self.ml_program(d, source=self.E5, hwx=mil.program([
+                mil.descriptor("x", (1, 2, 4, 8), False, "fp16", procedure="other_ane"), mil.descriptor("y@output", (1, 2, 4, 8), True, "fp16", procedure="other_ane")]))
+            (bundle / "model.mil").write_text(mil.flex_model(extra="other"))
+            short = bundle.parent / "net.mlmodelc"                                 # open too; its name is the start of the other's
+            short.mkdir()
+            (short / "coremldata.bin").write_bytes(b"x")
+            (short / "model.mil").write_text(mil.flex_model(extra="other"))
+            files = ":".join(str(q / "coremldata.bin") for q in (short, bundle))
+            for name in ("net_1_othe", "net_1_other_", "net_1_another"):
+                out = self.sim(d, cid, "ok", x, ANECORE_SIM_OPEN=files, ANECORE_SIM_IDENTITY=name + "__Op0_AneInference")
+                self.assertIn("holds no open model for " + name, out)
+            out = self.sim(d, cid, "ok", x, ANECORE_SIM_OPEN=files, ANECORE_SIM_IDENTITY="net_1_other__Op0_AneInference")
+            self.assertRegex(out, r"ran=cpu procedure=0 name=other_ane ")
+            self.assertEqual(self.read(d, "y", 64), [f16(v + 1) for v in x])
+
     def test_ml_program_in_the_folder_the_record_names(self):
         """A client without Core ML: the record names the model's folder, and the client holds no file open."""
         x = [0.5 * i for i in range(24)]

@@ -361,17 +361,19 @@ int as_open_model(void *ctx, const char *bundle, const char *rel)
     return fd;
 }
 
-// Does the identity start with the model's name and the function "main"? A character that is neither letter nor digit
-// may have been replaced by '_' on the way.
-static int names_model(const char *identity, const char *name, size_t len)
+// The function an identity "<model>_<function>__Op<N>_..." names, when it starts with this model's name; else NULL. A
+// character that is neither letter nor digit may have been replaced by '_' on the way.
+static const char *names_model(const char *identity, const char *name, size_t len, size_t *function_len)
 {
-    static const char rest[] = "_main__Op";
     for (size_t i = 0; i < len; i++) {
         const char a = identity[i], c = name[i];
         const int plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-        if (!a || (a != c && (plain || a != '_'))) return 0;
+        if (!a || (a != c && (plain || a != '_'))) return NULL;
     }
-    return !strncmp(identity + len, rest, sizeof rest - 1);
+    const char *function = identity + len + 1, *end = identity[len] == '_' ? strstr(function, "__Op") : NULL;
+    if (!end || end == function) return NULL;
+    *function_len = (size_t)(end - function);
+    return function;
 }
 
 // The one .mil file of the folder the source record names, read with the client's rights. 1: found, 0: none, -1: refused.
@@ -420,10 +422,15 @@ static int client_model(const ASClient *client, char *model, size_t len, char *w
         name++;
         size_t nl = strlen(name);
         if (nl > sizeof folder - 1 && !strcmp(name + nl - (sizeof folder - 1), folder)) nl -= sizeof folder - 1;
-        if (!names_model(client->identity, name, nl)) continue;
+        size_t function_len = 0;
+        const char *function = names_model(client->identity, name, nl, &function_len);
+        if (!function) continue;
         const int fd = as_open_model(&rights, path, "model.mil");
         if (fd < 0) continue;
+        // Another open model's name can be the start of this one's: only the right one has the function.
+        const int has = ag_mil_has_function(fd, function, function_len);
         close(fd);
+        if (!has) continue;
         strlcat(path, "/model.mil", sizeof path);
         if (found && !strcmp(model, path)) continue;            // the same model open twice
         snprintf(model, len, "%s", path);

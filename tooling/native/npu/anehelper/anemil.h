@@ -14,6 +14,9 @@
 // model_mil: absolute path of the file; its folder is the bundle that weight paths ("@model_path/...") are relative to.
 AGGraph *ag_load_mil(const char *model_mil, const AHWProgram *program, const AGOpeners *openers, char *err, size_t errlen);
 
+// Does the model.mil that is open as fd define this function? (By its text alone: nothing is parsed.)
+int ag_mil_has_function(int fd, const char *name, size_t len);
+
 // The same part of the function each procedure selects as a MIL program of its own, for the system's runtime: the
 // statements between the procedure's tensors, unchanged, with those tensors as the function's inputs and results. Sets
 // each port's blob to the tensor's name in the model, and each procedure's configuration and function (the entry

@@ -395,6 +395,23 @@ static void parse(B *b)
     if (!b->funcs) bad(b, "no function");
 }
 
+int ag_mil_has_function(int fd, const char *name, size_t len)
+{
+    static const char word[] = "func ";
+    struct stat st;
+    char *text = len && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= kMaxText ? malloc((size_t)st.st_size + 1) : NULL;
+    int found = 0;
+    if (text && pread(fd, text, (size_t)st.st_size, 0) == st.st_size) {
+        const char *end = text + st.st_size;
+        for (const char *p = text; !found && (p = memmem(p, (size_t)(end - p), word, sizeof word - 1));) {
+            p += sizeof word - 1;
+            found = (size_t)(end - p) > len && !memcmp(p, name, len) && (p[len] == '<' || p[len] == '(');
+        }
+    }
+    free(text);
+    return found;
+}
+
 // The function a procedure selects: the longest F with procedure == F, F + "_ane" (configuration "") or F + "_ane_" + C
 // (configuration C). Sets the procedure's configuration and the function's name.
 static void switch_func(B *b, Func *f)
