@@ -63,7 +63,8 @@ CLASSES = [
 # messages (a hex serial in any case, any other entry as written) ('*': --diff and --staged), and its hits print as the entry number only, never the text, not
 # even with --show. CI runners have no such file and skip it.
 PRIVATE_PREFIX = 'private inventory #'
-_ALLOWED_ENDPOINT = re.compile(r'192\.168\.88\.(?:2|10)(?![0-9])')
+# The tablet's and the host's address on the maintenance cable, and RFC 1918's network itself (Python's ipaddress.pyc), which no device has.
+_ALLOWED_ENDPOINT = re.compile(r'192\.168\.(?:88\.(?:2|10)|0\.0)(?![0-9])')
 _HEX_SERIAL = re.compile(r'(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]+')
 
 

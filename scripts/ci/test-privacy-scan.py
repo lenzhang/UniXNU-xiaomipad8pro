@@ -49,6 +49,8 @@ class PrivateInventory(unittest.TestCase):
             self.assertIn('private inventory #3*', classes('serial = ' + literal.upper()))
             self.assertEqual(classes('serial = ' + literal, diff=False), [])
             self.assertNotIn('private inventory #4*', classes('maint ' + J(['192.', '168.88.2'])))
+            self.assertNotIn('private inventory #4*', classes('private ' + J(['192.', '168.0.0/16'])))
+            self.assertIn('private inventory #4*', classes('ssh ' + J(['192.', '168.0.1'])))
             self.assertIn('private inventory #4*', classes('ssh ' + J(['192.', '168.4.3'])))
             self.assertIn('private inventory #5*', classes('x ' + 'q' * 6))
             self.assertEqual(classes("fmt = '<" + 'Q' * 8 + "'"), [])   # a non-serial entry matches as written
