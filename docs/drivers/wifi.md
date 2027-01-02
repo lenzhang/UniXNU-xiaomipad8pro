@@ -109,7 +109,7 @@ once: tablet 2, 2026-12-28, pipeline run `pad2-c0aea2550`, gate `r94`). Where th
 | Hardware mode, parameters, channel list, device, rings | 774 ms | 150 ms pace, 100 ms and 300 ms settle times | none of the three waits; the transport's credits order the commands |
 | Scan of the last channel | 188 ms | waits for a beacon | unchanged; an access point not heard there still gets the scan of every channel |
 | Our own join, cut short | 574 ms | a second scan, because an earlier association had ended by the access point; `airportd` left and asked again meanwhile | no second scan after a wake |
-| Join: parameters, peer, 17 queues, start | 622 ms | 27 commands 20 ms apart | no pause between them |
+| Join: parameters, peer, 17 queues, start | 622 ms | 27 commands 20 ms apart | no pause between them, in every join since W-654 |
 | Authentication, association, keys | 201 ms | | unchanged |
 
 The sum without them is about 1.8 s (**inferred**). The address (DHCP) is macOS's and was not timed. All changes but the copy and the
@@ -2535,7 +2535,7 @@ the current implementation or a pending checklist.
 over (`step 629: the scan is done: the virtual device stays for level 7`) instead of tearing them down, and level 7
 (`package/PianoWifi/WifiSta.h`, steps 701-717, host-tested in `tests/sta_host.cpp`) joins on them. Every event of the message
 interface goes to the join first (`WifiLink.h` hook); every command it builds goes out on level 6's endpoint (`linkSendWmi`),
-one at a time and paced 20 ms. Its order is this chip's own (`wcn7860 hw2.0`: `vdev_start_delay`, read from Ubuntu's ath12k for
+one at a time as the transport's credits allow (until W-654 20 ms apart). Its order is this chip's own (`wcn7860 hw2.0`: `vdev_start_delay`, read from Ubuntu's ath12k for
 behaviour, `UPSTREAM`):
 
 | Step | What | Answer waited for | Fails with |

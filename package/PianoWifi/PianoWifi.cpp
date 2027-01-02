@@ -9396,7 +9396,6 @@ int level7(IOService *owner)
   o.holdMs = gArgs.l7hold;
   o.rescans = gArgs.l7scans;
   o.scanWaitMs = gArgs.scanWaitMs;
-  if (gPass.woke) o.paceMs = 0;   // W-020: as level 6's
   auto &env = gTransport->joinEnv;
   renew(env);
   env.ownMac = gLink.vdevMac;

@@ -463,6 +463,7 @@ struct Model {
   uint64_t now = 1000;
   // what the firmware saw
   std::vector<uint32_t> commands;
+  std::vector<uint64_t> commandMs;
   std::vector<std::pair<uint32_t, uint32_t>> vdevParams, psParams, pdevParams;
   struct Scan {
     bool passive = true;
@@ -590,6 +591,7 @@ struct Model {
     const uint8_t *tlvs = m + 4;
     const uint32_t left = length - 4;
     commands.push_back(id);
+    commandMs.push_back(now);
     uint32_t size = 0;
     switch (id) {
     case kWmiCmdVdevSetParam: {
@@ -799,7 +801,8 @@ struct Model {
   }
 
   // One turn of the owner's loop: the due events, the machine, the outbox.
-  void turn(uint32_t ms = 2)
+  static constexpr uint32_t kTurnMs = 2;
+  void turn(uint32_t ms = kTurnMs)
   {
     now += ms;
     for (size_t i = 0; i < pending.size();) {
@@ -976,15 +979,14 @@ static void testJoinWpa2()
                      kWmiCmdPeerDelete, kWmiCmdVdevStop})
     want.push_back(c);
   CHECK(m.commands == want);
-  {   // W-020: a wake's join without the pause between commands: the same ones in the same order
+  {   // the commands before the access point is asked follow one another as the transport takes them, in the model one a turn
     Model quick;
     quick.networks();
     quick.deauthAfterUpMs = 1500;
-    quick.notSendTurns = 1;
-    StaOptions o = fastOptions();
-    o.paceMs = 0;
-    quick.begin(o);
+    quick.begin(fastOptions());
     CHECK(quick.run() == kStaDone && quick.sta.error == kStaErrNone && quick.commands == want);
+    CHECK(quick.commands[11] == kWmiCmdPeerReorderQueueSetup && quick.commands[11 + kStaTids - 1] == kWmiCmdPeerReorderQueueSetup);
+    CHECK(quick.commandMs[11 + kStaTids - 1] - quick.commandMs[11] <= 2 * kStaTids * Model::kTurnMs);
   }
   // the parameters: 802.3 both ways, two streams, wake on receive, wake on every transmit, no PS-Poll limit, power save off
   CHECK(m.vdevParams.size() == 3 && m.vdevParams[0] == std::make_pair(kWmiVdevParamTxEncapType, kWmiTxRxEthernet));

@@ -108,7 +108,7 @@ struct Station {
     commands.clear();
     StaOptions options;
     options.flags = kStaFlagDirected | kStaFlagDeauth;
-    options.holdMs = options.paceMs = options.rescans = 0;
+    options.holdMs = options.rescans = 0;
     options.stepMs = options.frameWaitMs = 50;
     options.scanWaitMs = 100;
     options.scanFirst = scanFirst;

@@ -400,3 +400,4 @@ yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 a
   cbb71e9771acabee8704ff1cb90c0aa7cf33ed0e: a whole beacon replaces the entry's security (WifiWmi.h, tests/wmi_host.cpp).
   d9254280a43ec5135228539680534bad29aa5bf1: byte counts of 64 bits (WifiDp.h, PianoWifi.cpp level8Rates and level8Status, tests/dp_host.cpp).
   56a4c0d874e2a5ad7a67594bc378680b404b615f: no count before a group key's first frame (WifiSta.h staGroupFrames, tests/sae_host.cpp).
+  463a364a the commands of a join follow one another (WifiSta.h)
