@@ -48,6 +48,8 @@ A live WebKit HEVC or VP9 sample outside the envelope can still return `kVTInval
 
 Read `machdep.piano_video_vt_state` for per-codec `admitted-wide`, `admitted-level-high` (HEVC levels 5.2–6.1), `admit-unknown`, `declined-rate-measured` and the latest completed window in `measured-millifps`. Read `machdep.piano_video_vt_timing` for min/average/max microseconds over the last 256 successfully acknowledged copy-mode pictures. `lookup-us`, `map-copy-unmap-us`, `close-us` and `demt-ack-wait-us` correspond to the per-frame debug lines. The ACK interval ends when the guest reply enters the host.
 
+`machdep.piano_video_timing` has the same steps per live session as counts in time classes, and the decoder's own time. Every user can read it, so a problem report has it; until v1.3.12 only root could, and no report had it (`W-637`).
+
 ## Frame feeding votes
 
 While pictures reach the core at 450,000 macroblocks/s or more, all sessions together, PianoVideo asks PianoThermal for a CPU

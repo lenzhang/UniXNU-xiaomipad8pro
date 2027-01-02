@@ -170,7 +170,7 @@ int vtTimingHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 int latencyHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-  if (req->newptr || !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (req->newptr) return EPERM;   // counts only: Piano Monitor puts them into a problem report as the user (W-637)
   constexpr size_t size = 2560; // 8 rows, 12 full-width counts per row and their labels
   if (!req->oldptr) return SYSCTL_OUT(req, nullptr, size);
   auto *text = static_cast<char *>(IOMallocData(size));

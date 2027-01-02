@@ -75,11 +75,13 @@ void directOid(sysctl_oid &oid,const char *name,int flags,const char *fmt,const 
   }
   assert(!std::strcmp(gLatencyOid.name,"piano_video_timing"));
   sysctl_req read{};int value=1;sysctl_req write{&value,0,0};
-  root=false;assert(gLatencyOid.handler(&gLatencyOid,nullptr,0,&read)==EPERM);
-  root=true;assert(!gLatencyOid.handler(&gLatencyOid,nullptr,0,&read));
-  assert(gLatencyOid.handler(&gLatencyOid,nullptr,0,&write)==EPERM);
+  // W-637: Piano Monitor reads it as the user; for root alone it was in no problem report.
+  for(int who=0;who<2;++who){
+    root=who;assert(!gLatencyOid.handler(&gLatencyOid,nullptr,0,&read));
+    assert(gLatencyOid.handler(&gLatencyOid,nullptr,0,&write)==EPERM);
+  }
   read.error=EFAULT;assert(gLatencyOid.handler(&gLatencyOid,nullptr,0,&read)==EFAULT);
-  std::puts("decode sysctls PASS: three controls and root-only read-only latency text, defaults, bounds and copy errors");
+  std::puts("decode sysctls PASS: three controls and read-only latency text for every user, defaults, bounds and copy errors");
 }
 ''')
 binary = build / 'decode_controls_host'
