@@ -40,6 +40,7 @@ class FakeCp {
     Ring rings_[GpuRings];
     unsigned loaded_=0;
     uint32_t cntl_=0,keepalive_=0,dropped_=0;
+    bool collapsed_=false;                             /* IFPC */
     uint64_t smmu_info_=0,restore_=0;
     uint64_t clock_=UINT64_C(1000000000);              /* ns; only the machine's work and settle() let time pass */
 
@@ -50,8 +51,10 @@ class FakeCp {
         FakeCp *r=self(c);
         CHECK(!r->asleep);                             /* nobody touches a register of a GPU that sleeps */
         if(reg==A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE) {r->keepalive_=value;return 0;}
-        if(r->drops) {--r->drops;r->dropped_=reg==A8XX_CP_RB_WPTR?A830_AHB_FENCE_STATUS_WRITEDROPPED0:A830_AHB_FENCE_STATUS_WRITEDROPPED1;return 0;}
+        if(r->collapsed_ && !r->drops)r->drops=1;      /* what wakes GX is lost */
+        if(r->drops) {--r->drops;r->collapsed_=false;r->dropped_=reg==A8XX_CP_RB_WPTR?A830_AHB_FENCE_STATUS_WRITEDROPPED0:A830_AHB_FENCE_STATUS_WRITEDROPPED1;return 0;}
         r->dropped_=0;
+        r->collapsed_=false;
         const auto half=[&](uint64_t &to,bool high) {to=high?uint32_t(to)|uint64_t(value)<<32:to>>32<<32|value;};
         if(reg==A8XX_CP_RB_WPTR) {
             CHECK(!r->leaving() && !r->keepalive_ && value==r->rings[r->loaded_].writeIndex());
@@ -321,7 +324,7 @@ public:
     void restart()
     {
         for(Ring &r:rings_)r={};
-        loaded_=0;cntl_=0;asleep=false;
+        loaded_=0;cntl_=0;asleep=false;collapsed_=false;
         rings.restart();
         CHECK(!keepalive_ && !rings[A830Rings::Desktop].begin() && !step());
     }
@@ -333,6 +336,8 @@ public:
         for(unsigned ring=0;ring<GpuRings;++ring)CHECK(!lastByte(ring));
         restart();
     }
+    /* The GMU takes GX between two jobs, and the switch registers with it; the next write to the CP brings GX back. */
+    void collapse() {collapsed_=true;smmu_info_=restore_=0;}
     uint32_t onRing(unsigned ring) {return rings[ring].lastSubmitted()-rings[ring].completed();}
     uint32_t onRing() {uint32_t all=0;for(unsigned ring=0;ring<GpuRings;++ring)all+=onRing(ring);return all;}
 };

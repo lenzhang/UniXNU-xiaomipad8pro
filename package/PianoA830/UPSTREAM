@@ -276,3 +276,7 @@ asks for a gear of the DRAM that this tablet must not use. Without the two boot 
 UniXNU-piano's own (W-648, 2027-01-02, docs/drivers/gpu.md): NativeAdrenoGpuPublished is an AppleARMIODevice with the device_type "sgx"
 (NativeAdrenoPublish.cpp, macOS only), and the accelerator carries vendor-id and model (board/PianoA830.cpp, NativeAdrenoPciIdentity.h).
 yzddmr6/onepluspad-2pro-macos #608 and d98fc4b7 found that Unreal Engine looks for these and publish them too; no source copied.
+
+yzddmr6/onepluspad-2pro-macos ff75edc147a1 (2026-12-28, stmtc233), MIT as the file (adreno830/LICENSE): NativeAdrenoRing.cpp writeFenced
+looks at the AHB fence after each half of a 64-bit register; A830FakeCp.h collapse() and the case in test_a830rings.cpp after its
+GpuMachine.h and a830-rings.cpp. Here collapse() also takes the switch registers, which are in no IFPC restore list (A830HwInit.h).

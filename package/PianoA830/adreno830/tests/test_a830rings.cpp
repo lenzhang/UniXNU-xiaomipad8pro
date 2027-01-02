@@ -102,6 +102,15 @@ void switching()
     cp.run();
     CHECK(done(cp,{30}) && !rings.failed());
 
+    /* The GMU took GX while the CP was idle on one ring, and the next job is on another: the write that wakes GX is the low half of an
+     * address, and it is lost although the high half arrives. */
+    for(unsigned i=0;i<4;++i) {
+        cp.collapse();
+        CHECK(!put(cp,i&1?High:Low,31+i));
+        cp.run();
+        CHECK(done(cp,{31+i}) && !rings.failed());
+    }
+
     /* A switch that never ends, then a write that never arrives: only a recovery helps, and it starts with High. */
     cp.slow_switch=true;
     CHECK(!put(cp,Low,40) && !cp.step() && !rings.overdue(now()) && rings.overdue(now()+A830Rings::SwitchNs) && !rings.failed());
