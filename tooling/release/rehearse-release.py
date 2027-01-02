@@ -1665,7 +1665,7 @@ def _worker_run(spec):
             return {
                 p.relative_to(store).as_posix(): p.read_bytes()
                 for p in sorted(store.rglob('*'))
-                if p.is_file() and p.name != '.kind'
+                if p.is_file()
             }
 
         def make_system(self, uuid_str, xid=7):
@@ -1810,7 +1810,7 @@ def _worker_run(spec):
                 return ''
             if name == 'mount':
                 store, point = self.path(words[-2]).resolve(), self.path(words[-1])
-                kind = store / '.kind'
+                kind = store.with_name(store.name + '.kind')   # beside the volume: the installer may empty it
                 if not kind.is_file() or kind.read_text() != words[2]:
                     raise RuntimeError(f'mount: {words[-2]}: wrong fs type')
                 if point.exists() and not point.is_symlink():
@@ -1827,7 +1827,7 @@ def _worker_run(spec):
                     shutil.rmtree(store)
                 store.unlink(missing_ok=True)
                 store.mkdir(parents=True)
-                (store / '.kind').write_text('vfat' if name == 'mkfs.fat' else 'hfsplus')
+                store.with_name(store.name + '.kind').write_text('vfat' if name == 'mkfs.fat' else 'hfsplus')
                 vt.log.append([name])
                 return ''
             if name == 'fsck.hfsplus' or words == ['||', ':'] or name == ':':
@@ -1837,6 +1837,7 @@ def _worker_run(spec):
                 store = vt.data(partition)
                 if store.is_dir():
                     shutil.rmtree(store)
+                store.with_name(store.name + '.kind').unlink(missing_ok=True)
                 store.write_bytes(b'')
                 vt.log.append(['erase', partition])
                 return ''
@@ -1845,8 +1846,9 @@ def _worker_run(spec):
                 return ''
             if name == 'sgdisk' and words[1] == '--verify':
                 return 'No problems found.'
-            if words[:2] == ['installer-device', 'write-table']:   # gpt_write.py: sgdisk's options, the disk is the device's own
-                disks.Gpt(vt.disk).sgdisk(*words[2:])
+            if name == 'sgdisk' or words[:2] == ['installer-device', 'write-table']:
+                # An installer up to v1.3.11 names the disk last; gpt_write.py takes sgdisk's options alone.
+                disks.Gpt(vt.disk).sgdisk(*(words[1:-1] if name == 'sgdisk' else words[2:]))
                 vt.table = None
                 vt.sysfs()
                 vt.log.append(['table'])
@@ -2542,7 +2544,7 @@ def _sync_dir_to_raw_esp(fat_bin, img_path, esp_dir):
     after_files = {
         p.relative_to(esp_dir).as_posix(): p
         for p in sorted(esp_dir.rglob('*'))
-        if p.is_file() and p.name != '.kind'
+        if p.is_file()
     }
     after_dirs = {
         p.relative_to(esp_dir).as_posix()
@@ -2571,13 +2573,11 @@ def _sync_dir_to_raw_esp(fat_bin, img_path, esp_dir):
 def _extract_raw_esp_to_dir(fat_bin, img_path, esp_dir):
     esp_dir = Path(esp_dir)
     for child in list(esp_dir.iterdir()):
-        if child.name == '.kind':
-            continue
         if child.is_dir() and not child.is_symlink():
             shutil.rmtree(child)
         else:
             child.unlink()
-    (esp_dir / '.kind').write_text('vfat')
+    esp_dir.with_name(esp_dir.name + '.kind').write_text('vfat')
     for top_rel in ('EFI', 'piano-update'):
         subprocess.run(
             [str(fat_bin), 'extract', '--if-exists', str(img_path), top_rel, str(esp_dir / top_rel)],
