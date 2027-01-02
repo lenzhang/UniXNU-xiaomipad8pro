@@ -272,19 +272,27 @@ static void testHealth()
 static void testQuiet()
 {
     PowerQuiet q = {};
-    CHECK(power_quiet_step(&q, 0, 0, 0, 1000, 60000) == PowerQuietNone && !q.raised);   // no charger yet: no quiet
-    CHECK(power_quiet_step(&q, 1, 1, 0, 2000, 60000) == PowerQuietRaised && q.raised);  // the first generation links
-    CHECK(power_quiet_step(&q, 1, 1, 0, 5000, 60000) == PowerQuietNone && q.raised);
-    CHECK(power_quiet_step(&q, 1, 1, 1, 6000, 60000) == PowerQuietReleased && !q.raised && q.releases == 1);
-    CHECK(power_quiet_step(&q, 1, 1, 0, 7000, 60000) == PowerQuietNone && !q.raised);   // later writes (an attach): not again
+    CHECK(power_quiet_step(&q, 0, 0, 0, 0, 1000, 60000) == PowerQuietNone && !q.raised);   // no charger yet: no quiet
+    CHECK(power_quiet_step(&q, 1, 1, 1, 0, 2000, 60000) == PowerQuietRaised && q.raised);  // the first generation links
+    CHECK(power_quiet_step(&q, 1, 1, 1, 0, 5000, 60000) == PowerQuietNone && q.raised);
+    CHECK(power_quiet_step(&q, 1, 1, 1, 1, 6000, 60000) == PowerQuietReleased && !q.raised && q.releases == 1);
+    CHECK(power_quiet_step(&q, 1, 1, 1, 0, 7000, 60000) == PowerQuietNone && !q.raised);   // later writes (an attach): not again
     // A new generation: raised again; never configured: released after the cap.
-    CHECK(power_quiet_step(&q, 1, 2, 0, 10000, 60000) == PowerQuietRaised && q.raises == 2);
-    CHECK(power_quiet_step(&q, 1, 2, 0, 69999, 60000) == PowerQuietNone && q.raised);
-    CHECK(power_quiet_step(&q, 1, 2, 0, 70000, 60000) == PowerQuietTimedOut && !q.raised && q.timeouts == 1);
+    CHECK(power_quiet_step(&q, 1, 2, 2, 0, 10000, 60000) == PowerQuietRaised && q.raises == 2);
+    CHECK(power_quiet_step(&q, 1, 2, 2, 0, 69999, 60000) == PowerQuietNone && q.raised);
+    CHECK(power_quiet_step(&q, 1, 2, 2, 0, 70000, 60000) == PowerQuietTimedOut && !q.raised && q.timeouts == 1);
     // Unlinked while raised: dropped (nothing to configure); the next link raises it again.
-    CHECK(power_quiet_step(&q, 1, 3, 0, 80000, 60000) == PowerQuietRaised);
-    CHECK(power_quiet_step(&q, 0, 3, 0, 81000, 60000) == PowerQuietDropped && !q.raised);
-    CHECK(power_quiet_step(&q, 1, 4, 0, 82000, 60000) == PowerQuietRaised);
+    CHECK(power_quiet_step(&q, 1, 3, 3, 0, 80000, 60000) == PowerQuietRaised);
+    CHECK(power_quiet_step(&q, 0, 3, 3, 0, 81000, 60000) == PowerQuietDropped && !q.raised);
+    CHECK(power_quiet_step(&q, 1, 4, 4, 0, 82000, 60000) == PowerQuietRaised);
+    // The codec linked again to the firmware that runs (a cable change): configured again, and the other clients go on.
+    CHECK(q.clients && power_quiet_step(&q, 1, 4, 4, 1, 83000, 60000) == PowerQuietReleased && !q.clients);
+    CHECK(power_quiet_step(&q, 1, 5, 4, 0, 90000, 60000) == PowerQuietRaised && q.raised && !q.clients);
+    CHECK(power_quiet_step(&q, 1, 5, 4, 1, 90500, 60000) == PowerQuietReleased && !q.raised);
+    // The same in the pass that saw a new generation first, or while it is configured: the clients wait to the end.
+    CHECK(power_quiet_step(&q, 1, 7, 5, 0, 91000, 60000) == PowerQuietRaised && q.clients);
+    CHECK(power_quiet_step(&q, 1, 8, 5, 0, 91500, 60000) == PowerQuietRaised && q.clients);
+    CHECK(power_quiet_step(&q, 1, 8, 5, 1, 92000, 60000) == PowerQuietReleased && !q.clients);
 }
 
 // The charger codec: configured once a whole cycle ends with nothing to write and the port enable answered or timed out. The model

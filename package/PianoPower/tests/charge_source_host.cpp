@@ -30,6 +30,7 @@
 #include "ChargeLog.h"
 #include "ChargerData.h"
 #include "AcDebounce.h"
+#include "AdspHealth.h"
 #include "BatteryMap.h"
 #include "GaugeAlerts.h"
 #include "UsbcObservation.h"
@@ -57,6 +58,17 @@ std::string gCase;
 }
 #define CHECK(x) do {++gChecks; if (!(x)) {++gFailed; std::printf("FAIL %s: line %d: %s\n", gCase.c_str(), __LINE__, #x);}} while (0)
 using namespace pianopower;
+
+// What PianoAudio and PianoSensors read (piano_adsp_quiet): a raise stops a speaker that plays.
+namespace {
+uint32_t gQuiet;
+unsigned gQuietRaises;
+}
+extern "C" void piano_adsp_quiet_set(uint32_t bits, int on)
+{
+  gQuietRaises += on && !(gQuiet & bits);
+  gQuiet = on ? gQuiet | bits : gQuiet & ~bits;
+}
 
 // ---- the kernel's side
 struct IOLock {};
@@ -401,7 +413,10 @@ class PianoPower : public IOService {
   void serviceSource(uint64_t) {}
   void servicePen(uint64_t) {}
   bool portHeld() const {return fMca.source_blocks_writes || pianopen::penPowerDirty();}
-  void stepQuiet(uint64_t) {}
+  void stepQuiet(uint64_t now);
+  PowerQuiet fQuiet = {};
+  static constexpr uint32_t kQuietCapMs = 60000;
+  uint32_t fRelinks = 0;
   void publishDpUsbc(uint64_t = 0) {}
   uint32_t events = 0;   // all that were to be logged
   void logMcaEvents() {events |= fMca.events; fMca.events = 0;}
@@ -519,6 +534,7 @@ struct Bench {
   Bench()
   {
     gNow = 1000; gFw = {}; gArgs = {}; gSourcePower = {}; gOffer = {}; gCpSess = nullptr; gCpHook = nullptr; gPort = {}; gPortReads = true;
+    gQuiet = gQuietRaises = 0;
     gMipps = {}; gMippsActive = false; gRoot = {}; gShown = {}; gWakeReason = "power-key";
     gGaugeOwner = {}; gChargingShown = {}; gGaugeShown = GaugeShown::complete;
     gOfferLock = &gLock;
@@ -880,9 +896,47 @@ void resumed()
 }  // namespace
 
 #ifndef MIPPS_ATTACH
+// A charger plugged in while music plays (report e1ba3626, W-629): the codec links again to the firmware that runs, and the DSP's other
+// clients are not asked to stop. A firmware that is new to the codec still asks for quiet until it is configured.
+void playing()
+{
+  gCase = "a charger while music plays";
+  Bench b;
+  b.run(10000);
+  CHECK(b.p.fMca.links == 1 && gQuietRaises == 1 && !gQuiet);
+  for (unsigned plug = 1; plug <= 3; ++plug) {
+    gFw.pd = true;
+    b.plug(PIANO_CHG_T_PD, 3000);
+    b.run(20000);
+    CHECK(b.p.fMca.links == 1 + plug);      // the cable's change did link the codec again
+    CHECK(gQuietRaises == 1 && !gQuiet);
+    CHECK(!b.p.fQuiet.raised && b.icl() == 3000);
+    b.unplug();
+    b.run(5000);
+    CHECK(gQuietRaises == 1 && !gQuiet);
+  }
+  // the charger domain starts again, and a cable changes before that is configured: quiet until it is
+  gCase = "the charger firmware starts again, with a cable change";
+  b.p.fLinkUp = 0; b.p.fLinkChanged = 1;
+  b.run(1000);
+  b.p.fLinkUp = b.p.fLinkChanged = 1;
+  b.plug(PIANO_CHG_T_PD, 3000);
+  const uint32_t releases = b.p.fQuiet.releases, before = b.p.fMca.links;
+  bool early = false;
+  b.run(20000, [&] {early |= !gQuiet && b.p.fQuiet.releases == releases;});
+  CHECK(b.p.fMca.links == before + 2);      // the firmware's own, and the cable's
+  CHECK(gQuietRaises == 2 && !gQuiet && !early);
+  gCase = "a wake";
+  const uint32_t links = b.p.fMca.links;
+  b.sleep(60000, "power-key");
+  b.run(20000);
+  CHECK(b.p.fMca.links == links + 1 && gQuietRaises == 3 && !gQuiet);
+}
+
 int main(int argc, char **argv)
 {
   const struct {const char *name; std::function<void()> run;} cases[] = {
+    {"playing", playing},
     {"sdp", [] {for (bool d : {false, true}) for (unsigned rp : {500u, 1500u, 3000u}) computer(PIANO_CHG_T_SDP, rp, d);}},
     {"cdp", [] {for (bool d : {false, true}) for (unsigned rp : {500u, 1500u, 3000u}) computer(PIANO_CHG_T_CDP, rp, d);}},
     {"dock", [] {for (bool d : {false, true}) for (int t : {3, 5, 6, 7, 8, 9}) for (bool pd : {false, true}) dock(t, pd, d);

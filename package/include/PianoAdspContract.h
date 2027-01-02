@@ -99,7 +99,8 @@ void piano_adsp_health(PianoAdspHealth *out);
 uint64_t piano_adsp_ready_at_ms(void);
 
 /* Nonzero while PianoPower asks clients to hold their traffic: PIANO_ADSP_QUIET_CHARGER while it configures a charger generation (the
- * board configuration, the port enable and the first policy writes; at most 60 s per generation). */
+ * board configuration, the port enable and the first policy writes; at most 60 s per generation). Not at a cable change: the firmware
+ * runs on, and so do the clients. */
 #define PIANO_ADSP_QUIET_CHARGER 1u
 uint32_t piano_adsp_quiet(void);
 

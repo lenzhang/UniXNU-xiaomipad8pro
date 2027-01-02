@@ -46,31 +46,36 @@ static inline void adsp_link_broken(AdspLinkTrack *t, int broken)
     t->broken = broken ? 1 : 0;
 }
 
-/* The quiet for one charger generation: raised when the charger codec links (a new generation: links moved), dropped when the charger
- * is configured (piano_mca_configured), when the codec is unlinked, or after cap_ms. */
+/* The quiet for one link of the charger codec: raised when the codec links (links moved), dropped when the charger is configured
+ * (piano_mca_configured), when the codec is unlinked, or after cap_ms. clients is the part the DSP's other clients see: only for a
+ * charger generation they have not seen. A cable change links the codec again to a firmware that runs on; asked to hold then, the
+ * speaker stopped at each plug while music played (report e1ba3626, W-629). */
 enum {PowerQuietNone = 0, PowerQuietRaised = 1, PowerQuietReleased = 2, PowerQuietTimedOut = 3, PowerQuietDropped = 4};
 typedef struct {
-    uint8_t raised;
-    uint32_t links_seen;
+    uint8_t raised, clients;
+    uint32_t links_seen, generation_seen;
     uint64_t since_ms;
     uint32_t raises, releases, timeouts;
 } PowerQuiet;
 
-/* One pass: linked = the codec talks to a charger generation, links = its link count, configured = that generation is configured.
- * Returns a PowerQuiet* event; q->raised is the flag. */
-static inline int power_quiet_step(PowerQuiet *q, int linked, uint32_t links, int configured, uint64_t now_ms, uint32_t cap_ms)
+/* One pass: linked = the codec talks to a charger generation, links = its link count, generation = the links
+ * without those to a firmware that ran on, configured = the link is configured. Returns a PowerQuiet* event. */
+static inline int power_quiet_step(PowerQuiet *q, int linked, uint32_t links, uint32_t generation, int configured,
+                                   uint64_t now_ms, uint32_t cap_ms)
 {
     if (linked && links != q->links_seen) {
         q->links_seen = links;
         q->since_ms = now_ms;
         q->raised = 1;
+        if (generation != q->generation_seen) q->clients = 1;
+        q->generation_seen = generation;
         q->raises++;
         return PowerQuietRaised;
     }
     if (!q->raised) return PowerQuietNone;
-    if (!linked) {q->raised = 0; return PowerQuietDropped;}
-    if (configured) {q->raised = 0; q->releases++; return PowerQuietReleased;}
-    if (now_ms - q->since_ms >= cap_ms) {q->raised = 0; q->timeouts++; return PowerQuietTimedOut;}
+    if (!linked) {q->raised = q->clients = 0; return PowerQuietDropped;}
+    if (configured) {q->raised = q->clients = 0; q->releases++; return PowerQuietReleased;}
+    if (now_ms - q->since_ms >= cap_ms) {q->raised = q->clients = 0; q->timeouts++; return PowerQuietTimedOut;}
     return PowerQuietNone;
 }
 

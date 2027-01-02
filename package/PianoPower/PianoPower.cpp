@@ -990,8 +990,9 @@ class PianoPower : public IOService {
   void startCharger();
   void serviceMca(uint64_t now);
   void stepQuiet(uint64_t now);
-  // The quiet flag for the DSP's other clients (PianoAdspContract.h): raised per charger generation until it is configured.
+  // Raised per link of the codec until it is configured; the DSP's other clients (PianoAdspContract.h) see it per charger generation.
   PowerQuiet fQuiet = {};
+  uint32_t fRelinks = 0;   // links of fMca to a firmware that ran on: a cable change, #18
   static constexpr uint32_t kQuietCapMs = 60000;
   void pumpMca(uint64_t now);
   void pumpCharger(uint64_t now);
@@ -4783,13 +4784,14 @@ void PianoPower::serviceSource(uint64_t now)
 }
 
 // Clients (audio, sensors) hold their traffic while a charger generation is configured: from the codec's link until a whole cycle ends
-// with nothing left to write and the port enable answered (or timed out), at most 60 s.
+// with nothing left to write and the port enable answered (or timed out), at most 60 s. Not for a cable change: the firmware runs on.
 void PianoPower::stepQuiet(uint64_t now)
 {
-  const int e = power_quiet_step(&fQuiet, fWasUp, fMca.links, piano_mca_configured(&fMca), now, kQuietCapMs);
+  const int e = power_quiet_step(&fQuiet, fWasUp, fMca.links, fMca.links - fRelinks, piano_mca_configured(&fMca), now, kQuietCapMs);
   if (e == PowerQuietNone) return;
-  piano_adsp_quiet_set(PIANO_ADSP_QUIET_CHARGER, fQuiet.raised);
-  note("quiet: %s", e == PowerQuietRaised ? "raised for the DSP's other clients: configuring the charger"
+  piano_adsp_quiet_set(PIANO_ADSP_QUIET_CHARGER, fQuiet.clients);
+  note("quiet: %s", e == PowerQuietRaised ? fQuiet.clients ? "raised for the DSP's other clients: configuring the charger"
+                                                              : "configuring the charger; the DSP's other clients go on"
                     : e == PowerQuietReleased ? "released: the charger is configured"
                     : e == PowerQuietTimedOut ? "released after 60 s with the charger not configured"
                                               : "dropped: the charger is not reachable now");
@@ -5260,6 +5262,7 @@ void PianoPower::stepPolicy(uint64_t now)
       gCpSess->revokedAuthMs = now;
     }
     relinkMca(now, "physical cable change");
+    ++fRelinks;
     v.mippsCurrent = v.mippsFailed = false;
   }
   if (reachable && fLink.due(fMca, v)) {
@@ -5323,7 +5326,11 @@ void PianoPower::stepPolicy(uint64_t now)
     if (gArgs.ps) publishBattery((now - fStartMs) / 1000, v.port);
   }
   if (o.decided || o.waitingPd || o.waitingBoard || o.refused || o.full) logPolicy(o, now);
-  if (o.resync) relinkMca(now, o.events & PIANO_CHG_EV_WAKE ? "after the wake" : "the firmware lost the source (#18)");
+  if (o.resync) {
+    const bool wake = o.events & PIANO_CHG_EV_WAKE;   // the clients start again too: they wait for the charger, as at the start
+    relinkMca(now, wake ? "after the wake" : "the firmware lost the source (#18)");
+    fRelinks += !wake;
+  }
   setHold(reachable && fLink.hold && !fShutdownSeen);
   keepAwake(this, reachable && fLink.keepAwake() && !fShutdownSeen);
   if (gCpSess && !gCpSess->plan.sleep_ready) o.handoverReady = false;   // the pump session holds the source or the pump
