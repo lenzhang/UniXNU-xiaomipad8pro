@@ -10,6 +10,9 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 root = Path(__file__).resolve().parents[4]
 builder = 'tooling/k273/m2-sleep-args.py'
 
+# GitHub #65: the three VT encoder switches the installed line now carries (the VT hardware encoder, UU remote).
+ADDED = ('piano-video-enc=1', 'piano-video-vt-enc=1', 'piano-video-enc-hevc=1')
+
 DROPPED = ('piano-sensors-rotate', 'piano-sensors-accel-cover', 'piano-sensors-extra', 'piano-sensors-accel-batch',
            # no reader since k27 0205-0207
            'piano-sleep-cancel', 'piano-sleep-rpmh', 'piano-gpu-sleep-ddr', 'piano-sleep-usb', 'piano-rsc-irq',
@@ -47,6 +50,8 @@ class Profile(unittest.TestCase):
         wanted['piano-gpu-dcvs-min'] = '342'
         for name in DROPPED:   # W-031: the daily line leaves the sensor rates to the drivers; k27 0205-0207
             wanted.pop(name, None)
+        for token in ADDED:
+            wanted[token.partition('=')[0]] = token.partition('=')[2]
         self.assertEqual(wanted, dict(arg.partition('=')[::2] for arg in after[0].split()))
         self.assertEqual(after[1], before[1])
         for a, b in ((before[0], after[0]), (before[2], after[2])):
@@ -55,6 +60,8 @@ class Profile(unittest.TestCase):
             new.remove('piano-sleep-wake=23')
             old.remove('piano-gpu-dcvs-min=222')
             new.remove('piano-gpu-dcvs-min=342')
+            for token in ADDED:
+                new.remove(token)
             self.assertEqual(old, new)
         old = dict(before[3]['builder'])
         old['--arg'] = [a for a in old['--arg'] if a.partition('=')[0] not in DROPPED]
