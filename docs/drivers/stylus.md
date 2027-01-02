@@ -113,7 +113,7 @@ branch for the model of the pen. So it is here now, and a stroke ends at the las
 | `force_hz= force_hz_low=` | forces a second with the tip down, over the last half second of them and at the lowest |
 | `force_steps=a/b/c/d/e/f` | the pauses between two forces with the tip down: below 5 ms, 5 to 9, 10 to 13, 14 to 18, 19 to 35, longer. A radio link of 15 ms fills the fourth |
 | `lifts= lift_pressed=` | lifts the panel told of, and those at which Bluetooth's newest force still pressed: the ones Bluetooth would have ended late |
-| `lift_age_ms= lift_late_ms=` | the longest: how old that force was at the lift, and how long after the lift Bluetooth's "none" came |
+| `lift_age_ms= lift_late_ms=` | the longest: how old that force was at the lift (none when it came with the lift), and how long after the lift Bluetooth's first "none" came. Up to v1.3.11 the first could read 4294967295, and the second counted the pen's time away from the panel (W-660) |
 | `marks=a/b/c/d` | frames by panel and Bluetooth: touches and presses, touches without a force, in the air with a force, in the air without |
 | `penframes= penrel= penbad= pengap= penlost=` | what the panel saw: frames of a pen, its leavings, damaged frames, the longest gap, pens lost by silence |
 

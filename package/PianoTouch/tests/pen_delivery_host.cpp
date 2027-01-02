@@ -915,6 +915,53 @@ static void testLateForces()
   }
 }
 
+// GitHub #60, W-660: the two times of a lift, as the report of a real lesson had them wrong. The frame's time is read before its force, so a
+// force can be newer than the frame: its age is then none, not 2^32 - 1. And Bluetooth's "none" is late by when it came, not by when the
+// panel next looked: a pen that is away for ten seconds keeps saying "none".
+static void testLiftTimes()
+{
+  using namespace stylus;
+  PenInput pen{kUnitPenCalibration};
+  PenLifts &l = pen.lifts;
+  PenForce f;
+  auto force = [&](int raw, uint64_t ms) {
+    const uint8_t data[kReportHead] = {kPenForceReport, uint8_t(raw), uint8_t(raw >> 8)};
+    CHECK(f.report(data, sizeof data, ms));
+  };
+  force(0, 990);
+  force(3000, 1001);
+  l.frame(false, true, f.newest, 996);
+  l.frame(true, false, f.newest, 1000);   // the force came between the frame's clock and the lock
+  CHECK(l.count == 1 && l.pressed == 1 && l.ageMs == 0);
+  force(0, 1020);
+  for (uint64_t ms = 1035; ms <= 11000; ms += 15) force(0, ms);   // in the air, out of the panel's reach
+  l.frame(false, false, f.newest, 11000);
+  CHECK(l.lateMs == 20);
+  // A force as old as it is, and a "none" that really came late.
+  force(3000, 11100);
+  l.frame(false, true, f.newest, 11104);
+  l.frame(true, false, f.newest, 11140);
+  CHECK(l.count == 2 && l.ageMs == 40);
+  force(0, 11230);
+  l.frame(false, false, f.newest, 11232);
+  CHECK(l.lateMs == 90);
+  // "None" before the lift, and a pen without one before the next stroke: no time.
+  force(2000, 11300);
+  l.frame(false, true, f.newest, 11300);
+  force(0, 11310);
+  l.frame(true, false, f.newest, 11312);
+  force(0, 11800);
+  l.frame(false, false, f.newest, 11801);
+  CHECK(l.count == 3 && l.pressed == 2 && l.lateMs == 90);
+  force(2000, 11900);
+  l.frame(false, true, f.newest, 11900);
+  l.frame(true, false, f.newest, 11910);
+  l.frame(false, true, f.newest, 12500);
+  force(0, 12600);
+  l.frame(true, true, f.newest, 12600);
+  CHECK(l.lateMs == 90);
+}
+
 // The lid and the wake: the display off ends the press, nothing passes while it is off, and the scan is on again after it, whether the
 // controller kept its state or was loaded again.
 static void testLidAndWake()
@@ -1496,6 +1543,7 @@ int main(int argc, char **argv)
   testIdOnly();
   testLostContact();
   testLateForces();
+  testLiftTimes();
   testLidAndWake();
   testRecovery();
   testNotTaken();

@@ -94,19 +94,20 @@ constexpr uint32_t unitFloat(uint32_t value, uint32_t max)
 // The lifts the panel told of, and how far behind it Bluetooth was: for a report of a problem.
 struct PenLifts {
   uint32_t count = 0, pressed = 0;   // pressed: Bluetooth's newest force still pressed
-  uint32_t ageMs = 0, lateMs = 0;    // the longest: of that force's age at the lift, and from the lift to Bluetooth's none
+  uint32_t ageMs = 0, lateMs = 0;    // the longest: of that force's age at the lift, and from the lift to Bluetooth's first none
   uint64_t lastMs = 0;
 
   void frame(bool was, bool is, PenForce::Entry force, uint64_t nowMs)
   {
-    if (waiting && !force.force && force.ms > lastMs && force.ms - lastMs > lateMs) lateMs = uint32_t(force.ms - lastMs);
+    if (waiting && !force.force && force.noneMs > lastMs && force.noneMs - lastMs > lateMs) lateMs = uint32_t(force.noneMs - lastMs);
     if (is || !force.force) waiting = false;
     if (!was || is) return;
     lastMs = nowMs;
     ++count;
     waiting = force.force != 0;
     pressed += waiting;
-    if (force.ms && nowMs - force.ms > ageMs) ageMs = uint32_t(nowMs - force.ms);
+    // The frame's time was read before its force: a newer one has no age.
+    if (force.ms && nowMs > force.ms && nowMs - force.ms > ageMs) ageMs = uint32_t(nowMs - force.ms);
   }
 
 private:

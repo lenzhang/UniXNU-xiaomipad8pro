@@ -123,6 +123,7 @@ struct PenForce {
   struct Entry {
     uint64_t ms = 0;
     int32_t force = 0;
+    uint64_t noneMs = 0;   // the first of the zeros that go on until now; 0 while it presses
   };
   Entry newest;
   uint8_t buttons = 0;
@@ -147,7 +148,8 @@ struct PenForce {
     if (counts.down && raw) counts.step(uint32_t(nowMs - counts.lastMs));
     counts.down = raw;
     counts.lastMs = nowMs;
-    newest = {nowMs, (raw * kPressureMax + kind->forceMost - 1) / kind->forceMost};   // the lightest touch stays one
+    newest = {nowMs, (raw * kPressureMax + kind->forceMost - 1) / kind->forceMost,   // the lightest touch stays one
+              raw ? 0 : newest.noneMs ? newest.noneMs : nowMs};
     return true;
   }
   // What is not of the stream of frames stays: whose reports they are, and the counts.
