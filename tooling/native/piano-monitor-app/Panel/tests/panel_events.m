@@ -28,6 +28,9 @@ static void upgradeQuestion(void) {
     assert([title(ErhaiUpdateStateUpToDate, NO, nil) hasPrefix:@"upgrade.confirmTitle|upgrade.confirmBody|"]);
     for (NSNumber *state in @[@(ErhaiUpdateStateIdle), @(ErhaiUpdateStateChecking), @(ErhaiUpdateStateFailed)])
         assert([title(state.integerValue, NO, @"1.3.3") hasPrefix:@"upgrade.confirmTitle|upgrade.unknownBody"]);
+    assert([ErhaiUpgradeVersions(@"1.3.11", @"1.3.12") isEqualToString:@"v1.3.11 → v1.3.12"]);
+    assert([ErhaiUpgradeVersions(@"1.3.12", @"1.3.12") isEqualToString:@"v1.3.12"] && [ErhaiUpgradeVersions(nil, @"1.3.12") isEqualToString:@"v1.3.12"]);
+    assert([ErhaiUpgradeVersions(@"1.3.11", nil) isEqualToString:@"v1.3.11"] && ![ErhaiUpgradeVersions(nil, nil) length]);
     puts("PASS upgrade question: new version, the same version again, not known");
 }
 

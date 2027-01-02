@@ -16,6 +16,9 @@ typedef NS_ENUM(NSInteger, ErhaiUpdateState) {
 // offered: the home server has an update of its own.
 NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, NSString *_Nullable installed);
 
+// "v1.3.11 → v1.3.12" for the pages of an upgrade, so that a photo of one says both; the same version again, or one not known: the other alone.
+NSString *ErhaiUpgradeVersions(NSString *_Nullable installed, NSString *_Nullable target);
+
 // What a release text says of the changes: without its download table, its warnings and how to update. A text in no known frame is
 // returned whole. headline: its bold first line as plain text, or nil.
 NSString *ErhaiReleaseChanges(NSString *body, NSString *_Nullable *_Nullable headline);

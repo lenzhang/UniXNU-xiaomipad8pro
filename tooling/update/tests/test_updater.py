@@ -170,6 +170,7 @@ class Install(Case):
         self.assertEqual(self.snapshot(), before)
         self.assertIn('write boot_a: do not switch the tablet off', self.said)
         self.assertIn('make B the version that starts', self.said)
+        self.assertRegex(self.said[0], r'^(A|the version installed from the Mac) -> B$')   # a photo of the screen says both
 
 
 class Refusal(Case):

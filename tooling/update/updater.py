@@ -584,6 +584,8 @@ def previous(tablet, *, dry=False, **ui):
 def carry_out(update, dry):
     update.plan()
     free = shutil.disk_usage(update.t.esp).free
+    was = folder_of(update.old.entry(update.old.default))   # both versions first, for a photo of the screen
+    update.say(f"{was.removeprefix('v-') if was.startswith('v-') else 'the version installed from the Mac'} -> {update.folder.removeprefix('v-')}")
     if dry:
         for text, _, _ in update.steps:
             update.say(text)

@@ -647,7 +647,7 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
 }
 
 - (NSPanel *)showStagingProgressPanelForVersion:(NSString *)version {
-    NSRect frame = NSMakeRect(0, 0, 420, 128);
+    NSRect frame = NSMakeRect(0, 0, 480, 128);
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:frame
                                                 styleMask:NSWindowStyleMaskTitled
                                                   backing:NSBackingStoreBuffered
@@ -663,17 +663,16 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
     [spinner startAnimation:nil];
     [content addSubview:spinner];
 
-    NSString *verLabel = version.length > 0 ? [NSString stringWithFormat:@"v%@", version] : @"";
-    NSString *heading = [NSString stringWithFormat:L(@"upgrade.stagingHeading"), verLabel];
+    NSString *heading = [NSString stringWithFormat:L(@"upgrade.stagingHeading"), ErhaiUpgradeVersions([self installedVersion], version)];
     NSTextField *titleField = [NSTextField labelWithString:heading];
     titleField.font = [NSFont boldSystemFontOfSize:13.0];
-    titleField.frame = NSMakeRect(56, 74, 344, 20);
+    titleField.frame = NSMakeRect(56, 74, 404, 20);
     [content addSubview:titleField];
 
     NSTextField *bodyField = [NSTextField wrappingLabelWithString:L(@"upgrade.stagingBody")];
     bodyField.font = [NSFont systemFontOfSize:11.5];
     bodyField.textColor = [NSColor secondaryLabelColor];
-    bodyField.frame = NSMakeRect(56, 18, 344, 48);
+    bodyField.frame = NSMakeRect(56, 18, 404, 48);
     [content addSubview:bodyField];
 
     [panel center];
@@ -745,7 +744,8 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
         NSAlert *fallback = [[NSAlert alloc] init];
         fallback.alertStyle = NSAlertStyleWarning;
         fallback.messageText = L(@"upgrade.stageFailedTitle");
-        fallback.informativeText = [NSString stringWithFormat:L(@"upgrade.stageFailedBody"), stageErr ?: @""];
+        fallback.informativeText = [NSString stringWithFormat:L(@"upgrade.stageFailedBody"),
+            [NSString stringWithFormat:@"%@\n%@", ErhaiUpgradeVersions([strongSelf installedVersion], targetVer), stageErr ?: @""]];
         [fallback addButtonWithTitle:L(@"upgrade.stageFallbackBtn")];
         [fallback addButtonWithTitle:L(@"switch.cancelButton")];
         nameDialog(fallback, @"stageFailed", @[ @"restart", @"cancel" ]);

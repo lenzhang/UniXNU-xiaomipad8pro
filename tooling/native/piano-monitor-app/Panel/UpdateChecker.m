@@ -158,6 +158,13 @@ NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, 
              L(@"upgrade.confirmButton")];
 }
 
+NSString *ErhaiUpgradeVersions(NSString *installed, NSString *target) {
+    NSMutableArray<NSString *> *versions = [NSMutableArray array];
+    if (installed.length && ![installed isEqualToString:target ?: @""]) [versions addObject:[@"v" stringByAppendingString:installed]];
+    if (target.length) [versions addObject:[@"v" stringByAppendingString:target]];
+    return [versions componentsJoinedByString:@" → "];
+}
+
 // As the buttons of the settings window (PianoPill, the round X): 44 points high for a finger.
 @interface ErhaiPillButton : NSButton
 @property (nonatomic) BOOL primary;
