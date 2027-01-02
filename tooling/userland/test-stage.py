@@ -10,7 +10,7 @@
               file (bootout + bootstrap), the owner's launchctl disable, an off job (Disabled), nobody logged in, the receipt's removals;
               the system layer: a Metal plugin bundle already in place (the base's) taken over with a copy kept, given back when its
               unit goes, never taken over when that copy cannot be made
-3. pmset      piano-pmset-defaults.sh with a pmset stand-in: AC only, keys this model lacks, AC appearing later,
+3. pmset      piano-pmset-defaults.sh with a pmset stand-in: AC and Power Nap, keys this model lacks, AC appearing later,
               the owner's timers first, the owner's change after a partial run, once and only once;
               piano-keyboard-type.sh with the real defaults(1): the four keys into an absent file, nothing on the second run, the
               owner's other keyboards and an owner's own type for one of ours kept, a non-dictionary refused and left as it was
@@ -1099,7 +1099,7 @@ echo "$*" >> "$PMSET_CALLS"
 if [ "$1" = -g ]; then cat "$PMSET_CUSTOM"; exit 0; fi
 [ "$2" != "${PMSET_REFUSE:-}" ] || exit 1
 case "$1" in -b) s='Battery Power' ;; -c) s='AC Power' ;; *) exit 1 ;; esac
-case "$2" in sleep) k='System Sleep Timer' ;; displaysleep) k='Display Sleep Timer' ;; *) k=$2 ;; esac
+case "$2" in sleep) k='System Sleep Timer' ;; displaysleep) k='Display Sleep Timer' ;; powernap) k=DarkWakeBackgroundTasks ;; *) k=$2 ;; esac
 f=$PIANO_USERLAND_ROOT/Library/Preferences/com.apple.PowerManagement.plist
 mkdir -p "$(dirname "$f")"
 [ -f "$f" ] || plutil -create xml1 "$f"
@@ -1109,8 +1109,9 @@ plutil -replace "$s.$k" -integer "$3" "$f"
 CUSTOM_BATTERY = 'Battery Power:\n Sleep On Power Button 1\n standby              1\n hibernatemode        3\n powernap             1\n' \
                  ' displaysleep         10\n sleep                1\n tcpkeepalive         1\n'
 CUSTOM_AC = 'AC Power:\n Sleep On Power Button 1\n hibernatemode        3\n displaysleep         10\n sleep                1\n'
-# The old kit also set battery preferences. They must survive an AC timer update.
+# An older kit also set battery preferences. They must survive an AC timer update, and nothing is seeded beside them.
 AC_SET = ['-c sleep 0', '-c displaysleep 15']
+NAP_SET, NAP_LINE = ['-b powernap 0'], 'battery applied powernap 0'
 AC_LINE = 'ac applied sleep 0 displaysleep 15'
 OLD_SET = ['-b sleep 5', '-b displaysleep 2', '-b hibernatemode 0', '-b standby 0', '-b powernap 0', '-b tcpkeepalive 0',
            '-c sleep 0', '-c displaysleep 10']
@@ -1326,7 +1327,7 @@ exit "$status"
 
 
 def pmset_tests(tmp):
-    """Seed unclaimed AC timers once and leave battery power alone."""
+    """Seed unclaimed AC timers and Power Nap off on battery once, and leave the rest of battery power alone."""
     print('3. pmset defaults')
     script = HERE / 'piano-pmset-defaults.sh'
     for shell in SHELLS:
@@ -1366,53 +1367,73 @@ def pmset_tests(tmp):
 
         base, env = rig(CUSTOM_BATTERY + CUSTOM_AC)
         code, out, calls = run(base, env)
-        check(code == 0 and calls == AC_SET, f'{tag}: AC only, in order\n{calls}')
+        check(code == 0 and calls == AC_SET + NAP_SET, f'{tag}: the AC timers, then Power Nap on battery, in order\n{calls}')
         check(prefs(base, 'Battery Power', 'System Sleep Timer') is None and prefs(base, 'Battery Power', 'Display Sleep Timer') is None and
               prefs(base, 'AC Power', 'System Sleep Timer') == '0' and prefs(base, 'AC Power', 'Display Sleep Timer') == '15',
               f'{tag}: powerd\'s settings hold the timers')
         lines_logged = logged(out)
-        check(len(lines_logged) == 1 and lines_logged[0].startswith('piano-pmset-defaults: ') and
-              'AC Power: set sleep 0 displaysleep 15' in lines_logged[0], f'{tag}: one logged line, with the values it set\n{out}')
+        check(len(lines_logged) == 2 and all(l.startswith('piano-pmset-defaults: ') for l in lines_logged) and
+              'AC Power: set sleep 0 displaysleep 15' in lines_logged[0] and 'Battery Power: set powernap 0' in lines_logged[1],
+              f'{tag}: one logged line per source, with the values it set\n{out}')
         state = mark(base)
-        check(len(state) == 2 and state[0] == AC_LINE and state[1].startswith('prefs '),
-              f'{tag}: the state: AC, then the settings\' sum\n{state}')
+        check(len(state) == 3 and state[:2] == [NAP_LINE, AC_LINE] and state[2].startswith('prefs '),
+              f'{tag}: the state: battery, AC, then the settings\' sum\n{state}')
         code, out, calls = run(base, env)
         check(code == 0 and calls == [] and out == '' and mark(base) == state,
               f'{tag}: once: a second boot calls nothing, logs nothing, writes nothing\n{out}')
         base, env = rig(CUSTOM_BATTERY + CUSTOM_AC, refuse='displaysleep')
         code, out, calls = run(base, env)
-        check(code == 0 and calls == AC_SET and 'pmset refused: displaysleep (tried again at the next boot)' in out and
-              'displaysleep' not in mark(base)[0], f'{tag}: a key pmset refused is said so and stays out of the state\n{out}')
+        check(code == 0 and calls == AC_SET + NAP_SET and 'pmset refused: displaysleep (tried again at the next boot)' in out and
+              'displaysleep' not in mark(base)[1], f'{tag}: a key pmset refused is said so and stays out of the state\n{out}')
         del env['PMSET_REFUSE']
         code, out, calls = run(base, env)
-        check(code == 0 and calls == ['-c displaysleep 15'] and mark(base)[0] == AC_LINE,
+        check(code == 0 and calls == ['-c displaysleep 15'] and mark(base)[1] == AC_LINE,
               f'{tag}: ...the next boot writes that key alone\n{calls}')
         code, out, calls = run(base, env)
         check(code == 0 and calls == [] and out == '', f'{tag}: ...and nothing after that')
         base, env = rig(CUSTOM_AC.replace(' displaysleep         10\n', '') + CUSTOM_BATTERY)
         code, out, calls = run(base, env)
-        check(calls == ['-c sleep 0'] and 'left out (not offered here): displaysleep' in out and
-              mark(base)[0] == 'ac applied sleep 0 left displaysleep', f'{tag}: a key missing on AC is left out and said so')
+        check(calls == ['-c sleep 0'] + NAP_SET and 'left out (not offered here): displaysleep' in out and
+              mark(base)[1] == 'ac applied sleep 0 left displaysleep', f'{tag}: a key missing on AC is left out and said so')
         code, out, calls = run(base, env)
         check(calls == [] and out == '', f'{tag}: ...and is not asked for again at the next boot')
         base, env = rig(CUSTOM_BATTERY)
         code, out, calls = run(base, env)
-        check(calls == [] and 'AC Power: not offered by pmset yet' in out, f'{tag}: battery alone stays untouched')
+        check(calls == [] and 'AC Power: not offered by pmset yet' in out, f'{tag}: battery alone stays untouched until AC is there')
         write(base / 'custom', CUSTOM_BATTERY + CUSTOM_AC)
         code, out, calls = run(base, env)
-        check(calls == AC_SET and mark(base)[0] == AC_LINE, f'{tag}: AC once it appears\n{calls}')
+        check(calls == AC_SET + NAP_SET and mark(base)[1] == AC_LINE, f'{tag}: AC once it appears\n{calls}')
         base, env = rig(CUSTOM_BATTERY + CUSTOM_AC)
         owner(base, env, '-b', 'sleep', '15')
         code, out, calls = run(base, env)
-        check(calls == AC_SET and prefs(base, 'Battery Power', 'System Sleep Timer') == '15',
-              f'{tag}: the owner\'s battery timers first: kept, AC set')
+        check(calls == AC_SET + NAP_SET and prefs(base, 'Battery Power', 'System Sleep Timer') == '15',
+              f'{tag}: the owner\'s battery timers first: kept, AC and Power Nap set')
+        base, env = rig(CUSTOM_BATTERY + CUSTOM_AC)
+        owner(base, env, '-b', 'powernap', '1')
+        code, out, calls = run(base, env)
+        check(calls == AC_SET and prefs(base, 'Battery Power', 'DarkWakeBackgroundTasks') == '1' and
+              mark(base)[0] == 'battery skipped Power Nap was set there first', f'{tag}: the owner\'s Power Nap first: kept\n{calls}')
+        code, out, calls = run(base, env)
+        check(calls == [] and out == '', f'{tag}: ...for good')
+        base, env = rig(CUSTOM_BATTERY + CUSTOM_AC)
+        run(base, env)
+        owner(base, env, '-b', 'powernap', '1')
+        code, out, calls = run(base, env)
+        check(calls == [] and prefs(base, 'Battery Power', 'DarkWakeBackgroundTasks') == '1', f'{tag}: Power Nap switched on again stays on')
+        base, env = rig(CUSTOM_BATTERY + CUSTOM_AC, refuse='powernap')
+        code, out, calls = run(base, env)
+        check(calls == AC_SET + NAP_SET and 'pmset refused: powernap (tried again at the next boot)' in out and mark(base)[0] == AC_LINE,
+              f'{tag}: Power Nap refused is said so\n{out}')
+        del env['PMSET_REFUSE']
+        code, out, calls = run(base, env)
+        check(calls == NAP_SET and mark(base)[:2] == [NAP_LINE, AC_LINE], f'{tag}: ...the next boot writes it alone\n{calls}')
         base, env = rig(CUSTOM_AC, refuse='displaysleep')
         run(base, env)
         del env['PMSET_REFUSE']
         owner(base, env, '-c', 'displaysleep', '7')
         write(base / 'custom', CUSTOM_BATTERY + CUSTOM_AC)
         code, out, calls = run(base, env)
-        check(calls == [] and "the owner's timers are set" in out and prefs(base, 'AC Power', 'Display Sleep Timer') == '7',
+        check(calls == NAP_SET and "the owner's timers are set" in out and prefs(base, 'AC Power', 'Display Sleep Timer') == '7',
               f'{tag}: the owner\'s change after a partial run is kept')
         # Only the old AC display timer is eligible for an update.
         for owner_ac in (False, True):
@@ -1431,9 +1452,10 @@ def pmset_tests(tmp):
             check(prefs(base, 'Battery Power', 'System Sleep Timer') == '5' and prefs(base, 'AC Power', 'System Sleep Timer') == '0',
                   f'{tag}: the update from the old display timers: the system sleep timers are not written')
             state = mark(base)
-            check(len(state) == 2 and state[0] == ("ac skipped the owner's AC Power timers were there first" if owner_ac else AC_LINE) and
-                  state[1].startswith('prefs '),
-                  f'{tag}: the update from the old display timers: AC state\n{state}')
+            check(len(state) == 3 and state[0] == OLD_STATE.splitlines()[0] and
+                  state[1] == ("ac skipped the owner's AC Power timers were there first" if owner_ac else AC_LINE) and
+                  state[2].startswith('prefs '),
+                  f'{tag}: the update from the old display timers: the old battery line stays, AC state\n{state}')
             lines_logged = logged(out)
             check(len(lines_logged) == 1 and ('AC Power: the owner\'s timers are set: left as they are' in lines_logged[0] if owner_ac else
                   'AC Power: set displaysleep 15 (already sleep 0)' in lines_logged[0]),
@@ -1447,8 +1469,8 @@ def pmset_tests(tmp):
             owner(base, env, *c.split())
         write(base / 'root/private/var/db/piano-userland/pmset-defaults', f'prefs aaa\n{AC_LINE}\nprefs bbb\n{AC_LINE}\nprefs ccc\n')
         code, out, calls = run(base, env)
-        check(code == 0 and calls == [] and out == '' and mark(base) == [AC_LINE, 'prefs ccc'],
-              f'{tag}: the old script\'s appended state is folded to one line per key, nothing written')
+        check(code == 0 and calls == NAP_SET and mark(base)[:2] == [NAP_LINE, AC_LINE] and len(mark(base)) == 3,
+              f'{tag}: the old script\'s appended state is folded to one line per key, only Power Nap written')
 
 
 KEYBOARDS = ('20555-6900-0', '20564-6900-0', '20565-6900-0', '4178-6900-0')

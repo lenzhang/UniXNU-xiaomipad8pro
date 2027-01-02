@@ -47,7 +47,7 @@ This table describes the manifest's defaults. The installed observations above h
 | `piano-pen` | `/usr/local/libexec/piano-pen-agent` 0755, a desktop task; `/usr/local/bin/piano-pen` 0755 | on | PianoTouch's pen service: tells it whether the Focus Pen lies on its charger, moves the cursor to the panel when the pen comes near, and runs `piano-pen-pair keep` while a Focus Pen Pro is connected; `piano-pen on`/`off` keeps the user's choice ([README](../tooling/native/piano-pen/README.md)) | both CDHashes |
 | `piano-pen-pair` | `/usr/local/bin/piano-pen-pair` 0755 | installed (a command) | Pairs the Focus Pen or Focus Pen Pro on the tablet's charger and names the first missing step; `keep` is the Pro's radio setup; Piano Monitor's row "Stylus" runs it ([README](../tooling/native/piano-pen-pair/README.md)). Private TCC entitlement, as `piano-bt-probe`. Not run on the tablet yet | its CDHash |
 | `piano-torch` | `/usr/local/bin/piano-torch` 0755 | installed (a command) | PianoTorch at `piano-torch=2` | its CDHash |
-| `piano-pmset-defaults` | `/usr/local/libexec/piano-pmset-defaults` 0755 | on | seeds unclaimed AC idle timers and leaves battery settings alone (section 6) | none |
+| `piano-pmset-defaults` | `/usr/local/libexec/piano-pmset-defaults` 0755 | on | seeds unclaimed AC idle timers and, once, Power Nap off on battery (section 6) | none |
 | `piano-keepawake` | `/usr/local/libexec/piano-keepawake` 0755 | on | Holds `PreventUserIdleSystemSleep` only on external power with a debug session on the USB link; nothing on battery, without the link or on a Mac that only charges. Retires the hand-installed `com.unixnu.piano.keepawake` job (section 6a) | its CDHash |
 | `piano-power-settings` | `/usr/local/libexec/piano-power-settings` 0755 | on | The cover and power-button choices (`docs/policy.md` section 13): plist `/Library/Preferences/com.unixnu.piano.plist` to PianoPolicy's live sysctls, the Mach service `com.unixnu.piano.power-settings` (root or admin peers), `pmset displaysleepnow` for the power key's display-off request (section 6b) | its CDHash |
 | `piano-keyboard-type` | `/usr/local/libexec/piano-keyboard-type` 0755 | on | nothing: once a boot it adds the missing keys of loginwindow's `/Library/Preferences/com.apple.keyboardtype.plist` for the keyboard cover (20555), the touch screen (20564), the USB debug keyboard (20565) and 4178 (VendorID 6900, CountryCode 0) as 40 (ANSI), with `defaults`; an existing key keeps its value. Without them a fresh Data store (a RAM image, a reinstall from the seed) opened Keyboard Setup Assistant when the cover was attached (2026-11-21) | none (a script) |
@@ -617,11 +617,14 @@ the same script with `--live`, and `--check` changes nothing.
 ## 6. The pmset defaults (`piano-pmset-defaults`)
 
 PianoHelper runs this once per boot. The AC defaults are `sleep 0 displaysleep 15`
-(no idle system sleep, display off after 15 minutes). It never writes battery settings.
-Older battery records describe applied values and cannot restore earlier choices.
+(no idle system sleep, display off after 15 minutes). On battery it writes one value, once per Data volume:
+`powernap 0`. With Power Nap on, powerd plans an AppRefresh wake every 15 to 18 minutes for a tablet asleep on battery
+([sleep-wake-audit.md](drivers/sleep-wake-audit.md), "A night on battery"). The owner's choice stands, before and after:
+`sudo pmset -b powernap 1` switches it back on for good. No other battery setting is written.
+Older battery records describe applied values and cannot restore earlier choices; where there is one, nothing is seeded.
 
-`/private/var/db/piano-userland/pmset-defaults` records `ac applied sleep 0 displaysleep 15`
-(or `ac skipped ...`), plus the preferences hash after a write. A settled run writes
+`/private/var/db/piano-userland/pmset-defaults` records `battery applied powernap 0` (or `battery skipped ...`) and
+`ac applied sleep 0 displaysleep 15` (or `ac skipped ...`), plus the preferences hash after a write. A settled run writes
 nothing. An update writes only changed AC timers.
 
 - **Already set by the owner**: the AC dictionary in `/Library/Preferences/com.apple.PowerManagement*.plist` holds a
@@ -981,7 +984,8 @@ The parts:
    - the owner's disable, an off job, nobody logged in;
    - the receipt's removals.
 3. `piano-pmset-defaults.sh` with a pmset stand-in that writes powerd's settings file:
-   - the first boot sets only AC timers and the second writes nothing,
+   - the first boot sets the AC timers and Power Nap on battery, and the second writes nothing,
+   - the owner's Power Nap on battery, set before the first boot or after it;
    - a key this model lacks, a key pmset refuses (the next boot writes it alone);
    - the AC profile appearing later,
    - the owner's timers first;
@@ -1033,7 +1037,7 @@ installed at each boot of the image and gone afterwards.
 | U4 | `sysctl security.codesigning.trustcaches`; `piano-torch status; echo $?`; `codesign -dv /usr/local/libexec/pianousb-shell 2>&1 \| grep CDHash` | static + engineering = 6; `piano-torch: no PianoTorch service (boot with piano-torch=2)`, status 2 (it ran); the CDHash is the record's | `Killed: 9` on piano-torch: AMFI refused it in spite of the trust cache (report the console's AMFI lines) |
 | U5 | `log show --last 10m --predicate 'process == "logger"' \| grep piano-policy-agent`; `sysctl machdep.piano_policy_lpm`; `notifyutil -s com.apple.system.lowpowermode 1; notifyutil -p com.apple.system.lowpowermode; sleep 1; sysctl machdep.piano_policy_lpm`; then the same with 0 | `started (pid N)`, `Low Power Mode 0: machdep.piano_policy_lpm=0`; after the post `machdep.piano_policy_lpm: 1` and `Low Power Mode 1: ...=1`; the console's `PianoPolicy: ... profile Power Saver (Low Power Mode)` (level 1: logged only) | no `started`: the job (U3); the sysctl unchanged: the notify name's state (`notifyutil -g com.apple.system.lowpowermode`) |
 | U6 | after logging in: `launchctl print gui/$(stat -f %u /dev/console)/com.unixnu.piano-rotated \| grep -E 'state\|last exit'`; `launchctl asuser $(stat -f %u /dev/console) /usr/local/libexec/piano-rotated --probe` | the agent loaded, not running, last exit 0 (inert without `piano-rotate`); `--probe` prints its level-0 line, the displays, the setter, `canChangeOrientation` and changes nothing | not loaded: the login-window race (section 5); `--probe` killed: as U4 |
-| U7 | `cat /private/var/db/piano-userland/pmset-defaults`; `pmset -g custom`; the logger lines of piano-pmset-defaults | `ac applied sleep 0 displaysleep 15`; AC Power shows sleep 0, displaysleep 15 and any battery preferences are unchanged | `skipped ... the owner's ...` on a fresh volatile Data: powerd wrote timers by itself; note which keys (`plutil -p /Library/Preferences/com.apple.PowerManagement*.plist`) |
+| U7 | `cat /private/var/db/piano-userland/pmset-defaults`; `pmset -g custom`; the logger lines of piano-pmset-defaults | `battery applied powernap 0`, `ac applied sleep 0 displaysleep 15`; AC Power shows sleep 0, displaysleep 15, Battery Power powernap 0, and the other battery preferences are unchanged | `skipped ... the owner's ...` on a fresh volatile Data: powerd wrote timers by itself; note which keys (`plutil -p /Library/Preferences/com.apple.PowerManagement*.plist`) |
 | U8 | `sh /private/var/piano/userland/install.sh --live`; `... --check; echo $?`; `cd /private/var/piano/userland && shasum -a 256 -c -s SHA256SUMS; echo $?` | `--live done: ok (changed:)`; `--check` status 0; SHA256SUMS 0 | a difference: the line names the file |
 | U9 | `launchctl disable system/com.unixnu.piano-policy-agent; launchctl bootout system/com.unixnu.piano-policy-agent; sh .../install.sh --live`, then `launchctl enable ...` and `install.sh --live` again | `turned off by the owner (launchctl disable): left off`, then `loaded in system` | — |
 | U10 | (before the pmset defaults go to the daily profile) `pmset displaysleepnow`; 5 s; `python3 tooling/native/piano-input.py key shift` from the Mac | the panel goes dark and comes back with the login window or the desktop | it stays dark: keep the unit off for the daily profile (`stage.py --off piano-pmset-defaults`) and file it against NativeGopDisplay (`drivers/backlight.md` §5) |
