@@ -19,6 +19,9 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 export PIANO_K27_GPU_TIER_WC=1 PIANO_K27_ARMDT_OPTIONS=1
 export K27_BUILD_ROOT=${K27_BUILD_ROOT:-$D/out/kernel-build}
+# The version string of a kernel names who built it (XNU's newvers.pl asks whoami): a public kernel names no person.
+mkdir -p "$D/out/who"; printf '#!/bin/sh\necho unixnu\n' > "$D/out/who/whoami"; chmod 755 "$D/out/who/whoami"
+export PATH="$D/out/who:$PATH"
 if [ "$#" = 1 ] && [ "$1" = xnu ]; then
   exec python3 -B "$D/tooling/kernel/build-kernel.py" --line k273 --source-only
 fi
