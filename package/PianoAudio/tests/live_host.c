@@ -15,7 +15,7 @@
 //   - the master volume ramps (no step above AUDIO_VOLUME_STEP a period); level 9's ceiling and gain;
 //   - an amplifier that misses a transfer, answers wrongly, dies or shows a fault: sent again, or the others play on and it comes back;
 //   - a refused period, a plan step refused or unanswered: that path off for the boot; late
-//     periods: down and back, the third time off; quiet: down and back; a fatal report: no command any more, everything held;
+//     periods: down and back, the third time off; the charger's quiet: nothing stops; a fatal report: no command any more, everything held;
 //   - the Mic (level 10): the capture plan with the VA macro's DMIC path between the prepares and the starts (and undone after the
 //     stops), the two channels mixed to mono after the first 100 ms, both paths at once.
 //   cc -std=c11 -Wall -Wextra -Werror live_host.c ../AudioLive.c ../AudioSession.c ../AudioAmps.c ../Fs19xx.c ../AudioSha256.c \
@@ -1754,8 +1754,6 @@ static void fault(uint32_t t)
     if (t == 1500 && g_kind == 1) w.write_error_at = (int)w.writes + 3;                        // a refused period
     if (t == 1500 && g_kind == 2) w.amp[1].inject = 0x0100;                                     // OTPDS on one amplifier
     if (t == 1500 && g_kind == 3) {w.drop_writes_from = (int)w.writes + 1; w.drop_writes_until = w.drop_writes_from + 4;}   // late
-    if (t == 1500 && g_kind == 4) w.o.quiet = 1;
-    if (t == 2500 && g_kind == 4) w.o.quiet = 0;
     if (t == 1500 && g_kind == 5) {w.o.fatal = 1; w.o.fatal_reports = 1; w.off = 1;}
     if (g_kind == 6 && (t == 1500 || t == 4000 || t == 6500)) {w.drop_writes_from = (int)w.writes + 1; w.drop_writes_until = w.drop_writes_from + 4;}
     (void)g_at;
@@ -1778,10 +1776,7 @@ static void testFaults(void)
     g_kind = 3;
     run(&sc);
     CHECK(!w.violations && live.spk_starts == 2 && live.late_stops == 1 && logged("STOPPED: late period"));
-    // quiet: down, no new command while it lasts, back after
-    g_kind = 4;
-    run(&sc);
-    CHECK(!w.violations && live.spk_starts == 2 && logged("STOPPED: PianoPower asked for quiet") && logged("quiet over"));
+    // the charger's quiet is no fault: testChargerWhileRunning
     // a fatal report: no command any more, everything held in reset, finished
     g_kind = 5;
     run(&sc);
@@ -1792,6 +1787,42 @@ static void testFaults(void)
     run(&sc);
     CHECK(!w.violations && live.late_stops == 3 && live.spk_state == LiveOff && logged("3 late stops"));
     g_kind = 0;
+}
+
+// W-667 (GitHub #72): a charger in and out while sound plays, while the Mic records, and both. PianoPower's quiet (648 ms in the
+// report), then two quick plug changes, and the charger firmware down and up again: each stream goes on, started once.
+static int g_charger_out, g_charger_in;
+static unsigned g_charger_late, g_charger_missing;
+static uint64_t g_charger_sound;
+static void charger_while_running(uint32_t t)
+{
+    if (t == 100) device(g_charger_out, g_charger_in);
+    w.amplitude = 12000;
+    w.sound_on = 1;
+    if (t == 2000) {
+        CHECK(!g_charger_out || live.unmuted);
+        CHECK(!g_charger_in || live.mic_state == LiveRunning);
+        g_charger_sound = w.sound_periods;
+        g_charger_missing = (unsigned)sh.input_hal.missing;
+        g_charger_late = live.underruns;
+    }
+    w.o.quiet = (t >= 2000 && t < 2648) || (t >= 4000 && t < 4100) || (t >= 4150 && t < 4250) || (t >= 5000 && t < 5900);
+    w.o.charger_pd = t >= 5000 && t < 5600 ? 0 : ADG_CHARGER_UP;
+    if (t == 6000) {
+        if (g_charger_out) CHECK(w.sound_periods - g_charger_sound >= 398 && live.underruns == g_charger_late);
+        if (g_charger_in) CHECK((unsigned)sh.input_hal.missing == g_charger_missing);
+    }
+}
+static void testChargerWhileRunning(void)
+{
+    const struct Scenario sc = {10, 0, 0, 0, 7000, AudioPortsUbuntu, 1, charger_while_running};
+    for (int streams = 1; streams <= 3; ++streams) {
+        g_charger_out = streams & 1;
+        g_charger_in = streams >> 1;
+        run(&sc);
+        CHECK(!w.violations && live.spk_starts == (uint32_t)g_charger_out && live.mic_starts == (uint32_t)g_charger_in);
+        CHECK(!logged("STOPPED") && !logged("asks for quiet") && !live.faults[AudioGuardQuiet]);
+    }
 }
 
 static void late_recovery_playing(uint32_t t)
@@ -4898,6 +4929,7 @@ int main(void)
     testDrift(200);
     testDrift(-200);
     testFaults();
+    testChargerWhileRunning();
     testLateRecovery();
     testPlanFailures();
     testSpkRefusedAlongsideMic();

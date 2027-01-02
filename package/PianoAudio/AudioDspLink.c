@@ -29,7 +29,7 @@ int adg_observe(AudioDspGuard *g, const AdgObservation *o, uint32_t now_ms)
         if (o->link_generation != g->link0) {adg_trip(g, AdgReasonLink); return AdgOff;}
         if (o->charger_generation != g->charger0 || (!o->quiet && o->charger_pd != ADG_CHARGER_UP)) {adg_trip(g, AdgReasonCharger); return AdgOff;}
         if (!o->dsp_up || !o->channel_up) {adg_trip(g, AdgReasonLink); return AdgOff;}
-        if (o->quiet) {g->holds++; g->state = AdgWait; return AdgWait;}
+        /* quiet is no reason to stop a session that runs: the charger is another domain of the DSP (W-667) */
         g->state = AdgRun;
         return AdgRun;
     }

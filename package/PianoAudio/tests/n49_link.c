@@ -53,12 +53,16 @@ static void generations(void)
     // Another GLINK service or a charger restart during the SPF exchange
     // cannot consume the only chance to come online.
     uint8_t q[GPR_HEADER_BYTES];
+    // A DSP that restarted is a new session: the charger's first configuration is waited for again (W-667).
+    o.quiet = 1;
+    CHECK(!audio_link_tick(&l, &o, 0, q) && l.guard.state == AdgWait && l.state == AlWaiting);
+    o.quiet = 0;
     CHECK(audio_link_tick(&l, &o, 0, q));
     ++o.link_generation;
     ++o.charger_generation;
     o.charger_pd = 0;
     CHECK(!audio_link_observe(&l, channel, &o));
-    CHECK(!audio_link_tick(&l, &o, 1, q) && l.guard.state == AdgWait);
+    CHECK(!audio_link_tick(&l, &o, 1, q) && l.guard.state == AdgRun);
     o.quiet = 0;
     o.charger_pd = ADG_CHARGER_UP;
     CHECK(!audio_link_observe(&l, channel, &o));

@@ -7,7 +7,7 @@
 //     sample above -20 dBFS, nothing but zeros while the amplifiers are muted, at most 3 s of tone; the amplifiers are down before
 //     a speaker graph stops and held in reset at the end;
 //   - without piano-audio-tone=1 nothing is ever powered up and nothing but zeros reaches the DSP;
-//   - at a refused or unanswered command, a fatal report, a new link generation, quiet, a refused or late period, an amplifier whose
+//   - at a refused or unanswered command, a fatal report, a new link generation, a refused or late period, an amplifier whose
 //     status changes, the watchdog: the amplifiers go down at once, nothing new goes to the DSP that should not, what was done is
 //     undone, the levels after are skipped;
 //   - level 5 without the DSP, a missing amplifier, a preset that is not the stock file;
@@ -684,7 +684,7 @@ static void testTrouble(void)
 {
     static const struct {int kind; const char *why; int dsp_undo;} cases[] = {
         {KFatal, "the DSP link went off", 0}, {KLink, "the DSP link went off", 0}, {KCharger, "the DSP link went off", 0},
-        {KQuiet, "PianoPower asked for quiet", 1}, {KAmp, "amplifier status", 1}, {KLate, "late period", 1},
+        {KAmp, "amplifier status", 1}, {KLate, "late period", 1},
         {KWriteError, "DSP error", 1}, {KAbortSoft, "stopped by the owner", 1}, {KAbortHard, "stopped by the owner", 0},
     };
     for (unsigned i = 0; i < N(cases); ++i) {
@@ -703,8 +703,12 @@ static void testTrouble(void)
             // without it (or told so), nothing goes to the DSP any more
             CHECK(w.sends_after_off == 0 && !strcmp(w.cmd[w.ncmd - 1], "START 0x4001"));
         }
-        if (g_kind == KQuiet) CHECK(logged("PianoPower asks for quiet") && logged("quiet over"));
     }
+    // the charger configured meanwhile: the walk goes on to its end
+    g_kind = KQuiet; g_at = 700; g_trip_ms = 0; g_quiet_end = 0;
+    const struct Scenario sc = {7, 1, AudioPortsUbuntu, 1, 1, 0, 300, 60000, trouble};
+    const AudioSession *s = run(&sc, 0);
+    CHECK(g_trip_ms && !w.violations && s->result[7] == AudioLevelPassed && !logged("asks for quiet"));
 }
 
 // The walk outlasting its 5 s watchdog (a DSP that plays slowly): stopped at 5 s.

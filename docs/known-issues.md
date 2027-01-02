@@ -136,7 +136,9 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   Repaired since v1.3.12 (`W-627`, GitHub #62); verified on tablet 1 with a change made to fail.
 - **With two fingers on the keyboard cover's trackpad, a slide sometimes clicks** up to v1.3.12 (`W-618`, GitHub #49). Changed since then: the
   pad leaves out one report when the second finger lands, and the driver took that for a tap. Pending user verification.
-- **The sound stops for about 1.6 s when a charger is connected** up to v1.3.11. Changed since v1.3.12 (`W-629`); not verified on a tablet yet.
+- **The sound stops for about 1.6 s when a charger is connected** up to v1.3.11; one user then heard distorted sound
+  until the speakers had been fully off once (`W-667`, GitHub #72). Since v1.3.12 a charger no longer stops the sound (`W-629`, `W-667`); not
+  verified on a tablet yet. Why the sound was distorted is not proven.
 - **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
 - **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Repaired since v1.3.10 (`W-609`); verified on tablet 1.
 - **The on-screen keyboard comes up by itself in Maps, Weather and other programs made with UIKit** up to v1.3.9. Changed since v1.3.10

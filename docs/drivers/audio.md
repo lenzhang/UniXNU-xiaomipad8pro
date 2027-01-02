@@ -631,7 +631,7 @@ Ubuntu (reboot), or later AirPlay/Bluetooth from macOS.
    | `piano_adsp_channel("adsp_apps", 512, 20, 0, &client, ctx)` | level 2 (`AudioDsp.cpp`), once per boot | answering the DSP's open (it opens `adsp_apps` early; GLINK keeps that open for a late registration); 20 x 512-byte intents as the DT's `qcom,intents` |
    | `piano_adsp_send(ch, packet, n)` | every DSP command | one GPR packet (24-504 bytes, under `PIANO_ADSP_MAX_MESSAGE` 1056); -1 (queue full) is retried at the next tick, never waited out |
    | `PianoAdspClient.state` / `.receive` | PianoPower's DSP thread | `state` stores a flag; `receive` copies the packet into the inbox (64 x 512) and returns: no lock, no sleep |
-   | `piano_adsp_health(&h)` | every 20 ms tick | the guard: wait until `dsp_up`, our channel up and `charger_pd` 0x1fffffff in its current generation, hold while `quiet`; off for the boot at `fatal`, a new `fatal_reports`, a `crash` string, another `version`, and once started a new `link_generation` or `charger_generation` |
+   | `piano_adsp_health(&h)` | every 20 ms tick | the guard: wait until `dsp_up`, our channel up and `charger_pd` 0x1fffffff in its current generation and no `quiet`; once started, `quiet` and a restart of the charger domain stop nothing (W-667, section 20); a restarted DSP is waited for again; off for the boot at `fatal`, a new `fatal_reports`, a `crash` string, another `version`, and once started a new `link_generation` or `charger_generation` |
 
    Not needed by audio: the QRTR client ports (GPR rides its own GLINK channel), `piano_adsp_quiet()` (read through the health).
    Asked of nobody yet, shared with the sensors (`sensors.md` §10.1 D): one owner and one fixed range of DSP-addressable low memory
@@ -1435,3 +1435,32 @@ count. Read `sysctl machdep.piano_audio_play` before and after. Then
   least 10 dB less than the release before at 100 (the 10 dB are a choice, not a measurement). 50 shows what the microphone's own noise
   leaves. If it is not less, the speaker or the amplifier makes the noise, and the ceiling was not it.
 - By ear: the song of #66 at 100, no crackle, and no audible pumping of the level.
+
+### 20. A charger does not stop sound that runs (W-667, GitHub #72, 2027-01-03; host-tested, not yet on the tablet)
+
+**The report (v1.3.11).** A charger goes in while music plays. PianoPower raises quiet for 648 ms, the guard falls back to waiting,
+the speaker stream is undone and comes back as start 9; the player hangs. Later the sound is distorted, and the protection reads slot 3
+at 14.273 ohm, 192.9 % of its Re25. Once `coreaudiod` was killed, the path went down and start 10 was good.
+
+**The change.** W-629 (v1.3.12) took the quiet away for a cable change. A wake and a restart of the charger firmware still stopped a
+stream. Nothing in the audio channel needs that: the charger firmware (`msm/adsp/charger_pd`) and the audio firmware (`avs/audio`) are
+two domains of the DSP. In Linux only `pmic_glink.c` follows the first, and `apr.c` the second; nothing under `sound/` knows of a charger.
+So `adg_observe` no longer goes back to waiting once it has started. Quiet still holds the first start of a boot, and the first start
+after the DSP restarted, because a lost session begins with a new guard. PianoSensors is as before.
+
+**What is known of the distorted return.**
+
+- No step was left out. In the host model the start after a quiet stop and the cold start send the same commands with the same parameters,
+  and the same amplifier registers in the same order, byte for byte (9731 bytes; only the packet tokens differ).
+- The two lines missing from the log do not show a skipped step: `audio-amp-transition` is printed 16 times a boot and the `aud-gain231-v1`
+  snapshot 8 times. Start 10, which sounded right, lacks the first one too. `amplifiers on: slots 0xf` is printed only after all four
+  amplifiers took their whole start.
+- 14.273 ohm was not heat. The DSP works its temperature out from the resistance (1073440 / 4096 = 262 degrees C, copper's coefficient),
+  two seconds after the start, and the loudest sample of that whole boot was 153 of 32767.
+- f0 and Q of all four slots are the same numbers as on our tablet 1, so they are the model's start values, not measurements.
+- Not known: whether the reading was wrong (next to no signal to measure) or a contact was loose, and whether it has to do with what was
+  heard. One thing did differ from every other stop: the V/I graph ran on for 0.6 s with the amplifiers off, because no command may go
+  out during quiet. That no longer happens.
+
+If a slot reads far from 100 % again, on a stream that no charger stopped, compare it at volume 50 and after a cold start: a reading that
+stays is the tablet's own hardware.

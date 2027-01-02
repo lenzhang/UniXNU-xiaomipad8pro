@@ -199,8 +199,7 @@ void sessionLog(void *, const char *fmt, ...)
 
 int sessionSend(void *, const uint8_t *packet, uint32_t length)
 {
-    // A burst can span a PianoPower quiet transition between owner ticks.
-    if (!gChannel || piano_adsp_quiet() || __atomic_load_n(&gChannelState, __ATOMIC_ACQUIRE) != (gLink.downs << 1 | 1u)) return -1;
+    if (!gChannel || __atomic_load_n(&gChannelState, __ATOMIC_ACQUIRE) != (gLink.downs << 1 | 1u)) return -1;
     return piano_adsp_send(gChannel, packet, length) == 0 ? 0 : -1;
 }
 

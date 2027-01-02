@@ -208,8 +208,7 @@ static void ab_hook(uint32_t t)
         }
     }
     if (ab.release_quiet_at && t >= ab.release_quiet_at) {
-        check_down_amps(1);
-        CHECK(w.map_spk && w.map_mic && !live.parked);
+        CHECK(ab.phase >= 4);   /* drained, parked and armed again while the charger was configured */
         w.o.quiet = 0;
         ab.release_quiet_at = 0;
     }

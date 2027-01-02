@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of PianoAudio's DSP guard, inbox and level-2 exchange (AudioDspLink.c) against PianoPower's health as the contract
 // describes it and a model of the APM: nothing is sent before the DSP, our channel and the charger domain are up and settled, nor
-// while PianoPower asks for quiet; one query at a time, answered, retried, given up; off for the rest of the boot at a fatal report,
+// before its first start while PianoPower asks for quiet; one query at a time, answered, retried, given up; off for the rest of the boot at a fatal report,
 // a crash reason, or (once started) a new link or charger generation.
 //   cc -std=c11 -Wall -Wextra -Werror dsplink_host.c ../AudioDspLink.c ../PianoGpr.c && ./a.out
 #include <stdio.h>
@@ -53,7 +53,7 @@ static void testGuardWaits(void)
     CHECK(adg_observe(&g, &o, 42001) == AdgRun && g.started);
     CHECK(adg_observe(&g, &o, 50000) == AdgRun);
     o.quiet = 1;
-    CHECK(adg_observe(&g, &o, 50001) == AdgWait);   // started: quiet holds, it is not trouble
+    CHECK(adg_observe(&g, &o, 50001) == AdgRun && g.holds == 1);   // started: the charger's configuration holds nothing (W-667)
     o.quiet = 0;
     CHECK(adg_observe(&g, &o, 50002) == AdgRun);
 }
@@ -178,11 +178,9 @@ static void testLink(void)
     // no answer: after a second, retried
     CHECK(audio_link_tick(&l, &o, t + 1539, q) == 0 && audio_link_tick(&l, &o, t + 1540, q) == 0 && l.spf.timeouts == 1);
     CHECK(audio_link_tick(&l, &o, t + 2040, q) == 24);
-    // quiet holds the next query, not the answer of the one in flight
+    // the charger configured in between: the next query goes out all the same
     o.quiet = 1;
     audio_link_receive(&l, a, apm_answer(q, a, 0, 0), t + 2050);
-    CHECK(audio_link_tick(&l, &o, t + 3000, q) == 0);
-    o.quiet = 0;
     n = audio_link_tick(&l, &o, t + 3100, q);
     CHECK(n == 24 && l.spf.queries == 4);
     // ready

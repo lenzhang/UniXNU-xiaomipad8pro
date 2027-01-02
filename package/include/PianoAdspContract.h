@@ -14,6 +14,7 @@
  *   3. Sends are queued and go out from the DSP thread; a caller never waits. A full queue is refused (-1), never waited out. Each
  *      channel has its own buffers; the QRTR ports share the router's channel, of which PianoPower keeps a share for its own traffic.
  *   4. Hold traffic while piano_adsp_quiet() is nonzero (PianoPower configures the charger), except answers the DSP is waiting for.
+ *      PianoAudio: only until its first start with this DSP session; a stream that runs is not stopped for the charger (W-667).
  *      Stop for the rest of the boot on any sign of trouble in piano_adsp_health() (a fatal report, a crash reason, a new link or
  *      charger generation): docs/drivers/sensors.md §7 is the model (SensorsGuard.c).
  * Thread context only (not from an interrupt or with a spinlock held); every function returns at once. */

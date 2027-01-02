@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 /* PianoAudio's side of the shared DSP (docs/drivers/audio.md 10.1; PianoPower owns the DSP, package/include/PianoAdspContract.h):
  *   the guard      when audio may send anything at all: the DSP up with its charger domain up and settled, PianoPower not asking for
- *                  quiet. The live owner observes adsp_apps edges before each tick and resets this guard on session loss.
+ *                  quiet. Once started, neither the charger's configuration nor its domain's restart stops audio (Linux: apr.c follows
+ *                  avs/audio, only pmic_glink.c follows charger_pd). The live owner observes adsp_apps edges before each tick and
+ *                  resets this guard on session loss: a restarted DSP is waited for again, quiet included.
  *   the inbox      where the DSP thread's receive callback copies each packet (it must not block), for the audio thread
  *   the link       level 2's one exchange: is the APM ready? (sheng's GprSpfProbe: one query in flight, an answer timer, a retry
  *                  pause, unlimited live queries); nothing else is sent
