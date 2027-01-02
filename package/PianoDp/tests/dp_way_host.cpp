@@ -228,6 +228,21 @@ static void ourStops()
   HAS(l.text(kMonitor, 50300), "stops=3 last: after=route why=a live switch changed ago_ms=100");
 }
 
+// The resolutions macOS asked for: the last one is told after an unplug too.
+static void choices()
+{
+  Log l;
+  upToHpd(l, 1000);
+  l.take();
+  CHECK(l.text(kMonitor, 1500).find("changes=") == std::string::npos);
+  l.way.chose(3840, 2160, 60, "taken", 2000);
+  CHECK(l.take() == "macOS chose 3840x2160@60: taken\n" && l.take().empty());
+  l.way.chose(1920, 1080, 60, "failed: the link went down", 3000);
+  l.way.notified(pan(0, kMuxNone, 0, false, false, 0), 4000);
+  HAS(l.text(kMonitor, 5000), "\nchanges=2 last: 1920x1080@60 failed: the link went down ago_ms=2000\nstops=1 ");
+  l.drain();
+}
+
 // The longest of everything still fits the reading.
 static void longest()
 {
@@ -243,6 +258,7 @@ static void longest()
   l.way.frame(l.way.turn(), UINT64_MAX / 2);
   const std::string why(120, 'x');
   l.way.ended(l.way.turn(), why.c_str(), UINT64_MAX / 2);
+  l.way.chose(65535, 65535, 65535, why.c_str(), 1);
   const size_t size = l.text(kMonitor, UINT64_MAX - 1).size();
   std::printf("the longest reading: %zu of %zu bytes\n", size, DpWay::kText);
   CHECK(size > 300 && size < DpWay::kText);
@@ -253,6 +269,7 @@ int main()
   wholeWay();
   portStops();
   ourStops();
+  choices();
   longest();
   std::printf("PianoDp display way: %u checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;

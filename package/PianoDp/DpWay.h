@@ -82,6 +82,13 @@ class DpWay {
     reach(DpStep::Mainlink, ms);
   }
   void frame(uint32_t turn, uint64_t ms) { if (here(turn) && reached(DpStep::Mainlink)) reach(DpStep::Frames, ms); }
+  // A resolution macOS asked for, and RESULT: a display that is black after it, or stays when its cable is gone, begins here (W-658).
+  void chose(unsigned width, unsigned height, unsigned hz, const char *result, uint64_t ms)
+  {
+    ++choices_;
+    choiceWidth_ = width; choiceHeight_ = height; choiceHz_ = hz;
+    choice_ = result; choiceMs_ = ms;
+  }
   // The link, or the work towards it, ended from our side. WHY stays what it waits for until the work begins anew.
   void ended(uint32_t turn, const char *why, uint64_t ms)
   {
@@ -138,6 +145,8 @@ class DpWay {
             revision_ & 15u, dpAuxStatusName(auxStatus_), capsRetries_, sinkLanes_, sinkRateKhz_, edidBytes_, modes_, nativeWidth_, nativeHeight_);
     if (attempts_) t.add("\nlink: trained=%u lanes=%u rate_khz=%u attempts=%u", reached(DpStep::Link) ? 1u : 0u, lanes_, rateKhz_, attempts_);
     if (reached(DpStep::Mainlink)) t.add("\nmode: %ux%u@%u", width_, height_, hz_);
+    if (choices_)
+      t.add("\nchanges=%u last: %ux%u@%u %s ago_ms=%llu", choices_, choiceWidth_, choiceHeight_, choiceHz_, choice_, (unsigned long long)(ms - choiceMs_));
     t.add("\nstops=%u", stops_);
     if (stops_) t.add(" last: after=%s why=%s ago_ms=%llu plug=%u", dpStepName(stopAt_), stopWhy_, (unsigned long long)(ms - stopMs_), stopTurn_);
     t.add("\n");
@@ -147,6 +156,11 @@ class DpWay {
   bool news(char *line, size_t capacity)
   {
     pianoobserve::Text t{line, capacity};
+    if (saidChoices_ != choices_) {
+      saidChoices_ = choices_;
+      t.add("macOS chose %ux%u@%u: %s", choiceWidth_, choiceHeight_, choiceHz_, choice_);
+      return true;
+    }
     if (saidStops_ != stops_) {
       saidStops_ = stops_;
       t.add("stopped after %s: %s", dpStepName(stopAt_), stopWhy_);
@@ -173,11 +187,12 @@ class DpWay {
   static constexpr const char *kOurs = "our own next step";
   PortEvent now_{};
   uint64_t at_[kSteps]{}, said_[kSteps]{};   // ms since the start of the system; 0: not reached
-  uint64_t begun_ = 0, stopMs_ = 0;
-  const char *why_ = nullptr, *policy_ = nullptr, *stopWhy_ = "", *saidWaits_ = nullptr;   // static texts only
+  uint64_t begun_ = 0, stopMs_ = 0, choiceMs_ = 0;
+  const char *why_ = nullptr, *policy_ = nullptr, *stopWhy_ = "", *choice_ = "", *saidWaits_ = nullptr;   // static texts only
   uint32_t turn_ = 0, stopTurn_ = 0, told_ = 0, invalid_ = 0, irqs_ = 0, tries_ = 0, stops_ = 0, saidStops_ = 0;
   uint32_t edidBytes_ = 0, modes_ = 0, nativeWidth_ = 0, nativeHeight_ = 0, sinkRateKhz_ = 0, rateKhz_ = 0;
   uint32_t width_ = 0, height_ = 0, hz_ = 0, sinkLanes_ = 0, lanes_ = 0, attempts_ = 0;
+  uint32_t choices_ = 0, saidChoices_ = 0, choiceWidth_ = 0, choiceHeight_ = 0, choiceHz_ = 0;
   uint8_t revision_ = 0, capsRetries_ = 0;
   DpAuxStatus auxStatus_ = DpAuxStatus::Ack;
   DpStep stopAt_ = DpStep::Plug;

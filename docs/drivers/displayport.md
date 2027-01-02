@@ -133,6 +133,10 @@ One cause of such an error was ours alone: `PianoDp` answered busy when its work
 pass and while it reads the monitor's state one second after every start. A mode change now waits for the lock. The worker never waits for the
 display's work loop, where the change stands.
 
+`machdep.piano_dp_state` and the log say the last change and how it ended (`DpWay::chose`), so that the next report decides what this one left
+open: `changes=2 last: 3840x2160@60 failed: the new mode did not start ago_ms=5120`. `failed: the display engine still holds the old picture` is
+the one case in which the display also cannot be taken away when its cable goes.
+
 ## Who owns the port (2026-12-27; host-tested, not yet run on the tablet)
 
 `PianoUsbHost` owns the USB-C port on one thread, and `PianoDp` gets its turn there: a pass function it registers with

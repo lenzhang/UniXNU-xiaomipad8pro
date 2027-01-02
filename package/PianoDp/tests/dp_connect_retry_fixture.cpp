@@ -827,6 +827,12 @@ void publish()
 void switchMode()
 {
   PianoDp dp;
+  const auto told = [&dp](const char *part) {   // machdep.piano_dp_state
+    char b[DpWay::kText];
+    pianoobserve::Text t{b, sizeof b};
+    dp.fWay.text(t, nullptr, clockMs);
+    return std::strstr(b, part) != nullptr;
+  };
   dp.fallback = Result::ok;
   dp.start();
   const uint32_t uhd = dp.fModes.timingId(0), hd = dp.fModes.timingId(1);
@@ -834,6 +840,7 @@ void switchMode()
   Request request{.action = Action::setMode, .generation = generation, .timingId = hd};
   dp.disconnectBusy = true;
   CHECK(dp.chooseMode(request) == kIOReturnBusy && dp.fSession.current(generation) && dp.fStreamOnline);
+  CHECK(told("changes=1 last: 1920x1080@60 failed: the sound or the display engine was busy"));
   dp.disconnectBusy = false;
   // The worker reads the monitor at that moment, one second after the start: the change waits for it (W-658).
   dp.streamLock.held = true;
@@ -842,6 +849,7 @@ void switchMode()
   CHECK(request.head.mode == kTest1080p60 && request.head.generation == dp.published && dp.published > generation);
   CHECK(!dp.fSession.current(generation) && dp.disconnects == 1 && dp.attempts.back().width == 1920);
   CHECK(dp.aux.trained() && !dp.aux.closes);
+  CHECK(told("changes=2 last: 1920x1080@60 taken"));
   CHECK(dp.chooseMode(request) == kIOReturnOffline && dp.disconnects == 1);
 
   request = {.action = Action::setMode, .generation = dp.published, .timingId = uhd};
@@ -849,6 +857,7 @@ void switchMode()
   CHECK(dp.chooseMode(request) == kIOReturnAborted && request.head.timingId == hd);
   CHECK(request.head.generation == dp.published && dp.published > request.generation);
   CHECK(dp.fSelected.matches(dp.fLink, kTest1080p60));
+  CHECK(told("3840x2160@") && told(" failed: the new mode did not start"));
   CHECK(dp.disconnects == 2 && dp.attempts[2].width == 3840 && dp.attempts[3].width == 1920);
   CHECK(dp.aux.trained() && !dp.aux.closes);
 
@@ -857,6 +866,7 @@ void switchMode()
   CHECK(dp.chooseMode(request) == kIOReturnAborted && !request.head.generation);
   CHECK(dp.fSession.generation() && !dp.fStreamOnline && dp.disconnects == 3 && dp.attempts.size() == 5);
   CHECK(!dp.fSession.current(dp.fSession.generation()));
+  CHECK(told(" failed: the display engine still holds the old picture"));
 }
 
 void observe()

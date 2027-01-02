@@ -730,7 +730,18 @@ IOReturn PianoDp::callPlatformFunction(const OSSymbol *name, bool wait, void *p1
   // never waits for the display's work loop, which stands here.
   IOLockLock(fStreamLock);
   r->result = Result::offline;
+  const auto *target = r->timingId == fCurrentTimingId ? nullptr : fHeadModes.find(r->timingId);
   const IOReturn status = switchStreamMode(*r);
+  if (target) {
+    const char *const result = status == kIOReturnSuccess ? "taken"
+      : fSession.generation() && !fStreamOnline ? "failed: the display engine still holds the old picture"
+      : status == kIOReturnBusy ? "failed: the sound or the display engine was busy"
+      : status == kIOReturnOffline ? "failed: the link went down" : "failed: the new mode did not start";
+    const auto &timing = target->timing;
+    way([&timing, result](DpWay &w, uint32_t, uint64_t ms) {
+      w.chose(timing.horizontal.active, timing.vertical.active, (timing.refresh16_16 + 32768) >> 16, result, ms);
+    });
+  }
   IOLockUnlock(fStreamLock);
   return status;
 }
