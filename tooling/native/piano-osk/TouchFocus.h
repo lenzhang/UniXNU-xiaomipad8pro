@@ -31,6 +31,18 @@ static inline bool touch_takes_text(long length, bool selection, bool caret, boo
     return length != INT_MAX && (length || selection || caret) && !floatingInputWindow;
 }
 
+// Whether a finger at (x, y) missed the field in the focus (x, y, width, height of it, the same axes): then the field keeps the focus, but
+// nobody asked for a keyboard (W-647). As far beside it as Android lets a finger be and still takes it for the view's (View.pointInView
+// with the touch slop, 8 dp: 1.3 mm). Terminals and editors made of web pages type into a field too narrow to be touched, somewhere
+// behind what they draw: of those nothing is known.
+#define TOUCH_BESIDE_FIELD 8
+#define TOUCH_LEAST_FIELD 24
+static inline bool touch_missed_field(double x, double y, double fieldX, double fieldY, double width, double height) {
+    if (width < TOUCH_LEAST_FIELD || height <= 0) return false;
+    return x < fieldX - TOUCH_BESIDE_FIELD || x > fieldX + width + TOUCH_BESIDE_FIELD || y < fieldY - TOUCH_BESIDE_FIELD ||
+           y > fieldY + height + TOUCH_BESIDE_FIELD;
+}
+
 static inline void touch_enter(TouchFocus *f, const void *client) { f->last = client; }
 
 // What the client that entered last has said of itself. False: another one entered meanwhile, or this one has no field and one that

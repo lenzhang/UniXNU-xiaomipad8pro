@@ -741,7 +741,7 @@ static Keyboard *keyboard;
     if (rise.mode != OSK_AUTO) return;
     IMKInputController *controller = activeController;
     const BOOL asks = !rise.up && controller != nil;
-    [self lookFor:controller asks:asks from:asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0) known:YES contact:0];
+    [self lookFor:controller asks:asks from:asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0) known:YES contact:0 at:NSZeroPoint];
 }
 
 // The pen comes near, before it writes.
@@ -770,11 +770,34 @@ static Keyboard *keyboard;
     osk_tapped(&rise);
     if (rise.up != shown) [self settleAfter:0];
     if (rise.mode == OSK_AUTO)
-        [self lookFor:activeController asks:!rise.up && activeController != nil from:selected known:selectedKnown contact:contacts];
+        [self lookFor:activeController asks:!rise.up && activeController != nil from:selected known:selectedKnown contact:contacts
+                   at:event.locationInWindow];  // of no window of ours: on the screen
 }
 
-// CONTACT: the pen's, 0 for a finger.
-- (void)lookFor:(IMKInputController *)controller asks:(BOOL)asks from:(NSRange)before known:(BOOL)known contact:(unsigned)contact {
+// What the program in front says of the element in the focus. False: nothing, or a place that is on no screen.
+static bool focusedFieldMissed(pid_t front, NSPoint at) {
+    id app = CFBridgingRelease(AXUIElementCreateApplication(front));
+    id (^const attribute)(id, CFStringRef, CFTypeID) = ^id(id of, CFStringRef name, CFTypeID type) {
+        CFTypeRef value = NULL;
+        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)of, 0.18f);
+        if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)of, name, &value) != kAXErrorSuccess || !value) return nil;
+        id got = CFBridgingRelease(value);
+        return CFGetTypeID(value) == type ? got : nil;
+    };
+    id field = attribute(app, kAXFocusedUIElementAttribute, AXUIElementGetTypeID());
+    id place = field ? attribute(field, kAXPositionAttribute, AXValueGetTypeID()) : nil;
+    id extent = place ? attribute(field, kAXSizeAttribute, AXValueGetTypeID()) : nil;
+    NSRect frame = NSZeroRect;
+    if (!extent || !AXValueGetValue((__bridge AXValueRef)place, kAXValueTypeCGPoint, &frame.origin) ||
+        !AXValueGetValue((__bridge AXValueRef)extent, kAXValueTypeCGSize, &frame.size)) return false;
+    frame.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(frame);  // from the top of the first screen
+    bool onScreen = false;
+    for (NSScreen *screen in NSScreen.screens) onScreen |= NSIntersectsRect(screen.frame, frame);
+    return onScreen && touch_missed_field(at.x, at.y, frame.origin.x, frame.origin.y, frame.size.width, frame.size.height);
+}
+
+// CONTACT: the pen's, 0 for a finger, whose place the touch screen's reports tell until the looks.
+- (void)lookFor:(IMKInputController *)controller asks:(BOOL)asks from:(NSRange)before known:(BOOL)known contact:(unsigned)contact at:(NSPoint)tap {
     for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)]) {
         ++looks;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -798,7 +821,11 @@ static Keyboard *keyboard;
             const NSRange now = controller.client.selectedRange;
             self->selected = now;
             self->selectedKnown = YES;
-            osk_looked(&self->rise, now.length != 0, known && !NSEqualRanges(now, before), !controller.client.length);
+            const bool moved = known && !NSEqualRanges(now, before);
+            bool blank = !moved && !now.length && !controller.client.length;
+            NSPoint at = tap;
+            if (blank && (contact || [self->touchAssist fingerCameDown:&at])) blank = !focusedFieldMissed(front, at);
+            osk_looked(&self->rise, now.length != 0, moved, blank);
             if (self->rise.up) [self settleAfter:0];
         });
     }

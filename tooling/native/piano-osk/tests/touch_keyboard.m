@@ -149,6 +149,22 @@ static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relat
     return CFBridgingRetain(@[]);
 }
 
+// The element in the focus of the program in front, as accessibility tells it; empty: it tells nothing.
+static CGRect hostFocused;
+static unsigned hostFocusAsked;
+static AXUIElementRef hostAXApplication(pid_t pid) { (void)pid; return AXUIElementCreateSystemWide(); }
+static AXError hostAXTimeout(AXUIElementRef of, float seconds) { (void)of; assert(seconds > 0 && seconds < 0.2f); return kAXErrorSuccess; }
+static AXError hostAXCopy(AXUIElementRef of, CFStringRef name, CFTypeRef *value) {
+    (void)of;
+    ++hostFocusAsked;
+    if (CGRectIsEmpty(hostFocused)) return kAXErrorCannotComplete;
+    if (CFEqual(name, kAXFocusedUIElementAttribute)) *value = AXUIElementCreateSystemWide();
+    else if (CFEqual(name, kAXPositionAttribute)) *value = AXValueCreate(kAXValueTypeCGPoint, &hostFocused.origin);
+    else if (CFEqual(name, kAXSizeAttribute)) *value = AXValueCreate(kAXValueTypeCGSize, &hostFocused.size);
+    else assert(!"another attribute");
+    return kAXErrorSuccess;
+}
+
 @interface NSEvent (NoMonitor)
 + (id)noMonitorWithHandler:(void (^)(void))handler;
 + (id)noMouseMonitorForMask:(NSEventMask)mask handler:(void (^)(NSEvent *))handler;
@@ -177,6 +193,9 @@ static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relat
 #define CFPreferencesGetAppBooleanValue hostCFPrefsGetBool
 #define CFPreferencesAppSynchronize hostCFPrefsSync
 #define CGWindowListCopyWindowInfo hostCopyWindowInfo
+#define AXUIElementCreateApplication hostAXApplication
+#define AXUIElementSetMessagingTimeout hostAXTimeout
+#define AXUIElementCopyAttributeValue hostAXCopy
 #define NSStatusBar NoBar
 #define IMKServer NoServer
 #define NSUserDefaults NoDefaults
@@ -673,6 +692,57 @@ static void testWindowWithoutField(Keyboard *k) {
         pass(looked);
         assert(!k.isShown);
     }
+}
+
+// A search field keeps the focus while the finger goes elsewhere in the window (System Settings, W-647): empty as it is, it raised the
+// keyboard at every tap. Only a finger in the field does.
+static void testEmptyFieldElsewhere(Keyboard *k) {
+    const NSTimeInterval looked = NSEvent.doubleClickInterval + 0.15;
+    void (^const down)(void) = ^{ if (k.isShown) [k toggle]; finishSlide(k); assert(!k.isShown && !onScreen); };
+    const NSRect screen = NSScreen.screens.firstObject.frame;
+    void (^const finger)(CGFloat, CGFloat) = ^(CGFloat x, CGFloat fromTop) {
+        const TouchContactPoint at = {.x = (float)x, .y = (float)(NSMaxY(screen) - fromTop), .id = 1};
+        [k.touchAssistNow injectContacts:&at count:1 cancelled:NO screenFrame:screen now:NSProcessInfo.processInfo.systemUptime];
+        hostTouchMonitor();
+        [k.touchAssistNow injectContacts:&at count:0 cancelled:NO screenFrame:screen now:NSProcessInfo.processInfo.systemUptime];
+        pass(looked);
+    };
+    FakeTextClient *search = [FakeTextClient new];
+    FakeController *controller = [FakeController of:search];
+    sendMode(OSK_AUTO);
+    down();
+    hostFocused = CGRectMake(100, 80, 200, 28);
+    finger(200, 94);
+    [k enter:controller client:search];
+    pass(0.05);
+    assert(k.isShown);
+
+    const struct { CGFloat x, y; BOOL raises; } taps[] = {
+        {200, 400, NO}, {600, 94, NO}, {200, 60, NO}, {80, 94, NO}, {200, 94, YES}, {100, 80, YES}, {306, 112, YES}, {200, 120, NO},
+    };
+    for (unsigned i = 0; i < sizeof(taps) / sizeof(*taps); ++i) {
+        down();
+        finger(taps[i].x, taps[i].y);
+        assert(k.isShown == taps[i].raises);
+    }
+    // Of these the place of the field is not known, and the keyboard comes as before: the program does not tell; a web page's terminal,
+    // whose field is a hair wide; an editor that has its field off the screen.
+    const CGRect unknown[] = {CGRectZero, CGRectMake(100, 80, 9, 17), CGRectMake(-20000, 80, 200, 28)};
+    for (unsigned i = 0; i < sizeof(unknown) / sizeof(*unknown); ++i) {
+        down();
+        hostFocused = unknown[i];
+        finger(200, 400);
+        assert(k.isShown);
+    }
+    // Nobody is asked where there is text: the caret alone decides.
+    down();
+    hostFocused = CGRectMake(100, 80, 200, 28);
+    search.textLength = 3, hostFocusAsked = 0;
+    finger(200, 400);
+    assert(!k.isShown && !hostFocusAsked);
+    hostFocused = CGRectZero;
+    [k leave:controller];
+    finishSlide(k);
 }
 
 // The pen as the driver posts it (PianoPenService): presses with a tablet point in them, whose end has no click once the press wandered.
@@ -1472,6 +1542,7 @@ int main(void) {
         assert(!sent.count && !k.window.visible);
         testAway(k, abc);
         testWindowWithoutField(k);
+        testEmptyFieldElsewhere(k);
         testPenWrites(k);
         testModesFocusAndScreenshot(k, abc);
         testSplit(k, abc);

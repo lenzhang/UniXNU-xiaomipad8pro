@@ -159,6 +159,9 @@ fault 'the hidden half laid out with the whole keyboard' TouchKeyboard.m 'if (ha
                 at.' 'if (true) {
                 at.'
 fault 'mouse click not recorded as pointer before focus entry' TouchKeyboard.m 'else if (event.type == NSEventTypeLeftMouseDown && !self->looks) osk_pressed(&self->rise, true);' ''
+fault 'a finger beside an empty field raises the keyboard' TouchKeyboard.m 'blank = !focusedFieldMissed(front, at)' 'blank = true'
+fault 'a field too narrow for a finger taken for the one that is meant' TouchKeyboard.m 'frame.size.width, frame.size.height);' 'MAX(frame.size.width, TOUCH_LEAST_FIELD), frame.size.height);'
+fault 'a field off the screen taken for one' TouchKeyboard.m 'return onScreen && ' 'return '
 fault 'a stroke of the pen taken for a finger' TouchKeyboard.m '[self penTouched:event]' '[self touchedElsewhere]'
 fault 'a stroke that brings the focus raises the keyboard' TouchKeyboard.m 'osk_pen_down(&pen, event.timestamp);
         osk_pressed(&rise, true);' 'osk_pen_down(&pen, event.timestamp);'

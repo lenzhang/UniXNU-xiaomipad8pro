@@ -38,6 +38,14 @@ focus or not. Without one it tells no length, and the system gives an input meth
 v1.3.9 the keyboard came up when such a program was opened, and again after every tap in it (`W-607`). Now such a window counts as a text
 only with text, a selection or a caret, and a finger in it looks again, as UIKit does not tell when one of its fields gets the focus.
 
+An empty field that already has the focus is told by no caret that moves, so up to v1.3.12 a finger anywhere in the program raised the
+keyboard again as long as, say, an empty search field had the focus (`W-647`). On an iPad and on Android only a finger in the field does
+(Android: `TextView.onTouchEvent`). Now the program in front is asked, by accessibility, where the element in the focus is, and a finger
+more than 8 points beside it raises nothing (Android's touch slop, `View.pointInView`). It is asked only when nothing but the empty field
+would raise the keyboard. As before, the keyboard comes when the place is not known: the program does not tell, no finger was reported,
+the element is narrower than 24 points (a terminal or an editor made of a web page types into such a one) or on no screen. A field that
+*gets* the focus raises the keyboard wherever the finger was, as on an iPad: a button for a new note, a new tab.
+
 **The pen** (`PenPolicy.h`, `W-620`) writes without the keyboard. Up to v1.3.10 each contact of it counted as a finger: the program in
 front was asked for its caret up to three times and sent two empty Apple events, and when a stroke on a canvas brought the focus to the
 program's text, or its drawing moved the caret, the keyboard came up. Now a contact is a stroke until the pen lifts, and then a tap if the

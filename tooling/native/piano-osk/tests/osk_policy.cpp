@@ -235,6 +235,11 @@ static void testFocus() {
         assert(touch_learn(&f, client, touch_takes_text(noField ? INT_MAX : 0, true, true, floating)));
     };
     // A UIKit program's window without a field; an empty field, by its selection or its caret; a text that tells neither.
+    // A finger beside the field in the focus: 8 points are still the field's, and a field too narrow for a finger tells nothing.
+    assert(!touch_missed_field(150, 90, 100, 80, 200, 28) && !touch_missed_field(92, 72, 100, 80, 200, 28) && !touch_missed_field(308, 116, 100, 80, 200, 28));
+    assert(touch_missed_field(91, 90, 100, 80, 200, 28) && touch_missed_field(309, 90, 100, 80, 200, 28));
+    assert(touch_missed_field(150, 71, 100, 80, 200, 28) && touch_missed_field(150, 117, 100, 80, 200, 28));
+    assert(!touch_missed_field(900, 900, 100, 80, 23, 28) && !touch_missed_field(900, 900, 100, 80, 200, 0) && touch_missed_field(900, 900, 100, 80, 24, 28));
     assert(!touch_takes_text(0, false, false, false));
     assert(touch_takes_text(0, true, false, false) && touch_takes_text(0, false, true, false) && touch_takes_text(5, false, false, false));
     assert(!touch_takes_text(INT_MAX, true, true, false) && !touch_takes_text(0, true, true, true));  // no client; the Finder's icons

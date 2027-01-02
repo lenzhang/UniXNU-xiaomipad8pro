@@ -72,6 +72,8 @@ typedef struct {
 - (instancetype)initWithLiveMonitors:(BOOL)liveMonitors;
 - (void)setSessionAway:(BOOL)away;
 - (void)notifyKeyboardTyped;
+// Where the last finger came down, when that was less than two seconds ago (the keyboard looks at most one after it).
+- (BOOL)fingerCameDown:(NSPoint *)at;
 - (void)dismissOverlays;
 
 // Test & synthetic injection hooks (used by osk_u2_u3_host.m without touching host HID/AX):

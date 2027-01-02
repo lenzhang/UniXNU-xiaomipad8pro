@@ -1036,6 +1036,9 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
 
     // Pure-C state machines
     TouchSelectionTracker _selTracker;
+    BOOL _fingerThere;
+    NSPoint _cameDown;
+    NSTimeInterval _cameDownAt;   // since the system started, 0: none yet
     TouchFsPull _fsPull;
 
     // Two fingers sideways: what the trackpad sends for it, to the window below them
@@ -1604,6 +1607,11 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
              cancelled:(BOOL)cancelled
            screenFrame:(NSRect)screenFrame
                    now:(double)now {
+    if (count && !_fingerThere) {
+        _cameDown = NSMakePoint(pts[0].x, pts[0].y);
+        _cameDownAt = NSProcessInfo.processInfo.systemUptime;
+    }
+    _fingerThere = count > 0 && !cancelled;
     // Also when it begins with a finger down: the lift would not come, and a bar would stay over a password field.
     if (cancelled || ![self allowed]) {
         [self forgetTouches];
@@ -1659,6 +1667,11 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
             [self scheduleSelectionInspectAtPoint:anchor delay:0.12];
         }
     }
+}
+
+- (BOOL)fingerCameDown:(NSPoint *)at {
+    *at = _cameDown;
+    return _cameDownAt > 0 && NSProcessInfo.processInfo.systemUptime - _cameDownAt < 2;
 }
 
 - (void)injectPointerMotion:(NSPoint)cursorPt buttonOrWheel:(BOOL)buttonOrWheel now:(double)now {
