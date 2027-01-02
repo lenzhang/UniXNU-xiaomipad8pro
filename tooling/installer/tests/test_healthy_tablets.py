@@ -312,7 +312,7 @@ class Healthy(Case):
         with mock.patch.object(app.channel, 'run', shell):
             app.run()
         removed = next(i for i, c in enumerate(seen) if 'dmsetup remove' in c)
-        self.assertLess(removed, next(i for i, c in enumerate(seen) if c.startswith('sgdisk ') and '--new' in c))
+        self.assertLess(removed, next(i for i, c in enumerate(seen) if c.startswith('installer-device write-table ') and '--new' in c))
 
     def test_a_disk_in_use_stops_before_the_table_and_goes_on_once_it_is_free(self):
         """Something holds a partition: the kernel would keep the old table, and erase and format would write to its places."""

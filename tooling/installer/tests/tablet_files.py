@@ -281,8 +281,8 @@ class Shell(LocalSerial):
         elif name == 'sgdisk' and words[1].startswith('--backup='):
             self.path(words[1].split('=', 1)[1]).write_bytes(disks.report(t.disk).encode())
             t.saved_table = bytes(disks.Gpt(t.disk).entries)
-        elif name == 'sgdisk' and words[1].startswith('--load-backup='):
-            assert self.writable and self.path(words[1].split('=', 1)[1]).is_file()
+        elif words[:2] == ['installer-device', 'write-table'] and words[2].startswith('--load-backup='):
+            assert self.writable and self.path(words[2].split('=', 1)[1]).is_file()
             gpt = disks.Gpt(t.disk)
             gpt.entries[:] = t.saved_table
             gpt.save()
@@ -290,10 +290,10 @@ class Shell(LocalSerial):
             t.log.append(('table-back',))
         elif name == 'sgdisk' and words[1] == '--verify':
             return 'No problems found.'
-        elif name == 'sgdisk':
+        elif words[:2] == ['installer-device', 'write-table']:
             assert self.writable
             t.change('table')
-            disks.Gpt(t.disk).sgdisk(*words[1:-1])
+            disks.Gpt(t.disk).sgdisk(*words[2:])
             t.table = None
             if not t.is_held('sgdisk'):   # it only warns then, and succeeds
                 t.sysfs()

@@ -68,5 +68,10 @@ set-next-boot)
         *) echo "Unknown next-boot target: ${2:-}" >&2; exit 1 ;;
     esac
     ;;
+write-table)
+    # The sgdisk options that follow, one copy of the table at a time.
+    shift
+    python3 /opt/piano/src/tooling/installer/gpt_write.py "$DISK" "$@"
+    ;;
 *) echo 'Unknown installer operation' >&2; exit 1 ;;
 esac

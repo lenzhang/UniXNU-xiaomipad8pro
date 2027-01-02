@@ -1883,7 +1883,7 @@ class TabletInstaller(Environment):
         need(parse(self.channel.run('installer-device inspect')) == original, GPT_CHANGED, 'table-changed')
         self.channel.run(f'sgdisk --backup={TABLE_BEFORE} ' + CFG['disk'])
         self.channel.run('blockdev --setrw ' + CFG['disk'])
-        self.channel.run(shlex.join(cmd))
+        self.channel.run(shlex.join(['installer-device', 'write-table', *cmd[1:-1]]))
         checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
         need('No problems found' in checked, GPT_WRITTEN_WRONG, 'table-written', sgdisk=checked[-200:])
         actual = parse(self.channel.run('installer-device inspect'))
@@ -1891,7 +1891,7 @@ class TabletInstaller(Environment):
              parts=len(actual.parts), planned=len(new.parts))
         if left := self.kernel_differs(new, stock_firmware.TRIES):
             try:
-                self.channel.run(f'sgdisk --load-backup={TABLE_BEFORE} ' + CFG['disk'])
+                self.channel.run(f'installer-device write-table --load-backup={TABLE_BEFORE}')
                 back = parse(self.channel.run('installer-device inspect')) == original
             except (RuntimeError, ValueError) as error:
                 note('table-put-back', error=str(error)[-200:])
