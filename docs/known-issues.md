@@ -38,8 +38,10 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **After a sleep, AirDrop, Handoff and Find My may no longer see the tablet, and Bluetooth uses power for nothing**, until you restart,
   up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-534`).
 - **After a sleep a Bluetooth mouse or keyboard may not connect again** up to v1.3.11, until you restart. On battery the tablet sleeps soon
-  after its display goes off. Changed since v1.3.12: the Bluetooth chip keeps its power, so the connections last (`W-639`); not verified on a
-  tablet yet, and what the chip uses in a night is not measured.
+  after its display goes off. Changed since v1.3.12: the Bluetooth chip keeps its power, so the connections last (`W-639`, `W-672`). On a
+  tablet, headphones stayed connected over a sleep; a keyboard or mouse is not verified yet, and what the chip uses in a night is not measured.
+- **A Bluetooth keyboard that keeps changing its address may not connect again by itself** after it slept or was switched off. Few keyboards
+  do that. The Bluetooth chip does not get the key it needs to recognise one (`W-672`); not tried with such a keyboard yet.
 - **A Bluetooth keyboard or mouse does not wake a sleeping tablet.** Press the power key. The Bluetooth chip would have to go to its light
   sleep by itself, and on our tablet it does not; the cause is being looked for (`W-639`).
 - **Connecting USB does not wake a sleeping tablet, and neither does a USB keyboard or mouse.** Press the power key or a key on the keyboard

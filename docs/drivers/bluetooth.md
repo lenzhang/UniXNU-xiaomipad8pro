@@ -351,6 +351,71 @@ The kernel log has the same timing with each connection and change (`bt-lemask1:
 
 **Not verified:** the line on a tablet.
 
+### A keyboard does not come back after the lock page (W-672, 2027-01-03)
+
+A user of v1.3.11 reported it. Every 21 s the log had five failures with status 701, `Failed to add rule` and `addScanFilterByUUID failed
+0x1812` (the HID service). **They are not the cause.** The cause is the sleep that v1.3.11 makes soon after the lock page; v1.3.12 has the
+repair (§6h). No driver code changed for W-672.
+
+**What the five commands are** (27.3.1's `bluetoothd`, arm64e, disassembled). All are Broadcom's LE_META, `0xfce9`; the first byte says which:
+
+| Name in the log | First bytes |
+|---|---|
+| `ENA_FEATURES` | `01`, then four bytes of feature bits |
+| `ADV_PCF_FEATURE_SEL` | `05 02 02` |
+| `RESET_ADV_MATCHING_RULES` | `1e` |
+| `ADD_ADV_MATCHING_RULE`, `…_ENHANCED` | `32` or `33`; `37` or `38` |
+| `CONFIG_ADV_MATCHING_ADDRESS_LIST` | `35`, then `02` to clear |
+
+- **701 is our answer, not the controller's.** The daemon's status is 700 plus the HCI error (measured: a link that ended with HCI reason 19
+  is `STATUS 719` in its log). `StockH4.h` answers every vendor command it does not know with error 1, Unknown HCI Command, and sends nothing
+  on. Measured on tablet 1: `bt-vendor1: macOS sent the vendor command fce9 … refused`. v1.3.11 has the same rule (read); its log does not
+  name the opcode.
+- **After the failure the daemon scans without a filter** (measured on tablet 1, the same macOS build, with service `0xfeaa`). 1 ms after
+  the last failure: `Starting passive scan (300.00ms/30.00ms)`, 2 ms later `Scanning started successfully`, then devices of every kind are
+  found. This goes on every 21 s on a tablet where nothing is wrong: it is the rescan timer of the search for nearby devices.
+- **So the refusal stays.** It is the least of the three ways, and it works. Success would promise a filter that is not there. Android's
+  form (`0xfd57`) was not tried on this controller: a tablet could only be read, and nothing needs it. It would save some work for the
+  processor, no more. `stock_h4_host` holds the answer fast.
+
+**How a paired LE keyboard really comes back** (measured on tablet 1 with another LE device): the daemon puts it in the controller's filter
+accept list with the standard command (`Added to Filter Accept List with status:0`) and leaves a connection to that list pending. No scan
+filter takes part. A classic keyboard calls the tablet by itself (page scan).
+
+**What v1.3.11 did.** In the report `suspends` is 7 and `holds` is 7: each of the seven sleeps cut the controller's power and kept the
+daemon's file. After the wake the driver sent 19 settings again (`BtHostConfig.h`), not the accept list and not the pending connection, and
+the daemon, which heard of no loss, set up neither. So an LE keyboard waits for nothing. That a classic one fails too, because the daemon
+still counts its old link, is inferred. The report does not say which kind this keyboard is.
+
+**Since v1.3.12** the controller keeps its power, links, accept list and pending connection. Measured on tablet 1 (2027-01-03, 01:35, a
+build with the last W-639 change): a sleep of 110 s with headphones linked. The link went on, sound-control data passed on it after the wake, no
+`H4 fault`; 50 s later the headphones ended it themselves. **Not seen yet with a keyboard.**
+
+| What is left | With v1.3.12 |
+|---|---|
+| The keyboard went to sleep by itself, or was switched off and on, tablet awake | the accept list or page scan brings it back; no change was needed (read; not tried with a keyboard) |
+| The same while the tablet sleeps | it cannot wake the tablet (§6h). It connects after the wake; it may need another key by then |
+| A restart, or the controller's power was cut after a fault | a new bluetoothd sets everything up again. Measured after a fault: 10 s later the accept list was filled, status 0 |
+| **An LE keyboard with a changing private address** | **may not come back by itself, in any version** (below) |
+
+**Open: private addresses.** Such a device changes its address every few minutes, and only its key (IRK) tells who it is. The daemon gives the
+key to the controller with `0xfce9 02`, IRK (16 bytes), address type, address (6), and we refuse that as well (measured: `ADD_IRK_TO_LIST
+completed with status 701`, one paired device). No use of the standard command for it (`0x2027`) was found in the daemon. So the controller cannot
+know the keyboard behind a new address, and the accept list does not match (inferred; no such keyboard was there to try). Most keyboards
+have a fixed address. It was not changed blind, because the translation is more than one command: the resolving list may not change during a scan,
+advertising or a pending connection (Core Specification Vol 4 Part E 7.8.38), address resolution must be on (`0x202d`), and without
+Device Privacy Mode (`0x204e`) the controller would begin to ignore devices that gave a key but use their fixed address, which
+connect today. The order of the key's bytes is not proven either. It needs a tablet and such a keyboard.
+
+**Tablet rows**, v1.3.12 or later, a paired Bluetooth keyboard:
+
+| Step | Good |
+|---|---|
+| Lock, leave it 5 min on battery, power key, type | typing works at once or within seconds; log `the controller is back after the sleep`, no `H4 fault` |
+| Keyboard off for 1 min and on again, tablet awake | connects within 10 s; `Added to Filter Accept List with status:0` for an LE one |
+| Restart the tablet, press a key at the login page | connects within 10 s |
+| The keyboard idle for 30 min, so that it sleeps, then a key | connects. If only this fails, suspect a private address |
+
 ## Fix-image gate
 
 **HOLD under OWNER-1037.** The transport changes are host-only evidence. On the installed `v13.1y12u` Bluetooth stack,
