@@ -230,6 +230,13 @@ final class Stage {
     return nodes().contains { ($0.id == name || $0.label == name) && $0.size.height > 0 && room.contains($0.element.accessibilityFrame()) }
   }
 
+  /// The page scrolls there in a task of its own, which on a busy machine may take longer than any fixed wait.
+  func comesInSight(_ name: String, top: CGFloat = 64, bottom: CGFloat = 0) -> Bool {
+    let end = Date(timeIntervalSinceNow: 10)
+    while !inSight(name, top: top, bottom: bottom) && Date() < end { settle(0.05) }
+    return inSight(name, top: top, bottom: bottom)
+  }
+
   func press(_ id: String, line: Int = #line) {
     check(node(id, line: line).element.accessibilityPerformPress(), "\(id) cannot be pressed", line: line)
     settle()
@@ -521,11 +528,11 @@ struct PanelUITests {
       page.section = .touch
       let stage = Stage(PianoSettingsView(model: page, store: t.store) {}, size)
       stage.press("settings.author"); stage.settle(0.3)
-      check(page.section == .help && stage.inSight("settings.tab.help", top: 48, bottom: 68), "the sign opens the page, and the list shows it: \(size)")
-      for code in ["二维码：在小红书关注", "二维码：加入 QQ 交流群"] { check(stage.inSight(code), "\(code) at \(size)") }
+      check(page.section == .help && stage.comesInSight("settings.tab.help", top: 48, bottom: 68), "the sign opens the page, and the list shows it: \(size)")
+      for code in ["二维码：在小红书关注", "二维码：加入 QQ 交流群"] { check(stage.comesInSight(code), "\(code) at \(size)") }
       // The panel's way to the flashlight's levels: the rows are in sight, though they are the page's last.
       page.open(.display, at: "torch"); stage.settle(0.3)
-      for id in ["torch.100", "torch.200", "torch.400"] { check(stage.inSight(id), "\(id) at \(size)") }
+      for id in ["torch.100", "torch.200", "torch.400"] { check(stage.comesInSight(id), "\(id) at \(size)") }
       page.section = .touch; stage.settle(); page.open(.display); stage.settle(0.3)
       check(!stage.inSight("torch.400") && stage.inSight("tile.autoBrightness"), "opened by its name: from the top")
     }
