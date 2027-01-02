@@ -89,13 +89,14 @@ struct Status {
     uint64_t irqCount = 0;
     uint32_t supplyErrors = 0;
     int32_t lastError = 0;
+    int32_t answerMs = -1;     // from the enable line to the chip's first answer; -1: none
 
     bool operator==(const Status &o) const
     {
         return phase == o.phase && docked == o.docked && attached == o.attached && charging == o.charging && full == o.full &&
                stopReason == o.stopReason && stopIrq == o.stopIrq && fwVersion == o.fwVersion && penSoc == o.penSoc &&
                bleMac == o.bleMac && lastIrq == o.lastIrq && irqCount == o.irqCount && supplyErrors == o.supplyErrors &&
-               lastError == o.lastError;
+               lastError == o.lastError && answerMs == o.answerMs;
     }
     bool operator!=(const Status &o) const { return !(*this == o); }
 };
@@ -183,6 +184,9 @@ public:
             if (s.status == SupplyStatus::Ok) {
                 hw_.setEnable(hw_.ctx, true);
                 st_.phase = Phase::EnableSettle;
+                st_.answerMs = -1;
+                looks_ = 0;
+                enabledMs_ = nowMs;
                 deadlineMs_ = nowMs + kEnableSettleMs;
             } else if (s.status == SupplyStatus::NotReady) {
                 railUp_ = false;
@@ -194,12 +198,17 @@ public:
         } else if (st_.phase == Phase::EnableSettle && nowMs >= deadlineMs_) {
             uint8_t check[4];
             int e = hw_.read(hw_.ctx, kRegI2cCheck, check, sizeof check);
+            if (!e && st_.answerMs < 0) st_.answerMs = int32_t(nowMs - enabledMs_);
             check[3] = kHandshake;
             if (!e) e = hw_.write(hw_.ctx, kRegI2cCheck, check, sizeof check);
-            if (e) fail(StopReason::Bus, e);
-            else {
+            ++looks_;
+            if (!e) {
                 st_.phase = Phase::Handshake;
                 deadlineMs_ = nowMs + kHandshakeMs;
+            } else if (looks_ < kEnableLooks) {
+                deadlineMs_ = nowMs + kEnableSettleMs;
+            } else {
+                fail(StopReason::Bus, e);
             }
         } else if (st_.phase == Phase::Handshake && nowMs >= deadlineMs_) {
             if (const int e = startTransmitter()) fail(StopReason::Bus, e);
@@ -254,6 +263,7 @@ private:
         st_.stopReason = StopReason::None;
         st_.stopIrq = 0;
         st_.lastError = 0;
+        st_.answerMs = -1;
     }
 
     // Transmitter off by command, then by its enable line, which works on a chip that no longer answers.
@@ -378,7 +388,8 @@ private:
     bool resumePending_ = false;
     uint32_t activePd_ = 0;
     uint32_t supplySeq_ = 0, dropSeq_ = 0;
-    uint64_t settleAtMs_ = 0, deadlineMs_ = 0, startedMs_ = 0, hundredMs_ = 0;
+    uint64_t settleAtMs_ = 0, deadlineMs_ = 0, enabledMs_ = 0, startedMs_ = 0, hundredMs_ = 0;
+    unsigned looks_ = 0;       // for the chip, since the enable line
 };
 
 }  // namespace pianopen

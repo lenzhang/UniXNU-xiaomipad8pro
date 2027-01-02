@@ -35,15 +35,28 @@ struct Rig {
     uint32_t delay = 0;
     uint64_t delayFrom = 0;
     unsigned steps = 0;
+    uint64_t enabledAt = 0;
+    uint32_t startMs = 0;              // the chip answers from here on after the enable line
+    unsigned busyReads = 0;            // the next reads find the bus held
+    unsigned reads = 0;
     Session s;
 
-    Rig() : s(hardware()) {}
+    Rig() : s(hardware()) { chip.started = [this] { return now >= enabledAt + startMs; }; }
     Hardware hardware()
     {
         return {this,
-            [](void *c, uint16_t r, uint8_t *d, unsigned n) { return readRegs(static_cast<Rig *>(c)->chip.i2c, kI2cAddress, r, d, n); },
+            [](void *c, uint16_t r, uint8_t *d, unsigned n) {
+                auto *rig = static_cast<Rig *>(c);
+                ++rig->reads;
+                if (rig->busyReads) return --rig->busyReads, int(sm8750i2c::kI2cBusy);
+                return readRegs(rig->chip.i2c, kI2cAddress, r, d, n);
+            },
             [](void *c, uint16_t r, const uint8_t *d, unsigned n) { return writeRegs(static_cast<Rig *>(c)->chip.i2c, kI2cAddress, r, d, n); },
-            [](void *c, bool high) { static_cast<Rig *>(c)->chip.setEnable(high); },
+            [](void *c, bool high) {
+                auto *r = static_cast<Rig *>(c);
+                if (high) r->enabledAt = r->now;
+                r->chip.setEnable(high);
+            },
             [](void *c) { auto *r = static_cast<Rig *>(c); return hallDocked(r->hall, r->lid, r->back); },
             [](void *c) { auto *r = static_cast<Rig *>(c); r->chip.latched = false; r->chip.armed = true; },
             [](void *c) { static_cast<Rig *>(c)->chip.armed = false; },
@@ -340,6 +353,81 @@ void faults()
     CHECK((r.log == Log{"enable 0", "rail off"}) && r.s.status().stopReason == StopReason::Bus);
 }
 
+// The stock driver's three looks for the chip, 20, 40 and 60 ms after the enable line. The first answer starts it.
+void looks()
+{
+    gCase = "looks";
+    const Log started = {"rail on", "enable 1", "tx on"};
+    for (const uint32_t startMs : {0u, 20u, 21u, 40u, 41u, 60u}) {
+        Rig r;
+        r.startMs = startMs;
+        r.dock(true);
+        r.run(200);
+        const int32_t answer = startMs <= 20 ? 20 : startMs <= 40 ? 40 : 60;
+        CHECK(r.log == started && r.s.status().phase == Phase::Running && r.s.status().charging);
+        CHECK(r.s.status().answerMs == answer && r.s.status().stopReason == StopReason::None && !r.s.status().lastError);
+    }
+
+    Rig never;
+    never.startMs = 61;
+    never.dock(true);
+    while (!never.chip.enable && never.now < 2000) never.run(1);
+    never.run(uint32_t(never.enabledAt + 60 - never.now));
+    CHECK(never.reads == 2 && never.chip.enable && never.chip.railMv == 6500 && never.s.status().phase == Phase::EnableSettle);
+    never.run(1);                                       // the third silent look: the enable line at once, the rail with PianoPower's answer
+    CHECK(never.reads == 3 && !never.chip.enable && never.s.status().phase == Phase::Stopped);
+    never.run(20);
+    CHECK((never.log == Log{"rail on", "enable 1", "enable 0", "rail off"}) && !never.chip.railMv);
+    CHECK(never.s.status().stopReason == StopReason::Bus && never.s.status().lastError == sm8750i2c::kI2cNxio && never.s.status().answerMs == -1);
+    never.run(5000);
+    CHECK(never.reads == 3 && never.delay == Session::kIdle && never.log.size() == 4);   // no look after that
+    // Seated again: three looks of its own.
+    never.dock(false);
+    never.run(100);
+    never.startMs = 50;
+    never.log.clear();
+    never.dock(true);
+    never.run(200);
+    CHECK(never.log == started && never.s.status().answerMs == 60);
+
+    // Taken away between two looks: off at once, and nobody looks again.
+    Rig lifted;
+    lifted.chip.dead = true;
+    lifted.dock(true);
+    while (!lifted.reads && lifted.now < 2000) lifted.run(1);
+    lifted.hall[kHallN3] = false;
+    lifted.event = true;
+    lifted.run(200);
+    CHECK((lifted.log == Log{"rail on", "enable 1", "enable 0", "rail off"}) && !lifted.chip.railMv && lifted.reads <= 2);
+    CHECK(lifted.s.status().phase == Phase::Undocked && lifted.s.status().stopReason == StopReason::None && lifted.s.status().answerMs == -1);
+
+    // A cable between two looks: off, and three looks of its own once the cable has gone.
+    Rig cable;
+    cable.startMs = 30;
+    cable.dock(true);
+    while (!cable.reads && cable.now < 2000) cable.run(1);
+    cable.ready = false;
+    cable.run(100);
+    CHECK(cable.reads == 1 && !cable.chip.enable && !cable.chip.railMv && cable.s.status().phase == Phase::WaitReady);
+    cable.log.clear();
+    cable.ready = true;
+    cable.run(200);
+    CHECK(cable.log == started && cable.s.status().answerMs == 40);
+
+    // Another error than "nobody answered" is a look without success too, as in the stock driver.
+    Rig held;
+    held.busyReads = 1;
+    held.dock(true);
+    held.run(200);
+    CHECK(held.log == started && held.s.status().answerMs == 40 && !held.s.status().lastError);
+    Rig stuck;
+    stuck.busyReads = 3;
+    stuck.dock(true);
+    stuck.run(200);
+    CHECK((stuck.log == Log{"rail on", "enable 1", "tx off", "enable 0", "rail off"}) && !stuck.chip.railMv);
+    CHECK(stuck.s.status().stopReason == StopReason::Bus && stuck.s.status().lastError == sm8750i2c::kI2cBusy && stuck.s.status().answerMs == -1);
+}
+
 void sleep()
 {
     gCase = "sleep";
@@ -427,7 +515,7 @@ void bridge()
 
 int main()
 {
-    wire(); decoding(); hallRule(); attach(); halfAddress(); bounce(); removal(); protection(); full(); noReceiver(); lostSupply(); faults(); sleep(); bridge();
+    wire(); decoding(); hallRule(); attach(); halfAddress(); bounce(); removal(); protection(); full(); noReceiver(); lostSupply(); faults(); looks(); sleep(); bridge();
     std::printf("pen_charger: %u checks, %u failures\n", gChecks, gFailed);
     return gFailed != 0;
 }

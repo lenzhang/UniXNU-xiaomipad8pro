@@ -327,7 +327,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     let console = Self.withoutInputLines(Self.tail(sources.lastConsole, 128 * 1024))
     add("last-console.txt", console)
     // Which pen is connected now, its HID report map and whether the driver took it; then the last pairings.
-    add("pen-pair.txt", sources.run("/usr/local/bin/piano-pen-pair", ["status"], 16 * 1024, 3) + Self.tail(sources.penPair, 64 * 1024))
+    let pen = sources.run("/usr/local/bin/piano-pen-pair", ["status"], 16 * 1024, 3)
+    add("pen-pair.txt", pen + Self.tail(sources.penPair, 64 * 1024))
     let events = (try? FileManager.default.contentsOfDirectory(at: sources.logs.appendingPathComponent("events"), includingPropertiesForKeys: nil)) ?? []
     for event in events.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) { add("events/" + event.lastPathComponent, Self.tail(event, 64 * 1024)) }
 
@@ -380,7 +381,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
       hyperos_base: "",   // Android's partitions are not readable here; the installer knows it
       panic_count: ips.panicCount, crash_headlines: (ips.titles + hang.titles).prefix(12).map { String(clean.sanitize($0).prefix(200)) },
       repro_duration_sec: seconds)
-    return Self.pack(files, meta: meta, category: category, states: states.map { ($0.name, clean.sanitize($0.value)) })
+    return Self.pack(files, meta: meta, category: category, states: (states + [("pen-dock", Self.penDock(pen))]).map { ($0.name, clean.sanitize($0.value)) })
   }
 
   /// SUMMARY.md and meta.json always go in; the largest file leaves until the rest fits.
@@ -411,6 +412,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     text += "- 版本：UniXNU \(meta.piano_version.isEmpty ? "-" : meta.piano_version) · macOS \(meta.macos_build) · 内存 \(meta.ram_tier) · \(meta.storage_tier)\n"
     if meta.repro_duration_sec > 0 { text += "- 复现录制：\(meta.repro_duration_sec) 秒\n" }
     text += "- 内核崩溃：\(meta.panic_count)\n- GPU：\(firstLine("piano_gpu_state"))\n- GPU 恢复：\(firstLine("piano_gpu_recovery"))\n- 播放：\(firstLine("piano_audio_play"))\n- 上次关机：\(firstLine("piano_last_halt"))\n"
+    if let dock = value["pen-dock"], !dock.isEmpty { text += "- 触控笔充电位：\(dock)\n" }
     if !meta.crash_headlines.isEmpty { text += "\n## 崩溃与卡死\n" + meta.crash_headlines.map { "- \($0)\n" }.joined() }
     if !dropped.isEmpty { text += "\n因大小限制未附上：\(dropped.joined(separator: "、"))\n" }
     return text + "\n已去除序列号、设备标识、网络名称、MAC、IP、用户名和邮箱；不含任何键盘输入。\n"
@@ -422,6 +424,12 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     Self.sysctls.compactMap { name in
       sources.sysctl(name).map { (name, String(decoding: Data($0.utf8).prefix(32 * 1024), as: UTF8.self).trimmingCharacters(in: .newlines)) }
     }
+  }
+
+  /// What piano-pen-pair status says of the pen's charger: its phase, why it stopped and when its chip answered (docs/drivers/stylus.md).
+  static func penDock(_ status: String) -> String {
+    guard let mark = status.range(of: "] dock: ") else { return "" }
+    return String(status[mark.upperBound...].prefix { !$0.isNewline })
   }
 
   private static func render(_ states: [(name: String, value: String)]) -> String {

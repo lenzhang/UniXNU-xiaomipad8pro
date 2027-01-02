@@ -36,7 +36,8 @@ constexpr uint32_t kIrqPenData = kIrqConfig | kIrqBleConnect | kIrqSoc;   // the
 constexpr uint8_t kHandshake = 0x55;
 
 constexpr uint32_t kSettleMs = 20;             // an interrupt or Hall edge to its evaluation; each further edge restarts it
-constexpr uint32_t kEnableSettleMs = 20;       // enable line high to the first transfer
+constexpr uint32_t kEnableSettleMs = 20;       // enable line high to the first look for the chip, and from one to the next
+constexpr unsigned kEnableLooks = 3;           // the stock driver's (mca_wireless_revchg.ko of OS3.0.303 and OS4.0.4.0), whatever the error
 constexpr uint32_t kHandshakeMs = 20;          // handshake written to handshake read back
 constexpr uint32_t kNoReceiverMs = 20000;      // transmitting without a pen that identifies itself
 constexpr uint32_t kFullHoldMs = 180000;       // 100 % reported for this long is full, also without the full bit

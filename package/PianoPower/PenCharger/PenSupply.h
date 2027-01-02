@@ -221,7 +221,8 @@ class PenSupply {
     due_ = until;
   }
   // The channel is this sequence's own and carries one request, so a refusal here is a property the firmware set lacks: it
-  // comes back as the answer.
+  // comes back as the answer. The charger firmware itself does not refuse an id it does not know: it answers 0, and has no getter
+  // for these two (docs/drivers/stylus.md). A rail it calls up is proved only by the chip's answer.
   void send(PianoMca &m, Phase p, int write, uint32_t property, uint32_t value)
   {
     piano_mca_pen_request(&m, write, property, value);

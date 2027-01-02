@@ -605,9 +605,42 @@ The driver publishes a `PenCharger` dictionary on its IOService (`Phase`, `Docke
 and error counts) and sends `kIOMessageServicePropertyChange` when a pen is seated,
 identified or gone. `Docked` is the magnets (Hall sensors), `Attached` the pen's own
 answer over the coil: it goes and returns whenever charging starts again, so only
-`Docked` says where the pen is. `BleMacAddress` identifies a person's pen: keep it out of public evidence.
-**Host tests only so far; nothing here has run on a tablet.** Files and origins:
-[UPSTREAM](../../package/PianoPower/PenCharger/UPSTREAM).
+`Docked` says where the pen is. `ChipAnswerMs` is the time from the enable line to
+the SC96231's first answer, absent when it never came. `BleMacAddress` identifies a person's pen: keep it out of public evidence.
+A user's tablet charges the M80p on the dock with this driver (issue #37); we have no
+such pen ourselves. Files and origins: [UPSTREAM](../../package/PianoPower/PenCharger/UPSTREAM).
+
+#### "The chip does not answer" (issue #57, W-614)
+
+On a tablet with HyperOS 4.0.4.0 the charger firmware confirmed the rail, and nobody
+acknowledged address 0x38 (`StopReason=bus`, `I2CLast=-6`, `SupplyErrors=0`). Checked in
+Xiaomi's own binaries of OS3.0.303 and OS4.0.4.0:
+
+- **The numbers are the same.** `0x200f` and `0x2010` have the same place in the charger
+  firmware's table and the same handlers in both. W-525's shift begins at `0x2100b` and
+  rightly leaves them alone.
+- **The sequence is the same** in both versions of the stock drivers: voltages, 20 ms
+  steps, enable line, 20 ms. The transmitter's own firmware went from version 6 to 7; its
+  start-up code did not change.
+- **Stock looks for the chip up to three times**, about 20, 40 and 60 ms after the enable
+  line, whatever the error, and gives it up after the third. So does this driver since
+  W-614: the first answer starts the transmitter. Before, it looked only once, as SunUEFI's
+  Linux driver does.
+- **`SupplyErrors=0` proves no rail.** The firmware answers 0 for an id it does not know
+  too, and neither property can be read back. Real failures (a PMIC write, a timeout) are
+  reported and counted.
+
+Whether the single look was this tablet's fault is not known. The `dock:` line of
+`piano-pen-pair status`, in a report's summary and in its `pen-pair.txt`, tells, with the
+pen left on the dock:
+
+| `dock:` line | meaning |
+|---|---|
+| `stop=none`, `chip_answer_ms` about 20 | the chip answered at once |
+| `stop=none`, `chip_answer_ms` about 40 or 60 | it starts late: one look would have missed it |
+| `stop=bus error=-6 chip_answer_ms=none` | no answer in stock's whole time: no rail at the chip, or its enable line or bus |
+| `stop=bus` with a number in `chip_answer_ms` | the chip is powered and answered; what came after it failed |
+| `stop=supply` | the charger firmware or the SC8541 refused the rail |
 
 The `IsWireless=false` adapter field describes the tablet's power-source
 presentation, not proof that a pen coil is absent.

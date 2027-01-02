@@ -11,10 +11,22 @@
 typedef struct {
     bool driver, docked, attached, known;
     uint8_t address[6];
+    char charger[96];          // chargerSays()
 } Dock;
 
 static id property(io_service_t service, NSString *key) {
     return CFBridgingRelease(IORegistryEntryCreateCFProperty(service, (__bridge CFStringRef)key, kCFAllocatorDefault, 0));
+}
+
+// Why the charger stopped and whether its chip ever answered, for the log and the user's report: numbers and a word, no address.
+static void chargerSays(NSDictionary *state, char out[static 96]) {
+    NSString *(^number)(NSString *) = ^(NSString *key) {
+        NSNumber *value = state[key];
+        return [value isKindOfClass:NSNumber.class] ? [NSString stringWithFormat:@"%lld", value.longLongValue] : @"none";
+    };
+    NSString *stop = state[@"StopReason"];
+    snprintf(out, 96, "stop=%.16s error=%s chip_answer_ms=%s supply_errors=%s bus_errors=%s", [stop isKindOfClass:NSString.class] ? stop.UTF8String : "none",
+             number(@"LastError").UTF8String, number(@"ChipAnswerMs").UTF8String, number(@"SupplyErrors").UTF8String, number(@"I2CErrors").UTF8String);
 }
 
 static Dock readDock(NSString **phase) {
@@ -29,6 +41,7 @@ static Dock readDock(NSString **phase) {
     dock.attached = [state[@"Attached"] boolValue];
     NSString *address = state[@"BleMacAddress"];
     dock.known = [address isKindOfClass:NSString.class] && penAddress(address.UTF8String, dock.address);
+    chargerSays(state, dock.charger);
     *phase = [state[@"Phase"] description];
     return dock;
 }

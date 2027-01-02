@@ -96,8 +96,20 @@ static void tablet(void) {
     wrongType = false;
 }
 
+// The charger's words in the log and in the user's report: what decides why a pen gets no power, and never its address.
+static void chargerLine(void) {
+    char text[96];
+    chargerSays(@{@"StopReason": @"bus", @"LastError": @(-6), @"SupplyErrors": @0, @"I2CErrors": @4, @"BleMacAddress": @"address"}, text);
+    CHECK(!strcmp(text, "stop=bus error=-6 chip_answer_ms=none supply_errors=0 bus_errors=4"));
+    chargerSays(@{@"StopReason": @"bus", @"LastError": @(-6), @"SupplyErrors": @0, @"I2CErrors": @1, @"ChipAnswerMs": @40}, text);
+    CHECK(!strcmp(text, "stop=bus error=-6 chip_answer_ms=40 supply_errors=0 bus_errors=1"));
+    chargerSays(@{@"StopReason": @5, @"LastError": @"no number"}, text);
+    CHECK(!strcmp(text, "stop=none error=none chip_answer_ms=none supply_errors=none bus_errors=none"));
+}
+
 int main(void) {
     @autoreleasepool {
+        chargerLine();
         tablet();
         CHECK(penTaken() && held == 0);
         entries[2].class = NULL;

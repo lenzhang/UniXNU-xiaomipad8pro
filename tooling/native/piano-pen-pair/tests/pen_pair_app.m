@@ -14,6 +14,7 @@
 typedef struct {
     bool driver, docked, attached, known;
     uint8_t address[6];
+    char charger[96];
 } Dock;
 
 static const uint8_t kMine[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0xab}, kOther[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0xac};

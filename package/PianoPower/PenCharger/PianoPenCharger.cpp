@@ -253,6 +253,7 @@ void PianoPenCharger::telemetry(uint64_t now)
     p.flag("IrqLive", t.irqLive);
     p.num("SupplyErrors", s.supplyErrors);
     p.num("LastError", uint64_t(int64_t(s.lastError)), 64);
+    if (s.answerMs >= 0) p.num("ChipAnswerMs", uint64_t(s.answerMs));
     p.num("I2CErrors", t.i2cErrors);
     p.num("I2CLast", uint64_t(int64_t(t.i2cLast)), 64);
     p.publish(this, "PenCharger");

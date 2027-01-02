@@ -108,11 +108,12 @@ struct Chip {
     unsigned railMv = 0;
     bool enable = false, transmitting = false, dead = false, handshakeStuck = false;
     bool armed = false, latched = false;
+    std::function<bool()> started = [] { return true; };   // false: powered, and does not answer yet
     uint32_t version = 0x01020304;
 
     explicit Chip(std::vector<std::string> *l) : log(l)
     {
-        wire.powered = [this] { return up() && !dead; };
+        wire.powered = [this] { return up() && !dead && started(); };
         wire.wrote = [this](uint16_t reg, uint8_t) {
             if (reg == kRegCommand + 3) {
                 const uint32_t c = get(kRegCommand);

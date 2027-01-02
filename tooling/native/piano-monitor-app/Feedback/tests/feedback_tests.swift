@@ -53,7 +53,7 @@ final class FakeTablet: @unchecked Sendable {
     lock.withLock { commands.append([tool] + arguments) }
     return tool.hasSuffix("log") ? "kernel: PianoWifi joined ssid=\"Lab Wi-Fi 5G\" from 198.51.100.7 on Xiaomi-Pad-8-Pro-3fa9 (3FA9)\n"
       : tool.hasSuffix("ps") ? "  PID  PPID STAT %CPU %MEM RSS ELAPSED COMM\n  1 0 Ss 0.0 0.1 1000 01:00 /Users/zhangsan/bin/tool\n"  // privacy-scan: ok (made up)
-      : tool.hasSuffix("piano-pen-pair") && arguments == ["status"] ? kPenHid + "\n" : ""
+      : tool.hasSuffix("piano-pen-pair") && arguments == ["status"] ? kPenHid + "\n" + kPenDock + "\n" : ""
   }
 }
 
@@ -61,6 +61,8 @@ final class FakeTablet: @unchecked Sendable {
 let kPenHid = "hid: vid=0x0022 pid=0x5081 kind=\"Focus Pen Pro (P81c)\" driver_takes_it=1 transport=Bluetooth Low Energy max_input=21 report_map_bytes=137 report_map=" +
   "05010902a1010901a1008501050919012908150025019508750181020501093009311580257f75089502810609381580257f750895018106c0c0052009200903a1" +
   "018506150026ff00750895148102c005010906a10185020507194b296e154b256e750895018100c00957a101850515002600407510950409578106150025ff7508950609578106c0"
+/// Its line on the charger. The address is never in it, only whether one was read.
+let kPenDock = "2026-12-31T20:00:01.000+0800 [1] dock: driver=1 phase=stopped docked=1 attached=0 address=none stop=bus error=-6 chip_answer_ms=none supply_errors=0 bus_errors=4"
 let kPenState = "connected=1 model=3 scan=3 allowed=1 service=1 scan_failed=0 r0=0 r1=0 r2=4 r5=812 force_refused=0 force_hardest=16383 force_gap_ms=71 penframes=640 kind=\"Focus Pen Pro (P81c)\""
 
 @main
@@ -306,6 +308,8 @@ struct FeedbackTests {
     check(files["SUMMARY.md"] == bundle.summary, "the summary shown is the summary sent")
     // W-599: a report of a noise had 783 late periods in sysctls.txt, and the summary said nothing of playback.
     check(bundle.summary.contains("\n- 播放：speaker running; hal-late 783 frames 178448\n"), "playback's counters are in the summary")
+    // W-614: a pen without power at the dock.
+    check(bundle.summary.contains("\n- 触控笔充电位：driver=1 phase=stopped docked=1 attached=0 address=none stop=bus error=-6 chip_answer_ms=none supply_errors=0 bus_errors=4\n"), "why the pen's charger stopped is in the summary: \(bundle.summary)")
     for name in ["meta.json", "sysctls.txt", "ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl", "last-console.txt", "pen-pair.txt", "crash-summary.txt", "processes.txt",
                  "repro.txt", "pictures.txt", "log-repro.txt", "reports/WeChat-2026-12-21-0609.ips"] { check(files[name] != nil, "\(name) is there") }
     check(files["repro.txt"]!.contains("recoveries 1") && files["repro.txt"]!.contains("recoveries 2") && files["repro.txt"]!.contains("WeChat-2026"), "what the recording changed")
@@ -320,7 +324,7 @@ struct FeedbackTests {
     check(files["last-console.txt"]!.contains("link failed"), "keyboard hardware diagnostics stay")
     check(files["sysctls.txt"]!.contains("=== piano-menu ===\n" + kMenuInput + "\n"), "the start menu's touch and keyboard result is in the bundle, whole")
     check(files["sysctls.txt"]!.contains("=== PianoTorch ===\n" + kTorch + "\n"), "the flashlight's state and survey are in the bundle, whole")
-    check(files["pen-pair.txt"]!.hasPrefix(kPenHid + "\n2026-12-31T20:00:00.000+0800 [1] end: result=no-pen"), "the connected pen's identity and report map, whole, then its pairings: \(files["pen-pair.txt"]!)")
+    check(files["pen-pair.txt"]!.hasPrefix(kPenHid + "\n" + kPenDock + "\n2026-12-31T20:00:00.000+0800 [1] end: result=no-pen"), "the connected pen's identity and report map, whole, then its pairings: \(files["pen-pair.txt"]!)")
     check(files["sysctls.txt"]!.contains(kPenState), "what the pen sent and the panel saw")
     check(files["sysctls.txt"]!.contains(kCoverAuthState), "the cover's authentication state is in the bundle, whole")
     check(PianoLogRecorder.logPredicate.contains("/Input Methods/"), "exclude third-party input method processes")

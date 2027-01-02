@@ -22,8 +22,8 @@ static int status(void) {
     NSString *phase = nil;
     const Dock dock = readDock(&phase);
     const PenStages stages = {.dock = dock.known, .hid = penHid([NSMutableSet set]), .reports = penTaken()};
-    say(@"dock: driver=%d phase=%@ docked=%d attached=%d address=%s", dock.driver, phase ?: @"none", dock.docked, dock.attached,
-        dock.known ? "read" : "none");
+    say(@"dock: driver=%d phase=%@ docked=%d attached=%d address=%s %s", dock.driver, phase ?: @"none", dock.docked, dock.attached,
+        dock.known ? "read" : "none", dock.charger);
     sayRadio();
     say(@"driver: hid=%d reports=%d scan_on=%d", stages.hid, stages.reports, penScanned());
     sayPen();

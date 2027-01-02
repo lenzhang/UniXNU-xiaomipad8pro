@@ -255,7 +255,7 @@ static bool addressOf(CBCentralManager *central, CBPeripheral *peripheral, uint8
     const Dock dock = readDock(&state);
     if (state && ![state isEqualToString:dockPhase]) {
         dockPhase = state;
-        say(@"dock: phase=%@ docked=%d attached=%d address=%s", state, dock.docked, dock.attached, dock.known ? "read" : "none");
+        say(@"dock: phase=%@ docked=%d attached=%d address=%s %s", state, dock.docked, dock.attached, dock.known ? "read" : "none", dock.charger);
     }
     // Kept once read: the charger forgets the pen when it is lifted, and the pairing goes on.
     if (!dock.known) away = true;
