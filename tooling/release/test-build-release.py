@@ -4,6 +4,7 @@
 """Host test of build-release: which version a commit may get, the initramfs writer, and what may not be in a public set.
 
 The parts themselves are checked by the build: the release gate and the rehearsal run in it."""
+import getpass
 import gzip
 import hashlib
 import importlib.machinery
@@ -11,7 +12,6 @@ import importlib.util
 import io
 import json
 import lzma
-import os
 from pathlib import Path
 import shutil
 import struct
@@ -207,8 +207,9 @@ class Public(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin', 'the command runs on a Mac')
     def test_this_mac_has_names(self):
-        names = build.own_names()
-        self.assertIn(f'/Users/{os.environ.get("USER") or os.getlogin()}', names)
+        names, user = build.own_names(), getpass.getuser()
+        self.assertIn('/Users/' + user, names)
+        self.assertTrue(any(name in f'Darwin Kernel Version 27.0.0: Sat Jan  2 2027; {user}:obj/X' for name in names))
 
 
 if __name__ == '__main__':

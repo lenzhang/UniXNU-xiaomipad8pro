@@ -164,9 +164,10 @@ def with_files(members, files):
 # ---- what may not be in the set ---------------------------------------------------------------------------------------------------
 
 def own_names():
-    """What names this Mac or its user in a path or a text. The short user name alone is no sign: it is also part of the author's."""
+    """What names this Mac or its user in a path or a text. The short user name alone is no sign: it is also part of the author's.
+    ` USER:` is how a kernel's version string names its builder."""
     user = getpass.getuser()
-    names = {f'/Users/{user}', f'/home/{user}', f'{user}@'}
+    names = {f'/Users/{user}', f'/home/{user}', f'{user}@', f' {user}:'}
     for key in ('ComputerName', 'LocalHostName', 'HostName'):
         found = subprocess.run(['scutil', '--get', key], capture_output=True, text=True).stdout.strip()
         if found:
