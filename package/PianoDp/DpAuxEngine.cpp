@@ -743,6 +743,7 @@ void DpAuxEngine::emitIrq(const DpObsContext &ctx, const DpIrqObs &obs, const ch
 DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &result)
 {
   if (!hpd(event)) return DpDiscoveryStatus::RouteError;
+  obs_.reached(DpStep::Route);
   result.generation = ticket_ ? ticket_->generation : 0;
   // Attempt D0 before reading caps. Some responsive sinks cannot report SET_POWER, so only repeat
   // an unverified wake if receiver caps also need a retry within the post-entry window.
@@ -767,6 +768,7 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
   }
   if (!connected()) return DpDiscoveryStatus::HpdLost;
   sinkRevision_ = result.caps.revision;
+  obs_.reached(DpStep::Aux);
   if (result.caps.hasSinkCount()) {
     uint8_t count = 0;
     result.training.auxStatus = auxRead(kDpSinkCount, &count, 1);
@@ -785,6 +787,7 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
   }
   if (!connected()) return DpDiscoveryStatus::HpdLost;
   if (!verified) return DpDiscoveryStatus::EdidError;
+  obs_.reached(DpStep::Edid);
   displayLength_ = (1u + result.edid.extensionCount) * kEdidBlockBytes;
   for (size_t i = 0; i < displayLength_; ++i) display_[i] = result.edidRaw[i];
   edidChecksum_ = display_[displayLength_ - 1];

@@ -109,9 +109,10 @@ class DpAuxEngine {
 
   uint32_t lastAuxStatus() const { return lastAuxStatus_; }
   // Observation sink and monotonic clock for the IRQ log budget. Lines omit the "PianoDp: " prefix.
-  void setObserver(void (*line)(void *context, const char *text), void *context, uint64_t (*nowMs)(void *context))
+  void setObserver(void (*line)(void *context, const char *text), void *context, uint64_t (*nowMs)(void *context),
+                   void (*step)(void *context, DpStep step) = nullptr)
   {
-    obs_ = {line, context, nowMs};
+    obs_ = {line, context, nowMs, step};
   }
   // The stream session generation attached to subsequent IRQ/sink lines (0: none).
   void setSessionGeneration(uint64_t generation) { sessionGeneration_ = generation; }

@@ -2438,6 +2438,35 @@ void testObservationDiscovery()
   checkUsbRestored(f, combo);
 }
 
+// The steps of one discovery, for the problem report (DpWay.h): each when it is reached, none beyond the one that failed.
+void testDiscoverySteps()
+{
+  struct Case { bool caps, edid; std::vector<DpStep> steps; DpDiscoveryStatus status; };
+  const Case cases[] = {
+    {true, true, {DpStep::Route, DpStep::Aux, DpStep::Edid}, DpDiscoveryStatus::Trained},
+    {true, false, {DpStep::Route, DpStep::Aux}, DpDiscoveryStatus::EdidError},
+    {false, true, {DpStep::Route}, DpDiscoveryStatus::CapsError},
+  };
+  for (const auto &c : cases) {
+    Fake f;
+    prepareEdid(f, 2);
+    if (!c.edid) f.edid[0] ^= 0xff;
+    if (!c.caps) f.dpcd[0] = f.dpcd[0x2200] = 0;   // DPCD revision 0: no receiver
+    struct Steps { ObsCapture obs; std::vector<DpStep> seen; } steps;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver([](void *p, const char *text) { ObsCapture::line(&static_cast<Steps *>(p)->obs, text); }, &steps,
+                       [](void *p) { return ObsCapture::nowMs(&static_cast<Steps *>(p)->obs); },
+                       [](void *p, DpStep s) { static_cast<Steps *>(p)->seen.push_back(s); });
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == c.status);
+    CHECK(steps.seen == c.steps);
+    CHECK(engine.close());
+  }
+}
+
 void testObservationEdidModes()
 {
   // Base DTD 1080p60 and a CTA block with SVDs 97 (4K60), 95 (4K30) and 16 (1080p60, a duplicate of the DTD).
@@ -2950,6 +2979,7 @@ int main()
   testTrainingGate();
   testSinkPowerWake();
   testObservationDiscovery();
+  testDiscoverySteps();
   testObservationEdidModes();
   testObservationReadFailures();
   testIrqService();

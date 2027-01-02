@@ -28,6 +28,7 @@ run() {
   "$build_dir/$test"
 }
 run dp_host
+run dp_way_host
 run dp_d0_host
 run dp_edid_aux_stress_host
 run dp_aux_combo_phy_host package/PianoDp/DpAuxEngine.cpp package/PianoDp/DpComboPhy.cpp \

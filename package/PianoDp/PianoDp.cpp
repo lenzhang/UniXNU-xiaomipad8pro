@@ -28,6 +28,8 @@
 #include <stdarg.h>
 #include <PianoAdspContract.h>
 #include <PianoUsbcArbiter.h>
+#include <PianoUsbcContract.h>
+#include <PianoObserveSysctl.h>
 #include "DpSurvey.h"
 #include "DpPort.h"
 #include "DpFake.h"
@@ -39,6 +41,7 @@
 #include "DpSm8750Kernel.h"
 #include "DpSession.h"
 #include "DpSound.h"
+#include "DpWay.h"
 #include "gpl-2.0-only/DpTransport.h"
 #include "../PianoDpu/DpuDpKernel.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"
@@ -408,6 +411,9 @@ class PianoDp : public IOService {
   static constexpr unsigned kRing = 16;
   IOSimpleLock *fLock = nullptr;
   PianoPortEvent fRing[kRing];
+  // The display's way from the plug to its frames, for people (DpWay.h): machdep.piano_dp_state and a line per step. Under the port lock.
+  DpWay fWay;
+  uint32_t fTurn = 0;   // the way that the worker's route belongs to
   // The port owner's pass (PianoUsbcPort.h): its thread waits while ours works on the route. Under the port lock.
   DpConnector fConnector;
   PianoPortDisplay fPort{};
@@ -469,6 +475,16 @@ class PianoDp : public IOService {
   uint64_t fReportedEpoch = ~0ull;
   uint32_t fReported = ~0u;
 
+  template <class F> void way(F f)
+  {
+    const uint64_t ms = nowMs();
+    IOSimpleLockLock(fLock);
+    f(fWay, fTurn, ms);
+    IOSimpleLockUnlock(fLock);
+  }
+  void wayNews();
+  static int waySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+
   static void thread(void *self, wait_result_t);
   unsigned liveLevel();
   void reportPlan(const DpAuxEngine &aux, unsigned level);
@@ -503,6 +519,8 @@ class PianoDp : public IOService {
 };
 
 OSDefineMetaClassAndStructors(PianoDp, IOService)
+
+static PianoDp *gWayOwner;   // machdep.piano_dp_state reads its way
 
 IOService *PianoDp::probe(IOService *provider, SInt32 *score)
 {
@@ -548,6 +566,9 @@ bool PianoDp::start(IOService *provider)
     return true;   // stays attached and does nothing more
   }
   thread_deallocate(t);
+  gWayOwner = this;
+  static struct sysctl_oid wayOid;
+  pianoobserve::registerReadOnlyPublic(wayOid, "piano_dp_state", 0, waySysctl);
   if (fStream != pianodpd::Stream::off) registerService();
   return true;
 }
@@ -560,11 +581,27 @@ void PianoDp::thread(void *self, wait_result_t)
   service->release();
 }
 
+// machdep.piano_dp_state: no register, no name or number of a display.
+int PianoDp::waySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  return pianoobserve::readPublic<DpWay::kText>(req, [](pianoobserve::Text &t) {
+    PianoUsbcObservation port{};
+    piano_usbc_observation(&port);
+    DpWay now;
+    gWayOwner->way([&now](DpWay &w, uint32_t, uint64_t) { now = w; });
+    const uint64_t ms = nowMs();
+    now.text(t, piano_usbc_observation_fresh(&port, ms) ? port.status : nullptr, ms);
+  });
+}
+
 // PianoPower's thread: copy and wake ours (PianoAdspContract.h rule 2).
 void PianoDp::portEvent(void *context, const PianoPortEvent *event)
 {
   PianoDp *self = static_cast<PianoDp *>(context);
+  const PortEvent decoded = decodePortEvent(event->data, event->length);
+  const uint64_t ms = nowMs();
   IOSimpleLockLock(self->fLock);
+  self->fWay.notified(decoded, ms);
   if (self->fCount < kRing) {
     const unsigned slot = (self->fHead + self->fCount) % kRing;
     self->fRing[slot] = *event;
@@ -819,6 +856,8 @@ void PianoDp::connectStream()
     }
   }
   if (!fTicket.current()) return;
+  const char *const refused = fModes.count ? scanoutResultName(reason) : "no mode that the link carries";
+  way([refused](DpWay &w, uint32_t turn, uint64_t ms) { w.refused(turn, refused, ms); });
   if (reason == Result::busy) {
     // The DPU still builds its translation at boot, or the last head's clocks have not come down.
     fNextConnect = nowMs() + kConnectRetryMs;
@@ -875,6 +914,9 @@ void PianoDp::streamConnected(const pianodpu::dp::Connection &connection)
   fLastFrameMs = nowMs();
   fFrameReportDue = fLastFrameMs + 1000;
   fFrame = 0;
+  way([&timing](DpWay &w, uint32_t turn, uint64_t ms) {
+    w.running(turn, timing.horizontal.active, timing.vertical.active, (timing.refresh16_16 + 32768) >> 16, ms);
+  });
   setProperty("piano-dp-stream-generation", fSession.generation(), 64);
   note("D5: generation %llu, INTF_0 started %ux%u at %u kHz", fSession.generation(), timing.horizontal.active, timing.vertical.active, timing.pixelHz / 1000);
   // Lane 2 observation, once per stream generation: the source configuration written, the send-video state, the staged
@@ -1076,6 +1118,7 @@ bool PianoDp::serviceStream()
     if (status == kIOReturnSuccess && request.head.generation == fSession.generation() && !request.head.dark) {
       const uint64_t frameSampleMs = nowMs();
       if (request.head.frame != fFrame) {
+        if (!fFrame) way([](DpWay &w, uint32_t turn, uint64_t ms) { w.frame(turn, ms); });
         fFrame = request.head.frame;
         fLastFrameMs = frameSampleMs;
         if (fLastFrameMs >= fFrameReportDue) {
@@ -1099,6 +1142,7 @@ bool PianoDp::serviceStream()
       // The AUX observation can block. Judge the frame at the time it was sampled.
       if (frameSampleMs - fLastFrameMs < 250) return true;
     }
+    way([](DpWay &w, uint32_t turn, uint64_t ms) { w.ended(turn, "the display engine stopped: no frame for 250 ms, or dark", ms); });
   }
   return false;
 }
@@ -1143,6 +1187,7 @@ void PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
   if (!preferred) aux.preferTiming({}, false);
   const auto status = aux.trainingEvent(gArgs.train, e, ticket, fDiscovery, nowMs());
   const auto &result = fDiscovery;
+  way([&](DpWay &w, uint32_t turn, uint64_t ms) { w.discovered(turn, status, result, aux.routeFailure(), ms); });
   char caps[48] = "";
   if (result.capsRetries)
     snprintf(caps, sizeof caps, "; receiver caps after %u retr%s", unsigned(result.capsRetries), result.capsRetries == 1 ? "y" : "ies");
@@ -1165,6 +1210,10 @@ void PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
       fSoundUsable = dpSoundUsable(result.edidRaw, 1u + result.edid.extensionCount);
       fConnectTries = 0;
       connectStream();
+    } else {
+      const char *const why = fStream == pianodpd::Stream::off ? "the boot arguments have no stream (piano-dp-stream)" :
+                              fAppliedLevel < 3 ? "machdep.piano_usbc.dp allows no stream" : "no mode that the link carries";
+      way([why](DpWay &w, uint32_t turn, uint64_t ms) { w.refused(turn, why, ms); });
     }
   } else if (status == DpDiscoveryStatus::Probed) {
     note("D3: probed at machdep.piano_usbc.dp=1: DPCD %#x, EDID %u blocks (no link training); route restored%s%s", result.caps.revision,
@@ -1195,6 +1244,7 @@ void PianoDp::passRoute(DpAuxEngine &aux)
   IOSimpleLockLock(fLock);
   const bool have = fConnector.take(event, ticket);
   const PianoPortDisplay port = fPort;
+  fTurn = piano_port_stale() ? 0 : fWay.turn();   // stale: what this pass shows may be an older plug
   IOSimpleLockUnlock(fLock);
   const bool awake = port.awake;
   if (!have) return;
@@ -1219,10 +1269,13 @@ void PianoDp::passRoute(DpAuxEngine &aux)
   if (refuse && !fRefused)
     note("D3: pin %c refused by the live policy: %s", pinInfo(event.pin).letter, level ? "machdep.piano_usbc.lanes excludes it" : fLevelWhy);
   fRefused = refuse;
+  const char *const kept = !awake ? "the system sleeps" : !refuse ? nullptr : level ? "machdep.piano_usbc.lanes excludes the pin assignment" : fLevelWhy;
+  way([kept](DpWay &w, uint32_t turn, uint64_t ms) { w.policy(turn, kept, ms); });
 
   if (fStreamLock) IOLockLock(fStreamLock);
   const bool over = fLinkOver;
   fLinkOver = false;
+  if (changed && !refuse) way([](DpWay &w, uint32_t turn, uint64_t ms) { w.ended(turn, "a live switch changed (machdep.piano_usbc)", ms); });
   if ((changed || refuse || over || aux.restorePending()) && !closeRoute(aux)) {
     // As the port's owner lets the system sleep after this pass, the DPU gets the time it needs to let go.
     for (unsigned i = 0; !awake && i < kRestoreRetries; ++i) {
@@ -1256,6 +1309,18 @@ bool PianoDp::routeDue(const DpAuxEngine &aux)
   else if (!fIrqRetryDue) fIrqRetryDue = now + 100;   // unavailable status samples: one more look per interval
   return fLinkOver || (fRestoreDue && now >= fRestoreDue) || (fRouteRetryDue && now >= fRouteRetryDue) ||
          (fIrqRetryDue && now >= fIrqRetryDue) || (fRoute && policyKey(liveLevel()) != fAppliedKey);
+}
+
+// What is new on the display's way, a line each (the problem report has these lines).
+void PianoDp::wayNews()
+{
+  for (;;) {
+    char line[200];
+    bool more = false;
+    way([&](DpWay &w, uint32_t, uint64_t) { more = w.news(line, sizeof line); });
+    if (!more) return;
+    note("display: %s", line);
+  }
 }
 
 void PianoDp::handle(const PianoPortEvent &raw)
@@ -1367,7 +1432,9 @@ void PianoDp::run()
     note("D3: SM8750 combo-PHY provider %s", combo ? "armed, on the port of PianoUsbHost" : "disarmed by the boot profile");
   }
   DpAuxEngine aux(gArgs.level, combo);
-  aux.setObserver(observeLine, nullptr, [](void *) { return nowMs(); });
+  aux.setObserver(observeLine, this, [](void *) { return nowMs(); }, [](void *p, DpStep s) {
+    static_cast<PianoDp *>(p)->way([s](DpWay &w, uint32_t turn, uint64_t ms) { w.step(turn, s, ms); });
+  });
   if (fStreamLock) {
     fAux = &aux;
     aux.beforeClose([](void *p) { return static_cast<PianoDp *>(p)->drainStream(); }, this);
@@ -1431,6 +1498,7 @@ void PianoDp::run()
     if (fStreamLock) IOLockLock(fStreamLock);
     if (fStreamLock && !aux.restorePending() && !fLinkOver && !serviceStream()) fLinkOver = true;
     if (fStreamLock) withdrawDisplay();
+    wayNews();
     const bool streamPolling = fStreamOnline;
     const uint64_t nextConnect = fNextConnect;
     if (fStreamLock) IOLockUnlock(fStreamLock);

@@ -55,6 +55,46 @@ A surface is then reused when its swap is done, as on those machines, and progra
 The sections below this one that describe a pipe lease shared with the panel, a VBIF halt, bars or `native-gop-display-cursor-plane=0`
 for 4K60 are the record of the earlier design; that path is gone.
 
+### From the plug to the picture, and where it stops (`W-652`, 2027-01-02; host-tested, not yet run on the tablet)
+
+A monitor on one cable feeds the tablet and shows its picture. To the port it is two partners in one: the source of the power (the tablet is the sink) and a
+data device (the tablet is the host). Discovery and DisplayPort mode need the tablet as data host; who feeds whom does not matter for them.
+
+| Step | Who does it | What stops it |
+|---|---|---|
+| `plug` | the charger firmware on the ADSP (PD, UCSI) | |
+| `mode` | the same firmware: identity, SVIDs, modes, enter, status, configure. It sends the result as the port notification (owner 0x800c). We only ask for the notifications and acknowledge them | the partner is the data host; a cable without the DisplayPort wires; a vendor message in between (below) |
+| `hpd` | the monitor, by the same notification | the monitor is off, on another input, or not ready |
+| `route` | PianoUsbHost (SBU switch, PHY, lanes), then PianoDp | pin assignment A or B, a pin that does not fit the lanes, no plug side |
+| `aux`, `edid`, `link` | PianoDp | no answer on AUX, a bad EDID, a dock with no display, no clock recovery or equalization |
+| `stream`, `frames` | PianoDp and PianoDpu | the display engine is busy, no mode fits the link, the display or the system sleeps |
+
+`sysctl machdep.piano_dp_state` needs no administrator and reads no register ([DpWay.h](../../package/PianoDp/DpWay.h)):
+
+```text
+display: at=edid waits=link training: no clock recovery plug=1 plugged_ms=30125
+partner: UFP usb=0 alt_mode=1 power=to us (PD)
+pins: svid=0xff01 mode=DP 4 lanes pin=C lanes=4 side=normal hpd=1 irqs=0 told=3 unread=0
+steps_ms: plug=0 mode=712 hpd=934 route=981 aux=990 edid=1022
+sink: tries=1 dpcd=1.2 aux=Ack aux_retries=0 lanes=4 rate_khz=540000 edid_bytes=256 modes=9 native=2560x1440
+link: trained=0 lanes=1 rate_khz=162000 attempts=8
+stops=1 last: after=edid why=link training: no clock recovery ago_ms=29010 plug=1
+```
+
+- `at` is the last step reached, `waits` what the next one needs; `steps_ms` counts from the plug. `last` keeps why it stopped after an unplug too.
+- `partner` is UCSI's connector status. Its `alt_mode` is a fact of the firmware (`pe_state_update_connector_status`, read in its code): set only
+  with a power contract **and** a DisplayPort pin assignment configured. `alt_mode=1` without a picture means that the mode was entered and it was lost later.
+- `frames` says that the display engine sends frames, not what they show: a black picture while mirroring (`W-593`) looks the same here.
+- The log has one line per step and per reason, `PianoDp: display: ...`, and none while nothing changes. Both are in a problem report, with
+  PianoUsbHost's `port:` lines. Nothing in them names the display: no EDID bytes, no name, no serial number.
+- After a stream that stopped by itself (no frame for 250 ms) the link closes and is tried again only at the next change on the port. This is as before; now it is said.
+
+**Our charger messages went to the monitor.** PianoPower's MiPPS handshake began at every PD source with a fixed 5 V range, a monitor among them. Its
+messages are vendor messages with Xiaomi's number, and the firmware puts each one in front of whatever it is doing, a DisplayPort negotiation too
+(`pe_set_request_vdm_cmd` sets the policy engine's next state without a look at the present one; OS 3.0.303 and 4.0.5). The handshake now asks for the partner's
+vendor number first and sends nothing to a partner that is not Xiaomi's ([charging-policy.md](charging-policy.md), section 34.1). In the one report that
+we have, the monitor had entered DisplayPort mode all the same, so **this is a fault of ours and not shown to be the cause of its missing picture**.
+
 ## Who owns the port (2026-12-27; host-tested, not yet run on the tablet)
 
 `PianoUsbHost` owns the USB-C port on one thread, and `PianoDp` gets its turn there: a pass function it registers with

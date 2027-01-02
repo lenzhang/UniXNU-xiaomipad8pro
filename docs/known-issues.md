@@ -141,6 +141,9 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **The picture trembles while a finger is held still** up to v1.3.9. Smaller since v1.3.10 (`W-598`): with
   a simulated finger on tablet 1 the longest step went from 0.37 to 0.22 mm. Not checked with a real finger yet.
 - **An external display stays black while it mirrors** up to v1.3.9. Changed since v1.3.10 (`W-593`, GitHub #45); not verified on a tablet yet.
+- **A monitor on one USB-C cable charges the tablet but stays without a picture** (`W-652`, one report with v1.3.11). The cause is not known yet. The next version no
+  longer sends Xiaomi's charger messages to a monitor, and its problem report says at which step the picture stopped. Connect the monitor, wait half a minute, and send a
+  report while it is connected.
 - **With some display sizes ("More Space" and others) moving windows is less smooth** than with the default size. Being worked on.
 - **An external display at 60 Hz may show fewer than 60 pictures a second** up to v1.3.7. Changed since v1.3.8 (`W-511`); not verified on
   a tablet yet.

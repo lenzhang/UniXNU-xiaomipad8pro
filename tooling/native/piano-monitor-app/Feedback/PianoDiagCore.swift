@@ -35,6 +35,7 @@ enum PianoDiagCore {
             + "OR eventMessage CONTAINS \"NativeAdrenoMetal\" OR eventMessage CONTAINS \"DirectMetal\" "
             + "OR eventMessage BEGINSWITH \"PianoAudio: duplex-obs1\" OR eventMessage BEGINSWITH \"PianoAudio: live: \" "
             + "OR eventMessage BEGINSWITH \"NativeGopDisplay\" OR eventMessage BEGINSWITH \"PianoDpu\" OR eventMessage BEGINSWITH \"PianoBacklight\" OR eventMessage BEGINSWITH \"PianoTorch:\" "
+            + "OR eventMessage BEGINSWITH \"PianoDp: display: \" OR eventMessage BEGINSWITH \"PianoUsbHost: port: \" "
             + "OR eventMessage BEGINSWITH \"PianoKeyboard: touch gesture \" "
             + "OR eventMessage BEGINSWITH \"PianoTouch: contact \" OR eventMessage BEGINSWITH \"PianoTouch: mode: \""
             + ") AND NOT ("

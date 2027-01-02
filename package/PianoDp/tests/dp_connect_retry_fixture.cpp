@@ -4,6 +4,7 @@
 #include "DpObserve.h"
 #include "DpSession.h"
 #include "DpSound.h"
+#include "DpWay.h"
 #include "gpl-2.0-only/DpTransport.h"
 #include "DpuDpSession.h"
 #include "PianoAdspContract.h"
@@ -280,6 +281,15 @@ class PianoDp {
   IOLock streamLock, portLock;
   DpAuxEngine aux;
   DpConnector fConnector;
+  DpWay fWay;
+  uint32_t fTurn = 0;
+  template <class F> void way(F f)
+  {
+    IOSimpleLockLock(fLock);
+    f(fWay, fTurn, nowMs());
+    IOSimpleLockUnlock(fLock);
+  }
+  void wayNews();
   IOLock *fStreamLock = &streamLock, *fLock = &portLock;
   IOService *fDpu = &provider;
   DpAuxEngine *fAux = nullptr;
@@ -1178,6 +1188,76 @@ void lateRoute()
   CHECK(never.fStreamOnline);
 }
 
+// The display's way (DpWay.h) through the worker's own code: machdep.piano_dp_state and its lines.
+void displayWay()
+{
+  PianoDp dp(1, false);
+  const auto notice = [&](uint8_t mux, uint8_t pin, bool hpd) {
+    PortEvent e{.valid = true};
+    e.mux = mux; e.pin = pin; e.hpd = hpd; e.dp = pin != 0; e.svid = pin ? kSvidDp : 0;
+    dp.fWay.notified(e, clockMs);
+  };
+  const auto shows = [&](const char *part) {
+    char b[DpWay::kText];
+    pianoobserve::Text t{b, sizeof b};
+    dp.fWay.text(t, nullptr, clockMs);
+    const bool found = std::strstr(b, part) != nullptr;
+    if (!found) std::fprintf(stderr, "%s-- %s\n", b, part);
+    return found;
+  };
+  notice(kMuxDp4, 3, true);
+  dp.fallback = Result::busy;
+  dp.plug();
+  CHECK(shows("at=link waits=the output is busy"));
+  for (unsigned i = 1; i <= 10; ++i) dp.tick(dp.now + retryMs);
+  CHECK(dp.loggedPrefix("display: stopped after link: the output is busy") == 1);
+  dp.fallback = Result::ok;
+  dp.tick(dp.now + retryMs);
+  dp.tick(dp.now + 50);
+  CHECK(shows("at=frames waits=- plug=1") && shows("mode: 1920x1080@60\n") == (dp.shown.mode == kTest1080p60));
+  CHECK(dp.loggedPrefix("display: +") == 6);   // plug, mode, hpd, link, stream, frames
+  const size_t lines = dp.lines.size();
+  for (unsigned i = 0; i < 15; ++i) dp.tick(dp.now + 50);
+  CHECK(dp.loggedPrefix("display: ") == 7 && dp.lines.size() == lines);
+
+  dp.fDisplayOn = false;
+  settle(dp);
+  CHECK(shows("at=hpd waits=fixture") && shows("last: after=frames why=fixture"));
+  dp.fDisplayOn = true;
+  settle(dp);
+  CHECK(shows("at=frames waits=-"));
+  dp.sleep();
+  CHECK(shows("at=hpd waits=the system sleeps"));
+  dp.wake();
+  dp.tick(dp.now + 50);
+  CHECK(shows("at=frames waits=-"));
+  dp.rasterStalled = true;
+  dp.tick(dp.now + 250);
+  CHECK(dp.logged("display: stopped after frames: the display engine stopped: no frame for 250 ms, or dark") == 1);
+  dp.pass();   // the link is closed, and nothing but the port's next pass opens it again
+  CHECK(shows("at=hpd waits=the display engine stopped"));
+  dp.rasterStalled = false;
+  dp.pass();
+  dp.tick(dp.now + 50);
+  CHECK(shows("at=frames waits=-"));
+  notice(kMuxNone, 0, false);
+  dp.unplug();
+  CHECK(shows("at=none waits=nothing is plugged in") && shows("why=unplugged"));
+
+  // The port's PHY does not come up: it is tried again and again, and said once.
+  PianoDp never(1, false);
+  PortEvent e{.valid = true};
+  e.mux = kMuxDp4; e.pin = 3; e.hpd = e.dp = true; e.svid = kSvidDp;
+  never.fWay.notified(e, clockMs);
+  never.aux.routeErrors = 1000;
+  never.plug();
+  for (unsigned i = 0; i < 20; ++i) {
+    never.tick(never.now + 250);
+    never.pass();
+  }
+  CHECK(never.logged("display: stopped after hpd: host fixture PHY") == 1);
+}
+
 void liveSwitch()
 {
   PianoDp dp(1, false);
@@ -1221,6 +1301,7 @@ int main(int argc, char **argv)
   else if (scenario == "cut-short") cutShort();
   else if (scenario == "late-route") lateRoute();
   else if (scenario == "live-switch") liveSwitch();
+  else if (scenario == "way") displayWay();
   else CHECK(false);
   std::printf("PianoDp %s: %u checks passed\n", argv[1], checks);
 }

@@ -16,10 +16,31 @@ namespace pianodp {
 
 constexpr size_t kDpObsLineMax = 440;
 
+// The steps of a display from the plug to its frames (DpWay.h keeps them).
+enum class DpStep : uint8_t {
+  Plug,      // something on the connector (the notification's mux)
+  Mode,      // the firmware is in DisplayPort mode
+  Hpd,       // the display says it is there
+  Route,     // the PHY and the AUX switch are the display's
+  Aux,       // it answers: its receiver capabilities are read
+  Edid,
+  Link,      // trained
+  Mainlink,  // a mode is accepted and runs
+  Frames,    // the display engine sends them; what they show is not known here
+  Count,
+};
+inline const char *dpStepName(DpStep s)
+{
+  static const char *const names[] = {"plug", "mode", "hpd", "route", "aux", "edid", "link", "stream", "frames"};
+  return s < DpStep::Count ? names[unsigned(s)] : "?";
+}
+
 struct DpObsSink {
   void (*line)(void *context, const char *text) = nullptr;
   void *context = nullptr;
   uint64_t (*nowMs)(void *context) = nullptr;
+  void (*step)(void *context, DpStep step) = nullptr;
+  void reached(DpStep s) const { if (step) step(context, s); }
   void emit(const char *text) const
   {
     if (line && text) line(context, text);

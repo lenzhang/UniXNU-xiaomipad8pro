@@ -173,7 +173,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     "piano_adreno_submit_retry",
     "piano_cpufreq_state", "piano_cpufreq_sched", "piano_cpufreq_gpu_floor", "piano_thermal_gap", "piano_policy", "piano_cpuidle",
     "piano_cpuidle_wake_stats",
-    "piano_dpu_idle_state", "piano_dpu_panel_state", "piano_dpu_present_timing", "piano_dpu_direct_scanout", "piano_dark_idle_state",
+    "piano_dpu_idle_state", "piano_dpu_panel_state", "piano_dpu_present_timing", "piano_dpu_direct_scanout", "piano_dark_idle_state", "piano_dp_state",
     "piano_video_vt_state", "piano_video_direct_state", "piano_video_timing", "piano_video_vt_timing",
     "piano_data_io",
     "piano_wifi_ends", "piano_wifi_conn_monitor", "piano_wifi_sae_state", "piano_wifi_aspm_state", "piano_wifi_reg_11d_state", "piano_wifi_scans",

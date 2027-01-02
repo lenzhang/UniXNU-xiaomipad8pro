@@ -354,6 +354,9 @@ struct FeedbackTests {
     check(display[0].contains("BEGINSWITH \"PianoKeyboard: touch gesture \""), "the cover trackpad's touches, and no key")
     // W-646: pointer jumps could not be told from a finger's own way: each contact's line, and who changed the mode when.
     check(display[0].contains("BEGINSWITH \"PianoTouch: contact \"") && display[0].contains("BEGINSWITH \"PianoTouch: mode: \""), "the glass's contacts and mode")
+    // W-652: a report of a monitor without a picture had nothing of the USB-C port's display: where it stopped, and each step's time.
+    check(display[0].contains("BEGINSWITH \"PianoDp: display: \"") && display[0].contains("BEGINSWITH \"PianoUsbHost: port: \""), "the USB-C display's steps and the port")
+    check(PianoLogRecorder.sysctls.contains("machdep.piano_dp_state"), "the USB-C display's state is asked for")
     check(PianoLogRecorder.sysctls.contains("machdep.piano_touch_state"), "the glass's panel, mode and counters are asked for")
     for name in ["play", "owner_stats", "amps"] { check(PianoLogRecorder.sysctls.contains("machdep.piano_audio_" + name), "piano_audio_\(name) is asked for") }
     check(display.contains { $0.hasPrefix("eventMessage BEGINSWITH \"NativeGopDisplay: set_block\"") }, "not a line per refused colour block")

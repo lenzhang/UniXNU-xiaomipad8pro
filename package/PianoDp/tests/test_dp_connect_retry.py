@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory(prefix='dp-connect-retry-') as temporary:
                     *[arg for directory in includes for arg in ('-I', str(directory))],
                     str(tests / 'dp_connect_retry_fixture.cpp'), '-o', str(binary)], check=True)
     cases = ('recovery', 'mixed', 'invalidation', 'new-ticket', 'terminal',
-             'passes', 'sleep-pass', 'cut-short', 'late-route', 'live-switch',
+             'passes', 'sleep-pass', 'cut-short', 'late-route', 'live-switch', 'way',
              'observe', 'observe-timeout', 'refusal', 'publish', 'irq-retry', 'mode-switch', 'sound', 'display-sleep', 'display-unplug')
     failures = sum(subprocess.run([str(binary), case]).returncode != 0 for case in cases)
     print(f'PianoDp connect retry: {len(cases)} scenarios, {failures} failures')
