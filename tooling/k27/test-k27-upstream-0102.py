@@ -183,6 +183,15 @@ class Upstream(unittest.TestCase):
         self.assertNotIn('TENTATIVE', source)
         self.assertNotIn('DISCOVER_ONLY', self.function(EVENT, 'filt_wlupdate'))
 
+    def test_switches_of_the_kernels_own_tests(self):
+        text = '\n'.join(self.source(path) for path in SYSCTLS)
+        for name in TEST_SWITCHES:
+            with self.subTest(name):
+                self.assertEqual(debug_only(text, name), [True])
+        self.assertEqual(debug_only('#if DEVELOPMENT || DEBUG\nSYSCTL_PROC(_vm, OID_AUTO, x,\n#endif\n', 'x'), [False])
+        # footprint(1) writes this one
+        self.assertEqual(debug_only(text, 'region_footprint'), [False])
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

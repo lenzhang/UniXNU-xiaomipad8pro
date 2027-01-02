@@ -820,3 +820,4 @@ here too. Host test with the kernel's own code and controls: `tooling/k27/test-k
   condition again when the cells are empty and the charger is gone, and 0188 still ends a sleep that the charger overtakes. OnePlus `fb8f5aa1`.
 - [0245](0245-k27-a-question-who-holds-a-queue-names-no-owner.patch): libdispatch's question who holds a queue changes nothing in the kernel. 0156 noted a tentative owner, for which no thread was
   asked for any more. OPPO's patch 0054, origin OnePlus `529fb4024`.
+- [0246](0246-k27-the-switches-of-the-kernels-own-tests-only-with-debug.patch): the sysctls of Apple's own kernel tests that every program could write are built with `DEBUG` only. OnePlus `1582f39d`.

@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 23:55:00 +0800
+Subject: [PATCH] k27 0246: the switches of the kernel's own tests only with DEBUG
+
+SPDX-License-Identifier: APSL-2.0
+
+Ours is a DEVELOPMENT kernel, and that has sysctls for Apple's own kernel tests
+which any program may write: one blocks the thread that writes it in the kernel
+for ever, one holds a lock of a program's memory map, one changes what the whole
+kernel checks, one takes a program's memory out of its account. No program
+needs them; they are built only with DEBUG now. vm.region_footprint stays:
+footprint(1) writes it.
+
+From yzddmr6/onepluspad-2pro-macos 1582f39d5762bfa54a86dcb3a6276072b23d79f2
+(APSL-2.0, 2026 yzddmr6 and contributors); its part for vm.footprint_suspend was
+0200 here.
+tooling/k27/test-k27-upstream-0102.py,
+test_switches_of_the_kernels_own_tests.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/kern/kern_sysctl.c | 14 ++++++++++++--
+ bsd/kern/sys_sched.c   |  2 ++
+ bsd/vm/vm_unix.c       | 10 ++++++----
+ 3 files changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 43c25e0..5064c06 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -4275,7 +4275,7 @@ SYSCTL_PROC(_vm, VM_SWAPUSAGE, swapusage,
+ extern int vm_swap_enabled;
+ SYSCTL_INT(_vm, OID_AUTO, swap_enabled, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_swap_enabled, 0, "");
+ 
+-#if DEVELOPMENT || DEBUG
++#if DEBUG
+ extern int vm_num_swap_files_config;
+ extern int vm_num_swap_files;
+ extern lck_mtx_t vm_swap_data_lock;
+@@ -4320,7 +4320,7 @@ out:
+ }
+ 
+ SYSCTL_PROC(_debug, OID_AUTO, num_swap_files_configured, CTLFLAG_ANYBODY | CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_vm_config_num_swap_files, "I", "");
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* DEBUG */
+ 
+ /* this kernel does NOT implement shared_region_make_private_np() */
+ SYSCTL_INT(_kern, KERN_SHREG_PRIVATIZABLE, shreg_private,
+@@ -4609,6 +4609,7 @@ SYSCTL_PROC(_vm, OID_AUTO, add_wire_count_over_user_limit, CTLTYPE_QUAD | CTLFLA
+ SYSCTL_INT(_vm, OID_AUTO, lopage_free_count, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_lopage_free_count, 0, "");
+ #endif
+ 
++#if DEBUG
+ /*
+  * Setting the per task variable exclude_physfootprint_ledger to 1 will allow the calling task to exclude memory entries that are
+  * tagged by VM_LEDGER_TAG_DEFAULT and flagged by VM_LEDGER_FLAG_EXCLUDE_FOOTPRINT_DEBUG from its phys_footprint ledger.
+@@ -4644,6 +4645,7 @@ sysctl_rw_task_no_footprint_for_debug(struct sysctl_oid *oidp __unused, void *ar
+ SYSCTL_PROC(_vm, OID_AUTO, task_no_footprint_for_debug,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+     0, 0, &sysctl_rw_task_no_footprint_for_debug, "I", "Allow debug memory to be excluded from this task's memory footprint (debug only)");
++#endif /* DEBUG */
+ 
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+@@ -6048,6 +6050,7 @@ cseg_unwedge_thread SYSCTL_HANDLER_ARGS
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, cseg_unwedge_thread, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_MASKED, 0, 0, cseg_unwedge_thread, "I", "unstuck c_seg thread");
+ 
++#if DEBUG
+ static atomic_int wedge_thread_should_wake = 0;
+ 
+ static int
+@@ -6091,6 +6094,7 @@ wedge_thread SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_kern, OID_AUTO, wedge_thread,
+     CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, wedge_thread, "I",
+     "wedge this thread so it cannot be cleaned up");
++#endif /* DEBUG */
+ 
+ static int
+ sysctl_total_corpses_count SYSCTL_HANDLER_ARGS
+@@ -6107,6 +6111,7 @@ SYSCTL_PROC(_kern, OID_AUTO, total_corpses_count,
+     CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
+     sysctl_total_corpses_count, "I", "total corpses on the system");
+ 
++#if DEBUG
+ static int
+ sysctl_turnstile_test_prim_lock SYSCTL_HANDLER_ARGS;
+ static int
+@@ -6161,6 +6166,7 @@ SYSCTL_PROC(_kern, OID_AUTO, turnstiles_test_lock, CTLFLAG_WR | CTLFLAG_ANYBODY
+ 
+ SYSCTL_PROC(_kern, OID_AUTO, turnstiles_test_unlock, CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     0, 0, sysctl_turnstile_test_prim_unlock, "I", "turnstiles test unlock");
++#endif /* DEBUG */
+ 
+ int
+ turnstile_get_boost_stats_sysctl(void *req);
+@@ -6385,6 +6391,7 @@ SYSCTL_PROC(_kern, OID_AUTO, test_panic_with_thread,
+     0, 0, sysctl_test_panic_with_thread, "A", "test panic flow for backtracing a different thread");
+ #endif /* defined (__x86_64__) */
+ 
++#if DEBUG
+ static int
+ sysctl_generate_file_permissions_guard_exception SYSCTL_HANDLER_ARGS
+ {
+@@ -6400,6 +6407,7 @@ sysctl_generate_file_permissions_guard_exception SYSCTL_HANDLER_ARGS
+ 
+ SYSCTL_PROC(_kern, OID_AUTO, file_perm_guard_exception, CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     0, 0, sysctl_generate_file_permissions_guard_exception, "I", "Test File Permission Guard exception");
++#endif /* DEBUG */
+ 
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+@@ -6569,6 +6577,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unlink_kernelcore,
+     CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_MASKED, 0, 0,
+     unlink_kernelcore_sysctl, "-", "unlink the kernelcore file");
+ 
++#if DEBUG
+ typedef struct {
+ 	uint64_t thread_id;
+ 	pid_t pid;
+@@ -6633,6 +6642,7 @@ done:
+ 
+ SYSCTL_PROC(_kern, OID_AUTO, thread_block_hint, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+     0, 0, &sysctl_thread_block_hint, "I", "Get thread block hint information");
++#endif /* DEBUG */
+ 
+ /* Used for signaling in stackshot tests */
+ extern _Atomic uint64_t vm_stackshot_test_blocker_tid;
+diff --git a/bsd/kern/sys_sched.c b/bsd/kern/sys_sched.c
+index 17b65ad..cf2f72c 100644
+--- a/bsd/kern/sys_sched.c
++++ b/bsd/kern/sys_sched.c
+@@ -319,6 +319,7 @@ SYSCTL_PROC(_kern, OID_AUTO, sched_preemption_disable_stats,
+ 
+ #endif /* SCHED_HYGIENE_DEBUG */
+ 
++#if DEBUG
+ extern void sysctl_task_set_no_smt(char no_smt);
+ extern char sysctl_task_get_no_smt(void);
+ 
+@@ -374,6 +375,7 @@ sysctl_kern_sched_thread_set_no_smt(__unused struct sysctl_oid *oidp, __unused v
+ SYSCTL_PROC(_kern, OID_AUTO, sched_thread_set_no_smt,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+     0, 0, sysctl_kern_sched_thread_set_no_smt, "I", "");
++#endif /* DEBUG */
+ 
+ #if CONFIG_SCHED_RT_ALLOW
+ 
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 5bc5431..6731801 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -188,6 +188,7 @@ get_vm_map(pid_t pid)
+ 	return map;
+ }
+ 
++#if DEBUG
+ /* Structure for VM entry lock/block operations */
+ typedef struct {
+ 	mach_vm_address_t address;
+@@ -309,6 +310,7 @@ sysctl_dbg_range_lock_wakeup SYSCTL_HANDLER_ARGS
+ 
+ SYSCTL_PROC(_vm, OID_AUTO, dbg_range_lock_wakeup, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+     0, 0, &sysctl_dbg_range_lock_wakeup, "I", "");
++#endif /* DEBUG */
+ 
+ static int
+ sysctl_kmem_alloc_contig SYSCTL_HANDLER_ARGS
+@@ -4153,15 +4155,15 @@ SYSCTL_QUAD(_vm, OID_AUTO, c_seg_filled_no_contention, CTLFLAG_RD | CTLFLAG_LOCK
+ SYSCTL_QUAD(_vm, OID_AUTO, c_seg_filled_contention, CTLFLAG_RD | CTLFLAG_LOCKED, &c_seg_filled_contention, "");
+ SYSCTL_ULONG(_vm, OID_AUTO, c_seg_filled_contention_sec_max, CTLFLAG_RD | CTLFLAG_LOCKED, &c_seg_filled_contention_sec_max, "");
+ 
+-#if DEVELOPMENT || DEBUG
++#if DEBUG
+ extern int panic_object_not_alive;
+ SYSCTL_INT(_vm, OID_AUTO, panic_object_not_alive, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &panic_object_not_alive, 0, "");
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* DEBUG */
+ 
+-#if FBDP_DEBUG_OBJECT_NO_PAGER
++#if FBDP_DEBUG_OBJECT_NO_PAGER && DEBUG
+ extern int fbdp_no_panic;
+ SYSCTL_INT(_vm, OID_AUTO, fbdp_no_panic, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &fbdp_no_panic, 0, "");
+-#endif /* MACH_ASSERT */
++#endif /* FBDP_DEBUG_OBJECT_NO_PAGER && DEBUG */
+ 
+ extern uint64_t cluster_direct_write_wired;
+ SYSCTL_QUAD(_vm, OID_AUTO, cluster_direct_write_wired, CTLFLAG_RD | CTLFLAG_LOCKED, &cluster_direct_write_wired, "");
+-- 
+2.50.1
+
