@@ -138,6 +138,7 @@ log show --last 2m --style compact --info \
 | pipeline | `render_created` `render_failed` `compute_created` `compute_failed` | pipeline state objects asked for |
 | pipeline | `render_create_us` `compute_create_us` | µs creating them: sum,max |
 | pipeline | `creating_peak` | most pipeline creations at once |
+| pipeline | `render_fallback_blender` `render_fallback_empty` `render_fallback_last` | render pipelines WindowServer could not compile and got in a lesser form: blended by the blender, drawing nothing; the last one's function (W-625). Each function is also one fault in the log, category `pipeline` |
 | pipeline | `render_cache_hits` `render_compiled` `render_translated` | render pipeline cache: hits, native compiles, translations |
 | pipeline | `compute_cache_hits` `compute_cache_misses` | compute shader cache |
 | pipeline | `key_calls` `key_bytes_hashed` | shader key derivations and the bytes they hashed |

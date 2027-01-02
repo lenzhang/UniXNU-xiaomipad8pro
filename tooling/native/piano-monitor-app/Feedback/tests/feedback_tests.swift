@@ -51,12 +51,17 @@ final class FakeTablet: @unchecked Sendable {
   var ran: [[String]] { lock.withLock { commands } }
   func run(_ tool: String, _ arguments: [String]) -> String {
     lock.withLock { commands.append([tool] + arguments) }
+    if tool.hasSuffix("log"), arguments.last == PianoLogRecorder.pipelinePredicate {
+      // The driver answers the notification only.
+      return ran.contains(["/usr/bin/notifyutil", "-p", "com.unixnu.piano.direct.stats"]) ? kPipelines + "\n" : ""
+    }
     return tool.hasSuffix("log") ? "kernel: PianoWifi joined ssid=\"Lab Wi-Fi 5G\" from 198.51.100.7 on Xiaomi-Pad-8-Pro-3fa9 (3FA9)\n"
       : tool.hasSuffix("ps") ? "  PID  PPID STAT %CPU %MEM RSS ELAPSED COMM\n  1 0 Ss 0.0 0.1 1000 01:00 /Users/zhangsan/bin/tool\n"  // privacy-scan: ok (made up)
       : tool.hasSuffix("piano-pen-pair") && arguments == ["status"] ? kPenHid + "\n" + kPenDock + "\n" : ""
   }
 }
 
+let kPipelines = "direct_stats v=1 pid=412 proc=WindowServer group=pipeline render_failed=1 render_fallback_empty=1 render_fallback_last=glass_background_cr_lph"
 /// What piano-pen-pair status says with a Focus Pen Pro connected: its report map is 137 bytes of hex on one line.
 let kPenHid = "hid: vid=0x0022 pid=0x5081 kind=\"Focus Pen Pro (P81c)\" driver_takes_it=1 transport=Bluetooth Low Energy max_input=21 report_map_bytes=137 report_map=" +
   "05010902a1010901a1008501050919012908150025019508750181020501093009311580257f75089502810609381580257f750895018106c0c0052009200903a1" +
@@ -328,6 +333,7 @@ struct FeedbackTests {
     check(files["sysctls.txt"]!.contains("=== piano-menu ===\n" + kMenuInput + "\n"), "the start menu's touch and keyboard result is in the bundle, whole")
     check(files["sysctls.txt"]!.contains("=== PianoTorch ===\n" + kTorch + "\n"), "the flashlight's state and survey are in the bundle, whole")
     check(files["pen-pair.txt"]!.hasPrefix(kPenHid + "\n" + kPenDock + "\n2026-12-31T20:00:00.000+0800 [1] end: result=no-pen"), "the connected pen's identity and report map, whole, then its pairings: \(files["pen-pair.txt"]!)")
+    check(files["gpu-pipelines.txt"] == kPipelines + "\n", "the render pipelines WindowServer could not compile")
     check(files["sysctls.txt"]!.contains(kPenState), "what the pen sent and the panel saw")
     check(files["sysctls.txt"]!.contains(kCoverAuthState), "the cover's authentication state is in the bundle, whole")
     check(PianoLogRecorder.logPredicate.contains("/Input Methods/"), "exclude third-party input method processes")
@@ -366,7 +372,8 @@ struct FeedbackTests {
 
     // AGENTS.md: a stack tool can panic the tablet.
     for command in tablet.ran {
-      check(["/bin/ps", "/usr/bin/vm_stat", "/usr/bin/log"].contains(command[0]) || command == ["/usr/local/bin/piano-pen-pair", "status"], "ran \(command)")
+      check(["/bin/ps", "/usr/bin/vm_stat", "/usr/bin/log"].contains(command[0]) || command == ["/usr/local/bin/piano-pen-pair", "status"]
+        || command == ["/usr/bin/notifyutil", "-p", "com.unixnu.piano.direct.stats"], "ran \(command)")
       check(command[0] != "/bin/ps" || command.contains { $0.hasSuffix(",comm") }, "ps without arguments of the programs")
     }
   }

@@ -318,6 +318,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     let processes = PianoDiagCore.formatProcessSnapshot(
       psOutput: sources.run("/bin/ps", ["-axo", "pid,ppid,state,%cpu,%mem,rss,etime,comm"], 256 * 1024, 3),   // comm: never the arguments
       vmStatOutput: sources.run("/usr/bin/vm_stat", [], 32 * 1024, 3))
+    // The GPU driver answers in the log, read below.
+    _ = sources.run("/usr/bin/notifyutil", ["-p", "com.unixnu.piano.direct.stats"], 1024, 2)
     let clean = sanitizer()
     // `last` goes first when the whole is too large.
     var files: [(name: String, text: String)] = []
@@ -359,6 +361,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     if ips.totalReports > 0 { add("crash-summary.txt", ips.summaryText) }
     if hang.totalReports > 0 { add("hang-summary.txt", hang.summaryText) }
     add("processes.txt", processes)
+    // W-625: render pipelines WindowServer could not compile. The driver logs each function once, mostly long before these 5 minutes.
+    add("gpu-pipelines.txt", sources.run("/usr/bin/log", ["show", "--last", "1m", "--style", "compact", "--no-pager", "--predicate", Self.pipelinePredicate], 16 * 1024, 15))
 
     var seconds = 0
     if let start = baseline {
@@ -486,6 +490,9 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     + " OR processImagePath CONTAINS[c] \"/Input Methods/\" OR process CONTAINS[c] \"KeyboardServices\""
     + " OR eventMessage CONTAINS[c] \"key report\" OR eventMessage CONTAINS[c] \"keycode\""
     + " OR subsystem CONTAINS[c] \"inputmethod\" OR subsystem CONTAINS[c] \"TextInput\" OR subsystem CONTAINS[c] \"keyboard\")"
+
+  static let pipelinePredicate = "process == \"WindowServer\" AND subsystem == \"com.unixnu.piano.direct\" AND category == \"stats\""
+    + " AND eventMessage CONTAINS \"group=pipeline \""
 
   private func unifiedLog(_ window: [String], _ maxBytes: Int) -> String {
     let log = sources.run("/usr/bin/log", ["show"] + window + ["--style", "compact", "--no-debug", "--no-info", "--no-pager", "--predicate", Self.logPredicate], maxBytes, 15)
