@@ -2305,6 +2305,15 @@ static void wideStartMatrix() {
   auto conflicting = hevcfixture::Fixture(10,true,3840,2160,153,0,2,&rate).hvcc;
   conflicting[21] |= 0x40; conflicting[19] = 30; // declared constant 30 fps against fixed 60
   start(true,3840,2160,conflicting,A::Wide);
+  // W-632: a camera's 4:2:2 (profile 4) is no work for the core, and the state says what it was.
+  {Harness h(false);native.reset();assert(!h.createDecoder(cc("hvc1")));
+   auto camera = hevcfixture::Fixture(10,true,3840,2160,153,0,2,&rate,nullptr,4).hvcc;
+   camera[16] = 0xfe;
+   assert(!h.startAvc(3840,2160,camera.data(),unsigned(camera.size()),true) && !native.opens);
+   char text[4096],line[200];piano_video_vt_report(text,sizeof text);
+   std::snprintf(line,sizeof line,"\nlast-rejected hvc1 3840x2160 decision hvcC-configuration pid %d\n"
+     "last-rejected-hevc profile 4 chroma 2 bits 10\n",h.client->pid);
+   assert(std::strstr(text,line));}
   start(true,3840,2160,hevcfixture::Fixture(8,true,3840,2160,153,0,2,&rate,nullptr,3).hvcc,A::Wide);
   start(false,4096,2160,avcfixture::Stream(4096,2160,52,4,4,100,0,120,1).avcc,A::Wide);
   start(false,3840,2160,avcfixture::Stream(3840,2160,51,4,4,100,0,120,1).avcc,A::Wide);

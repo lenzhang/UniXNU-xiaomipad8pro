@@ -22,7 +22,7 @@ struct Writer {
 };
 static void ptl(Writer &w, unsigned depth, unsigned level = 120, unsigned profileIdc = 0) {
   w.put(0, 2); w.put(0, 1); w.put(profileIdc ? profileIdc : depth == 10 ? 2 : 1, 5);
-  w.put(depth == 10 ? 0x20000000 : 0x40000000, 32);
+  w.put(profileIdc == 4 ? 0x08000000 : depth == 10 ? 0x20000000 : 0x40000000, 32);   // 4: the range extensions, none of Main
   w.put(0x9000, 16); w.put(0, 32); w.put(level, 8);
 }
 static void ordering(Writer &w, unsigned reorder, unsigned maxDpb) { w.put(0, 1); w.ue(maxDpb - 1); w.ue(reorder); w.ue(0); }

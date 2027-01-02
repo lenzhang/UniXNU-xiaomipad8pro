@@ -86,7 +86,12 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **Programs that compute with OpenCL fail** up to v1.3.7 (error -11). Changed since v1.3.8, verified on tablet 2 with our check program
   (`W-549`); its speed is not measured.
 - **A part of DaVinci Resolve's window, such as the timeline, stays black** up to v1.3.7. Since v1.3.8 the kind of shader
-  that failed there works, verified on tablet 1; DaVinci Resolve itself has not been tried (`W-574`).
+  that failed there works, verified on tablet 1; DaVinci Resolve itself has not been tried (`W-574`). Up to v1.3.11 a second feature it
+  draws with is refused; changed after v1.3.11, not verified on a tablet yet (`W-632`).
+- **Video that a camera recorded in 4:2:2 (HEVC, 10 bits) stutters, and DaVinci Resolve shows no picture of it.** The tablet's video
+  decoder takes 4:2:0 only, so the processor decodes it, too slowly for 4K; in Resolve a later step fails as well. Record in 4:2:0, or convert the
+  file to HEVC 4:2:0 with 10 bits first, for example with `ffmpeg -i in.mov -pix_fmt yuv420p10le -c:v libx265 -tag:v hvc1 -c:a copy out.mov`
+  (`W-632`).
 - **The installer of the Doubao input method vanishes right after it opens** up to v1.3.7. It refuses the folder our graphics driver
   was in. Changed since v1.3.8, verified on tablet 1 (`W-581`).
 - **Chess closes right after it starts** up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-550`).

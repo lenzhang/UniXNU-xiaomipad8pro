@@ -445,6 +445,8 @@ struct FormatReport {
   // The same for a refused avcC (its bytes: avcBytes): the word goes into the decision's line.
   const char *avcReason = nullptr;
   const uint8_t *avcConfig = nullptr;
+  // A refused hvcC: what it declares, profile << 16 | chroma_format_idc << 8 | luma bits.
+  uint32_t hevcDeclared = 0;
 };
 // A refused avcC, once per refused dsta: at most its first 128 bytes as hex, 64 a line. Codec parameters only, as an av1C.
 constexpr uint32_t kAvcRefusalBytes = 128, kAvcRefusalLine = 64;
@@ -534,6 +536,7 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
   r.av1ConfigBytes = 0;
   r.avcReason = nullptr;
   r.avcConfig = nullptr;
+  r.hevcDeclared = 0;
   r.declinedEnvelope = false;
   r.decision = "extension-layout";
   if (!imageExtensions(d.extensions, d.extensionsSize, r.atomBytes, r.terminalZero)) return false;
@@ -565,7 +568,11 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
     parsed.depth = parsed.vp9.bitDepth;
     parsed.s.level = parsed.vp9.hfiLevel();
   } else if (hevc) {
-    if (!codec::parseHevc(parameter.body,parameter.size,parsed)) return false;
+    if (!codec::parseHevc(parameter.body,parameter.size,parsed)) {
+      if (parameter.size >= 23)
+        r.hevcDeclared = (parameter.body[1] & 31) << 16 | (parameter.body[16] & 3) << 8 | (8 + (parameter.body[17] & 7));
+      return false;
+    }
   } else {
     r.avcConfig = parameter.body;
     if (!codec::parseAvc(parameter.body,parameter.size,parsed,true,&r.avcReason)) return false;

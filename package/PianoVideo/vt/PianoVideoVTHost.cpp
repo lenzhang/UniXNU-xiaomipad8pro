@@ -112,7 +112,7 @@ struct VtStats {
   int lastNativeBusy=0;
   // last-rejected: what the newest rejected-format was, so that a report names it. rejection is a literal.
   const char *rejection="none";
-  uint32_t lastRejectedCodec=0, lastRejectedWidth=0, lastRejectedHeight=0;
+  uint32_t lastRejectedCodec=0, lastRejectedWidth=0, lastRejectedHeight=0, lastRejectedHevc=0;
   int lastRejectedPid=0;
 } gVt;
 constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
@@ -1947,6 +1947,7 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
       gVt.lastRejectedCodec = s->selectedCodec;
       gVt.lastRejectedWidth = r.width;
       gVt.lastRejectedHeight = r.height;
+      gVt.lastRejectedHevc = r.hevcDeclared;
       gVt.lastRejectedPid = s->client->pid;
     }
     // A well-formed stream may exceed the hardware budget. VT can then try
@@ -2312,6 +2313,10 @@ void piano_video_vt_report(char *text,unsigned long size){
     const uint32_t f=v.lastRejectedCodec;
     if(used+1<size)snprintf(text+used,size-used,"last-rejected %c%c%c%c %ux%u decision %s pid %d\n",
       char(f>>24),char((f>>16)&255),char((f>>8)&255),char(f&255),v.lastRejectedWidth,v.lastRejectedHeight,v.rejection,v.lastRejectedPid);
+    // A professional camera's 4:2:2 is profile 4, chroma 2: the core has no such profile (docs/drivers/video.md).
+    const unsigned long named=strlen(text);
+    if(v.lastRejectedHevc&&named+1<size)snprintf(text+named,size-named,"last-rejected-hevc profile %u chroma %u bits %u\n",
+      v.lastRejectedHevc>>16,(v.lastRejectedHevc>>8)&255,v.lastRejectedHevc&255);
   }
   DecodeStats *codecs[] = {&avcStats, &hevcStats, &vp9Stats};
   for (auto *stats : codecs) {
