@@ -305,7 +305,7 @@ sleep and the wake restores it.
 | The recovery costs more than the timer saves | the first recovery turns auto-hibernate off for this boot (#554's rule; before: three within 10 min) |
 | A write acknowledged without FUA is lost by a host reset | the Data store writes with FUA; the line says when others were open. Not closed: it is the price of any host reset |
 | The host cannot be reset | no auto-hibernate without recovery mode 2 or 3 and a complete snapshot (19 local and 2 device attributes, the PHY's configuration, the three reset blocks mapped) |
-| A host reset gives a link that loses commands (W-671) | §12.10, tier 2: the device's pin, the core and the PHY are reset too, in Linux's order, and the device gets Linux's data link timeouts |
+| A host reset is followed by command timeouts and further resets (W-671) | §12.10: a command may take as long as in Linux (30 s); tier 2 follows Linux's order down to the device's pin, the core and the PHY, and the device gets Linux's data link timeouts |
 | The wake's NOP gets no answer | it goes without the controller's lock, which the recovery takes itself. Before, the recovery ran under it and took it twice: a panic in the kernel. Only with recovery armed, so auto-hibernate would have brought it back |
 | A recovery during the wake turns auto-hibernate off | the wake restores what runs now, not what the suspend saved |
 | A panic's log write meets a hibernated link | AHIT stays on in a panic: the doorbell brings the link out |
@@ -461,8 +461,13 @@ fatal bits / the deadline) and enters the recovery. Not scanned while the gate i
 and after about 7 of 10 the first larger writes stayed in the doorbell until their timeout, through 5 to 14 further resets; only a
 restart helped. The registers of the controller and the PHY and the local attributes were the same before and after. Two things
 differed: the device's `DL_FC0ProtectionTimeOutVal` and `DL_AFC0ReqTimeOutVal` read 0xffff instead of 0x1fff and 0x7fff, since the
-snapshot had read PA_PWRMODEUSERDATA0-5, which always read 0xffff here, and wrote that back; and nothing below HCE was reset. Which of
-the two lost the commands is not known; both are gone.
+snapshot had read PA_PWRMODEUSERDATA0-5, which always read 0xffff here, and wrote that back; and nothing below HCE was reset. Both were
+repaired, and it still failed (4 of 7 resets ended in a chain). Each reset of the chain came 2 to 4 s after the one
+before, with IS 0, the link up and no UIC error of the data link, network or transport layer: nothing was wrong but the wait. Reads had
+1 s and writes 2 s. Linux gives every SCSI command 30 s (`SD_TIMEOUT`), because a device may be busy inside that long (after its own
+reset, in garbage collection). Our driver took such a command for a lost one and reset the device, which made it busy again. With
+Linux's 30 s (`kScsiTimeoutUs`; 60 s for a cache sync) and nothing else changed, 42 of 42 resets on the tablet were good, each followed by 96 MB of writes (2027-01-03). What the device does was measured then: 96 MB take 0.05 s before a reset and 5 to 7 s right after one, a single 1 MiB write up to 1.7 s, just at the old limit; after that it is at full speed again. The same short wait could
+quarantine the disk of a tablet that had never been reset.
 
 | Step of Linux's reset | Before W-671 | Now |
 |---|---|---|
