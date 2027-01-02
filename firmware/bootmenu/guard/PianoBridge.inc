@@ -174,6 +174,12 @@ STATIC EFI_STATUS PianoMenuBegin(UNIXNU_CONFIG *Config)
 
 #include "PianoLaunch.inc"
 
+/* What the macOS tile starts when E has it, for the version below it: E, or the previous macOS. */
+CONST UNIXNU_ENTRY *PianoStarting(CONST UNIXNU_ENTRY *E)
+{
+    return PianoStartsPrevious(&mMenu, E) && mMenu.previous ? mMenu.previous : E;
+}
+
 unsigned PianoMenuNotice(CONST UNIXNU_CONFIG *Config)
 {
     enum picker_notice Notice = PianoNotice(mMenu.notice);

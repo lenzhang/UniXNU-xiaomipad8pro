@@ -5,7 +5,7 @@ STATIC EFI_STATUS PianoStart(EFI_HANDLE ImageHandle, UNIXNU_CONFIG *Config,
     struct piano_session *s = &mMenu.session;
     CONST CHAR8 *Id = PianoPrevious(Entry) ? "macos" : PianoPolicyId(Entry);
     BOOLEAN Mac = bh_str_eq(Id, "macos");
-    BOOLEAN Prev = Mac && (PianoPrevious(Entry) || piano_use_previous(s));
+    BOOLEAN Prev = PianoStartsPrevious(&mMenu, Entry);
     BOOLEAN Paused = boot_entry_should_pause(Id, &s->guard, s->has_prev);
     UNIXNU_ENTRY *Effective = Prev ? mMenu.previous : Entry;
     if (!Effective) return EFI_NOT_FOUND;

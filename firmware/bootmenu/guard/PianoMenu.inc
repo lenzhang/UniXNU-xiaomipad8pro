@@ -84,6 +84,18 @@ UniXNUPickerMenuRun (
   uefi_picker_set_idle (PianoIdleSeconds (),
                         Starts ? 1000 * (UINT32)(Resume ? MIN (Resume, PICKER_MAX_COUNTDOWN_MS / 1000) : PIANO_ANDROID_MENU_SECONDS) : 0);
   uefi_picker_set_notice (PianoMenuNotice (Config));
+  uefi_picker_set_version (PICKER_VERSION_INSTALLER, (Bound & (1u << PICKER_INSTALL)) ? Config->Entries[Targets[PICKER_INSTALL]].Path : 0);
+  uefi_picker_set_version (PICKER_VERSION_MACOS, 0);
+  uefi_picker_set_version (PICKER_VERSION_FAILED, 0);
+  if (Bound & (1u << PICKER_BOOT_MACOS)) {
+    CONST UNIXNU_ENTRY  *Entry    = &Config->Entries[Targets[PICKER_BOOT_MACOS]];
+    CONST UNIXNU_ENTRY  *Starting = PianoStarting (Entry);
+
+    uefi_picker_set_version (PICKER_VERSION_MACOS, Starting->Path);
+    if (Starting != Entry) {
+      uefi_picker_set_version (PICKER_VERSION_FAILED, Entry->Path);
+    }
+  }
   UniXNULog ("picker: detected OS mask 0x%x", (Bound >> PICKER_BOOT_MACOS) & PICKER_AVAIL_ALL);
 #ifdef PICKER_PRIVATE_SPRITES
   UniXNULog ("picker: private sprites");

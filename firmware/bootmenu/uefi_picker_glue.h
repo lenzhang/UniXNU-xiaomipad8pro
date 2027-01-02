@@ -12,6 +12,9 @@
 void uefi_picker_set_idle(unsigned seconds, uint32_t resume_ms);
 /* The line the next runs show until something else is set. */
 void uefi_picker_set_notice(enum picker_notice notice);
+/* The version WHICH shows from now on: the one in PATH, an entry's file on the ESP, .../v-1.3.12/kernel.macho or
+ * .../1.3.12-0123abcd/Image (the installer's folder ends in the first 8 digits of its build). None in it, or NULL: no version. */
+void uefi_picker_set_version(enum picker_version which, const CHAR16 *path);
 
 struct pogo_uefi_kb;
 struct pogo_sm8750_backend;

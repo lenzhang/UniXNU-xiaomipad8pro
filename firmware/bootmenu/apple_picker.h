@@ -30,6 +30,10 @@ enum picker_notice {
     PICKER_NOTICE_FASTBOOT, PICKER_NOTICE_SETTINGS, PICKER_NOTICE_COUNT
 };
 
+/* What is installed, as its folder on the ESP says: of macOS as the menu would start it, of the installer, and of the macOS that failed
+ * where the previous one starts instead. */
+enum picker_version { PICKER_VERSION_MACOS = 0, PICKER_VERSION_INSTALLER, PICKER_VERSION_FAILED, PICKER_VERSIONS };
+
 enum picker_language { PICKER_CHINESE = 0, PICKER_ENGLISH, PICKER_LANGUAGES };
 
 enum {
@@ -49,8 +53,9 @@ struct picker_state {
     uint32_t duration_ms, remaining_ms;
     unsigned available_mask, option, option_actions;
     int in_options;
-    enum picker_notice notice;      /* picker_init() clears both; the caller sets them before the first paint */
+    enum picker_notice notice;      /* picker_init() clears these three; the caller sets them before the first paint */
     enum picker_language language;
+    const char *versions[PICKER_VERSIONS];  /* "1.3.12" or "1.3.12-rc1"; one with any other character is not shown; NULL: not known */
 };
 
 struct picker_rect { int x, y, width, height; };

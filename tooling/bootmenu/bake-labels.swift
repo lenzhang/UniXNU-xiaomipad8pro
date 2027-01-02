@@ -36,7 +36,11 @@ let labels: [(String, String, CGFloat)] = [
     ("request_en", "The system set for this start did not start. Choose a system.", 40),
     ("no_fastboot_en", "Fastboot did not start. Choose a system.", 40),
     ("settings_en", "The settings of this menu have a problem. Run the installer again to repair them.", 40)
-] + (1...9).map { ("seconds_\($0)", "\($0)", 32) }
+] + (1...9).map { ("seconds_\($0)", "\($0)", 32) } + [
+    // With the digits above, all that a version is written with (apple_picker.c, version_line).
+    ("version_0", "0", 32), ("version_v", "v", 32), ("version_dot", ".", 32), ("version_dash", "-", 32),
+    ("version_r", "r", 32), ("version_c", "c", 32), ("version_to", "→", 32)
+]
 
 func render(_ name: String, _ text: String, size: CGFloat) {
     let system = CTFontCreateUIFontForLanguage(.system, size, nil)!

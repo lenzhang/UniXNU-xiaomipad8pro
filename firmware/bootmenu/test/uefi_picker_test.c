@@ -297,6 +297,8 @@ static void setup(const struct scheduled_key *sequence, size_t count)
 {
     uefi_picker_set_idle(15, 0);
     uefi_picker_set_notice(PICKER_NOTICE_NONE);
+    for (unsigned i = 0; i < PICKER_VERSIONS; ++i)
+        uefi_picker_set_version((enum picker_version)i, NULL);
     memset(&touch, 0, sizeof touch);
     touch.mode.AbsoluteMaxX = W - 1;
     touch.mode.AbsoluteMaxY = H - 1;
@@ -724,6 +726,35 @@ static void idle_tests(void)
     uefi_picker_set_idle(5, 0);
     assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_TIMEOUT);
     assert(action == PICKER_NO_ACTION && clock_ns == 10000ull * MS);
+}
+
+/* The version an entry's path names is on the screen; a path without one shows nothing, and nothing of the last one stays. */
+static void version_tests(void)
+{
+    static const struct scheduled_key confirm[] = {{100, {0, '\r'}}};
+    static const struct { const char *path, *version; } paths[] = {
+        {"EFI/UniXNU/Payloads/v-1.3.12/kernel.macho", "1.3.12"}, {"\\EFI\\UniXNU\\Payloads\\v-1.3.12-rc1\\kernel.macho", "1.3.12-rc1"},
+        {"EFI/UniXNU/Installer/1.3.12-0a1b2c3d/Image", "1.3.12"}, {"\\EFI\\UniXNU\\Installer\\1.3.12-rc2-01234567\\Image", "1.3.12-rc2"},
+        {"EFI/UniXNU/Installer/Image", NULL}, {"EFI/UniXNU/v-next/kernel.macho", NULL}, {"v-123456789012345678901234567890/k", NULL},
+        {"EFI/UniXNU/Installer/1.3.12-0a1b2c3/Image", NULL}, {"EFI/1.3.12-0a1b2c3d", NULL}, {"", NULL}
+    };
+    enum picker_action action;
+    struct picker_state state;
+    for (unsigned i = 0; i < 2 * sizeof paths / sizeof paths[0]; ++i) {
+        CHAR16 wide[96] = {0};
+        const char *path = paths[i / 2].path;
+        for (size_t c = 0; path[c]; ++c)
+            wide[c] = (CHAR16)path[c];
+        enum picker_version which = i % 2 ? PICKER_VERSION_INSTALLER : PICKER_VERSION_MACOS;
+        enum picker_item preferred = i % 2 ? PICKER_INSTALLER : PICKER_MACOS;
+        setup(confirm, 1);
+        uefi_picker_set_version(which, u"v-9.9.9/old");
+        uefi_picker_set_version(which, wide);
+        assert(uefi_picker_run(&gop, preferred, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0, &action) == EFI_SUCCESS);
+        picker_init(&state, preferred, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0);
+        state.versions[which] = paths[i / 2].version;
+        verify_frame(&state);
+    }
 }
 
 /* The notice and the language the caller and the user set are on the screen, and the language stays for the next run. */
@@ -1338,6 +1369,7 @@ static void pointer_layout_tests(void)
 int main(void)
 {
     idle_tests();
+    version_tests();
     language_tests();
     countdown_test();
     digit_test();

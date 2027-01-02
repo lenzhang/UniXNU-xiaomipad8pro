@@ -54,6 +54,7 @@ static struct {
     unsigned runs, available, options, countdown, idle, resume;
     enum picker_item preferred;
     enum picker_notice notice;
+    int versions[PICKER_VERSIONS];     /* the Path each was read from; 0: none */
     enum picker_action answer;
     EFI_STATUS status;
 } shown;
@@ -73,6 +74,7 @@ static BOOLEAN BeginPickerPogo(int volume) {(void)volume;mPogoActive=!pogo_faile
 static EFI_STATUS PianoBootFlagRead(UINT8 *live) {*live=live_flag;return EFI_SUCCESS;}
 static void uefi_picker_set_idle(unsigned seconds,uint32_t resume_ms) {shown.idle=seconds;shown.resume=resume_ms;}
 static void uefi_picker_set_notice(enum picker_notice notice) {shown.notice=notice;}
+static void uefi_picker_set_version(enum picker_version which,int path) {shown.versions[which]=path;}
 static EFI_STATUS uefi_picker_run_with_sm8750(int gop,enum picker_item preferred,unsigned available,unsigned options,
                                               uint32_t countdown,enum picker_action *action,const void *pogo)
 {
@@ -87,9 +89,14 @@ static EFI_STATUS uefi_picker_run_with_sm8750(int gop,enum picker_item preferred
 #define PianoIdleTarget(c) PianoAuto(&menu,c)
 #define mMenu menu
 static unsigned PianoMenuNotice(const UNIXNU_CONFIG *Config);
+static const UNIXNU_ENTRY *PianoStarting(const UNIXNU_ENTRY *E);
 #include "../PianoWait.h"
 #include "../PianoMenu.inc"
 /* PianoBridge.inc */
+static const UNIXNU_ENTRY *PianoStarting(const UNIXNU_ENTRY *E)
+{
+    return PianoStartsPrevious(&mMenu,E) && mMenu.previous?mMenu.previous:E;
+}
 static unsigned PianoMenuNotice(const UNIXNU_CONFIG *Config)
 {
     enum picker_notice Notice=PianoNotice(mMenu.notice);
@@ -295,6 +302,7 @@ static void no_text_list(void)
     assert(shown.runs==1 && shown.preferred==PICKER_MACOS && shown.countdown==3000 && shown.options==options);
     assert(shown.available==(BIT(PICKER_MACOS)|BIT(PICKER_UBUNTU)) && !shown.notice && shown.idle==15 && shown.resume==3000);
     assert(PianoMaintenance(&start.Entries[at]));
+    assert(shown.versions[PICKER_VERSION_MACOS]==1 && shown.versions[PICKER_VERSION_INSTALLER]==8 && !shown.versions[PICKER_VERSION_FAILED]);
     /* ... and each answer of the menu is its entry. */
     static const struct {enum picker_action action; const char *id;} answers[]={{PICKER_BOOT_MACOS,"macos"},{PICKER_BOOT_UBUNTU,"ubuntu"},
         {PICKER_FASTBOOT,"fastboot"},{PICKER_SHUTDOWN,"shutdown"},{PICKER_RESTART,"reset"}};
@@ -323,6 +331,7 @@ static void no_text_list(void)
     entry[UBUNTU]=(UNIXNU_ENTRY){.Type=UniXNUEntryXnu,.Volume=1,.Path=2,.Initrd=3,.Id="macos-prev"};
     open_menu(NULL,&failed);
     assert(shown.runs==1 && shown.preferred==PICKER_MACOS && shown.countdown==3000 && shown.notice==PICKER_NOTICE_MACOS_PREVIOUS);
+    assert(shown.versions[PICKER_VERSION_MACOS]==2 && shown.versions[PICKER_VERSION_FAILED]==1);   /* the tile has what starts */
     /* ... and failed as well: nothing but HyperOS and the page is left. */
     const struct boot_guard twice={.macos=4,.boot_bin=2};
     tablet();

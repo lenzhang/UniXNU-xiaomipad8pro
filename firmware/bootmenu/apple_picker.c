@@ -9,7 +9,7 @@
 
 enum {
     DESIGN_W = 1600, DESIGN_H = 1068, ITEM_PITCH = 320, ICON_Y = 500, ICON_SIZE = 144,
-    NAME_BASELINE = 604, ITEM_CARD_HALF_WIDTH = 104, ITEM_CARD_TOP = 400,
+    NAME_BASELINE = 604, VERSION_BASELINE = 624, OPTION_VERSION_BASELINE = 594, NOTICE_VERSION_BASELINE = 840, ITEM_CARD_HALF_WIDTH = 104, ITEM_CARD_TOP = 400,
     ITEM_CARD_BOTTOM = 634, ITEM_CARD_RADIUS = 28,
     OPTION_Y = 545, OPTION_PITCH = 212, OPTION_CARD_HALF_HEIGHT = 24, OPTION_CARD_PADDING = 22, OPTION_CARD_RADIUS = 18,
     COUNTDOWN_BASELINE = 714, COUNTDOWN_LINE_Y = 733, COUNTDOWN_HALF_WIDTH = 84, NOTICE_BASELINE = 812,
@@ -109,6 +109,8 @@ void picker_init(struct picker_state *s, enum picker_item preferred,
     s->option = OPTION_INSTALL;
     s->notice = PICKER_NOTICE_NONE;
     s->language = PICKER_CHINESE;
+    for (unsigned i = 0; i < PICKER_VERSIONS; ++i)
+        s->versions[i] = NULL;
 }
 
 enum picker_event picker_event_from_uefi_key(uint16_t scan_code, uint16_t unicode_char)
@@ -308,6 +310,9 @@ struct picker_rect picker_dirty(const struct picker_surface *s, const struct pic
         before->available_mask != after->available_mask || before->option_actions != after->option_actions ||
         before->notice != after->notice || before->language != after->language)
         return p.clip;
+    for (unsigned i = 0; i < PICKER_VERSIONS; ++i)
+        if (before->versions[i] != after->versions[i])
+            return p.clip;
     if (after->in_options) {
         unsigned mask = option_mask(after->option_actions);
         if (before->option != after->option)
@@ -445,6 +450,45 @@ static void label(const struct painter *p, const struct picker_mask *mask,
             }
             sx = end;
         }
+    }
+}
+
+/* A version as people say it, in the glyphs baked for it: "v" and the text, and with TO also "→ v" and that one. Nothing is drawn of a
+ * text that has any other character: half a version would be a wrong one. */
+static void version_line(const struct painter *p, const char *text, const char *to, fixed center, fixed baseline)
+{
+    static const struct picker_mask *const digits[] = {
+        &text_version_0, &text_seconds_1, &text_seconds_2, &text_seconds_3, &text_seconds_4,
+        &text_seconds_5, &text_seconds_6, &text_seconds_7, &text_seconds_8, &text_seconds_9
+    };
+    enum { GAP = 4, SPACE = 12, LONGEST = 64 };
+    const struct picker_mask *line[LONGEST];
+    unsigned count = 0;
+    int width = -GAP;
+    if (!text || !*text)
+        return;
+    for (unsigned second = 0; second <= 1; ++second) {
+        const char *part = second ? to : text;
+        if (!part)
+            break;
+        if (second)
+            line[count++] = &text_version_to;
+        line[count++] = &text_version_v;
+        for (const char *at = part; *at; ++at) {
+            const struct picker_mask *glyph = *at >= '0' && *at <= '9' ? digits[*at - '0'] : *at == '.' ? &text_version_dot :
+                *at == '-' ? &text_version_dash : *at == 'r' ? &text_version_r : *at == 'c' ? &text_version_c : NULL;
+            if (!glyph || count + 3 > LONGEST)
+                return;
+            line[count++] = glyph;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i)
+        width += line[i]->width + GAP + (line[i] == &text_version_to ? 2 * SPACE : 0);
+    fixed x = center - PX(width) / 4;       /* a mask's pixel is half a design pixel */
+    for (unsigned i = 0; i < count; ++i) {
+        fixed space = line[i] == &text_version_to ? PX(SPACE) / 2 : 0;
+        label(p, line[i], x + space + PX(line[i]->width) / 4, baseline, COLOR_UNSELECTED);
+        x += 2 * space + PX(line[i]->width + GAP) / 2;
     }
 }
 
@@ -638,6 +682,8 @@ static void picker_scene(const struct painter *p, const struct picker_state *s)
             highlight(p, item_card(x), PX(ITEM_CARD_RADIUS));
         volume(p, (enum picker_item)item, x, ICON_Y, focused);
         label(p, names[item], PX(x), PX(NAME_BASELINE), focused ? COLOR_SELECTED : COLOR_UNSELECTED);
+        if (item == PICKER_MACOS)
+            version_line(p, s->versions[PICKER_VERSION_MACOS], NULL, PX(x), PX(VERSION_BASELINE));
     }
 }
 
@@ -658,6 +704,8 @@ static void options_scene(const struct painter *p, const struct picker_state *s)
         const struct picker_mask *line = s->language == PICKER_ENGLISH ? &text_fastboot : name;
         fixed baseline = PX(OPTION_Y) - PX(line->top) / 2 - PX(line->height) / 4;
         label(p, name, PX(x), baseline, focused ? COLOR_SELECTED : COLOR_UNSELECTED);
+        if (i == OPTION_INSTALL)
+            version_line(p, s->versions[PICKER_VERSION_INSTALLER], NULL, PX(x), PX(OPTION_VERSION_BASELINE));
     }
 }
 
@@ -679,6 +727,9 @@ int picker_render(const struct picker_surface *s, const struct picker_state *sta
     countdown(&p, state);
     if (state->notice)
         label(&p, notices[state->language][state->notice], PX(DESIGN_W / 2), PX(NOTICE_BASELINE), COLOR_SELECTED);
+    if (state->notice == PICKER_NOTICE_MACOS_PREVIOUS && state->versions[PICKER_VERSION_MACOS])
+        version_line(&p, state->versions[PICKER_VERSION_FAILED], state->versions[PICKER_VERSION_MACOS], PX(DESIGN_W / 2),
+                     PX(NOTICE_VERSION_BASELINE));
     label(&p, hints[state->language][state->in_options], PX(DESIGN_W / 2), PX(1027), COLOR_HINT);
     return 1;
 }

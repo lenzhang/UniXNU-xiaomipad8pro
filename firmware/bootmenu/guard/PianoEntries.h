@@ -189,6 +189,12 @@ static inline int PianoDiscover(struct piano_menu *m, UNIXNU_CONFIG *c, int ram,
     return rc;
 }
 
+/* Whether E starts the previous macOS: its own entry does, and the macOS entry too while the guard says so. */
+static inline int PianoStartsPrevious(const struct piano_menu *m, const UNIXNU_ENTRY *e)
+{
+    return PianoPrevious(e) || (bh_str_eq(PianoPolicyId(e), "macos") && piano_use_previous(&m->session));
+}
+
 static inline const char *PianoAutomaticId(const struct piano_menu *m, const UNIXNU_ENTRY *e)
 {
     if (e->Confirm || e->PianoFailed) return "";

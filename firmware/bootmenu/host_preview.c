@@ -221,6 +221,37 @@ static void render_tests(void)
         assert(picker_render(&p, &quiet, NULL) && picker_render(&f, &told, NULL));
         assert(!memcmp(p.pixels, f.pixels, p.bytes) == !told.notice);
     }
+    /* The versions: below macOS, below Install or Repair, and both of a fallback below its notice, nowhere else; a partial repaint is the
+     * full one; a text with a character that is not baked leaves the page as it is without one. */
+    static const struct { int page; enum picker_version which; struct picker_rect at; /* design pixels */ } places[] = {
+        {0, PICKER_VERSION_MACOS, {104, 611, 112, 18}}, {1, PICKER_VERSION_INSTALLER, {314, 579, 124, 18}},
+        {0, PICKER_VERSION_FAILED, {640, 825, 320, 18}}
+    };
+    for (unsigned i = 0; i < 2 * sizeof places / sizeof places[0]; ++i) {
+        unsigned at = i / 2;
+        struct picker_state bare, shown;
+        picker_init(&bare, places[at].page ? PICKER_INSTALLER : PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 9000);
+        bare.notice = places[at].which == PICKER_VERSION_FAILED ? PICKER_NOTICE_MACOS_PREVIOUS : PICKER_NOTICE_NONE;
+        if (places[at].which == PICKER_VERSION_FAILED)
+            bare.versions[PICKER_VERSION_MACOS] = "1.3.11";
+        shown = bare;
+        shown.versions[places[at].which] = i % 2 ? "1.3.12-beta" : "10.23.45-rc1";
+        struct picker_rect all = picker_dirty(&p, &bare, &shown);
+        assert(all.width == WIDTH && all.height == HEIGHT);
+        assert(picker_render(&p, &bare, NULL) && picker_render(&f, &shown, NULL));
+        unsigned changed = 0;
+        for (int y = 0; y < HEIGHT; ++y)
+            for (int x = 0; x < WIDTH; ++x)
+                if (memcmp(p.pixels + (size_t)y * STRIDE + 4 * x, f.pixels + (size_t)y * STRIDE + 4 * x, 4)) {
+                    int dx = (int)((x + 0.5) * 1600 / WIDTH), dy = (int)((y + 0.5 - (HEIGHT - 1068.0 * WIDTH / 1600) / 2) * 1600 / WIDTH);
+                    assert(rect_contains(places[at].at, dx, dy));
+                    ++changed;
+                }
+        assert(i % 2 ? !changed : changed > 50);
+        static const struct picker_rect half = {0, 0, WIDTH / 5, HEIGHT};
+        assert(picker_render(&p, &shown, NULL) && picker_render(&p, &shown, &half) && !memcmp(p.pixels, f.pixels, p.bytes));
+    }
+
     counting.notice = PICKER_NOTICE_COUNT;
     assert(!picker_render(&p, &counting, NULL));
     counting.notice = PICKER_NOTICE_NONE;
@@ -366,18 +397,26 @@ static const struct {
     enum picker_notice notice;
     enum picker_language language;
     int portrait, page;     /* page: open Options; otherwise the menu as it comes up */
+    const char *versions[PICKER_VERSIONS];
 } scenes[] = {
-    {"options-zh", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_CHINESE, 0, 1},
-    {"options-en", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 0, 1},
-    {"options-zh-portrait", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_CHINESE, 1, 1},
-    {"options-en-portrait", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 1, 1},
-    {"options-all-en", PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 0, 1},
-    {"options-all-en-portrait", PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 1, 1},
-    {"start-en", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 0, 0},
-    {"failed-zh", PICKER_INSTALLER, TABLET, TABLET_OPTIONS, PICKER_NOTICE_MACOS_INSTALL, PICKER_CHINESE, 0, 0},
-    {"failed-en", PICKER_INSTALLER, TABLET, TABLET_OPTIONS, PICKER_NOTICE_MACOS_INSTALL, PICKER_ENGLISH, 0, 0},
-    {"failed-zh-portrait", PICKER_INSTALLER, TABLET, TABLET_OPTIONS, PICKER_NOTICE_MACOS_INSTALL, PICKER_CHINESE, 1, 0},
-    {"settings-en-portrait", PICKER_ANDROID, PICKER_AVAIL_ANDROID, TABLET_OPTIONS & ~(1u << PICKER_INSTALL), PICKER_NOTICE_SETTINGS, PICKER_ENGLISH, 1, 0}
+    {"options-zh", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_CHINESE, 0, 1, {0}},
+    {"options-en", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 0, 1, {0}},
+    {"options-zh-portrait", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_CHINESE, 1, 1, {0}},
+    {"options-en-portrait", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 1, 1, {0}},
+    {"options-all-en", PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 0, 1, {0}},
+    {"options-all-en-portrait", PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 1, 1, {0}},
+    {"start-en", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 0, 0, {0}},
+    {"failed-zh", PICKER_INSTALLER, TABLET, TABLET_OPTIONS, PICKER_NOTICE_MACOS_INSTALL, PICKER_CHINESE, 0, 0, {0}},
+    {"failed-en", PICKER_INSTALLER, TABLET, TABLET_OPTIONS, PICKER_NOTICE_MACOS_INSTALL, PICKER_ENGLISH, 0, 0, {0}},
+    {"failed-zh-portrait", PICKER_INSTALLER, TABLET, TABLET_OPTIONS, PICKER_NOTICE_MACOS_INSTALL, PICKER_CHINESE, 1, 0, {0}},
+    {"settings-en-portrait", PICKER_ANDROID, PICKER_AVAIL_ANDROID, TABLET_OPTIONS & ~(1u << PICKER_INSTALL), PICKER_NOTICE_SETTINGS, PICKER_ENGLISH, 1, 0, {0}},
+    {"version-start-zh", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_CHINESE, 0, 0, {"1.3.12", "1.3.12"}},
+    {"version-start-en-portrait", PICKER_ANDROID, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_ENGLISH, 1, 0, {"10.23.45-rc1", "1.3.12"}},
+    {"version-options-zh", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_NONE, PICKER_CHINESE, 0, 1, {"1.3.12", "10.23.45-rc1"}},
+    {"version-failed-en", PICKER_INSTALLER, TABLET, TABLET_OPTIONS, PICKER_NOTICE_MACOS_INSTALL, PICKER_ENGLISH, 0, 0, {"1.3.12", "1.3.13"}},
+    {"version-previous-zh", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_MACOS_PREVIOUS, PICKER_CHINESE, 0, 0, {"1.3.11", "1.3.12", "1.3.12"}},
+    {"version-previous-en-portrait", PICKER_MACOS, TABLET, TABLET_OPTIONS, PICKER_NOTICE_MACOS_PREVIOUS, PICKER_ENGLISH, 1, 0,
+     {"10.23.44-rc2", "1.3.12", "10.23.45-rc1"}}
 };
 
 static int render_scenes(const char *directory, struct picker_surface *s)
@@ -387,6 +426,7 @@ static int render_scenes(const char *directory, struct picker_surface *s)
         picker_init(&state, scenes[i].preferred, scenes[i].available, scenes[i].options, 9000);
         state.notice = scenes[i].notice;
         state.language = scenes[i].language;
+        memcpy(state.versions, scenes[i].versions, sizeof state.versions);
         picker_handle(&state, PICKER_TICK, 3200);
         if (scenes[i].page) {
             while (state.selected != PICKER_OPTIONS)

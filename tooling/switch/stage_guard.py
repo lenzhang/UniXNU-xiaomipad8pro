@@ -44,6 +44,7 @@ UINTN PianoIdleSeconds (VOID);
 UINTN PianoResumeSeconds (VOID);
 UINTN PianoIdleTarget (UNIXNU_CONFIG *Config);
 unsigned PianoMenuNotice (CONST UNIXNU_CONFIG *Config);
+CONST UNIXNU_ENTRY *PianoStarting (CONST UNIXNU_ENTRY *E);
 
 """ + anchor)
         sub(r"^UINTN\nUniXNUMenuRun \(.*?^UniXNUMenuRunTools \(.*?\);\n\n", "")

@@ -27,12 +27,52 @@ void uefi_picker_set_notice(enum picker_notice notice)
     shown_notice = notice;
 }
 
+static char versions[PICKER_VERSIONS][24];
+
+static bool hex_digit(CHAR16 c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+void uefi_picker_set_version(enum picker_version which, const CHAR16 *path)
+{
+    versions[which][0] = 0;
+    while (path && *path) {
+        const CHAR16 *name = path;
+        while (*path && *path != '/' && *path != '\\')
+            ++path;
+        const CHAR16 *end = path, *build = path;
+        while (*path == '/' || *path == '\\')
+            ++path;
+        if (end - name > 2 && name[0] == 'v' && name[1] == '-')
+            name += 2;
+        else if (*path) {
+            while (build > name && end - build < 8 && hex_digit(build[-1]))
+                --build;
+            if (end - build == 8 && build > name && build[-1] == '-')
+                end = build - 1;
+            else
+                continue;
+        } else
+            continue;
+        if (name[0] < '0' || name[0] > '9' || (size_t)(end - name) >= sizeof versions[which])
+            continue;
+        char *to = versions[which];
+        while (name < end)
+            *to++ = (char)*name++;
+        *to = 0;
+        return;
+    }
+}
+
 static void open_menu(struct picker_state *state, enum picker_item preferred, unsigned available_mask,
                       unsigned option_actions, uint32_t countdown_ms)
 {
     picker_init(state, preferred, available_mask, option_actions, countdown_ms);
     state->notice = shown_notice;
     state->language = shown_language;
+    for (unsigned i = 0; i < PICKER_VERSIONS; ++i)
+        state->versions[i] = versions[i][0] ? versions[i] : NULL;
 }
 
 enum {
