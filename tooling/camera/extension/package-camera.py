@@ -58,6 +58,8 @@ CAMERA = "com.apple.security.device.camera"
 # The host is trust-cached (system-extension.install needs it), so tccd counts it as a platform binary and refuses its Camera prompt
 # ("Platform binary prompting is 'Deny'", measured on tablet 1, 2027-01-01). This lets it ask; the user still answers.
 PROMPT = "com.apple.private.tcc.allow-prompting"
+# The host's tap to focus: a driver connection that can focus and nothing else, so the picture still needs the user's yes.
+FOCUS = "com.unixnu.piano-camera.focus"
 
 
 def group(team):
@@ -71,7 +73,7 @@ def service(team):
 def entitlements(team):
     members = group(team)
     return {
-        HOST: {INSTALL: True, CAMERA: True, PROMPT: ["kTCCServiceCamera"], GROUPS: [members]},
+        HOST: {INSTALL: True, CAMERA: True, PROMPT: ["kTCCServiceCamera"], FOCUS: True, GROUPS: [members]},
         EXT: {SANDBOX: True, GROUPS: [members], IOKIT: ["PianoCameraUserClient"], TRANSPORT: True},
         CAPTURE: {CAMERA: True},
     }
@@ -168,7 +170,7 @@ def setup(bundle, identifier, executable, version, build, service=SERVICE):
 
 FRAMEWORKS = {
     HOST: ("Foundation", "CoreFoundation", "SystemExtensions", "AppKit", "AVFoundation", "CoreMedia", "CoreVideo",
-           "CoreImage", "CoreGraphics", "QuartzCore"),
+           "CoreImage", "CoreGraphics", "QuartzCore", "IOKit"),
     EXT: ("Foundation", "CoreFoundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics", "Accelerate"),
     CAPTURE: ("AppKit", "AVFoundation", "CoreMedia", "CoreVideo", "CoreImage", "CoreGraphics"),
 }

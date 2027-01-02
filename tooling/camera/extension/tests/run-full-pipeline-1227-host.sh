@@ -15,6 +15,6 @@ nice -n 19 clang -mmacosx-version-min=14.0 -O1 "${flags[@]}" -Wno-unused-paramet
   -Wl,-U,_CMIOExtensionPropertyDeviceManufacturer -Wl,-U,_CMIOExtensionPropertyStreamPosition \
   -framework Foundation -framework CoreMediaIO -framework CoreMedia -framework CoreVideo \
   -framework CoreGraphics -framework Accelerate -framework AppKit -framework AVFoundation \
-  -framework CoreImage -framework QuartzCore
+  -framework CoreImage -framework QuartzCore -framework IOKit
 nice -n 19 "$work/preview"
 nice -n 19 "$work/preview" standby

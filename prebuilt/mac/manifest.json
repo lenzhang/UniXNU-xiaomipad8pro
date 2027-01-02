@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "input_digest": "743ec148fa20d0d38207ca87e05eaf1d33ca076e1c644b8b2e85c9924d805310",
+  "input_digest": "ea1aba694e87e16987f7d448aca06f91102d42cd5988b83218617be5d9af0a51",
   "members": {
     "camera/com.unixnu.PianoCamera.Extension.systemextension/Contents/Info.plist": {
       "bytes": 1117,
@@ -79,7 +79,7 @@
     "camera": {
       "inputs": {
         "package/PianoCamera/CameraIsp.h": "7ecfb8c5986ff64f9c290d96f4f59f7aa7a6f12034eb0cae271c6e906254b12a",
-        "package/PianoCamera/PianoCameraABI.h": "0135cd10d488c5a9e59a8c5e2ea927bebd82c991a6bfad7808110b162277d9d1",
+        "package/PianoCamera/PianoCameraABI.h": "9e273ead4a29a5aa38f80b66d6c4066901b5652c90eca0e3406b7363d7b18d8d",
         "tooling/camera/CameraIspPolish.h": "cd390a26aaa33e8dfa296842b25f812040cdbfc02cefe5c0df81f5a577a711db",
         "tooling/camera/CameraLiveIsp.h": "496e38e52bcbf3de52cb6264b4616fc818443bee3ed70fcda129b578a5749aeb",
         "tooling/camera/extension/CameraAntiBanding.h": "25eb859080d80002dbe0573d867f10e1c79d3f937cfd87616f0cb1713e509396",
@@ -90,9 +90,9 @@
         "tooling/camera/extension/PianoCameraCapture.m": "2f2553b7a2cc672ffb06b54730611d2240c819e58a95b3ac3a335dd1c5823a6c",
         "tooling/camera/extension/PianoCameraExtension.m": "4134b71b969044528b4cd502353ee59d70dd270b0b1e808ef8817bed8523bddc",
         "tooling/camera/extension/PianoPreview.h": "5a19a129fe3a2f9ad860b070a08a1a03b580efa4f4d117cb272532aed59df888",
-        "tooling/camera/extension/PianoPreview.m": "7099bc9caebe0f7916906c07b99aeed511f81eaee690492473ed04254732ba04",
+        "tooling/camera/extension/PianoPreview.m": "dff6da18ca1749d972fe9ab032f17b54de090ab4f9b88a9e981670abcd6b3222",
         "tooling/camera/extension/camera_icon.py": "4b2d8e519c12ba383eca66b886d91c133e9cdd794c35ea5263f81edbe2ab2b45",
-        "tooling/camera/extension/package-camera.py": "303452597fa8520e902fcc9df05f6a87d6dfb602dfe09edce5be2c9f1459753b"
+        "tooling/camera/extension/package-camera.py": "0547b57aa52bcb24b7ea3a3f1b6ada7712d2d99813bb4a9ccf1c333a6725a9ac"
       }
     },
     "iig": {

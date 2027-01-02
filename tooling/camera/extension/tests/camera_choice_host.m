@@ -4,8 +4,27 @@
 // first question, so nothing is read from or written to the user's preferences, and no camera is started.
 #define PIANO_CAMERA_DEFAULT_HOST_TEST 1
 #include "../camera-default.m"
+#import <IOKit/IOKitLib.h>
+// Piano Camera's connection to the driver: this Mac has none.
+static IOReturn driverAnswer;
+static unsigned driverOpened, driverClosed;
+static uint32_t driverFocus;
+static IOReturn driverCall(uint32_t selector, const void *args, size_t size);
+#define IOServiceGetMatchingService(port, matching) (CFRelease(matching), (io_service_t)1)
+#define IOServiceOpen(service, task, type, connection) (*(connection) = 2, ++driverOpened, kIOReturnSuccess)
+#define IOConnectCallStructMethod(connection, selector, args, size, out, outSize) driverCall(selector, args, size)
+#define IOServiceClose(connection) ((void)++driverClosed)
+#define IOObjectRelease(object) ((void)0)
 #include "../PianoPreview.m"
 #include <assert.h>
+
+static IOReturn driverCall(uint32_t selector, const void *args, size_t size)
+{
+  const PianoCameraFocusArgs *focus = args;
+  assert(selector == kPianoCameraFocusSet && size == sizeof *focus && focus->version == kPianoCameraLiveVersion);
+  driverFocus = focus->command;
+  return driverAnswer;
+}
 
 static NSMutableDictionary *store;
 static NSMutableDictionary *observers;
@@ -66,6 +85,15 @@ static void put(NSString *key, id value)
 @property(copy) NSString *stringValue;
 @end
 @implementation Label
+@end
+
+// The window Piano Camera's own set-up puts its real controls in.
+@interface Window : NSObject
+@property(strong) NSStackView *contentView;
+@end
+@implementation Window
+- (void)setContentSize:(NSSize)size {}
+- (void)center {}
 @end
 
 static NSArray *entry(id device)   // as AVFoundation records it
@@ -168,5 +196,57 @@ int main(void)
     [preview switchCamera:menu]; [preview stopWithCompletion:nil]; answer(YES); settle();
     assert(!asked);   // Quit with the prompt open: a late yes starts nothing
     puts("camera-choice PianoCamera never-chosen/rear/next-launch/front/refused/quit PASS");
+
+    // The front camera's picture is a mirror until the user says otherwise; the rear's never is and has no switch (W-634).
+    // What the switch saves is kept in this process.
+    Method save = class_getInstanceMethod(NSUserDefaults.class, @selector(setBool:forKey:));
+    method_setImplementation(save, imp_implementationWithBlock(^(NSUserDefaults *s, BOOL value, NSString *key) {
+      [s setVolatileDomain:@{key: @(value)} forName:NSArgumentDomain];   // over the built-in default, as a saved value is
+    }));
+    [store removeAllObjects];
+    for (NSString *key in observers) ((void (^)(NSString *, id))observers[key])(key, nil);
+    PianoPreview *(^open)(void) = ^PianoPreview * {
+      Window *window = [Window new];
+      window.contentView = [[NSStackView alloc] initWithFrame:NSMakeRect(0, 0, 640, 200)];
+      PianoPreview *opened = [[PianoPreview alloc] initWithWindow:(NSWindow *)window];
+      answer(YES); dispatch_sync((dispatch_queue_t)[opened valueForKey:@"_queue"], ^{}); settle();
+      return opened;
+    };
+    preview = open();
+    PianoPictureView *view = [preview valueForKey:@"_view"];
+    CALayer *picture = [preview valueForKey:@"_layer"];
+    NSButton *mirror = [preview valueForKey:@"_mirror"];
+    NSPopUpButton *sensor = [preview valueForKey:@"_sensor"];
+    assert(sensor.indexOfSelectedItem == 0 && !mirror.hidden && mirror.state == NSControlStateValueOn && picture.affineTransform.a == -1);
+    view.frame = NSMakeRect(0, 0, 640, 360); [view layout];
+    assert(CGRectEqualToRect(picture.frame, view.bounds));   // mirrored in its place, not beside it
+    [sensor selectItemAtIndex:1]; [preview switchCamera:sensor];
+    assert(mirror.hidden && picture.affineTransform.a == 1);
+    [sensor selectItemAtIndex:0]; [preview switchCamera:sensor];
+    assert(!mirror.hidden && picture.affineTransform.a == -1);
+    mirror.state = NSControlStateValueOff; [preview chooseMirror:mirror];
+    assert(picture.affineTransform.a == 1);
+    PianoPreview *next = open();   // the next launch keeps the user's choice
+    assert([[next valueForKey:@"_mirror"] state] == NSControlStateValueOff && [[next valueForKey:@"_layer"] affineTransform].a == 1);
+    puts("camera-choice PianoCamera mirror front-default/rear-never/switch/next-launch PASS");
+
+    // A tap on the rear picture asks the driver to focus there, from the top left (W-635). The front's focus is fixed.
+    NSTextField *status = [preview valueForKey:@"_status"];
+    void (^tap)(CGFloat, CGFloat) = ^(CGFloat x, CGFloat y) {
+      [view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(x, y) modifierFlags:0 timestamp:0
+                                     windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:1]];
+    };
+    PianoPreviewFrames *frames = [preview valueForKey:@"_frames"];
+    [sensor selectItemAtIndex:1]; [preview switchCamera:sensor];
+    tap(320, 180); assert(!driverOpened);   // no picture yet
+    [frames setValue:NSObject.new forKey:@"latest"];
+    tap(0, 360); assert(driverFocus == kPianoCameraFocusPoint);
+    tap(639.9, 0.1); assert(driverFocus == (kPianoCameraFocusPoint | 254 << 8 | 254));
+    tap(160, 180); assert(driverFocus == (kPianoCameraFocusPoint | 63 << 8 | 127));
+    assert(driverOpened == 3 && driverClosed == 3 && ![status.stringValue containsString:@"Focus"]);
+    driverAnswer = kIOReturnNotPrivileged;   // an older kernel: the window says so
+    tap(160, 180); assert(driverClosed == 4 && [status.stringValue containsString:@"Focus"]);
+    [sensor selectItemAtIndex:0]; tap(160, 180); assert(driverOpened == 4);
+    puts("camera-choice PianoCamera tap corner/centre/refused/front-ignored PASS");
   }
 }

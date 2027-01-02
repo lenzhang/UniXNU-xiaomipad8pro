@@ -14,7 +14,7 @@ APP=$OUT/PianoCamera.app; BIN=$APP/Contents/MacOS/PianoCamera
 mkdir -p "$APP/Contents/MacOS"
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fobjc-arc \
-  -o "$BIN" "$D/tooling/camera/extension/PianoCameraApp.m" -framework Foundation "$D/tooling/camera/extension/PianoPreview.m" -framework SystemExtensions -framework AppKit -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework CoreImage -framework CoreGraphics -framework QuartzCore
+  -o "$BIN" "$D/tooling/camera/extension/PianoCameraApp.m" -framework Foundation "$D/tooling/camera/extension/PianoPreview.m" -framework SystemExtensions -framework AppKit -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework CoreImage -framework CoreGraphics -framework QuartzCore -framework IOKit
 python3 - "$APP/Contents/Info.plist" <<'PY'
 import plistlib, sys
 open(sys.argv[1], 'wb').write(plistlib.dumps(dict(

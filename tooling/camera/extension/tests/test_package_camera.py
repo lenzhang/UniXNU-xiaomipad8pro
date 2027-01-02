@@ -72,6 +72,9 @@ class AdhocPackage(unittest.TestCase):
                                 capture_output=True, check=True).stdout
         self.assertEqual(plistlib.loads(signed)["com.apple.private.tcc.allow-prompting"], ["kTCCServiceCamera"])
         self.assertNotIn("com.apple.private.tcc.allow-prompting", entitlements[cache.CAPTURE])
+        # Only the app may ask the driver to focus, and it may not ask for the picture.
+        self.assertEqual([i for i in rows if entitlements[i].get("com.unixnu.piano-camera.focus")], [cache.HOST])
+        self.assertNotIn("com.unixnu.piano-camera.client", entitlements[cache.HOST])
         for identifier in (cache.HOST, cache.CAPTURE):
             binary = self.package / rows[identifier]["path"]
             self.assertEqual(rows[identifier]["cdhash"], cache.macho_cdhash(binary.read_bytes()))
