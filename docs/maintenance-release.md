@@ -136,7 +136,7 @@ from the repository variables `PIANO_USERLAND_URL` and `PIANO_USERLAND_SHA256`. 
 
 ### On one Mac
 
-Every release from v1.3.1 on was made on a Mac, without Docker and without a new UEFI. One command does it
+The releases from v1.3.1 on were made on a Mac, without Docker. One command does it
 ([build-release](../tooling/release/build-release)):
 
 ```sh
