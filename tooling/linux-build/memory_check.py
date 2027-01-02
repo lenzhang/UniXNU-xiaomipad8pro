@@ -30,8 +30,8 @@ NO_HUGE_PAGES, SOFT_OFFLINE = 15, 101
 ROUNDS, TRIES = 20, 6
 # So many results of one step, all different, are not all wrong by chance: then it has something random in it, and the last one is taken.
 ALIKE = 4
-# MHz: gears of the DDR (ddr-freq-table in Xiaomi's device tree), from the top one down. Linux asks for all the bandwidth there is until every
-# device of the tree has its driver (icc_sync_state), which here is never: the DDR runs at the top all the time.
+# MHz: gears of the DDR (ddr-freq-table in Xiaomi's device tree), from the top one down. Until every device of the tree has its driver, which
+# here is never, Linux goes no lower than the vote which the bootloader left (icc-rpmh.c qcom_icc_get_bw): that need not be the top one.
 GEARS = 4761, 4224, 3187, 2092
 TABLE = 547, 1353, 1555, 1708, 2092, 2736, 3187, 3686, 4224, 4761   # the whole table: a mark that names none of them is ignored
 SLOWER = '/sys/kernel/debug/qcom_aoss/ddr_frequency_mhz'   # asks the always-on processor for one fixed gear, until the next start
@@ -41,10 +41,13 @@ RUNNING = '/sys/kernel/debug/qcom_stats/ddr_stats'
 MARK = '/dev/disk/by-partlabel/mem'
 # The LLCC's banks, and in each the count of ECC errors in its tags and in its data (llcc_v6_edac_reg_offset, *_ecc_error_status1).
 BANKS, ERRORS = (0x24800000, 0x25800000, 0x24c00000, 0x25c00000), (0x47450, 0x820f8)
-gear = GEARS[0]
+# What a wrong page table, pointer or instruction ends a program with, as the shell gives it: 128 and the signal (GitHub issue #56).
+BROKEN = {132: 'SIGILL', 135: 'SIGBUS', 139: 'SIGSEGV'}
+gear = GEARS[0]   # no faster one runs
 settled = 0   # the gear that settle() went down to, in this run or in the one before that was not finished, 0: none
 waiting = []   # how this run shows its test, until the test is made
 doubtful = False   # data came out wrong in this run
+crashed = False   # memory that went wrong ended the program before this one
 repairing = None   # tells the user that something is done again
 
 
@@ -52,8 +55,10 @@ def begin(show, repair=lambda: None, earlier=''):
     """A new run. SHOW(test) calls TEST and tells the user meanwhile; REPAIR() tells them that something is done again. EARLIER: the text
     that a run which was not finished left of its SETTLED (tablet.py GEAR), '' without one."""
     global doubtful, repairing, settled
-    waiting[:], doubtful, repairing = [show], False, repair
+    waiting[:], doubtful, repairing = [show], crashed, repair
     left_out = marked()
+    if left_out or earlier:
+        measure()
     if left_out is not None:
         print(f'MEMORY DDR gear which Android leaves out on this tablet: {left_out or "none"}'
               f'{"" if left_out in (0, *TABLE) else ", which is no gear of this DDR: ignored"}', flush=True)
@@ -63,9 +68,27 @@ def begin(show, repair=lambda: None, earlier=''):
         mhz = int(earlier) if earlier.strip().isdecimal() else 0
         print(f'MEMORY DDR gear at which the test of an unfinished run settled: '
               f'{mhz if mhz in TABLE else f"{earlier!r}, which is no gear of this DDR: ignored"}', flush=True)
-        if mhz in TABLE and mhz < gear:
-            settled = mhz
-            slower(mhz)
+        if mhz in TABLE:
+            settled = min(mhz, settled or mhz)
+            if mhz < gear:
+                slower(mhz)
+
+
+def ended(code):
+    """The installer ended with CODE and has started again. One of BROKEN is wrong data: the DDR runs a gear slower from now on, and each run is
+    doubtful. At the slowest gear it stays there. Returns whether it runs slower now, None for any other code."""
+    global crashed, settled
+    if code not in BROKEN:
+        return None
+    crashed = True
+    measure()
+    print(f'MEMORY the installer was ended by {BROKEN[code]}, as by wrong data in memory, with the DDR at {gear} MHz', flush=True)
+    less = next((mhz for mhz in GEARS if mhz < gear), 0)
+    done = bool(less) and slower(less)
+    print(f'MEMORY DDR asked for {gear} MHz from now on' if done else f'MEMORY no slower gear than {gear} MHz to go on with', flush=True)
+    if gear < GEARS[0]:
+        settled = gear
+    return done
 
 
 def suspect():
@@ -207,21 +230,23 @@ def slower(mhz):
 
 
 def settle():
-    """TEST; then the DDR one gear slower, and again one while TEST finds wrong lines there too. Without one that is right: that with the
-    fewest."""
-    global settled
-    began = gear
-    found = {gear: test()}
+    """TEST; then the DDR one gear slower, and again one while TEST finds wrong lines there too, and never a faster one again. Without one that
+    is right it stays at the slowest, and SETTLED is that with the fewest."""
+    global gear, settled
+    before = ran()
+    wrong = test()
+    gear = running(before)
+    found, least = {gear: wrong}, gear
     for mhz in [mhz for mhz in GEARS if mhz < gear]:
         if not slower(mhz):
             break
-        found[mhz] = test()
+        found[mhz], least = test(), mhz
         if not found[mhz]:
             break
     else:
-        slower(min(found, key=found.get))
-    if gear < began:
-        settled = gear
+        least = min(found, key=found.get)
+    if least < GEARS[0]:
+        settled = least
 
 
 def left_out():
@@ -238,6 +263,21 @@ def ran():
             return {int(mhz): int(ticks) / 19.2e6 for mhz, ticks in re.findall(r'DDR Freq (\d+)Mhz:.*Duration \(ticks\):(\d+)', lines.read())}
     except OSError:
         return {}
+
+
+def running(before):
+    """The gear at which the DDR ran most of the time since BEFORE, what ran() said then: GEAR is only what was asked for, or nothing was."""
+    since = {mhz: seconds - before.get(mhz, 0) for mhz, seconds in ran().items()}
+    return min(gear, max(since, key=since.get)) if any(since.values()) else gear
+
+
+def measure():
+    global gear
+    before = ran()
+    if before:
+        time.sleep(1)
+        gear = running(before)
+        print(f'MEMORY DDR runs at {gear} MHz', flush=True)
 
 
 def cache_errors():

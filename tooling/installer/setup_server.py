@@ -187,6 +187,8 @@ class Server(tablet.Events, Network):
                 self.left = self.kept().read_text(errors='replace')
             self.log.write(f'==== The installer ended with code {ended}, this was its log ====\n' +
                            self.left[-LAST_LOG:].replace(RUNNING, 'LAST SIGN OF LIFE:') + '\n==== It has started again ====\n')
+        with contextlib.redirect_stdout(self.log):
+            self.slower = memory_check.ended(ended)   # None: nothing says that the memory is at fault
 
     # Messages.
 
@@ -353,9 +355,17 @@ class Server(tablet.Events, Network):
         self.history = [self.welcome()]
         what_zh, what_en = (f'{STATUS[status][0]} · {STATUS[status][2]}', STATUS[status][3]) if status else ('', '')
         self.problem_detail = f'The last run stopped without an error: {step} / {status or "-"}'
+        if self.slower is not None:
+            self.problem_detail += f' (code {self.ended}, {memory_check.BROKEN[self.ended]}: most likely wrong data in memory)'
         why_zh, why_en = (('上次运行时平板突然重启或断电，没有留下错误信息。', 'The tablet restarted or lost power during the last run, without an error message.')
                           if self.ended is None else (f'安装器意外停止（代码 {self.ended}），已经重新启动。',
                                                       f'The installer stopped unexpectedly (code {self.ended}) and has started again.'))
+        if self.slower is not None:
+            why_zh += '多半是平板内存里的数据变错了。' + ('内存已降低一档速度。' if self.slower else
+                                              '内存已经不能再降速；如果再次这样停止，请检修内存。')
+            why_en += " Most likely this tablet's memory returned wrong data. " + (
+                'The memory now runs one step slower.' if self.slower else
+                'It cannot run any slower: if the installer stops like this again, have the memory repaired.')
         self.send(dict(screen='error', step=step, stopped=True, log=tablet.LOG, can_reboot_android=bool(self.can_reboot_android()),
                        detail=(why_zh + (f'最后在做：{what_zh}。' if status else '') + f'点「继续」可以接着安装。 / {why_en} ' +
                                (f'Last operation: {what_en}. ' if status else '') + "Tap 'Continue' to go on."),

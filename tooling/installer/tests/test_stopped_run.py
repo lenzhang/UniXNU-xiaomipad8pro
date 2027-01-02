@@ -86,6 +86,8 @@ class StoppedRun(Protocol):
         self.assertIn('安装器意外停止（代码 137），已经重新启动。最后在做：内存', page['detail'])
         self.assertIn('The installer stopped unexpectedly (code 137) and has started again. Last operation: This tablet returned', page['detail'])
         self.assertNotIn('lost power', page['detail'])
+        self.assertNotIn('wrong data. ', page['detail'])
+        self.assertFalse(memory_check.crashed)   # no sign of wrong data
         self.assertIn('Killed process 983', page['log_tail'])
         self.assertIn('LAST SIGN OF LIFE: step=download status=memory', server.log.text())
         server.online = lambda: True
@@ -94,6 +96,42 @@ class StoppedRun(Protocol):
         self.act(server, *INSTALL, dict(action='confirm'))
         self.assertEqual(self.check(sent[-1])['screen'], 'done')
         self.assertIn('The installer ended with code 137', t.files()[tablet.LOG].decode())
+
+    def test_an_installer_that_wrong_memory_ended_says_so_and_goes_on_slower(self):
+        """GitHub issue #56. The codes as Linux has them: SIGBUS is another number on a Mac."""
+        for code, name, asked, slower in ((132, 'SIGILL', 4761, 4224), (135, 'SIGBUS', 3187, 2092), (139, 'SIGSEGV', 2092, None)):
+            with self.subTest(code=code):
+                t = self.tablet()
+                self.dies(t, 'memory')
+                (t.root / 'order').touch()
+                with mock.patch.multiple(memory_check, gear=asked, settled=0, crashed=False, doubtful=False, MARK=t.root / 'mem',
+                                         SLOWER=t.root / 'order'):
+                    server, sent = self.server(t, ended=code)
+                    page = self.check(sent[-1])
+                    zh, en = page['detail'].split(' / ')
+                    self.assertEqual((page['screen'], page['stopped']), ('error', True))
+                    self.assertIn(f'（代码 {code}），已经重新启动。多半是平板内存里的数据变错了。', zh)
+                    self.assertIn(f"(code {code}) and has started again. Most likely this tablet's memory returned wrong data. ", en)
+                    self.assertEqual(('内存已降低一档速度' in zh, 'one step slower' in en), (bool(slower),) * 2)
+                    self.assertEqual(('不能再降速' in zh, 'cannot run any slower' in en), (not slower,) * 2)
+                    self.assertTrue(en.endswith("Tap 'Continue' to go on."))
+                    self.assertEqual((t.root / 'order').read_text(), str(slower or ''))
+                    self.assertIn(f'code {code}, {name}', server.problem_detail)
+                    self.assertIn(f'MEMORY the installer was ended by {name}', ' '.join(str(call) for call in print.mock_calls))   # into the log
+                    server.online = lambda: True
+                    seen, real = [], server.options['assembly']['assemble']
+
+                    def assemble(**options):
+                        seen.append((memory_check.doubtful, memory_check.gear))
+                        server.record()
+                        seen.append(t.files().get(tablet.GEAR))   # a restart of the tablet does not make it faster again
+                        return real(**options)
+                    server.options['assembly']['assemble'] = assemble
+                    self.act(server, dict(action='back'), *INSTALL, dict(action='confirm'))
+                    self.assertEqual(seen, [(True, slower or asked), f'{slower or asked}\n'.encode()])
+                    done = self.check(sent[-1])
+                    self.assertEqual((done['screen'], done['note']), ('done', 'memory'))
+                    self.assertEqual(self.macos_words(t), [f'piano-ddr-max={slower or asked}'])
 
     def test_an_installer_that_ended_outside_a_run_shows_its_first_page_again(self):
         t = self.tablet()

@@ -206,9 +206,86 @@ class Gears(unittest.TestCase):
         """A few wrong lines in an hour are not there in every quarter of a minute."""
         self.assertEqual(self.run_at({4761: 0, 4224: 0})[:2], (4224, '4224'))
 
-    def test_where_no_gear_is_right_the_best_one_stays(self):
-        self.assertEqual(self.run_at({4761: 80, 4224: 9, 3187: 4, 2092: 6})[:2], (3187, '3187'))
-        self.assertEqual(self.run_at({4761: 5, 4224: 5, 3187: 5, 2092: 5})[:2], (4761, '4761'))
+    def test_where_no_gear_is_right_it_never_runs_faster_again(self):
+        """macOS is told the one with the fewest wrong lines (test_what_macos_is_told)."""
+        self.assertEqual(self.run_at({4761: 80, 4224: 9, 3187: 4, 2092: 6})[:2], (2092, '2092'))
+        self.assertEqual(self.left_out, (0, 3187))
+        self.assertEqual(self.run_at({4761: 5, 4224: 5, 3187: 5, 2092: 5})[:2], (2092, '2092'))
+
+    def tablet(self, runs, asked=''):
+        """A tablet whose DDR runs at RUNS MHz with nothing asked for, and then at what was. Returns (the orders given, its counters' reader)."""
+        folder, orders, ticks = Path(tempfile.mkdtemp()), [], dict.fromkeys(memory_check.TABLE, 0)
+        self.addCleanup(shutil.rmtree, folder)
+        self.addCleanup(memory_check.waiting.clear)
+        self.said = io.StringIO()
+        ticks[4761] = 5   # of the start, before the kernel
+
+        def ran():
+            order = (folder / 'order').read_text()
+            if order and order != (orders or [''])[-1]:
+                orders.append(order)
+            ticks[int(order or runs)] += 1
+            return dict(ticks)
+        (folder / 'order').write_text(asked)
+        (folder / 'mem').write_bytes(bytes(5000))
+        patch = mock.patch.multiple(memory_check, ran=ran, gear=4761, settled=0, crashed=False, doubtful=False, MARK=folder / 'mem',
+                                    SLOWER=folder / 'order')
+        patch.start()
+        self.addCleanup(patch.stop)
+        sleep = mock.patch.object(memory_check.time, 'sleep')
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        return lambda: (ran(), orders)[1]
+
+    def test_it_never_asks_for_a_faster_gear_than_the_one_that_runs(self):
+        """GitHub issue #56: 3187 MHz from the start, and nothing had asked for it."""
+        for earlier in ('', '4224\n'):
+            with self.subTest(earlier=earlier), contextlib.redirect_stdout(self.said if hasattr(self, 'said') else io.StringIO()):
+                orders = self.tablet(3187)
+                with mock.patch.object(memory_check, 'test', lambda: {3187: 1286, 2092: 0}[memory_check.gear if orders() else 3187]):
+                    memory_check.begin(lambda test: test(), earlier=earlier)
+                    self.assertEqual(orders(), [])
+                    memory_check.suspect()
+                self.assertEqual((orders(), memory_check.gear, memory_check.left_out()), (['2092'], 2092, (0, 2092)))
+            mock.patch.stopall()
+
+    def test_a_signal_that_wrong_memory_brings_makes_it_slower_and_each_run_doubtful(self):
+        for code in (132, 135, 139):
+            with self.subTest(code=code):
+                orders = self.tablet(3187)
+                with contextlib.redirect_stdout(self.said):
+                    self.assertIs(memory_check.ended(code), True)
+                    for _ in range(2):   # the user may leave the first one for another network
+                        memory_check.begin(None)
+                        self.assertTrue(memory_check.doubtful)
+                self.assertEqual((orders(), memory_check.gear, memory_check.left_out()), (['2092'], 2092, (0, 2092)))
+                self.assertIn('with the DDR at 3187 MHz\nMEMORY DDR asked for 2092 MHz from now on\n', self.said.getvalue())
+
+    def test_other_ends_say_nothing_about_the_memory(self):
+        for code in (None, 0, 1, 137, 143, 245):
+            with self.subTest(code=code):
+                orders = self.tablet(4761)
+                with contextlib.redirect_stdout(self.said):
+                    self.assertIsNone(memory_check.ended(code))
+                    memory_check.begin(None)
+                self.assertEqual((orders(), memory_check.doubtful, memory_check.left_out(), 'ended by' in self.said.getvalue()), ([], False, (0, 0), False))
+
+    def test_one_crash_after_another_ends_at_the_slowest_gear(self):
+        """Each time a new program, which knows nothing but what the counters say."""
+        orders, seen = self.tablet(4761), []
+        with contextlib.redirect_stdout(self.said):
+            for _ in range(5):
+                memory_check.gear, memory_check.settled = 4761, 0
+                seen.append((memory_check.ended(135), memory_check.gear, memory_check.settled))
+        self.assertEqual(seen, [(True, 4224, 4224), (True, 3187, 3187), (True, 2092, 2092), (False, 2092, 2092), (False, 2092, 2092)])
+        self.assertEqual(orders(), ['4224', '3187', '2092'])
+        self.assertIn('no slower gear than 2092 MHz', self.said.getvalue())
+
+    def test_a_crash_without_the_knob_leaves_macos_free(self):
+        self.tablet(4761)
+        with contextlib.redirect_stdout(self.said), mock.patch.object(memory_check, 'SLOWER', '/no/order'):
+            self.assertIs(memory_check.ended(139), False)
+        self.assertEqual((memory_check.gear, memory_check.left_out()), (4761, (0, 0)))
 
     def test_without_the_knob_the_memory_is_tested_all_the_same(self):
         self.assertEqual(self.run_at({4761: 80}, knob=False), (4761, None, [(4761, None)]))

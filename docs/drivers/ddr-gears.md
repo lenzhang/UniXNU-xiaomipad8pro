@@ -24,12 +24,19 @@ The top gear of the firmware (`xbl_config`) is 4761.6 MHz, the same as Android's
 
 ## What we do
 
-* **Maintenance Linux** holds every interconnect vote at the maximum until every consumer in the device tree has a driver
-  (`icc_sync_state`; `CONFIG_FW_DEVLINK_SYNC_STATE_TIMEOUT` is off). That is never so here, and the DDR stays at the top gear. Since W-532 the
-  installer reads `mem` at the start of a run and keeps away from the gear named there. When data comes out wrong it tests the free memory,
-  asks for one gear less, and for another one while the test still finds wrong lines
-  (`tooling/linux-build/memory_check.py`; the always-on processor takes `{class: ddr, res: fixed, val: MHZ}` through
-  `/sys/kernel/debug/qcom_aoss/ddr_frequency_mhz`, until the next start). `/sys/kernel/debug/qcom_stats/ddr_stats` says which gear really ran.
+* **Maintenance Linux** lets no DRAM vote fall below the one that the bootloader left, until every consumer in the device tree has a driver
+  (`icc_sync_state`; `CONFIG_FW_DEVLINK_SYNC_STATE_TIMEOUT` is off), which is never so here. It reads that vote back at its start
+  (`qcom_icc_bcm_get_bw`, `qcom_icc_get_bw`, used for the node `ebi`), so the DDR need not run at the top gear: one tablet stayed at 3187 MHz
+  (GitHub issue #56). Since W-532 the installer reads `mem` at the start of a run and keeps away from the gear named there. When data comes out
+  wrong it tests the free memory, asks for one gear less than the one that ran, and for another one while the test still finds wrong lines, never
+  for a faster one (`tooling/linux-build/memory_check.py`; the always-on processor takes `{class: ddr, res: fixed, val: MHZ}` through
+  `/sys/kernel/debug/qcom_aoss/ddr_frequency_mhz`, until the next start). What was asked for cannot be read back;
+  `/sys/kernel/debug/qcom_stats/ddr_stats` counts the time at each gear, and the installer takes the one that grows.
+* **The installer itself can be what the wrong data hits**: a page table, a pointer or an instruction. Linux then ends it with SIGILL, SIGBUS or
+  SIGSEGV, codes 132, 135 and 139 (GitHub issue #56). When it starts again after one of these it asks for one gear less at once, says so, and each
+  run counts as one with wrong data. That happens once for each such end, so the third one at the latest is at 2092 MHz. There it stays at that gear,
+  says that the memory cannot run any slower and has to be repaired if it stops again, and waits for the user, who may still go on. Killed for
+  want of memory (137) says nothing about the DDR.
 * **macOS** keeps away from it since W-540, see below. Host-tested only.
 
 The LLCC is set up as in Android: all 32 rows of `sun_data` in Xiaomi's `llcc-qcom.ko` and of Linux's `sm8750_data` are the same. Linux has no
@@ -60,7 +67,7 @@ comments and Android's use; not measured). One gear is asked for in two ways:
 | Word | From | Effect |
 | --- | --- | --- |
 | `piano-ddr-skip=MHZ` | Android's mark in `mem` | this one gear is left out, as in Android: the next higher one, for the top gear the next lower one |
-| `piano-ddr-max=MHZ` | the gear at which the memory test of the installation settled, when it is lower than the one it began with | every gear above is left out |
+| `piano-ddr-max=MHZ` | the gear at which the memory test of the installation settled (where no gear was right, the one with the fewest wrong lines), or the one it went to after an end by wrong data; not for the top one | every gear above is left out |
 
 Without a mark and without wrong data there is no word, and the menu is the same byte for byte. An installation that keeps the ESP and an update
 keep the words of an earlier run; a new mark replaces the old one, and of two limits the lower one stays. They stay on the line and never move
