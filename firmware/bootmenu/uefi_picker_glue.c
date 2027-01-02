@@ -44,16 +44,15 @@ void uefi_picker_set_version(enum picker_version which, const CHAR16 *path)
         const CHAR16 *end = path, *build = path;
         while (*path == '/' || *path == '\\')
             ++path;
-        if (end - name > 2 && name[0] == 'v' && name[1] == '-')
+        bool payload = end - name > 2 && name[0] == 'v' && name[1] == '-';
+        if (payload)
             name += 2;
-        else if (*path) {
-            while (build > name && end - build < 8 && hex_digit(build[-1]))
-                --build;
-            if (end - build == 8 && build > name && build[-1] == '-')
-                end = build - 1;
-            else
-                continue;
-        } else
+        while (build > name && end - build < 8 && hex_digit(build[-1]))
+            --build;
+        bool marked = end - build == 8 && build > name && build[-1] == '-';
+        if (marked)
+            end = build - 1;
+        if (!*path || !(payload || marked))     /* a file, or a folder of another kind */
             continue;
         if (name[0] < '0' || name[0] > '9' || (size_t)(end - name) >= sizeof versions[which])
             continue;

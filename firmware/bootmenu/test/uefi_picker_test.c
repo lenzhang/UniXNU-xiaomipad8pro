@@ -733,6 +733,10 @@ static void version_tests(void)
 {
     static const struct scheduled_key confirm[] = {{100, {0, '\r'}}};
     static const struct { const char *path, *version; } paths[] = {
+        /* the installer's (tooling/installer/assembly.py), the marks with and without a letter */
+        {"\\EFI\\UniXNU\\Payloads\\v-1.3.12-0a1b2c3d\\kernel.macho", "1.3.12"},
+        {"EFI/UniXNU/Payloads/v-1.3.11-01234567/kernel.macho", "1.3.11"}, {"Payloads/v-1.3.12-rc1-89abcdef/kernel.macho", "1.3.12-rc1"},
+        {"EFI/UniXNU/Payloads/k273/kernel.macho", NULL}, {"EFI/UniXNU/Payloads/maint-0a1b2c3d4e5f/Image", NULL}, {"v-1.3.12-0a1b2c3d", NULL},
         {"EFI/UniXNU/Payloads/v-1.3.12/kernel.macho", "1.3.12"}, {"\\EFI\\UniXNU\\Payloads\\v-1.3.12-rc1\\kernel.macho", "1.3.12-rc1"},
         {"EFI/UniXNU/Installer/1.3.12-0a1b2c3d/Image", "1.3.12"}, {"\\EFI\\UniXNU\\Installer\\1.3.12-rc2-01234567\\Image", "1.3.12-rc2"},
         {"EFI/UniXNU/Installer/Image", NULL}, {"EFI/UniXNU/v-next/kernel.macho", NULL}, {"v-123456789012345678901234567890/k", NULL},
