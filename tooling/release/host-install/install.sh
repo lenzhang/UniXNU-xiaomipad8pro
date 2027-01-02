@@ -22,9 +22,25 @@ NO_PREFETCH=0
 NO_USB_CACHE=0
 LOG_ONLY=0
 
+# Which release this folder has, for the photo or the copy of this window: "v1.3.12 build a1b2c3d", the build as on the tablet's screen.
+release_label() {
+  manifest="${CACHE_DIR:-$(dirname -- "$IMAGE")/cache}/prebuilt-manifest.json"
+  version=$(sed -n '/^ *"version": *"[0-9A-Za-z.-]*"/{s/^[^:]*: *"\([^"]*\)".*/v\1/p;q;}' "$manifest" 2>/dev/null)
+  build=$(dd if="$IMAGE" bs=4096 count=1 2>/dev/null | LC_ALL=C tr '\000' '\n' |
+          LC_ALL=C sed -n '/piano\.initrd_sha256=[0-9a-f]\{7\}/{s/.*piano\.initrd_sha256=\(.\{7\}\).*/build \1/p;q;}')
+  printf '%s' "$version${version:+${build:+ }}$build"
+}
+
+# The last line of every failure.
+print_release() {
+  label=$(release_label)
+  [ -z "$label" ] || printf '       版本 Version: %s\n' "$label" >&2
+}
+
 print_banner() {
+  label=$(release_label)
   printf '%s\n' '================================================================'
-  printf '%s\n' '  Xiaomi Pad 8 Pro (piano) · macOS Installer Launcher'
+  printf '%s\n' "  Xiaomi Pad 8 Pro (piano) · macOS Installer Launcher${label:+ · $label}"
   printf '%s\n' '  © lenzhang · © yzddmr6'
   printf '%s\n' '================================================================'
 }
@@ -63,6 +79,7 @@ die() {
   for line in "$@"; do
     printf '       %s\n' "$line" >&2
   done
+  print_release
   exit 1
 }
 
@@ -1463,6 +1480,7 @@ elif [ "$DEV_COUNT" -gt 1 ]; then
   printf '       More than one tablet is connected. Nothing was written to the tablet: disconnect the others, or name one with the -s option.\n' >&2
   printf '%s\n' "$DEVICES" | sed 's/^/       - /' >&2
   printf '       示例：./install.sh -s <serial>\n' >&2
+  print_release
   exit 1
 else
   SELECTED_SERIAL="$DEVICES"

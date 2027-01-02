@@ -51,6 +51,7 @@ set "PY_CMD="
 set "PY_ARG="
 set "TMP_OUT=%TEMP%\piano-install-%RANDOM%-%RANDOM%.tmp"
 set "EXIT_CODE=0"
+set "RELEASE="
 
 :parse_args
 if "%~1"=="" goto :args_done
@@ -695,9 +696,22 @@ set "PIANO_HOST_SERIAL="
 set "PIANO_HOST_PORT="
 goto :eof
 
+rem Which release this folder has, for the photo of this window: "v1.3.12 build a1b2c3d", the build as on the tablet's screen.
+:find_release
+if defined RELEASE goto :eof
+for /f "usebackq delims=" %%V in (`powershell.exe -NoProfile -Command "$e = @(); try { $c = $env:CACHE_DIR; if (-not $c) { $c = [IO.Path]::Combine([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($env:IMAGE)), 'cache') }; $v = (ConvertFrom-Json ([IO.File]::ReadAllText([IO.Path]::Combine($c, 'prebuilt-manifest.json')))).version; if ($v -match '\A[0-9A-Za-z.-]+\z') { $e += 'v' + $v } } catch {}; try { $f = [IO.File]::OpenRead($env:IMAGE); $b = New-Object byte[] 4096; [void]$f.Read($b, 0, 4096); $f.Close(); if ([Text.Encoding]::ASCII.GetString($b) -match 'piano\.initrd_sha256=([0-9a-f]{7})') { $e += 'build ' + $matches[1] } } catch {}; $e -join ' '" 2^>nul`) do set "RELEASE=%%V"
+goto :eof
+
+:print_release
+call :find_release
+if defined RELEASE echo        版本 Version: %RELEASE%
+goto :eof
+
 :print_banner
+call :find_release
 echo ================================================================
 echo   Xiaomi Pad 8 Pro ^(piano^) · macOS Installer Launcher
+if defined RELEASE echo   版本 Version: %RELEASE%
 echo   © lenzhang · © yzddmr6
 echo ================================================================
 goto :eof
@@ -802,6 +816,7 @@ set "%~1=%TRIM_TMP%"
 goto :eof
 
 :cleanup
+if not "%EXIT_CODE%"=="0" call :print_release
 if exist "%TMP_OUT%" del /f /q "%TMP_OUT%" >nul 2>&1
 endlocal & exit /b %EXIT_CODE%
 

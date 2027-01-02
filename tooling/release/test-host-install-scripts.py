@@ -159,7 +159,7 @@ class HostInstallTest(unittest.TestCase):
             # Build a minimal PATH containing standard POSIX utilities but no fastboot binary.
             clean_bin = self.root / 'no-fb-bin'
             clean_bin.mkdir(exist_ok=True)
-            for tool in ('sh', 'awk', 'sed', 'tr', 'dirname', 'basename', 'shasum', 'sha256sum', 'cat', 'pwd', 'env', 'python3'):
+            for tool in ('sh', 'awk', 'sed', 'tr', 'dirname', 'basename', 'shasum', 'sha256sum', 'cat', 'pwd', 'env', 'python3', 'dd'):
                 found = shutil.which(tool)
                 if found:
                     link = clean_bin / tool
@@ -258,6 +258,30 @@ class HostInstallTest(unittest.TestCase):
         skipped = self.run_sh('--skip-sha256')
         self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
         self.assertIn(['-s', 'TESTDEV1', 'boot', str(self.image)], self.read_log())
+
+    def test_04b_the_start_and_every_failure_say_which_release_it_is(self):
+        """W-643: a photo of the window is enough. The build is the one the tablet's screen shows."""
+        label = 'v1.3.12-rc1 build 0a1b2c3'
+        self.image.write_bytes(b'ANDROID!'.ljust(64, b'\0') + b'piano.installer=1 piano.initrd_sha256=' + b'0a1b2c3d' * 8 + b' quiet\0' + bytes(8192))
+        cache = self.dist / 'cache'
+        cache.mkdir()
+        (cache / 'prebuilt-manifest.json').write_text(json.dumps({'archives': {'kernel': {'bytes': 1}}, 'version': '1.3.12-rc1'}, indent=2))
+        self.assertIn(label, self.run_sh('--help').stdout.splitlines()[1])
+        for devices, args in ((['TESTDEV1'], ()), (['TESTDEV1', 'TESTDEV2'], ('--skip-sha256',)), ([], ('--skip-sha256',))):
+            self.set_state({'devices': devices, 'props': {'*': {'product': 'piano', 'unlocked': 'yes', 'current-slot': 'a'}}})
+            failed = self.run_sh('--no-prefetch', *args)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(label, failed.stdout.splitlines()[1])
+            self.assertEqual(failed.stderr.splitlines()[-1], f'       版本 Version: {label}')
+        (cache / 'prebuilt-manifest.json').unlink()
+        self.assertTrue(self.run_sh('--no-prefetch').stderr.endswith('版本 Version: build 0a1b2c3\n'))
+        self.image.unlink()   # nothing to read it from: no line, and no error of its own
+        self.assertNotIn('Version', self.run_sh().stderr)
+        text = INSTALL_CMD.read_text('utf-8')
+        self.assertIn('\n:cleanup\nif not "%EXIT_CODE%"=="0" call :print_release\n', text)
+        self.assertIn('\n:print_banner\ncall :find_release\n', text)
+        self.assertIn("'prebuilt-manifest.json')))).version", text)
+        self.assertIn('piano\\.initrd_sha256=([0-9a-f]{7})', text)
 
     def test_05_zero_devices(self):
         self.set_state({'devices': [], 'props': {}})
