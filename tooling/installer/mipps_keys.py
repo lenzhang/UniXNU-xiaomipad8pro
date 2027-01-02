@@ -59,9 +59,10 @@ def addresses(code, base):
 
 
 def currents(data, at):
-    """The plaintext table begins AT: four (index, mA) pairs."""
-    return at + 32 <= len(data) and all(1 <= index <= 64 and 0 < ma <= 6000 and ma % 100 == 0
-                                        for index, ma in struct.iter_unpack('<II', data[at:at + 32]))
+    """The plaintext handshake table begins AT: four (command, timeout-ms) pairs (ChargeMipps.h: command number, then timeout ms).
+    The command number is one byte; HyperOS OS4 opens the table with command 254, so the ceiling is 255, not 64 (OS3 stays <= 8)."""
+    return at + 32 <= len(data) and all(1 <= command <= 255 and 0 < ms <= 6000 and ms % 100 == 0
+                                        for command, ms in struct.iter_unpack('<II', data[at:at + 32]))
 
 
 def locate(elf):

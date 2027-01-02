@@ -92,9 +92,10 @@ def made_up_entries(count):
             for i in range(count)]
 
 
-def batterysecret_elf(entries, *, others=3, gear=True, seeds_taken=True, keys_taken=True, pairs=False, adrp=False):
+def batterysecret_elf(entries, *, others=3, gear=True, table=None, seeds_taken=True, keys_taken=True, pairs=False, adrp=False):
     """A 64-bit ELF laid out as OS3.0.303's batterysecret: .data is flags, OTHERS 32-byte secrets that are no MiPPS keys, the seeds, the
-    keys, the (index, mA) table; .text takes the address of each. pairs: seed and key in turn instead."""
+    keys, the (command, timeout-ms) handshake table; .text takes the address of each. pairs: seed and key in turn instead.
+    table: the handshake pairs (default an OS3 opening; pass an OS4 one starting (254, 500) to cover the raised ceiling)."""
     base, code_at = 0x10000, 0x4000
     data = bytes([0xff] * 8 + [0x00] * 16)
     at = []
@@ -107,7 +108,8 @@ def batterysecret_elf(entries, *, others=3, gear=True, seeds_taken=True, keys_ta
         at += [len(data)] * keys_taken
         data += b''.join(k for _, k in entries)
     at.append(len(data))
-    data += b''.join(struct.pack('<II', *pair) for pair in ((2, 500), (3, 1000), (4, 1500), (5, 2500), (6, 1000))) if gear else bytes(40)
+    gears = table if table is not None else ((1, 500), (3, 1000), (4, 1500), (5, 2500), (6, 1000))
+    data += b''.join(struct.pack('<II', *pair) for pair in gears) if gear else bytes(40)
     code = b''
     for where in at:
         pc, target = code_at + len(code), base + where
@@ -381,7 +383,8 @@ class Android(unittest.TestCase):
         import mipps_keys
         target = self.root / 'work/mipps-keys.bin'
         self.assertIsNone(mipps_keys.build(self.shell, target))   # no batterysecret
-        for count, more in ((10, {}), (10, {'adrp': True}), (1, {}), (mipps_keys.MAX_ENTRIES, {}), (10, {'others': 0})):
+        for count, more in ((10, {}), (10, {'adrp': True}), (1, {}), (mipps_keys.MAX_ENTRIES, {}), (10, {'others': 0}),
+                            (10, {'table': ((254, 500), (2, 500), (3, 1000), (4, 1500), (5, 2500))})):   # HyperOS OS4 opens at command 254
             with self.subTest(count=count, **more):
                 entries = made_up_entries(count)
                 self.put('vendor_a/bin/batterysecret', batterysecret_elf(entries, **more))
