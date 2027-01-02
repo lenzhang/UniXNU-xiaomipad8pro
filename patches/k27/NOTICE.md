@@ -126,6 +126,7 @@ POSSIBILITY OF SUCH DAMAGE.
 - 0241 A program's signed pointer is checked without a trap. yzddmr6/onepluspad-2pro-macos [`8f4911fb`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/8f4911fbf1dc81de8ded04777ffabff7de4f35bb), `arm64-check-a-program-s-signed-pointers-without-trapping.patch`. APSL-2.0, 2026 yzddmr6 and contributors.
 - 0242 What a program writes past a mapped file's end is clean once synced. yzddmr6/onepluspad-2pro-macos [`7382ae60`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/7382ae606027326489fbb870d8b1f0056b5e12bf), the change to its patch of 16 KiB pages for programs; `tooling/k27/user-pages/test_page_ends.c` as of that commit (BSD-2-Clause-Patent). APSL-2.0, 2026 yzddmr6 and contributors.
 - 0243 A compressed file that could not be read is asked again. GuangYiDing/OPPO-Pad-Mini-macOS-Release [pull request 522](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/522) (APSL-2.0, 2026-2027 GuangYiDing and contributors), open when it was read; the comments are ours.
+- 0244 External power ends the low battery condition. yzddmr6/onepluspad-2pro-macos [`fb8f5aa1`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/fb8f5aa1b41fcd0dc588c422f5bfd74ee7369a8f), `pmrd-external-power-ends-the-low-battery-condition.patch`. APSL-2.0, 2026 yzddmr6 and contributors.
 
 yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 

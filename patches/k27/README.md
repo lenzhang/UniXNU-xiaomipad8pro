@@ -816,3 +816,5 @@ here too. Host test with the kernel's own code and controls: `tooling/k27/test-k
   on it before. Pages further out are refused as they were. OnePlus `7382ae60`; test in `test-k27-user-pages.py`.
 - [0243](0243-k27-a-compressed-file-that-could-not-be-read-is-asked-again.patch): a failed read of a compressed file's flags or header is done again, up to four times, and never kept. Before, the file was
   empty for everybody until its vnode went. `sysctl kern.decmpfs_failed_looks` counts the failures. OPPO pull request 522, open there.
+- [0244](0244-k27-external-power-ends-the-low-battery-condition.patch): a connected charger ends the low battery condition, which only a completed sleep ended. Hazard: battery; PianoPower sets the
+  condition again when the cells are empty and the charger is gone, and 0188 still ends a sleep that the charger overtakes. OnePlus `fb8f5aa1`.
