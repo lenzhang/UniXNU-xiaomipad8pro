@@ -151,8 +151,9 @@ checkout of its own, sends nothing, and writes `DIST` only after the release gat
 - **Where things come from:** the drivers, the userland, the device tree, the selector, the installer's programs and its interface are
   built from the commit. `[release]` of `private/pipeline/site.toml` names the rest; the head of the script says what each line is for.
 - **The set before this one** (`base`) gives the parts of Maintenance Linux that are not ours. When a file that defines them has changed
-  (`build-environment`, `environment.lock.toml`, the Linux patches), the command stops and names it; then `installer.img` has to be made
-  with `tooling/installer/build-environment` and Docker.
+  (`build-environment`, `environment.lock.toml`, the Linux patches), the command stops and names it. Then an `installer.img` has to
+  be made from that commit with `tooling/installer/build-environment` and Docker, and given with `--environment IMG`. It has to pass the
+  same test, and the log names every file in it that is not as in the base. The sets after that one have it from their base.
 - **The kernel** is the finished archive or a finished `daily-kernel.sh` build. The command stops when its patches are not the commit's.
 - **A test build needs its own version.** A tablet that misses a file of its set fetches the published one of the same version, without
   an error. So a published version stays with its commit, and a test build gets an `-rcN` of its own, which is in its address too.

@@ -4,6 +4,7 @@
 """Host test of build-release: which version a commit may get, the initramfs writer, and what may not be in a public set.
 
 The parts themselves are checked by the build: the release gate and the rehearsal run in it."""
+import contextlib
 import getpass
 import gzip
 import hashlib
@@ -60,6 +61,7 @@ class Versions(unittest.TestCase):
         self.base = self.tmp / 'base'
         self.base.mkdir()
         (self.base / 'prebuilt-manifest.json').write_text(json.dumps(dict(version='1.3.9', commit=self.first)))
+        (self.base / 'installer.img').touch()
         rows = [f'{name} = "{self.base}"' for name in build.SETTINGS if name != 'work'] + [f'work = "{self.tmp / "work"}"']
         self.site = self.tmp / 'site.toml'
         self.site.write_text('\n'.join([f'repo = "{self.repo}"', f'work = "{self.tmp / "pipeline"}"', '[release]', *rows]) + '\n')
@@ -74,10 +76,12 @@ class Versions(unittest.TestCase):
         self.git('commit', '-q', '--allow-empty', '-m', version)
         return self.git('rev-parse', 'HEAD')
 
-    def release(self, rev, version=None, out='out'):
+    def made(self, rev, version=None, out='out', environment=None):
         from argparse import Namespace
-        made = build.Release(Namespace(site=self.site, rev=rev, version=version, out=self.tmp / out))
-        return made.version
+        return build.Release(Namespace(site=self.site, rev=rev, version=version, out=self.tmp / out, environment=environment))
+
+    def release(self, *args, **options):
+        return self.made(*args, **options).version
 
     def test_a_published_version_stays_with_its_commit(self):
         self.assertEqual(self.release(self.first), '1.3.9')
@@ -112,6 +116,34 @@ class Versions(unittest.TestCase):
         self.site.write_text(self.site.read_text().replace('uefi = ', 'other = '))
         with self.assertRaisesRegex(build.Red, r'\[release\] has no uefi'):
             self.release(self.first)
+
+    def test_another_environment_passes_the_same_test(self):
+        name = 'tooling/installer/build-environment'
+        (self.repo / name).parent.mkdir(parents=True)
+        (self.repo / name).write_text('new')
+        self.git('add', name)
+        new = self.commit('1.3.10')
+
+        def image(path, text, program):
+            files = {build.SOURCE + name: (0o100644, text), 'bin': (0o40755, b''), 'bin/touch': (0o100755, program)}
+            path.write_bytes(boot_image(lzma.compress(build.write_newc(files), check=lzma.CHECK_CRC32)))
+            return path
+        image(self.base / 'installer.img', b'old', b'1')
+        stale, right = image(self.tmp / 'stale.img', b'older', b'2'), image(self.tmp / 'right.img', b'new', b'2')
+        for environment in (None, stale):   # the base's, or one that is not of this commit either
+            made = self.made(new, environment=environment)
+            made.src = self.repo
+            with self.assertRaisesRegex(build.Red, f'not the installer\'s environment of this commit: {name}'):
+                made.installer()
+        made = self.made(new, environment=right)
+        made.src = self.repo
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), self.assertRaises(Exception) as stopped:
+            made.installer()   # past the test; this repository has no more to pack
+        self.assertNotIsInstance(stopped.exception, build.Red)
+        self.assertRegex(said.getvalue(), r'not as in v1\.3\.9: bin/touch \(changed\)\n')
+        with self.assertRaisesRegex(build.Red, 'the environment: no '):
+            self.made(new, environment=self.tmp / 'none.img')
 
 
 class Initramfs(unittest.TestCase):

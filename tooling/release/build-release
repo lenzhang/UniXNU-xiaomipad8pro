@@ -14,7 +14,8 @@ Everything is made from REV, except what [release] of the pipeline's site file (
 
   base           the release set before this one. The programs of Maintenance Linux that are not from this repository (Ubuntu's packages, the
                  Linux kernel and modules, apfs.ko) come out of its installer.img, and the addon rows of the userland out of its archives.
-                 Both only while the sources that define them are the same in REV and in that image; else the build stops.
+                 Both only while the sources that define them are the same in REV and in that image; else the build stops, and wants
+                 --environment: an installer.img that tooling/installer/build-environment made from them. Every later set has it from its base.
   kernel         a piano-prebuilt-kernel.tar.zst, taken byte for byte, or the K27_BUILD_ROOT of a finished daily-kernel.sh. Its record
                  has to have REV's patches.
   kernel_baseline  the baseline patches (K27_BASELINE_DIR), to read REV's patch plan
@@ -131,7 +132,7 @@ def write_newc(members):
 def split_boot(image):
     """(gzip kernel, ramdisk, device tree, load addresses, command line) of an Android v2 boot image with 4096-byte pages."""
     if image[:8] != b'ANDROID!' or struct.unpack_from('<I', image, 36)[0] != 4096 or struct.unpack_from('<I', image, 40)[0] != 2:
-        raise Red('the base\'s installer.img is no Android v2 boot image')
+        raise Red('the environment\'s installer.img is no Android v2 boot image')
     sizes = [struct.unpack_from('<I', image, at)[0] for at in (8, 16, 24, 1632, 1648)]   # kernel, ramdisk, second, recovery dtbo, dtb
     parts, at = [], 4096
     for size in sizes:
@@ -246,6 +247,12 @@ def leaks(dist, private, keys, known, tracked, names=None):
 
 # ---- the build --------------------------------------------------------------------------------------------------------------------
 
+def other_files(members, before):
+    """What in MEMBERS is not as in BEFORE, without the repository's own sources: one line a file."""
+    names = sorted(name for name in members.keys() | before.keys() if not name.startswith(SOURCE) and members.get(name) != before.get(name))
+    return [f'{name} ({"gone" if name not in members else "new" if name not in before else "changed"})' for name in names]
+
+
 class Release:
     def __init__(self, args):
         self.site = Site(args.site)
@@ -256,6 +263,7 @@ class Release:
         for name, path in self.set.items():
             if name != 'work':
                 need(path, f'[release] {name}')
+        self.environment = need(args.environment or self.set['base'] / 'installer.img', 'the environment').resolve()
         self.commit = commit_of(self.site.repo, args.rev)
         self.out = args.out.resolve()
         if self.out.exists() and any(self.out.iterdir()):
@@ -509,18 +517,24 @@ class Release:
         self.prebuilt.seal(self.dist, self.commit)
 
     def installer(self):
-        """installer.img: the base's environment with this commit's programs, interface and sources, for exactly these archives."""
-        kernel, ramdisk, tree, addresses, line = split_boot((self.base / 'installer.img').read_bytes())
+        """installer.img: the environment of the base, or of --environment, with this commit's programs, interface and sources, for exactly
+        these archives."""
+        kernel, ramdisk, tree, addresses, line = split_boot(self.environment.read_bytes())
         raw = lzma.decompress(ramdisk)
         members = read_newc(raw)
         if write_newc(members) != raw:
-            raise Red('the base\'s initramfs does not pack again to the same bytes')
+            raise Red(f'{self.environment}: its initramfs does not pack again to the same bytes')
         if other := changed_environment(members, self.src):
-            raise Red(f'the installer\'s environment changed since v{self.base_manifest["version"]}: {", ".join(other[:8])}. Make an installer.img '
-                      'with tooling/installer/build-environment (Docker) and put it in a copy of the base')
+            raise Red(f'{self.environment} is not the installer\'s environment of this commit: {", ".join(other[:8])}. Make an installer.img '
+                      'with tooling/installer/build-environment (Docker) and give it with --environment')
+        if self.environment != (self.base / 'installer.img').resolve():
+            old = split_boot((self.base / 'installer.img').read_bytes())
+            log(f'environment {self.environment}; not as in v{self.base_manifest["version"]}: '
+                + ', '.join([name for name, a, b in (('the kernel', kernel, old[0]), ('the device tree', tree, old[2])) if a != b]
+                            + other_files(members, read_newc(lzma.decompress(old[1])))))
         made = runpy.run_path(str(self.src / 'tooling/installer/build-environment'))
         if line.rsplit(' ', 1)[0] != made['CMDLINE'] or addresses != made['ADDRESSES']:
-            raise Red('the base\'s installer.img has another command line or other addresses than build-environment gives it')
+            raise Red(f'{self.environment} has another command line or other addresses than build-environment gives it')
         members = {name: value for name, value in members.items() if not name.startswith(SOURCE)}
         files = {}
         for path in made['source_files']():
@@ -531,14 +545,14 @@ class Release:
         files[identity] = files[identity][0], files[identity][1].replace(mark, f"ARCHIVED = '{self.commit}'".encode())
         for source, target in SCRIPTS.items():
             if target not in members:
-                raise Red(f'the base\'s installer.img has no {target}')
+                raise Red(f'{self.environment} has no {target}')
             files[target] = members[target][0], (self.src / 'tooling/installer' / source).read_bytes()
         address = f'{self.prebuilt.DEFAULT_RELEASE_BASE}/v{self.version}'
         macos = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, "tooling/installer"); import macos_release; print(macos_release.release())'],
                                cwd=self.src, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
         about = json.loads(members['etc/piano-installer.json'][1]) | dict(version=self.version, url=f'{address}/installer.img')
         if about['dtb_sha256'] != digest(tree) or about['kernel_sha256'] != digest(gzip.decompress(kernel)):
-            raise Red('the base\'s installer.img has another kernel or device tree than it says')
+            raise Red(f'{self.environment} has another kernel or device tree than it says')
         release = dict(version=self.version, macos=macos, archive_sizes=made['archive_sizes'](self.dist / self.prebuilt.SUMS_NAME), assets=address)
         for name, data in (('opt/piano/release.json', json.dumps(release) + '\n'), ('etc/piano-installer.json', json.dumps(about, indent=2) + '\n'),
                            ('opt/piano/prebuilt.sha256', (self.dist / self.prebuilt.SUMS_NAME).read_text())):
@@ -609,7 +623,7 @@ class Release:
         self.out.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(self.dist, self.out)
         write_json(self.work / 'built.json', dict(version=self.version, commit=self.commit, out=str(self.out), seconds=round(time.time() - started),
-                                                  inputs={name: str(path) for name, path in self.set.items()}))
+                                                  inputs={name: str(path) for name, path in self.set.items()} | dict(environment=str(self.environment))))
         print((self.out / 'SHA256SUMS').read_text(), end='')
         log(f'v{self.version} of {self.commit[:9]} is in {self.out} ({time.time() - started:.0f} s; logs and the trial link: {self.work})')
 
@@ -625,6 +639,8 @@ def main():
     parser.add_argument('--rev', required=True, help='the commit, in the main checkout')
     parser.add_argument('--out', type=Path, required=True, help='a new folder for the set')
     parser.add_argument('--version', help='the version of a test build: N.N.N-rcN')
+    parser.add_argument('--environment', type=Path, metavar='IMG', help='an installer.img of build-environment, when a file that defines '
+                        'the environment has changed since the base (default: the base\'s installer.img)')
     parser.add_argument('--site', type=Path, help='the site file (default: private/pipeline/site.toml of the main checkout)')
     Release(parser.parse_args()).build()
 
