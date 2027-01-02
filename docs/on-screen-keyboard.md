@@ -65,7 +65,7 @@ the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm whole, or 10.2 x 10
   three fifths of the key for one kind of key (read in UIKitCore 27.2.1). Up to v1.3.7 it was 1.5 to 2.5 mm, which a finger that
   rolls while it lifts reaches, so fast typing gave symbols (`W-580`). With two fingers on one key only the later one's way counts.
 - Two-finger pinch-in on the keyboard shrinks it into a draggable **Floating Mini Keyboard** (~410 pt wide with a bottom grabber bar
-  and right-corner expand button, clamped inside `visibleFrame` across rotations); two-finger pinch-out or tapping the expand button
+  and right-corner expand button, clamped inside `visibleFrame` across rotations, and where the user left it after a restart); two-finger pinch-out or tapping the expand button
   restores full-width docked mode. `PianoMonitor` and scripts can also switch modes via distributed or Darwin notification
   `com.piano.osk.setMode` (or `com.unixnu.piano-osk.mode`) accepting string names (`docked`, `split`, `floating`, `collapsed`,
   `toggle`, `restore`, `pill-on`, `pill-off`) and numeric codes (`0` = docked, `1` = split, `2` = floating, `3` = collapsed), and

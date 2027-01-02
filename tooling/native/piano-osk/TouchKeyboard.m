@@ -172,6 +172,8 @@ static Keyboard *keyboard;
     split = [NSUserDefaults.standardUserDefaults boolForKey:@"split"];
     floating = [NSUserDefaults.standardUserDefaults boolForKey:@"floating"];
     quickPillEnabled = ![NSUserDefaults.standardUserDefaults boolForKey:@"quickPillOff"];
+    floatingFrame = NSRectFromString([NSUserDefaults.standardUserDefaults stringForKey:@"floatingFrame"] ?: @"");
+    hasFloatingFrame = !NSIsEmptyRect(floatingFrame);
     [self syncExternalPreferences];
     [self publishExternalPreferences];
 
@@ -493,6 +495,11 @@ static Keyboard *keyboard;
 
 #pragma mark Floating Pinch & Drag Delegates
 
+// Where the user put it, for the next start, which clamps it to the screen it finds.
+- (void)keepFloatingFrame {
+    [NSUserDefaults.standardUserDefaults setObject:NSStringFromRect(floatingFrame) forKey:@"floatingFrame"];
+}
+
 - (void)pinch:(BOOL)shrink on:(TouchBoard *)board center:(NSPoint)screenCenter {
     (void)board;
     if (rise.mode == OSK_ALWAYS || focus.away) return;
@@ -506,6 +513,7 @@ static Keyboard *keyboard;
             const TouchRect f = touch_mini_frame_around((float)screenCenter.x, (float)screenCenter.y, rectToTouch(screen.visibleFrame));
             floatingFrame = rectFromTouch(f);
             hasFloatingFrame = YES;
+            [self keepFloatingFrame];
         }
         [self publishExternalPreferences];
         [self settleAfter:0];
@@ -523,7 +531,6 @@ static Keyboard *keyboard;
 }
 
 - (void)dragFloatingBy:(NSPoint)delta ended:(BOOL)ended {
-    (void)ended;
     if (!floating || rise.mode == OSK_ALWAYS) return;
     NSScreen *screen = [self builtinScreen];
     if (!screen) return;
@@ -535,6 +542,7 @@ static Keyboard *keyboard;
     hasFloatingFrame = YES;
     lastVisibleFrame = screen.visibleFrame;
     if (shown) [panels[0] setFrame:floatingFrame display:YES];
+    if (ended) [self keepFloatingFrame];
 }
 
 #pragma mark Keys

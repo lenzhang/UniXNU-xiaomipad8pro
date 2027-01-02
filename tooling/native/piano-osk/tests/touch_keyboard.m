@@ -39,7 +39,7 @@ static IOReturn takeReport(const uint8_t *report, CFIndex length) {
 @implementation NoServer
 - (instancetype)initWithName:(NSString *)name bundleIdentifier:(NSString *)identifier { (void)name, (void)identifier; return [self init]; }
 @end
-static NSMutableDictionary<NSString *, NSNumber *> *hostDefaults;
+static NSMutableDictionary<NSString *, id> *hostDefaults;
 static NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, id> *> *hostCfPrefs;
 static void hostCFPrefsSet(CFStringRef key, CFPropertyListRef value, CFStringRef appID) {
     if (!key || !appID) return;
@@ -68,13 +68,17 @@ static Boolean hostCFPrefsSync(CFStringRef appID) { (void)appID; return true; }
 + (instancetype)standardUserDefaults;
 - (BOOL)boolForKey:(NSString *)key;
 - (void)setBool:(BOOL)value forKey:(NSString *)key;
+- (NSString *)stringForKey:(NSString *)key;
+- (void)setObject:(id)value forKey:(NSString *)key;
 @end
 @implementation NoDefaults
 + (instancetype)standardUserDefaults { return [self new]; }
 - (BOOL)boolForKey:(NSString *)key { return [hostDefaults[key] boolValue]; }
-- (void)setBool:(BOOL)value forKey:(NSString *)key {
+- (NSString *)stringForKey:(NSString *)key { return hostDefaults[key]; }
+- (void)setBool:(BOOL)value forKey:(NSString *)key { [self setObject:@(value) forKey:key]; }
+- (void)setObject:(id)value forKey:(NSString *)key {
     if (!hostDefaults) hostDefaults = [NSMutableDictionary new];
-    hostDefaults[key] = @(value);
+    hostDefaults[key] = value;
 }
 @end
 static BOOL hostLocked;
@@ -276,6 +280,7 @@ static unsigned placed, rightPlaced;
 @end
 @implementation TestScreen
 @end
+static TestScreen *startScreen;  // of a keyboard that has none of its own yet
 @interface TestKeyboard : Keyboard
 @property(strong) TestScreen *testScreen;
 @property BOOL ownLayout;   // the layout of the test stays when this computer's input source changes meanwhile
@@ -285,7 +290,7 @@ static unsigned placed, rightPlaced;
 @end
 @implementation TestKeyboard
 - (void)sourceChanged { if (!self.ownLayout) [super sourceChanged]; }
-- (NSScreen *)builtinScreen { return (NSScreen *)self.testScreen ?: [super builtinScreen]; }
+- (NSScreen *)builtinScreen { return (NSScreen *)(self.testScreen ?: startScreen) ?: [super builtinScreen]; }
 @end
 
 @interface FakeTextClient : NSObject <IMKTextInput>
@@ -756,6 +761,37 @@ static void testPenWrites(Keyboard *k) {
     assert(k.isShown);
     [k leave:controller];
     down();
+}
+
+// The floating keyboard is where the user left it when the keyboard's process starts again, and on a screen turned meanwhile still whole.
+static void testFloatingPlaceKept(void) {
+    NSDictionary *const before = [hostDefaults copy];
+    TestScreen *s = startScreen = [TestScreen new];
+    s.frame = s.visibleFrame = NSMakeRect(0, 0, 1600, 1068);
+    TestKeyboard *(^const start)(void) = ^{
+        TestKeyboard *one = [TestKeyboard new];
+        sendMode(OSK_HARDWARE);
+        if (!one.isShown) [one toggle];
+        assert(one.isShown && one.isFloating);
+        return one;
+    };
+    [hostDefaults removeObjectForKey:@"floatingFrame"];
+    hostDefaults[@"floating"] = @YES;
+    hostCfPrefs = nil;
+    TestKeyboard *first = start();
+    const NSRect new = first.window.frame;
+    [first dragFloatingBy:NSMakePoint(-300, 200) ended:NO];
+    assert(!hostDefaults[@"floatingFrame"]);   // written once for a drag
+    [first dragFloatingBy:NSZeroPoint ended:YES];
+    const NSRect left = first.window.frame;
+    assert(!NSEqualRects(left, new) && hostDefaults[@"floatingFrame"]);
+    assert(NSEqualRects(start().window.frame, left));
+    s.frame = s.visibleFrame = NSMakeRect(0, 0, 1068, 1600);
+    assert(NSContainsRect(s.frame, start().window.frame));
+    hostDefaults[@"floatingFrame"] = @"no place";
+    assert(NSContainsRect(s.frame, start().window.frame));
+    hostDefaults = [before mutableCopy];
+    startScreen = nil;
 }
 
 // Fingers on the glass as the system brings them: each to the window under it, in an event of its own. AppKit's own manager is asked
@@ -1420,6 +1456,7 @@ int main(void) {
         testFloatingPinchFlicksAndPill(k, abc);
         testLoginWindowAndLockedStart();
         testLoginWindowPlace();
+        testFloatingPlaceKept();
         puts("touch keyboard PASS");
     }
     return 0;
