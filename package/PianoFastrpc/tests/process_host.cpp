@@ -1004,7 +1004,7 @@ static void readImports() {
     CHECK_EQ(pf_uc_free_buffer(a.uc, w), 0);
     CHECK_EQ(pf_uc_import_release(a.uc, a.file), 0);
     CHECK_EQ(pf_uc_import_release(a.uc, a.file), EINVAL);
-    CHECK_EQ(procshim::readImports, 0);
+    CHECK(eventually([] {return !procshim::readImports;}));
     a.close();
     CHECK_EQ(a.import(fd), ENOTCONN);
     CHECK_EQ(pf_uc_window_map(a.uc, a.file, 0, 4096, &fd, &at), ENOTCONN);
@@ -1124,7 +1124,7 @@ static void sharedImports() {
         CHECK_EQ(windowsOf(a, a.file), 0);
         // Any session can release it, and then it is gone for all of them.
         CHECK_EQ(pf_uc_import_release(c.uc, a.file), 0);
-        CHECK_EQ(procshim::readImports, 0);
+        CHECK(eventually([] {return !procshim::readImports;}));   // a call's hold ends on the DSP's thread, after its caller has the answer
         for (ReadClient *const each : all) {
             CHECK_EQ(pf_uc_import_release(each->uc, a.file), EINVAL);
             CHECK_EQ(pf_uc_window_map(each->uc, a.file, 0, 4096, &fd, &at), EINVAL);
@@ -1166,9 +1166,9 @@ static void sharedImports() {
         CHECK_EQ(pf_uc_import_release(b.uc, a.file), EBUSY);
         CHECK_EQ(pf_uc_free_buffer(b.uc, later), 0);
         if (!killed) CHECK_EQ(pf_uc_import_release(b.uc, a.file), 0);
-        CHECK_EQ(procshim::readImports, killed);
+        CHECK(eventually([killed] {return procshim::readImports == killed;}));
         b.close();                                           // the last one: what nobody released goes too
-        CHECK_EQ(procshim::readImports, 0);
+        CHECK(eventually([] {return !procshim::readImports;}));
         CHECK(!gImportSets);
         ReadClient next(a);                                  // the same process opens again: nothing is left of the old set
         CHECK_EQ(pf_uc_window_map(next.uc, a.file, 0, 4096, &fd, &at), EINVAL);
