@@ -30,7 +30,7 @@ extern "C" {
 #define PF_UC_SEL_END_PROCESS 10u    /* only success fences DSP access and pending cache invalidations */
 #define PF_UC_SEL_IMPORT 11u         /* zero-copy import of the caller's wired pages; returns a buffer handle */
 #define PF_UC_SEL_IMPORT_READ 12u    /* wires a range for reading and builds its tables; returns an import id, takes no DSP addresses */
-#define PF_UC_SEL_IMPORT_RELEASE 13u /* ends an import (PfDspFreeIn with its id); busy while it has a window */
+#define PF_UC_SEL_IMPORT_RELEASE 13u /* ends an import (PfDspFreeIn with its id); busy while it has a window in any connection of the process */
 #define PF_UC_SEL_WINDOW_MAP 14u     /* maps a span of an import into the DSP's space; returns a buffer handle, FREE unmaps it */
 #define PF_UC_MAX_ARGS 32u
 

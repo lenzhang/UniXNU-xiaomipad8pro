@@ -41,7 +41,7 @@ static inline int pf_uc_method_index(uint32_t selector)
 #define PF_UC_INVOKE_MS 10000u        /* an ordinary invoke's wait: the unsigned shell's close teardown holds its
                                       * control thread for seconds without answering (ANA-fn-fastrpc-e0201) */
 #define PF_UC_BUFFERS 64u             /* buffers per client: handles 1..64, which are also the DSP's fd numbers */
-#define PF_UC_IMPORTS 64u             /* read-only imports per client: one bit each in PfClient::importing */
+#define PF_UC_IMPORTS 128u            /* read-only imports per process, for all its clients together (PfImportSet) */
 #define PF_UC_IMPORT_BASE 0x10000     /* the first import's id. No id is a buffer handle, so a mix-up is EINVAL */
 
 #ifdef __cplusplus
@@ -49,8 +49,16 @@ class IOMemoryDescriptor;
 
 struct PfKernArg;   // PianoFastrpcInline.h
 struct PfClient;
-PfClient *pf_uc_open();
-/* Ends the client's calls and its DSP process, and gives its buffers back. The object stays for calls still returning. */
+/* The process that opens a connection. The clients of one process share its read-only imports. Not its task's address: a connection
+ * lives on without its task when another process was given its port, and a new task can get that address. version: a program
+ * that replaces itself (exec) keeps its unique id, and must not find the imports of the one before. */
+struct PfOwner {
+    uint64_t unique;     /* proc_uniqueid */
+    uint32_t version;    /* proc_pidversion */
+};
+PfClient *pf_uc_open(PfOwner owner);
+/* Ends the client's calls and its DSP process, and gives its buffers back. The process's read-only imports go with the last of
+ * its clients. The object stays for calls still returning. */
 void pf_uc_close(PfClient *client);
 /* The client's last reference, after pf_uc_close. */
 void pf_uc_destroy(PfClient *client);
@@ -77,15 +85,17 @@ int pf_uc_alloc_buffer(PfClient *client, uint32_t bytes, uint32_t flags, int32_t
 int pf_uc_import_buffer(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *handle);
 /* A read-only import: the caller's range, wired for reading, with its tables built. It takes no DSP addresses, so its size is
  * limited by the driver's memory budget only. The DSP reaches it through windows. The CPU must not change the pages until the
- * import is released: the driver cleans the CPU's caches once, here, and never again. Runs without the client's lock, so the
- * client's calls go on meanwhile. EFAULT: the range is not readable memory. ENOTSUP: it is
+ * import is released: the driver cleans the CPU's caches once, here, and never again. Its id is good in every client of the
+ * same process, and lives until the release or the last of them closes. Runs without the client's lock, so the client's calls
+ * go on meanwhile. EFAULT: the range is not readable memory. ENOTSUP: it is
  * copy-on-write (MAP_PRIVATE). EINTR: the caller is exiting. */
 int pf_uc_import_read(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *id, uint32_t *large,
                       uint32_t *tables);
-/* EBUSY while the client has a window of it. The pages stay wired until the DSP has answered the last call that uses one. */
+/* EBUSY while any client of the process has a window of it. The pages stay wired until the DSP has answered the last call that
+ * uses one. */
 int pf_uc_import_release(PfClient *client, int32_t id);
-/* A window: [offset, offset + bytes) of an import (whole 4 KiB pages) as a buffer handle, in the client's 3.5 GiB. It serves as
- * an input argument and for MEM_MAP. pf_uc_free_buffer unmaps it, under the rules of every buffer: EBUSY while the DSP process has
+/* A window: [offset, offset + bytes) of an import of the process (whole 4 KiB pages) as a buffer handle of this client, in its
+ * 3.5 GiB. It serves as an input argument and for MEM_MAP. pf_uc_free_buffer unmaps it, under the rules of every buffer: EBUSY while the DSP process has
  * it registered; the addresses and the pages stay until the last call that uses it is answered. ENOSPC: no run of addresses. */
 int pf_uc_window_map(PfClient *client, int32_t id, uint64_t offset, uint64_t bytes, int32_t *handle, uint64_t *dsp);
 int pf_uc_free_buffer(PfClient *client, int32_t handle);

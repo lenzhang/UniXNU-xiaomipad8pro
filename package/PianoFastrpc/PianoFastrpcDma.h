@@ -32,7 +32,7 @@ void pf_dma_unconfirmed();
 // read-only mapping allows, and the level-2 entries that map them, read-only and not executable. It belongs to no bank and takes
 // no DSP addresses, so its size is limited by the budget alone. A window (PfBufferMemory::window) copies a span of the entries into a
 // bank. The CPU's caches are cleaned here once: the DSP cannot write these pages, and the CPU must not while they are imported.
-// The client and every window hold a reference; the pages are unwired after the last one, so after every window's SMMU fence.
+// The process's import set (PfImportSet) and every window, in any bank, hold a reference; the pages are unwired after the last one, so after every window's SMMU fence.
 class PfReadImport {
     // One wiring call and one look at the caller's death per piece. IOMemoryDescriptor keeps 8 bytes per page in ONE allocation,
     // 36 MB for a file of 18.6 GB; for a piece it is 512 KiB.

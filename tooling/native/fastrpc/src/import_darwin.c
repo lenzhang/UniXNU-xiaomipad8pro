@@ -25,8 +25,11 @@ int fastrpc_import_release(int import) {
     return t->import_release ? t->import_release(t, import) : ENOTTY;
 }
 
-int fastrpc_window_map(int import, uint64_t offset, uint64_t bytes, int *fd, uint64_t *dsp_address) {
-    if (!bytes || !fd) return EINVAL;
+/* This library has one session, 0: its one connection. Its domain has the two names that the session controls also take. */
+static int sessionDomain(int domain) {return domain == -1 || domain == CDSP_DOMAIN_ID;}
+
+int fastrpc_window_map_domain(int domain, int import, uint64_t offset, uint64_t bytes, int *fd, uint64_t *dsp_address) {
+    if (!sessionDomain(domain) || !bytes || !fd) return EINVAL;
     PfTransport *t = pf_port_transport();
     if (!t) return ENXIO;
     if (!t->window_map) return ENOTTY;
@@ -39,7 +42,16 @@ int fastrpc_window_map(int import, uint64_t offset, uint64_t bytes, int *fd, uin
     return 0;
 }
 
-int fastrpc_window_unmap(int fd) {
+int fastrpc_window_unmap_domain(int domain, int fd) {
+    if (!sessionDomain(domain)) return EINVAL;
     PfTransport *t = pf_port_transport();
     return t ? t->free(t, fd) : ENXIO;
+}
+
+int fastrpc_window_map(int import, uint64_t offset, uint64_t bytes, int *fd, uint64_t *dsp_address) {
+    return fastrpc_window_map_domain(CDSP_DOMAIN_ID, import, offset, bytes, fd, dsp_address);
+}
+
+int fastrpc_window_unmap(int fd) {
+    return fastrpc_window_unmap_domain(CDSP_DOMAIN_ID, fd);
 }

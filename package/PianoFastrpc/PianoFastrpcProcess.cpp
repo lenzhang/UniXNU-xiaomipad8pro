@@ -3,7 +3,9 @@
 //
 // Locks: a client's own lock covers its buffer table and its process pointer, and is held while its process starts or ends
 // but dropped for DSP buffer requests and invokes. gBigLock covers everything else: the messages, the
-// processes, the pools. It is taken after a client's lock, and nothing is sent, allocated or freed while it is held.
+// processes, the pools, the list of import sets. It is taken after a client's lock, and nothing is sent, allocated or freed
+// while it is held. An import set's own lock covers its table. It is taken after a client's lock, never with gBigLock, and an
+// import is never released under it: the last release unwires many GB.
 //
 // When memory may go back: the DSP can reach a process's arena, its heap and its client's registered buffers until it has
 // answered INIT_RELEASE. Its root process answers that one always, also for an id it no longer knows, and only after it has
@@ -53,6 +55,7 @@ constexpr uint32_t kRequests = 2 * PF_CLIENTS + 1;    // to the DSP's root proce
 constexpr uint32_t kLastId = 255;
 constexpr uint64_t kReleaseSlots = ~0ull << (PF_TID_SLOTS - PF_CLIENTS);
 static_assert(PF_UC_BUFFERS == 64);  // one bit per handle in the indirect ownership mask
+static_assert(PF_UC_IMPORTS % 64 == 0);  // PfImportSet::importing
 static_assert(PF_SERVE_MAP_FD_BASE > PF_UC_BUFFERS);
 static_assert(PF_IOVA_BASE + PF_IOVA_BYTES <= 1ull << PF_DSP_ADDR_BITS);
 
@@ -134,6 +137,20 @@ struct PfBuffer {
     uint64_t mapVa, mapBytes;        // MEM_MAP: the DSP's answer, and the length registered
     bool registered;                 // the DSP process may reach it. The end of the process ends that
 };
+struct PfImport {
+    PfReadImport *memory;
+    uint32_t windows;                // in the buffer tables of all clients of the process. Not the import's references: a call
+                                     // that timed out also holds one, and must not stop the release
+};
+// The read-only imports of one process. Its clients share it: each opens windows in its own bank.
+struct PfImportSet {
+    PfImportSet *next;               // gImportSets. This, owner and refs: under gBigLock
+    PfOwner owner;
+    uint32_t refs;                   // the clients that are open, and every import that is being made
+    IOLock *lock;                    // the rest
+    PfImport imports[PF_UC_IMPORTS];
+    uint64_t importing[PF_UC_IMPORTS / 64];  // places of imports that are being made, without a lock
+};
 } // namespace
 
 struct PfClient {
@@ -143,14 +160,14 @@ struct PfClient {
     int bank;                    // compute-cb bank held by the client (-1 before its first allocation/process)
     PfProcess *process;
     PfBuffer buffers[PF_UC_BUFFERS];
-    PfReadImport *imports[PF_UC_IMPORTS];
-    uint64_t importing;          // places of imports that are being made, without the lock
+    PfImportSet *set;            // its process's imports (a reference). Null once it is closed
 };
 
 namespace {
 IOLock *gBigLock, *gSendLock;
 uint32_t gBankUsers;             // bits of the compute-cb banks held by clients (under gBigLock)
 PfProcess *gProcesses;
+PfImportSet *gImportSets;
 PfProcess *gRoot;
 PfMessage *gMessages[256];       // by the id in the context word; 0 is none
 PfMessage *gAnsweredLate;        // the worker frees them. Also what it sleeps on
@@ -1025,6 +1042,58 @@ void endProcess(PfProcess *p) {
     if (first) releaseOnDsp(p);
 }
 
+// ---- a process's read-only imports ----
+void destroyImportSet(PfImportSet *set) {
+    for (const PfImport &import : set->imports) if (import.memory) import.memory->release();
+    IOLockFree(set->lock);
+    IOFreeType(set, PfImportSet);
+}
+// The set of that process, with a reference; made for its first client. Null: no memory.
+PfImportSet *joinImportSet(const PfOwner &owner) {
+    PfImportSet *const fresh = static_cast<PfImportSet *>(IOMallocType(PfImportSet));   // nothing is allocated under gBigLock
+    if (!fresh) return nullptr;
+    fresh->owner = owner;
+    fresh->lock = IOLockAlloc();
+    if (!fresh->lock) {
+        PfImportSet *unused = fresh;
+        IOFreeType(unused, PfImportSet);
+        return nullptr;
+    }
+    IOLockLock(gBigLock);
+    PfImportSet *set = gImportSets;
+    while (set && (set->owner.unique != owner.unique || set->owner.version != owner.version)) set = set->next;
+    if (!set) {
+        set = fresh;
+        set->next = gImportSets;
+        gImportSets = set;
+    }
+    ++set->refs;
+    IOLockUnlock(gBigLock);
+    if (set != fresh) destroyImportSet(fresh);
+    return set;
+}
+// The last one out unwires what is left. A window that the DSP may still use holds its import itself. No set lock is held.
+void leaveImportSet(PfImportSet *set) {
+    IOLockLock(gBigLock);
+    const bool last = !--set->refs;
+    for (PfImportSet **link = &gImportSets; last && *link; link = &(*link)->next)
+        if (*link == set) {*link = set->next; break;}
+    IOLockUnlock(gBigLock);
+    if (last) destroyImportSet(set);
+}
+// The import of that id, or null. The set's lock is held.
+PfImport *importOf(PfImportSet *set, int32_t id) {
+    if (id < PF_UC_IMPORT_BASE || id >= PF_UC_IMPORT_BASE + (int32_t)PF_UC_IMPORTS) return nullptr;
+    PfImport *const import = &set->imports[id - PF_UC_IMPORT_BASE];
+    return import->memory ? import : nullptr;
+}
+// A window has left its client's table, or was never made. Its count kept the import in the set until now.
+void dropWindow(PfImportSet *set, const PfReadImport *memory) {
+    IOLockLock(set->lock);
+    for (PfImport &import : set->imports) if (import.memory == memory) {--import.windows; break;}
+    IOLockUnlock(set->lock);
+}
+
 // ---- clients. The client's lock is held in all of these ----
 // The one descriptor through which a program maps the buffer, retained. It has to be the same each time: for an unmap XNU asks
 // clientMemoryForType again and looks for the mapping only among those of the descriptor that it gets (IOUserClient.cpp,
@@ -1122,6 +1191,7 @@ int allocBuffer(PfClient *client, uint64_t bytes, int32_t *handle, bool ordinary
 int freeBuffer(PfClient *client, int32_t handle) {
     PfBuffer *const buffer = bufferOf(client, handle);
     if (!buffer) return client->closed ? ENOTCONN : EINVAL;
+    const PfReadImport *const shown = buffer->memory->shows();
     if (buffer->registered) {
         IOLockLock(gBigLock);
         const bool dead = client->process->error != 0;
@@ -1134,6 +1204,7 @@ int freeBuffer(PfClient *client, int32_t handle) {
         buffer->memory->release();       // a CPU mapping that still exists holds the view, and that the buffer
     }
     *buffer = {};
+    if (shown) dropWindow(client->set, shown);   // last: until then the set holds the import, so nothing was unwired above
     return 0;
 }
 
@@ -1480,12 +1551,14 @@ bool pf_process_line(uint32_t after, PfProcessLine *line) {
 }
 
 // ---- PianoFastrpcUser.h ----
-PfClient *pf_uc_open() {
+PfClient *pf_uc_open(PfOwner owner) {
     PfClient *client = static_cast<PfClient *>(IOMallocType(PfClient));
     if (!client) return nullptr;
     client->bank = -1;
     client->lock = IOLockAlloc();
-    if (client->lock) return client;
+    client->set = client->lock ? joinImportSet(owner) : nullptr;
+    if (client->set) return client;
+    if (client->lock) IOLockFree(client->lock);
     IOFreeType(client, PfClient);
     return nullptr;
 }
@@ -1496,14 +1569,13 @@ void pf_uc_close(PfClient *client) {
     endClientProcess(client);
     for (PfBuffer &buffer : client->buffers) {
         dropView(&buffer);
+        const PfReadImport *const shown = buffer.memory ? buffer.memory->shows() : nullptr;
         if (buffer.memory) buffer.memory->release();
         buffer = {};
+        if (shown) dropWindow(client->set, shown);
     }
-    // A window that the DSP may still use holds its import itself.
-    for (PfReadImport *&import : client->imports) {
-        if (import) import->release();
-        import = nullptr;
-    }
+    if (client->set) leaveImportSet(client->set);
+    client->set = nullptr;
     if (client->bank >= 0) {
         IOLockLock(gBigLock);
         gBankUsers &= ~(1u << client->bank);
@@ -1612,60 +1684,66 @@ int pf_uc_import_buffer(PfClient *client, void *task, uint64_t address, uint64_t
 int pf_uc_import_read(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *id, uint32_t *large,
                       uint32_t *tables) {
     unsigned place = 0;
+    PfImportSet *set;
     {
         ClientLock hold(client);
         if (client->closed) return ENOTCONN;
+        set = client->set;
         // As for every buffer, only a client with a compute bank gets wired memory.
         unsigned bank = 0;
         IOLockLock(gBigLock);
         const int rc = bankForLocked(client, &bank);
         IOLockUnlock(gBigLock);
         if (rc) return rc;
-        while (place < PF_UC_IMPORTS && (client->imports[place] || (client->importing >> place & 1))) ++place;
+        IOLockLock(set->lock);
+        while (place < PF_UC_IMPORTS && (set->imports[place].memory || (set->importing[place / 64] >> place % 64 & 1))) ++place;
+        if (place < PF_UC_IMPORTS) set->importing[place / 64] |= 1ull << place % 64;
+        IOLockUnlock(set->lock);
         if (place == PF_UC_IMPORTS) return ENOMEM;
-        client->importing |= 1ull << place;
+        IOLockLock(gBigLock);
+        ++set->refs;                     // this client can close meanwhile
+        IOLockUnlock(gBigLock);
     }
     PfReadImport *import = nullptr;
     int rc = PfReadImport::make(static_cast<task_t>(task), address, bytes, ownerGone, &import);
     {
         ClientLock hold(client);
-        client->importing &= ~(1ull << place);
         if (!rc && client->closed) rc = ENOTCONN;
         if (!rc) {
-            client->imports[place] = import;
             *id = PF_UC_IMPORT_BASE + (int32_t)place;
             *large = import->largeBlocks();
             *tables = import->tablePages();
         }
+        IOLockLock(set->lock);
+        set->importing[place / 64] &= ~(1ull << place % 64);
+        if (!rc) set->imports[place] = {import, 0};   // from here on another client of the process can release it
+        IOLockUnlock(set->lock);
     }
     if (rc && import) import->release();
+    leaveImportSet(set);
     if (rc) pf_say("read-only import: error %d for %llu bytes", rc, (unsigned long long)bytes);
     return rc;
 }
-// The client's import of that id, or null. The client's lock is held.
-static PfReadImport **importOf(PfClient *client, int32_t id) {
-    if (client->closed || id < PF_UC_IMPORT_BASE || id >= PF_UC_IMPORT_BASE + (int32_t)PF_UC_IMPORTS) return nullptr;
-    PfReadImport **const import = &client->imports[id - PF_UC_IMPORT_BASE];
-    return *import ? import : nullptr;
-}
 int pf_uc_import_release(PfClient *client, int32_t id) {
-    PfReadImport *import = nullptr;
+    PfReadImport *memory = nullptr;
     {
         ClientLock hold(client);
-        PfReadImport **const place = importOf(client, id);
-        if (!place) return client->closed ? ENOTCONN : EINVAL;
-        for (const PfBuffer &buffer : client->buffers)
-            if (buffer.memory && buffer.memory->shows() == *place) return EBUSY;
-        import = *place;
-        *place = nullptr;
+        if (client->closed) return ENOTCONN;
+        IOLockLock(client->set->lock);
+        PfImport *const import = importOf(client->set, id);
+        const int rc = !import ? EINVAL : import->windows ? EBUSY : 0;
+        if (!rc) {
+            memory = import->memory;
+            *import = {};
+        }
+        IOLockUnlock(client->set->lock);
+        if (rc) return rc;
     }
-    import->release();                   // unwires many GB: not under the lock
+    memory->release();                   // unwires many GB: under no lock
     return 0;
 }
-int pf_uc_window_map(PfClient *client, int32_t id, uint64_t offset, uint64_t bytes, int32_t *handle, uint64_t *dsp) {
-    ClientLock hold(client);
-    PfReadImport **const import = importOf(client, id);
-    if (!import) return client->closed ? ENOTCONN : EINVAL;
+// The client's lock is held.
+static int openWindow(PfClient *client, PfReadImport *import, uint64_t offset, uint64_t bytes, int32_t *handle, uint64_t *dsp) {
     unsigned bank = 0;
     IOLockLock(gBigLock);
     const int bankRc = bankForLocked(client, &bank);
@@ -1674,7 +1752,7 @@ int pf_uc_window_map(PfClient *client, int32_t id, uint64_t offset, uint64_t byt
     for (unsigned i = 0; i < PF_UC_BUFFERS; ++i) {
         if (client->buffers[i].memory) continue;
         PfBufferMemory *memory = nullptr;
-        const int rc = PfBufferMemory::window(*import, offset, bytes, bank, &memory);
+        const int rc = PfBufferMemory::window(import, offset, bytes, bank, &memory);
         if (rc) return rc;
         client->buffers[i] = {};
         client->buffers[i].memory = memory;
@@ -1683,6 +1761,23 @@ int pf_uc_window_map(PfClient *client, int32_t id, uint64_t offset, uint64_t byt
         return 0;
     }
     return ENOMEM;
+}
+int pf_uc_window_map(PfClient *client, int32_t id, uint64_t offset, uint64_t bytes, int32_t *handle, uint64_t *dsp) {
+    ClientLock hold(client);
+    if (client->closed) return ENOTCONN;
+    IOLockLock(client->set->lock);
+    PfImport *const import = importOf(client->set, id);
+    PfReadImport *const memory = import ? import->memory : nullptr;
+    if (memory) {
+        memory->retain();
+        ++import->windows;               // from here on no client can release it
+    }
+    IOLockUnlock(client->set->lock);
+    if (!memory) return EINVAL;
+    const int rc = openWindow(client, memory, offset, bytes, handle, dsp);
+    memory->release();                   // never the last one: the set still has its own
+    if (rc) dropWindow(client->set, memory);
+    return rc;
 }
 int pf_uc_free_buffer(PfClient *client, int32_t handle) {
     ClientLock hold(client);

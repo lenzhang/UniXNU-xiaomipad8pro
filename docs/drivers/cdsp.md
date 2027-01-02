@@ -153,19 +153,40 @@ fastrpc_import_release(import);
 
 Address, bytes, offset and length are whole 4 KiB pages. `large` counts the 2 MiB blocks that are one entry, `tables` the level-3
 tables of the others. `dsp` is the window's address as the SMMU sees it; DSP code uses the address that MEM_MAP gives it. An
-import's id starts at 0x10000, so it is never a buffer's fd. A connection can have 64 imports; its windows share the 64 fds of its
-buffers. Selectors 0 to 11, their structures and their error codes are unchanged. `IMPORT` (11) still wants writable memory. An
-older driver answers the new selectors `kIOReturnUnsupported`, and the library `ENOTTY`.
+import's id starts at 0x10000, so it is never a buffer's fd. A process can have 128 imports (see "Several connections
+of one process"); a connection's windows share the 64 fds of its buffers. Selectors 0 to 11, their structures and their error
+codes are unchanged. `IMPORT` (11) still wants writable memory. An older driver answers the new selectors `kIOReturnUnsupported`,
+and the library `ENOTTY`.
 
 | Error (library / IOReturn) | Meaning |
 | --- | --- |
 | `EINVAL` / `kIOReturnBadArgument` | not whole pages, outside the import, no such id, a structure of another size, flags not 0 |
 | `EFAULT` / `kIOReturnVMError` | the range is not readable memory (the file ends before it, for example) |
-| `ENOMEM` / `kIOReturnNoMemory` | over the memory budget, or all 64 places are taken |
+| `ENOMEM` / `kIOReturnNoMemory` | over the memory budget, or all 128 places of the process are taken (a window: all 64 fds of the connection) |
 | `ENOSPC` / `kIOReturnNoSpace` | no free run of DSP addresses for the window |
-| `EBUSY` / `kIOReturnBusy` | import: all 10 compute banks are in use. Release: the import has a window. Free: the window is registered |
+| `EBUSY` / `kIOReturnBusy` | import: all 10 compute banks are in use. Release: the import has a window in any connection of the process. Free: the window is registered |
 | `ENOTSUP` / `kIOReturnUnsupportedMode` | a part of the range is copy-on-write: the file is mapped with `MAP_PRIVATE` (below) |
-| `EPERM` / `kIOReturnNotPermitted` | `IMPORT_READ` from another process than the one that opened the connection |
+| `EPERM` / `kIOReturnNotPermitted` | `IMPORT_READ`, `IMPORT_RELEASE` or `WINDOW_MAP` from another process than the one that opened the connection |
+
+### Several connections of one process
+
+Each connection (each copy of the library) has a compute bank, 3.5 GiB of DSP addresses and a DSP process of its own. Read-only
+imports belong to the **process**: an id that one connection got is good in all of them. So import the file once, and map its
+windows where they are needed. The pages are wired once and counted once in the budget; a window costs its bank one table entry per
+2 MiB and the budget 4 KiB.
+
+- A window's fd is good only in the connection that mapped it.
+- `IMPORT_RELEASE` works from any connection, and answers `EBUSY` while any connection has a window of that import.
+- When a connection closes, its windows go and the imports stay, also those it made. The process's last connection takes them along.
+- The process is known by its unique id and pid version, so a program that replaces itself with `exec` starts without imports.
+  The id of another process's import is `EINVAL`.
+- In the library, `fastrpc_window_map_domain` and `fastrpc_window_unmap_domain` also name the session by its effective domain id.
+  The library has session 0 only, `CDSP_DOMAIN_ID`, for now; every other domain is `EINVAL`.
+- **Older drivers** keep the ids per connection, and the first id of every connection is 0x10000. A sibling's id can then name the
+  connection's own import, and the window shows the wrong bytes. Test once at the start: map a window of another connection's import
+  before this one has imported anything. `EINVAL` means an older driver.
+
+Host tests only; no tablet has run this yet.
 
 ### What holds for the memory
 
@@ -192,8 +213,8 @@ older driver answers the new selectors `kIOReturnUnsupported`, and the library `
 
 ### Lifetimes
 
-A window holds its import, and a call holds the windows it names. `FREE` is refused while the DSP process has the window
-registered. When a call that uses the window has timed out, `FREE` and `IMPORT_RELEASE` succeed, but the addresses and the pages
+The process's connections together hold an import until its release. A window holds its import, and a call holds the windows it
+names. `FREE` is refused while the DSP process has the window registered. When a call that uses the window has timed out, `FREE` and `IMPORT_RELEASE` succeed, but the addresses and the pages
 stay until the DSP has answered that call or its process has ended. Then the entries are cleared, the bank's TLB is
 invalidated and the driver waits for the SMMU's confirmation, and only after that the pages are unwired. When the program dies, the
 driver ends its DSP process first and does the same. Without a confirmation the pages stay wired until the next restart, as for
@@ -212,8 +233,8 @@ every other buffer.
 is from the kernel binary.
 
 - A page has one wire counter of 16 bits (`vmp_wire_count`). `mlock` adds one and the import adds one, so a page of the model is at
-  2. A window, MEM_MAP and a call add nothing. One more import of the same page adds one; with 64 imports for each of the 10
-  compute banks that is at most 640 for a file that is mapped once.
+  2. A window, MEM_MAP and a call add nothing. One more import of the same page adds one: at most 128 for each
+  process that uses the NPU, for a file that is mapped once.
 - At 65,536 the kernel stops with the panic `vm_page_wire: wire_count overflow`. Only a range that maps the same page tens of
   thousands of times gets there, and `mlock` alone does the same with such a range. The driver does not check for it.
 - The system's count of wired memory counts a page once, however often it is wired. So the import of a file that is under `mlock`

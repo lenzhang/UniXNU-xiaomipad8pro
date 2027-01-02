@@ -30,14 +30,26 @@ typedef struct fastrpc_import_info {
  * through the file, until the release: the DSP would read old bytes, new ones or both. info may be NULL.
  * ENOTSUP: a part is copy-on-write: map the file with MAP_SHARED, not MAP_PRIVATE. EFAULT: the range cannot be read. ENOMEM: over the driver's memory budget. EBUSY: every compute bank is in use. */
 int fastrpc_import_readonly(const void *addr, uint64_t bytes, int *import, fastrpc_import_info *info);
-/* EBUSY while the import has a window. */
+/* EBUSY while the import has a window, in any connection of this process. */
 int fastrpc_import_release(int import);
+
+/* One import serves the whole process. Every connection to the driver (a second copy of this library has its own) can map windows of
+ * it by its id, each in its own 3.5 GiB of DSP addresses; the pages are wired and counted once, and a process has at most 128
+ * imports. A window's fd is good only in the connection that mapped it. The import lives until its release or until the process's
+ * last connection closes, also when the one that made it has closed. Older drivers keep the ids per connection, and every
+ * connection's first id is the same number: map a window of another connection's import once, before this one has imported
+ * anything. EINVAL: the driver is older. */
 
 /* [offset, offset + bytes) of the import, whole 4 KiB pages. An offset that is a multiple of 2 MiB is best for the DSP's own
  * mapping. dsp_address may be NULL. ENOSPC: no run of DSP addresses is free: unmap another window first. */
 int fastrpc_window_map(int import, uint64_t offset, uint64_t bytes, int *fd, uint64_t *dsp_address);
 /* EBUSY while the DSP process has the fd registered (fastrpc_munmap first). */
 int fastrpc_window_unmap(int fd);
+
+/* The same in the session of an effective domain id. The two above are session 0, CDSP_DOMAIN_ID. This library has no other
+ * session yet: EINVAL for any other domain. */
+int fastrpc_window_map_domain(int domain, int import, uint64_t offset, uint64_t bytes, int *fd, uint64_t *dsp_address);
+int fastrpc_window_unmap_domain(int domain, int fd);
 
 #ifdef __cplusplus
 }

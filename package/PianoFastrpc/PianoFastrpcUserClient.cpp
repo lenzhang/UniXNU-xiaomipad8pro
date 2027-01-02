@@ -10,11 +10,14 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
 #include <string.h>
 #include "PianoFastrpcInline.h"
 #include "PianoFastrpcDma.h"
 #include "PianoFastrpcPlan.h"
 #include "PianoFastrpcWire.h"
+extern "C" uint64_t proc_uniqueid(proc_t);     // the kernel's (bsd/kern/kern_proc.c), not in the KPI headers
+extern "C" int proc_pidversion(proc_t);
 
 // One invoke's staging, on the heap: the arrays never sit on the 16 KiB kernel stack (the pad2 fastrpc-probe calculator
 // overflowed it through methodInvoke's kern[32] + bounces[32] on top of the IOKit dispatch).
@@ -174,7 +177,8 @@ IOReturn PianoFastrpcUserClient::methodImport(PianoFastrpcUserClient *self, void
     return reply(args, &out, sizeof out, rc);
 }
 
-// Read-only imports and their windows.
+// Read-only imports and their windows. An import is good in every connection of its process, so these three answer only that
+// process: a connection that was given away must not reach the others' imports.
 IOReturn PianoFastrpcUserClient::methodImportRead(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize != sizeof(PfUcImportReadIn)) return kIOReturnBadArgument;
     const PfUcImportReadIn *in = static_cast<const PfUcImportReadIn *>(args->structureInput);
@@ -189,6 +193,7 @@ IOReturn PianoFastrpcUserClient::methodImportRead(PianoFastrpcUserClient *self, 
 
 IOReturn PianoFastrpcUserClient::methodImportRelease(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize != sizeof(PfUcFreeIn)) return kIOReturnBadArgument;
+    if (self->fTask != current_task()) return kIOReturnNotPermitted;
     const int rc = pf_uc_import_release(self->fClient, static_cast<const PfUcFreeIn *>(args->structureInput)->fd);
     simpleReply(args, rc);
     return importReturn(rc);
@@ -198,6 +203,7 @@ IOReturn PianoFastrpcUserClient::methodWindowMap(PianoFastrpcUserClient *self, v
     if (!args->structureInput || args->structureInputSize != sizeof(PfUcWindowMapIn)) return kIOReturnBadArgument;
     const PfUcWindowMapIn *in = static_cast<const PfUcWindowMapIn *>(args->structureInput);
     if (in->flags) return kIOReturnBadArgument;
+    if (self->fTask != current_task()) return kIOReturnNotPermitted;
     PfUcWindowMapOut out = {-1, 0, 0};
     const int rc = pf_uc_window_map(self->fClient, in->import, in->offset, in->length, &out.fd, &out.dsp);
     reply(args, &out, sizeof out, rc);
@@ -301,7 +307,8 @@ bool PianoFastrpcUserClient::initWithTask(task_t owningTask, void *securityToken
     // ended the process. This client serialises itself: pf_uc_* takes the client's own lock, never across a wait.
     setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
     fTask = owningTask;
-    fClient = pf_uc_open();
+    // The opener is the caller: XNU opens a connection only for current_task() (is_io_service_open_extended).
+    fClient = pf_uc_open({proc_uniqueid(current_proc()), (uint32_t)proc_pidversion(current_proc())});
     return fClient != nullptr;
 }
 

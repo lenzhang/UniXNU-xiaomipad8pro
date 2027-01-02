@@ -1370,6 +1370,21 @@ static void read_imports()
     CHECK_S(fastrpc_window_map(import, bytes, part, &c, nullptr), EINVAL);
     CHECK_S(fastrpc_window_map(import, 0, 0, &c, nullptr), EINVAL);
     CHECK_S(c, -1);
+    // By domain: session 0 under both its names is the same connection, and there is no other one.
+    CHECK_S(fastrpc_window_unmap_domain(CDSP_DOMAIN_ID, b), 0);
+    for (const int domain : {CDSP_DOMAIN_ID, -1}) {
+        CHECK_S(fastrpc_window_map_domain(domain, import, 0, part, &b, &dsp), 0);
+        CHECK(a != b && dsp == 0x140000000ull);
+        CHECK_S(fastrpc_window_map_domain(domain, import, 0, part, &c, nullptr), ENOSPC);
+        CHECK_S(fastrpc_window_map_domain(domain, import, 0, 0, &c, nullptr), EINVAL);
+        CHECK_S(fastrpc_window_map_domain(domain, import, 0, part, nullptr, nullptr), EINVAL);
+        if (domain != -1) CHECK_S(fastrpc_window_unmap_domain(domain, b), 0);
+    }
+    for (const int domain : {0, 1, 2, 4, 3 + 8, -2}) {
+        CHECK_S(fastrpc_window_map_domain(domain, import, 0, part, &c, nullptr), EINVAL);
+        CHECK_S(fastrpc_window_unmap_domain(domain, b), EINVAL);
+    }
+    CHECK_S(c, -1);
     void *const at = const_cast<uint8_t *>(file);
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, a, at, 0, part, FASTRPC_MAP_FD), 0);
     CHECK(gFake.lastMapFd == a && gFake.lastMapLength == part);
@@ -1393,6 +1408,7 @@ static void read_imports()
     pf_transport_override = &old;
     CHECK_S(fastrpc_import_readonly(file, bytes, &import, nullptr), ENOTTY);
     CHECK_S(fastrpc_window_map(import, 0, part, &a, nullptr), ENOTTY);
+    CHECK_S(fastrpc_window_map_domain(CDSP_DOMAIN_ID, import, 0, part, &a, nullptr), ENOTTY);
     CHECK_S(fastrpc_import_release(import), ENOTTY);
     pf_transport_override = now;
 }

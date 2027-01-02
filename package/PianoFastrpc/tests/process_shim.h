@@ -311,6 +311,8 @@ public:
     void release() {
         procshim::mayBlock("unwires an import under the innermost lock");
         if (--references) return;
+        // A close holds its client's lock. Two are a client's and its import set's, which every sibling needs.
+        procshim::rule(procshim::held.size() < 2, "unwires an import under its set's lock");
         --procshim::readImports;
         delete this;
     }

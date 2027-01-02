@@ -46,6 +46,8 @@ REQUIRED_DLSYM_SYMBOLS = (
     'fastrpc_import_release',
     'fastrpc_window_map',
     'fastrpc_window_unmap',
+    'fastrpc_window_map_domain',
+    'fastrpc_window_unmap_domain',
 )
 
 

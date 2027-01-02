@@ -131,9 +131,15 @@ static void idleAt(int line) {
 #define IDLE() idleAt(__LINE__)
 
 // ---- a client process ----
+static PfOwner newOwner() {
+    static std::atomic<uint64_t> processes{0};
+    return {++processes, 7};
+}
 struct Client {
     procshim::Task task;
-    PfClient *uc = pf_uc_open();
+    const PfOwner owner;
+    PfClient *uc;
+    explicit Client(PfOwner o = newOwner()) : owner(o), uc(pf_uc_open(o)) {}   // another client's owner: a second connection of it
     std::mutex mutex;
     std::set<procshim::Thread *> threads;
     bool closed = false;
@@ -881,6 +887,8 @@ struct ReadClient : Client {
         for (size_t i = 0; i < sizeof gFile; ++i) gFile[i] = (uint8_t)(i / 4096 * 16 + i);
         CHECK_EQ(import(file), 0);
     }
+    // Another connection of that one's process, which has made an import.
+    explicit ReadClient(const ReadClient &first) : Client(first.owner), file(first.file) {}
     int import(int32_t &out, uint64_t bytes = sizeof gFile) {
         Entry entry(*this);
         uint32_t large = 9, tables = 0;
@@ -906,6 +914,11 @@ struct ReadClient : Client {
         return rc ? -1 : status ? -3 : (uint8_t)(out[0] - 1);
     }
 };
+static uint64_t importing(const Client &c) {
+    uint64_t all = 0;
+    if (c.uc->set) for (const uint64_t word : c.uc->set->importing) all |= word;
+    return all;
+}
 static void readImports() {
     CHECK_EQ(procshim::readImports, 0);
     ReadClient a;
@@ -916,7 +929,7 @@ static void readImports() {
     // An id is no buffer handle, and a handle no id.
     CHECK_EQ(pf_uc_free_buffer(a.uc, a.file), EINVAL);
     CHECK_EQ(pf_uc_memmap(a.uc, a.file, 2, 0, 4096, &va, &status), EINVAL);
-    for (const int32_t id : {0, 1, -1, PF_UC_IMPORT_BASE - 1, PF_UC_IMPORT_BASE + 1, PF_UC_IMPORT_BASE + 64, INT32_MAX, INT32_MIN}) {
+    for (const int32_t id : {0, 1, -1, PF_UC_IMPORT_BASE - 1, PF_UC_IMPORT_BASE + 1, PF_UC_IMPORT_BASE + (int32_t)PF_UC_IMPORTS, INT32_MAX, INT32_MIN}) {
         CHECK_EQ(pf_uc_window_map(a.uc, id, 0, 4096, &fd, &at), EINVAL);
         CHECK_EQ(pf_uc_import_release(a.uc, id), EINVAL);
     }
@@ -953,7 +966,7 @@ static void readImports() {
     CHECK_EQ(echo[0], 3 * 16 + 1);
     CHECK_EQ(gFile[3 * 4096], 0x99);
     CHECK_EQ(a.uc->process->handoffs, 0);
-    // Another client has its own ids.
+    // Another process has its own ids.
     Client b;
     CHECK_EQ(pf_uc_window_map(b.uc, a.file, 0, 4096, &fd, &at), EINVAL);
     CHECK_EQ(pf_uc_import_release(b.uc, a.file), EINVAL);
@@ -963,18 +976,18 @@ static void readImports() {
     CHECK_EQ(windows.size(), PF_UC_BUFFERS - 1);
     CHECK_EQ(pf_uc_window_map(a.uc, a.file, 0, 4096, &fd, &at), ENOMEM);
     for (const int32_t each : windows) CHECK_EQ(pf_uc_free_buffer(a.uc, each), 0);
-    for (int32_t id = 0; imports.size() < 99 && !a.import(id);) imports.push_back(id);
+    for (int32_t id = 0; imports.size() < 999 && !a.import(id);) imports.push_back(id);
     CHECK_EQ(imports.size(), PF_UC_IMPORTS - 1);
     CHECK_EQ(a.import(fd), ENOMEM);
     CHECK_EQ(a.import(fd, 4097), ENOMEM);
     for (const int32_t each : imports) CHECK_EQ(pf_uc_import_release(a.uc, each), 0);
     CHECK_EQ(a.import(fd, 4097), EINVAL);
-    CHECK_EQ(a.uc->importing, 0);
+    CHECK_EQ(importing(a), 0);
     procshim::noMemory = true;
     CHECK_EQ(a.import(fd), ENOMEM);
     CHECK_EQ(pf_uc_window_map(a.uc, a.file, 0, 4096, &fd, &at), ENOMEM);
     procshim::noMemory = false;
-    CHECK_EQ(a.uc->importing, 0);
+    CHECK_EQ(importing(a), 0);
     CHECK_EQ(procshim::readImports, 1);
     {   // no compute bank, no wired memory: as for every buffer
         procshim::banks = 1;
@@ -1061,11 +1074,210 @@ static void readImportEnds() {
             go = true;
             import.join();
             CHECK_EQ(result, how == 0 ? 0 : how == 1 ? EINTR : ENOTCONN);
-            CHECK_EQ(a.uc->importing, 0);
+            CHECK_EQ(importing(a), 0);
             if (!how) CHECK_EQ(pf_uc_import_release(a.uc, fd), 0);
             if (how == 1) a.task.exiting = false;            // the next round needs living threads
             CHECK_EQ(procshim::readImports, how == 2 ? 0 : 1);
         }
+    }
+    CHECK_EQ(procshim::readImports, 0);
+}
+
+// Several connections of one process ("sessions"): each has a bank and a DSP process of its own, and all share the imports.
+static uint32_t windowsOf(const Client &c, int32_t id) {return c.uc->set->imports[id - PF_UC_IMPORT_BASE].windows;}
+static void sharedImports() {
+    int32_t fd = 0, status = 0;
+    uint64_t va = 0, at = 0;
+    uint8_t out[4];
+    {   // one import, read through a window in each session's own bank
+        ReadClient a;
+        ReadClient b(a), c(a);
+        ReadClient *const all[] = {&a, &b, &c};
+        int module[3];
+        int32_t w[3];
+        for (int i = 0; i < 3; ++i) CHECK((module[i] = all[i]->open("echo")) > 0);
+        for (int i = 0; i < 3; ++i) CHECK((w[i] = all[i]->window(i + 1, 2, &va)) > 0);
+        CHECK(a.uc->bank != b.uc->bank && b.uc->bank != c.uc->bank && a.uc->bank != c.uc->bank);
+        for (int i = 0; i < 3; ++i) CHECK_EQ(all[i]->first(module[i], w[i]), (i + 1) * 16);
+        CHECK_EQ(procshim::readImports, 1);                  // wired once
+        CHECK_EQ(windowsOf(a, a.file), 3);
+        // A window's number is its session's: here all three are 1, and a sibling without one has none.
+        CHECK(w[0] == w[1] && w[1] == w[2]);
+        ReadClient d(a);
+        CHECK_EQ(pf_uc_free_buffer(d.uc, w[0]), EINVAL);
+        d.close();                                           // never had a window
+        CHECK_EQ(windowsOf(a, a.file), 3);
+        // Nobody can release it while any session has a window, registered or not.
+        for (int i = 2; i >= 0; --i) {
+            for (ReadClient *const each : all) CHECK_EQ(pf_uc_import_release(each->uc, a.file), EBUSY);
+            CHECK_EQ(pf_uc_free_buffer(all[i]->uc, w[i]), EBUSY);
+            CHECK_EQ(pf_uc_memunmap(all[i]->uc, w[i], all[i]->uc->buffers[w[i] - 1].mapVa, &status), 0);
+            for (ReadClient *const each : all) CHECK_EQ(pf_uc_import_release(each->uc, a.file), EBUSY);
+            CHECK_EQ(pf_uc_free_buffer(all[i]->uc, w[i]), 0);
+            CHECK_EQ(windowsOf(a, a.file), i);
+        }
+        // A window that was refused leaves no count.
+        CHECK_EQ(pf_uc_window_map(b.uc, a.file, sizeof gFile, 4096, &fd, &at), EINVAL);
+        procshim::noMemory = true;
+        CHECK_EQ(pf_uc_window_map(b.uc, a.file, 0, 4096, &fd, &at), ENOMEM);
+        procshim::noMemory = false;
+        CHECK_EQ(windowsOf(a, a.file), 0);
+        // Any session can release it, and then it is gone for all of them.
+        CHECK_EQ(pf_uc_import_release(c.uc, a.file), 0);
+        CHECK_EQ(procshim::readImports, 0);
+        for (ReadClient *const each : all) {
+            CHECK_EQ(pf_uc_import_release(each->uc, a.file), EINVAL);
+            CHECK_EQ(pf_uc_window_map(each->uc, a.file, 0, 4096, &fd, &at), EINVAL);
+        }
+    }
+    IDLE();
+    {   // a sibling gives up on a call and frees the window: the release succeeds, and the pages stay until the answer
+        ReadClient a;
+        ReadClient b(a);
+        const int module = b.open("echo");
+        const int32_t w = b.window(2, 1);
+        cdsp->slowHeld = 1;
+        CHECK_EQ(b.invoke(module, dsp::SLOW, {{nullptr, 4, false, w}, {out, 4, true}}, &status, 100), ETIMEDOUT);
+        CHECK_EQ(pf_uc_import_release(a.uc, a.file), EBUSY);
+        CHECK_EQ(pf_uc_free_buffer(b.uc, w), 0);
+        CHECK_EQ(pf_uc_import_release(a.uc, a.file), 0);
+        CHECK_EQ(procshim::readImports, 1);
+        cdsp->sync([] {cdsp->heldSlow();});
+        CHECK(eventually([] {return !procshim::readImports;}));
+    }
+    IDLE();
+    for (const bool killed : {false, true}) {
+        // The session that made the import ends, then another one with a window still registered. The rest goes on.
+        ReadClient a;
+        ReadClient b(a), c(a);
+        const int module = b.open("echo");
+        CHECK(a.open("echo") > 0 && c.open("echo") > 0);
+        const int32_t w = b.window(3, 1);
+        CHECK(a.window(0, 1, &va) > 0 && c.window(1, 1, &va) > 0);
+        if (killed) a.kill(); else a.close();
+        CHECK_EQ(procshim::readImports, 1);
+        CHECK_EQ(windowsOf(b, a.file), 2);
+        CHECK_EQ(b.first(module, w), 3 * 16);
+        CHECK_EQ(pf_uc_free_buffer(b.uc, w), 0);
+        const int32_t later = b.window(4, 2);                // a new one from the same id
+        CHECK_EQ(b.first(module, later), 4 * 16);
+        if (killed) c.kill(); else c.close();
+        CHECK_EQ(windowsOf(b, a.file), 1);
+        CHECK_EQ(pf_uc_import_release(b.uc, a.file), EBUSY);
+        CHECK_EQ(pf_uc_free_buffer(b.uc, later), 0);
+        if (!killed) CHECK_EQ(pf_uc_import_release(b.uc, a.file), 0);
+        CHECK_EQ(procshim::readImports, killed);
+        b.close();                                           // the last one: what nobody released goes too
+        CHECK_EQ(procshim::readImports, 0);
+        CHECK(!gImportSets);
+        ReadClient next(a);                                  // the same process opens again: nothing is left of the old set
+        CHECK_EQ(pf_uc_window_map(next.uc, a.file, 0, 4096, &fd, &at), EINVAL);
+    }
+    IDLE();
+    {   // another process, and the same one after an exec, see none of it
+        ReadClient a;
+        ReadClient sibling(a);
+        Client other, after({a.owner.unique, a.owner.version + 1}), reused({a.owner.unique + 1000000, a.owner.version});
+        for (Client *const each : {&other, &after, &reused}) {
+            CHECK(each->uc->set != a.uc->set);
+            CHECK_EQ(pf_uc_window_map(each->uc, a.file, 0, 4096, &fd, &at), EINVAL);
+            CHECK_EQ(pf_uc_import_release(each->uc, a.file), EINVAL);
+        }
+        CHECK(sibling.uc->set == a.uc->set);
+        CHECK(sibling.window(0, 1) > 0);
+    }
+    IDLE();
+    {   // the places are the process's
+        ReadClient a;
+        ReadClient b(a);
+        std::vector<int32_t> ids = {a.file};
+        for (int32_t id = 0; ids.size() < 999 && !(ids.size() % 2 ? b : a).import(id);) ids.push_back(id);
+        CHECK_EQ(ids.size(), 128);
+        CHECK_EQ(PF_UC_IMPORTS, 128);
+        CHECK_EQ(std::set<int32_t>(ids.begin(), ids.end()).size(), ids.size());
+        CHECK_EQ(a.import(fd), ENOMEM);
+        CHECK_EQ(b.import(fd), ENOMEM);
+        CHECK_EQ(procshim::readImports, 128);
+        for (const unsigned i : {0u, 63u, 64u, 127u}) {      // both words of the mask
+            CHECK_EQ(pf_uc_window_map(b.uc, ids[i], 4096, 4096, &fd, &at), 0);
+            CHECK_EQ(pf_uc_import_release(a.uc, ids[i]), EBUSY);
+            CHECK_EQ(pf_uc_free_buffer(b.uc, fd), 0);
+            CHECK_EQ(pf_uc_import_release(a.uc, ids[i]), 0);
+            CHECK_EQ(b.import(fd), 0);
+            CHECK_EQ(fd, ids[i]);
+        }
+        CHECK_EQ(importing(a), 0);
+    }
+    CHECK_EQ(procshim::readImports, 0);
+    IDLE();
+    for (const bool last : {false, true}) {
+        // A session closes while its import is being wired: its siblings keep the set. When they have closed too, the import does.
+        ReadClient a;
+        ReadClient b(a);
+        std::atomic<bool> inside{false}, go{false};
+        {
+            std::lock_guard<std::mutex> guard(procshim::importLock);
+            procshim::atImport = [&] {inside = true; while (!go) std::this_thread::yield();};
+        }
+        std::atomic<int> result{-1};
+        std::thread import([&] {int32_t id = 0; result = b.import(id);});
+        CHECK(eventually([&] {return inside.load();}));
+        CHECK_EQ(importing(a), 2);                           // the place after a's
+        b.close();
+        if (last) a.close();
+        CHECK_EQ(procshim::readImports, 1);
+        go = true;
+        import.join();
+        CHECK_EQ(result, ENOTCONN);
+        CHECK_EQ(importing(a), 0);
+        CHECK_EQ(procshim::readImports, !last);
+        if (!last) {
+            CHECK_EQ(a.import(fd), 0);                       // the place is free again
+            CHECK_EQ(fd, a.file + 1);
+        }
+    }
+    CHECK_EQ(procshim::readImports, 0);
+    IDLE();
+    {   // sessions open and give back windows while one releases the import and makes it again, and others come and go
+        ReadClient a;
+        ReadClient b(a), c(a);
+        std::atomic<bool> enough{false};
+        std::atomic<unsigned> opened{0}, wrong{0};
+        std::vector<std::thread> threads;
+        for (ReadClient *const each : {&b, &c}) threads.emplace_back([&, each] {
+            while (!enough) {
+                int32_t window = 0;
+                uint64_t dsp = 0;
+                const int rc = pf_uc_window_map(each->uc, a.file, 4096, 4096, &window, &dsp);
+                if (rc) {wrong += rc != EINVAL; continue;}   // not there at the moment
+                uint8_t byte = 0;
+                wrong += !procshim::dspRead(dsp, &byte, 1) || byte != 16;
+                wrong += pf_uc_free_buffer(each->uc, window) != 0;
+                ++opened;
+            }
+        });
+        threads.emplace_back([&] {
+            while (!enough) {
+                ReadClient short_lived(a);
+                int32_t window = 0;
+                uint64_t dsp = 0;
+                pf_uc_window_map(short_lived.uc, a.file, 0, 4096, &window, &dsp);
+            }
+        });
+        unsigned released = 0;
+        for (const auto start = Clock::now(); since(start) < 2000 && (released < 200 || opened < 200);) {
+            const int rc = pf_uc_import_release(a.uc, a.file);
+            if (rc) {wrong += rc != EBUSY; continue;}
+            ++released;
+            int32_t again = 0;
+            wrong += a.import(again) || again != a.file;
+        }
+        enough = true;
+        for (std::thread &t : threads) t.join();
+        CHECK(released > 0 && opened > 0);
+        CHECK_EQ(wrong, 0);
+        CHECK_EQ(windowsOf(a, a.file), 0);
+        CHECK_EQ(pf_uc_import_release(a.uc, a.file), 0);
     }
     CHECK_EQ(procshim::readImports, 0);
 }
@@ -1921,7 +2133,7 @@ static void shortages() {
                 s.client.uc = nullptr;
             }
             procshim::failIn = 0;
-            if (!s.client.uc) s.client.uc = pf_uc_open();
+            if (!s.client.uc) s.client.uc = pf_uc_open(s.client.owner);
         }
         if (n % 10 == 0) IDLE();
     }
@@ -1976,7 +2188,7 @@ static void noAddress() {
     // A refused process's thread lets go of it after its client has heard the refusal: what it held is back once that
     // thread has left.
     CHECK(eventually([&] {return procshim::kernelThreads == threads;}));
-    CHECK_EQ(procshim::objects - objects, 1);           // the client (its lock is no IOMalloc object)
+    CHECK_EQ(procshim::objects - objects, 2);           // the client and its import set (their locks are no IOMalloc objects)
     const int small = s.buffer(100000);                 // it still has memory of its own
     CHECK(small > 0);
     CHECK(other.run(2) >= 0);
@@ -2147,7 +2359,7 @@ int main(int argc, char **argv) {
         {"wireShape", wireShape},                      // first: it pins sequence numbers, handles and addresses
         {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"allocFlags", allocFlags},
         {"largeBufferMaps", largeBufferMaps}, {"importBuffers", importBuffers},
-        {"readImports", readImports}, {"readImportEnds", readImportEnds}, {"together", together}, {"deaths", deaths}, {"frozenRun", frozenRun},
+        {"readImports", readImports}, {"readImportEnds", readImportEnds}, {"sharedImports", sharedImports}, {"together", together}, {"deaths", deaths}, {"frozenRun", frozenRun},
         {"cycles", cycles}, {"replaced", replaced}, {"unconfirmed", unconfirmed}, {"wedged", wedged}, {"lateCreate", lateCreate},
         {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},
         {"siege", siege}, {"busyTable", busyTable}, {"ownCalls", ownCalls}, {"unsent", unsent}, {"sameId", sameId}, {"oldLibrary", oldLibrary}, {"lateNotice", lateNotice}, {"restarts", restarts},
