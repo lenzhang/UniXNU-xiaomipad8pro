@@ -22,11 +22,8 @@ The Wave 2 Category B set (active readers and historical USB compatibility):
                                     safe back to polled fences)
   piano-usb-irq=1                   historical pin for kernels with an opt-in gadget SPI 133 route.
                                     The current route attaches automatically and has watchdog recovery.
-  piano-video-enc=1                 the VT encoder opt-in chain accepts repeated =1 tokens.
-  piano-video-vt-enc=1                Conflicting values disable the lane (VideoEncode.h:81-107,
-  piano-video-enc-hevc=1              PianoVideo.cpp:149-152). machdep.piano_video_enc_10bit defaults to 1 and advertises
-                                    explicit Main10. Unspecified profiles use 8-bit Main. Main10
-                                    firmware qualification is pending. E1 is suppressed with vt-enc=1.
+  (piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=1 are on the M2 installed line since GitHub #65:
+   Wave 2 no longer adds them; the readers and the 10-bit note are in the m2 profile / docs/drivers/video.md §19-20.)
   piano-policy-powerkey-action=1    short power-key press = display sleep, not system sleep
                                     (PianoPolicy.cpp:135, ==1; the installed plist default, now pinned)
   piano-audio-duplex-hold=1         the LPASS duplex-hold votes, mask 1 (PianoAudio.cpp:126, 0/1/3)
@@ -91,7 +88,6 @@ CHECKER = D / 'tooling/k27/check-args-defaults.py'
 # The Wave 2 Category B set: every name NEW on the line.
 CAT_B_WAVE2 = (
     'piano-gpu-irq=1', 'piano-usb-irq=1',
-    'piano-video-enc=1', 'piano-video-vt-enc=1', 'piano-video-enc-hevc=1',
     'piano-policy-powerkey-action=1',
     'piano-audio-duplex-hold=1', 'piano-dpu-smmu=3', 'piano-wifi-cal=1',
     'piano-thermal-sleep-mask=1', 'piano-cpuidle=1', 'piano-cpuidle-pd=0',
