@@ -787,13 +787,44 @@ level (0.55x..1.8x, then 0.4x..2.5x; luminance 0.65x..1.54x, 0.55x..1.82x); 30 s
 from the narrow band that lasts 5 s still counts (a real move during a backoff). With `machdep.piano_camera_caf=0` the lens
 focuses once at each start or request and then stays; set to 1 again, the scene is judged against the lock as after a change.
 `machdep.piano_camera_af_state` (read only) gives the current or last rear stream's state, lens code, last and locked sharpness
-and luminance, and the counts of searches (full, short, escalated), changes, recoveries and held samples. macOS has no focus
+and luminance, and the counts of searches (full, short, escalated), changes, recoveries and held samples; a problem report carries it
+and `machdep.piano_camera_rate` (W-635). macOS has no focus
 control for a camera extension (the CMIO extension API has no focus property; AVFoundation's focus modes come from the built-in
-camera pipeline), so applications see a fixed-focus device whose picture stays sharp; the sysctl and `piano-camera-grab --focus`
-are the controls. The method and its constants are the Ubuntu port's daemon (MIT); the
+camera pipeline), so applications see a fixed-focus device whose picture stays sharp; Piano Camera's tap (below), the sysctl and
+`piano-camera-grab --focus` are the controls. The method and its constants are the Ubuntu port's daemon (MIT); the
 TFE's own focus statistics are not used (their module layout is not documented). The first search starts when exposure has
 settled, at frame 15 at the earliest and frame 90 at the latest. `piano-camera-grab --focus DAC` holds the lens at a code,
 `--focus scan` returns it to autofocus, `--focus status` reads the actuator's state and code.
+
+**Sharpness without the sensor's noise (W-635; host only, not yet run on a tablet).** Until v1.3.12 each gradient was squared, so
+the sensor's noise stayed in the sum as a constant. On the curve recorded on 2026-11-29 (548012 in focus at 479, 254331 at 441, about
+98000 and flat from 0 to 315) the flat part is that constant. With a tenth of the light it is large enough that a subject moving out of
+focus stays inside the 0.7x band and no search starts: reproduced with a model of blur and noise fitted to the curve
+(`testDimLight`; old measure: lens left at 477 with the subject at 539; now 535). That the tablet fails in dim light for this reason is
+inferred from the curve. Each gradient is now multiplied with the one two rows below: an edge has both, noise has not. Four standard
+deviations of what noise can leave are the least answer, so a bare wall in the dark has a steady value and starts no search.
+
+**Tap to focus in Piano Camera (W-635; host only, not yet run on a tablet).** Until v1.3.12 the app had no tap at all: what looked like
+an answer was the continuous focus reacting by chance, and it measured the centre third alone. A tap on the rear picture now opens the
+driver's user client, sends `kPianoCameraFocusSet` with `kPianoCameraFocusPoint | x << 8 | y` (0..255 from the top left) and closes it.
+The driver searches the full range, measuring a window of a sixth of the width and height round the point; the point stays
+until the scene changes, then the centre is measured again with a new search. The entitlement
+`com.unixnu.piano-camera.focus` opens a connection that can call FocusGet and FocusSet and nothing else, so the picture still needs the
+user's yes. A yellow square marks the tap; "Focus is not available now" means that the driver refused (an older kernel, or the RAW path).
+Exposure is not metered at the point.
+
+**What HyperOS does, and what is open.** Stock (the vendor's `s5kjn1sq03` module, actuator and `pdaf` libraries, and its Camera2 data)
+uses phase detection with contrast as the second step, one focus and one exposure region, and each module's own end stops from the
+camera EEPROM (GT24P128F, I2C 0x51: 16-bit codes at 0x2d and 0x31, near end and far end by the order of CamX's layout, which is
+inferred). Its nearest focus is 10 cm. We search 0..1023 without those end stops. Reading them would shorten a search and bound it (medium);
+phase detection needs the sensor's PD data routed through the CSID (large). Neither is begun.
+
+**Mirroring (W-634).** Photo Booth flips every camera's picture itself: `_imageForInputFrame:imageSize:` scales by -1 with no look at the
+device (27.2.1 and 27.3), so the rear camera is mirrored there and a Continuity or USB camera is too. Nothing the
+extension declares changes it: it publishes `CMIOExtensionPropertyStreamPosition`, but `-[AVCaptureDevice position]` is a constant 0 for every
+camera that is not Apple's built-in pipeline. The extension never flips a picture, because it cannot know who shows it: a caller's far side would
+see mirrored text. Piano Camera shows the front camera as a mirror (the layer alone, `showMirror`; on by default, "Mirror" switches
+it off and is kept); its photos and the rear picture are not mirrored.
 
 With the same argument (off with `piano-camera-awb-neutral=0`) white balance uses only the nearly grey mid-tone samples
 (|Cb| + |Cr| at most a sixth of Y) when they are at least an eighth of the frame's mid-tones, so a large coloured object no
@@ -814,6 +845,7 @@ exposure for a face at arm's length: it is metered on the middle half of the wid
 | `af recovered sensor=1 …: as sharp as at the lock, no search` | a passing disturbance or a change of light: no lens move |
 | `af relock sensor=1 scan=N kind=local/full reason=… …` | only after the scene's distance changed; none while the tablet and scene are still |
 | `af escalate sensor=1 …` | a short search that found no peak went full |
+| `af: a new search at the tapped point X,Y of 255` | at each tap in Piano Camera, followed by `af lock`; `af: the scene changed, the tapped point is given up for the centre` once the scene has changed |
 | `af caf=0/1 sensor=1 …` | `machdep.piano_camera_caf` changed during a stream |
 | `af stopped sensor=1 state=locked scans= locks= relocks= … gt9764=2 full= local= esc= changes= recovered= held= caf= backoff=` and `gt9764: stop dac=0` | at stream stop: the lens parked |
 

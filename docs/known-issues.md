@@ -77,6 +77,11 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   on a tablet yet.
 - **The camera picture goes dark for a moment when a small lamp comes into view** up to v1.3.9. Changed since v1.3.10 (`W-601`); not verified
   on a tablet yet.
+- **Photo Booth shows the rear camera mirrored as well.** Apple's Photo Booth flips every camera's picture, and a camera cannot tell it not
+  to. For text and for the rear camera use Piano Camera, which does not mirror it. For pictures taken in Photo Booth,
+  Edit › Auto Flip New Items turns the saved ones round (`W-634`).
+- **A tap does not focus the rear camera in Piano Camera, and in dim light a far subject often stays blurred** up to v1.3.12. Changed since
+  (`W-635`); not verified on a tablet yet. Other apps have no tap to focus: macOS offers none for such a camera.
 - **USB sticks are not recognised** up to v1.3.7 when the tablet was started or woken with nothing in its USB-C port: no power reaches the
   stick. Unplugging a computer or charger right before plugging the stick in may help. Changed since v1.3.8 (`W-585`); not
   verified on a tablet yet.
