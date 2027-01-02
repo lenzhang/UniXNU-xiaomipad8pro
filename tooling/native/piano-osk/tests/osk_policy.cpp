@@ -84,9 +84,9 @@ static void testDeviceClassification() {
 
 static void testRules() {
     // Every row of docs/on-screen-keyboard.md, with each of the facts a row does not look at both ways.
-    for (unsigned bits = 0; bits < 128; ++bits) {
-        const OskFacts now = {bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8), bool(bits & 16), bool(bits & 32), bool(bits & 64)};
-        OskMode want = now.loginOrLocked ? OSK_ALWAYS : OSK_AUTO;
+    for (unsigned bits = 0; bits < 256; ++bits) {
+        const OskFacts now = {bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8), bool(bits & 16), bool(bits & 32), bool(bits & 64), bool(bits & 128)};
+        OskMode want = now.loginOrLocked ? OSK_ALWAYS : now.byHand ? OSK_MANUAL : OSK_AUTO;
         if (now.loginOrLocked && (now.pad || !now.lockNeedsInput)) want = OSK_MANUAL;
         if (now.switchControl || now.displayOff || now.coverUnknown) want = OSK_MANUAL;
         if (now.keyboard) want = OSK_HARDWARE;
@@ -150,6 +150,35 @@ static void testRise() {
     osk_pressed(&k, false);
     assert(k.up);
     osk_set_mode(&k, OSK_AUTO);
+    assert(!k.up);
+}
+
+// By the icon alone, as the user chose (W-657): the icon and the hide key are all that moves it, until a password has to be typed.
+static void testByHand() {
+    OskRise k = {};
+    const auto everything = [&] {
+        osk_focused(&k, false), osk_pressed(&k, false), osk_focused(&k, true);               // a finger in a text field
+        osk_looked(&k, false, true, false), osk_looked(&k, false, false, true);              // in the field that has the focus
+        osk_focused(&k, false), osk_pressed(&k, true), osk_focused(&k, true), osk_tapped(&k);  // the pen in one
+        osk_focused(&k, false), osk_focused(&k, true);                                       // a new program, with the focus in a text
+        osk_set_mode(&k, OSK_MANUAL);                                                        // dark and lit again
+    };
+    osk_set_mode(&k, OSK_MANUAL);
+    everything();
+    assert(!k.up);
+    k.up = true;
+    everything();
+    assert(k.up);
+    osk_focused(&k, false);
+    assert(k.up);
+    for (OskMode before : {OSK_HARDWARE, OSK_AUTO}) {  // the cover comes off, or the choice is made, with the focus in a text
+        osk_set_mode(&k, before), k.up = true, osk_focused(&k, true);
+        osk_set_mode(&k, OSK_MANUAL);
+        assert(!k.up);
+    }
+    osk_set_mode(&k, OSK_ALWAYS);  // the lock screen
+    assert(k.up);
+    osk_set_mode(&k, OSK_MANUAL);
     assert(!k.up);
 }
 
@@ -316,7 +345,7 @@ static void testFocus() {
 // With only the pen connected, the field keeps focus through a lock and a change of orientation.
 static void testPenFocus() {
     const bool pen = osk_is_external_keyboard(false, "Bluetooth Low Energy", "Pen", 0, 0, 1, 6) && osk_types_letters(kPen, sizeof(kPen));
-    OskFacts now = {false, pen, false, false, false, true, false};
+    OskFacts now = {false, pen, false, false, false, true, false, false};
     assert(osk_mode(now) == OSK_AUTO);
     int field = 0, next = 0;
     TouchFocus f = {};
@@ -425,6 +454,7 @@ int main() {
     testDeviceClassification();
     testRules();
     testRise();
+    testByHand();
     testPen();
     testFocus();
     testPenFocus();

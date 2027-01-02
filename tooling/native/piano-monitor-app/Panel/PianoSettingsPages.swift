@@ -20,7 +20,12 @@ struct PianoTouchPage: View {
                      note: PianoL10n.s(en: "The screen moves the pointer, as a trackpad does", zh: "整块屏幕当触控板用，手指移动指针"), chosen: store.touchMode == .trackpad) { store.selectTouchMode(.trackpad) }
     }
     if let problem = store.touchProblem { PianoNote(text: problem, symbol: "exclamationmark.triangle.fill", color: PianoPanelColor.warning) }
-    PianoGroup(header: PianoL10n.s(en: "On-screen keyboard", zh: "屏幕键盘")) {
+    PianoGroup(header: PianoL10n.s(en: "On-screen keyboard", zh: "屏幕键盘"),
+               footer: PianoL10n.s(en: "In a full-screen app, where the menu bar is hidden, the small bar that comes with a text field has a keyboard button too. To type a password on the lock screen and when you log in, the keyboard is there either way.",
+                                   zh: "全屏应用里看不到顶栏：点输入框后出现的小条上也有键盘键。锁屏和登录要输密码时，无论选哪个，键盘都会出现。")) {
+      PianoOskWhenRows(id: "settings.osk.when", store: store)
+    }
+    PianoGroup(header: PianoL10n.s(en: "Shape of the keyboard", zh: "键盘的样子")) {
       ForEach(PianoOskLayoutMode.allCases) { m in
         if m != .docked { PianoLine() }
         PianoChoiceRow(id: "settings.osk.\(m.rawValue)", title: m.plainTitle, note: m.plainNote, chosen: store.oskMode == m) { store.selectOskMode(m) }

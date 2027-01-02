@@ -292,6 +292,20 @@ public enum PianoOskModeBridge {
       Notification.Name(notifyName), object: nil, userInfo: lowerUserInfo, deliverImmediately: true)
   }
 
+  /// Whether the keyboard's menu bar icon alone raises it on the desktop. piano-osk reads it at its start and when the name is posted
+  /// (OSK_BY_HAND_... in piano-osk/OskPolicy.h).
+  public static let byHandKey: CFString = "byHand" as CFString
+  public static let byHandNotifyName = "com.unixnu.piano-osk.by-hand"
+  public static func readByHand() -> Bool {
+    CFPreferencesAppSynchronize(oskDomain)
+    return CFPreferencesGetAppBooleanValue(byHandKey, oskDomain, nil)
+  }
+  public static func writeByHand(_ byHand: Bool) {
+    CFPreferencesSetAppValue(byHandKey, byHand ? kCFBooleanTrue : kCFBooleanFalse, oskDomain)
+    CFPreferencesAppSynchronize(oskDomain)
+    notify_post(byHandNotifyName)
+  }
+
   public static func write(_ mode: PianoOskLayoutMode) {
     let raw = mode.rawString as CFString
     let isSplit: CFBoolean = (mode == .split) ? kCFBooleanTrue : kCFBooleanFalse

@@ -30,6 +30,9 @@ static const NSTimeInterval kNextField = 0.3;
 // The system ignores a caps lock shorter than 75 ms (IOHIDFamily IOHIDKeyboardFilter.mm, kCapsLockDelayMS).
 static const NSTimeInterval kCapsLockHold = 0.1;
 static const NSTimeInterval kSlide = 0.25;
+// The menu bar icon where it is the only way to the keyboard: with macOS's 16 points around it 52, which are 7.7 mm on this screen, as
+// Android asks of anything to be touched (48 dp, 7.6 mm). A square one has 38, 5.6 mm (measured on macOS 27.2).
+static const CGFloat kByHandIcon = 36;
 // A finger that stays this long holds the key. A letter's own repeat, which would open the system's list of accents, has to be later.
 static NSTimeInterval holdDelay(void) { return MAX(0.15, MIN(0.4, 0.8 * NSEvent.keyRepeatDelay)); }
 
@@ -123,6 +126,7 @@ static Keyboard *keyboard;
     NSDictionary<NSString *, NSData *> *strokes;  // made when a letter is held or flicked
 
     NSStatusItem *item;
+    BOOL byHand;  // the user wants the item alone to raise the keyboard on the desktop
     // The whole keyboard or its left half, and the right half.
     NSArray<NSPanel *> *panels;
     NSArray<TouchBoard *> *boards;
@@ -730,6 +734,9 @@ static Keyboard *keyboard;
 
 #pragma mark Coming and going
 
+// Also where the icon alone raises it: by then it must know where the text is, not to cover it.
+- (BOOL)followsText { return rise.mode == OSK_AUTO || (byHand && rise.mode == OSK_MANUAL); }
+
 // AppKit looks for a new text field after an event of the application's queue, and what a finger does never passes through that:
 // a web page, one view with many fields, would keep the focus change to itself until the next key. An event without a meaning, the
 // one a script launches a running application with, makes AppKit look. A tap ends before the press gesture takes it for more than
@@ -738,7 +745,7 @@ static Keyboard *keyboard;
     if (focus.away) return;
     osk_pressed(&rise, false);
     if (rise.up != shown) [self settleAfter:0];
-    if (rise.mode != OSK_AUTO) return;
+    if (![self followsText]) return;
     IMKInputController *controller = activeController;
     const BOOL asks = !rise.up && controller != nil;
     [self lookFor:controller asks:asks from:asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0) known:YES contact:0 at:NSZeroPoint];
@@ -769,7 +776,7 @@ static Keyboard *keyboard;
     }
     osk_tapped(&rise);
     if (rise.up != shown) [self settleAfter:0];
-    if (rise.mode == OSK_AUTO)
+    if ([self followsText])
         [self lookFor:activeController asks:!rise.up && activeController != nil from:selected known:selectedKnown contact:contacts
                    at:event.locationInWindow];  // of no window of ours: on the screen
 }
@@ -818,6 +825,7 @@ static bool focusedFieldMissed(pid_t front, NSPoint at) {
                 [self settleAfter:0];
                 return;
             }
+            if (self->rise.mode != OSK_AUTO) return;
             const NSRange now = controller.client.selectedRange;
             self->selected = now;
             self->selectedKnown = YES;
@@ -879,6 +887,11 @@ static bool takesText(id<IMKTextInput> client) {
     uint64_t asked = 0;
     notify_get_state(modeToken, &asked);
     osk_set_mode(&rise, (enum OskMode)(asked & OSK_MODE_BITS));
+    if (item) {
+        CFPreferencesAppSynchronize(CFSTR(OSK_BY_HAND_DOMAIN));
+        byHand = CFPreferencesGetAppBooleanValue(CFSTR(OSK_BY_HAND_KEY), CFSTR(OSK_BY_HAND_DOMAIN), NULL);
+        item.length = byHand ? kByHandIcon : NSSquareStatusItemLength;
+    }
     [self letGo];
     [self settleAfter:0];
 }

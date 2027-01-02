@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // piano-osk decides when PianoTouchKeyboard, the on-screen keyboard, is there, by the rules of OskPolicy.h: by its icon alone beside a
-// physical keyboard, else automatic on the desktop and always there at the login window and on the lock screen, but
-// not on the page for the PIN or the pattern. From onepluspad-2pro-macos 99d7077f and fe3b8042, userland/osk/erhai-osk.m (NOTICE).
+// physical keyboard, else automatic on the desktop (or by its icon alone, as the user chose in Piano Monitor) and always there at the
+// login window and on the lock screen, but not on the page for the PIN or the pattern. From onepluspad-2pro-macos 99d7077f and fe3b8042,
+// userland/osk/erhai-osk.m (NOTICE).
 //
 // A task of PianoHelper in the desktop session and at the login window (docs/startup-jobs.md), beside PianoTouchKeyboard. Event driven:
 //   - PianoKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
 //   - IOHIDDevice arrival/termination: external typing keyboards
+//   - On the desktop, Piano Monitor's word that the user chose between the two
 //   - At the login window, piano-unlockd's word of the page for the PIN or the pattern
 //   - Local user activity while dark, at the login window, or locked: native screen Tip Switches, magnetic cover /
 //     external keyboard keys, touchpad / pointer motion and buttons, and (when dark) power/wake buttons and root-domain
@@ -122,6 +124,7 @@ static int gModeToken = NOTIFY_TOKEN_INVALID, gPageToken = NOTIFY_TOKEN_INVALID;
 static int gMode = -1;  // enum OskMode, once one is set
 static bool gLocked = false;
 static bool gKeybagLocked = true;
+static bool gByHand = false;
 static IOHIDDeviceRef gScreen;
 static uint64_t gScreenId;
 static NSMutableIndexSet *gDownTips;
@@ -332,6 +335,11 @@ static enum OskPage unlockPage(void) {
     return (enum OskPage)page;
 }
 
+static void readByHand(void) {
+    CFPreferencesAppSynchronize(CFSTR(OSK_BY_HAND_DOMAIN));
+    gByHand = CFPreferencesGetAppBooleanValue(CFSTR(OSK_BY_HAND_KEY), CFSTR(OSK_BY_HAND_DOMAIN), NULL);
+}
+
 static OskFacts facts(void) {
     return (OskFacts){
         .switchControl = gSwitchControlEnabled && gSwitchControlEnabled(),
@@ -341,6 +349,7 @@ static OskFacts facts(void) {
         .displayOff = gDisplayOff,
         .lockNeedsInput = atLoginWindow() || gKeybagLocked,
         .pad = unlockPage() == OSK_PAGE_PAD,
+        .byHand = gByHand,
     };
 }
 
@@ -359,9 +368,9 @@ static void reconcile(const char *trigger) {
     snprintf(name, sizeof(name), OSK_MODE_FORMAT, getuid());
     notify_set_state(gModeToken, mode);
     notify_post(name);
-    note("trigger=%s keyboard=%d cover-unknown=%d login-or-locked=%d display-off=%d lock-input=%d page=%d switch-control=%d -> touch keyboard %s",
+    note("trigger=%s keyboard=%d cover-unknown=%d login-or-locked=%d display-off=%d lock-input=%d page=%d switch-control=%d by-hand=%d -> touch keyboard %s",
          trigger, now.keyboard, now.coverUnknown, now.loginOrLocked, now.displayOff, now.lockNeedsInput, unlockPage(), now.switchControl,
-         modeName(mode));
+         now.byHand, modeName(mode));
 }
 
 static void startPolicy(void) {
@@ -404,7 +413,16 @@ static void openNotifications(void) {
     char name[64];
     snprintf(name, sizeof(name), OSK_MODE_FORMAT, getuid());
     notify_register_check(name, &gModeToken);
-    if (!atLoginWindow()) return;
+    if (!atLoginWindow()) {
+        int token;
+        notify_register_dispatch(OSK_BY_HAND_NAME, &token, dispatch_get_main_queue(), ^(int t) {
+            (void)t;
+            readByHand();
+            reconcile("by-hand");
+        });
+        readByHand();
+        return;
+    }
     notify_register_dispatch(OSK_PAGE_NAME, &gPageToken, dispatch_get_main_queue(), ^(int token) {
         (void)token;
         reconcile("unlock-page");
@@ -914,8 +932,8 @@ static void probe(void) {
     uint64_t mode = 0;
     notify_get_state(gModeToken, &mode);
     printf("  external-keyboards: %u\n", gExternalCount);
-    printf("  login-or-locked=%d display-off=%d lock-needs-input=%d switch-control=%d unlock-page=%d\n",
-           now.loginOrLocked, now.displayOff, now.lockNeedsInput, now.switchControl, unlockPage());
+    printf("  login-or-locked=%d display-off=%d lock-needs-input=%d switch-control=%d unlock-page=%d by-hand=%d\n",
+           now.loginOrLocked, now.displayOff, now.lockNeedsInput, now.switchControl, unlockPage(), now.byHand);
     printf("  touch keyboard: %s, by the rules %s\n", modeName((enum OskMode)(mode & OSK_MODE_BITS)), modeName(osk_mode(now)));
 }
 

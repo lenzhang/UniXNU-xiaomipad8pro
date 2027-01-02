@@ -85,7 +85,7 @@ monitor_values() {
     printf 'json:lock %s\n' "$(/usr/local/bin/piano-unlock-ctl status 2>/dev/null | /usr/bin/base64)"
     # shellcheck disable=SC2016
     launchctl asuser "$uid" /usr/bin/sudo -n -u "#$uid" -- /bin/bash -c '
-        for domain in com.unixnu.piano com.unixnu.piano-monitor com.unixnu.piano.TouchKeyboard com.unixnu.piano-panel-rate com.unixnu.piano-rotated; do
+        for domain in com.unixnu.piano com.unixnu.piano-monitor com.unixnu.piano.TouchKeyboard com.unixnu.piano-osk com.unixnu.piano-panel-rate com.unixnu.piano-rotated; do
             printf "plist:%s %s\n" "$domain" "$(defaults export "$domain" - 2>/dev/null | /usr/bin/base64)"
         done
         printf "smooth %s\n" "$(defaults read com.apple.universalaccess reduceTransparency 2>/dev/null)"

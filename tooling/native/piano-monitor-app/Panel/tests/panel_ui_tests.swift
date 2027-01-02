@@ -69,7 +69,7 @@ final class Host: NSObject, @preconcurrency PianoPanelHost {
 @MainActor
 final class Tablet {
   var touch = PianoTouchMode.direct, touchAnswers = true
-  var osk = PianoOskLayoutMode.docked, rotate = true, hz = 120.0, refuses: Int?, wanted = 120, penInUse = false, largest = false, saver = false
+  var osk = PianoOskLayoutMode.docked, oskByHand = false, rotate = true, hz = 120.0, refuses: Int?, wanted = 120, penInUse = false, largest = false, saver = false
   var settings = PowerSettingsSnapshot(ok: true, kernelOk: true, dynamicIsland: false)
   var menuProblem: String?   // piano-update's answer when it cannot write the start menu
   var sample = Sample(), power = ErhaiPowerSample(), thermal = ProcessInfo.ThermalState.nominal
@@ -125,6 +125,8 @@ final class Tablet {
     store.writeTouchMode = { [unowned self] in if touchAnswers { touch = $0 } }
     store.readOskMode = { [unowned self] in osk }
     store.writeOskMode = { [unowned self] in osk = $0 }
+    store.readOskByHand = { [unowned self] in oskByHand }
+    store.writeOskByHand = { [unowned self] in oskByHand = $0 }
     store.lowerOsk = {}
     store.readAutoRotate = { [unowned self] in rotate }
     store.writeAutoRotate = { [unowned self] in rotate = $0 }
@@ -456,7 +458,10 @@ struct PanelUITests {
     // Keyboard and refresh rate: a page of rows, chosen and back; the header stays
     s.press("tile.keyboard")
     check(s.nodes().contains { $0.id == "panel.status" } && !s.nodes().contains { $0.id == "tile.torch" } && s.node("osk.0").on, "the keyboard's page")
-    fingers(s, "keyboard page", atLeast: 5)
+    fingers(s, "keyboard page", atLeast: 7)
+    check(s.node("osk.when.auto").on && !s.node("osk.when.byHand").on, "automatic is the default")
+    s.press("osk.when.byHand")
+    check(t.oskByHand && t.osk == .docked && s.node("osk.when.byHand").on && !s.node("osk.when.auto").on, "by the icon alone, and the page stays")
     s.press("osk.2")
     check(t.osk == .floating && s.node("tile.keyboard").label.contains("悬浮"), s.node("tile.keyboard").label)
     s.press("tile.rate")
@@ -608,6 +613,8 @@ struct PanelUITests {
     page.section = .touch; s.settle()
     s.press("settings.touch.trackpad"); check(t.touch == .trackpad && s.node("settings.touch.trackpad").on, "trackpad row")
     s.press("settings.osk.1"); check(t.osk == .split, "keyboard row")
+    s.press("settings.osk.when.byHand"); check(t.oskByHand && t.osk == .split && s.node("settings.osk.when.byHand").on, "the keyboard by its icon alone")
+    s.press("settings.osk.when.auto"); check(!t.oskByHand && s.node("settings.osk.when.auto").on && !s.node("settings.osk.when.byHand").on, "and by itself again")
     s.press("settings.reverseMouse"); check(host.controls[2].state == .on && s.node("settings.reverseMouse").on, "reverse mouse")
     check(!s.nodes().contains { $0.id == "settings.allowScroll" }, "nothing is missing")
     // Without the permission: the switch shows the choice, a line says what is missing, and a second press takes the choice back.

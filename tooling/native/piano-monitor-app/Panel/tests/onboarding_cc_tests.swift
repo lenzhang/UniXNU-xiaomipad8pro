@@ -272,6 +272,11 @@ struct OnboardingAndControlCenterTests {
     }
     // String "mode"/"modeName" takes precedence over numeric index so enum order ambiguity is impossible
     precondition(PianoOskLayoutMode.fromUserInfo(["mode": "floating", "index": 0]) == .floating)
+    // The same names as the keyboard's, which reads them in C
+    let policy = try! String(contentsOfFile: "../../piano-osk/OskPolicy.h", encoding: .utf8)
+    for (name, value) in [("DOMAIN", PianoOskModeBridge.oskDomain as String), ("KEY", PianoOskModeBridge.byHandKey as String), ("NAME", PianoOskModeBridge.byHandNotifyName)] {
+      precondition(policy.contains("#define OSK_BY_HAND_\(name) \"\(value)\"\n"), name)
+    }
     precondition(PianoOskLayoutMode.fromUserInfo(["modeName": "split", "modeIndex": 2]) == .split)
     precondition(PianoOskLayoutMode.fromNotifyState(0x100 | 0) == .docked)
     precondition(PianoOskLayoutMode.fromNotifyState(0x100 | 1) == .split)

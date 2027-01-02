@@ -124,6 +124,12 @@ def expand_swift(source, at, text, where):
         given = [re.search(r'^\("([^"]+)"' if unnamed else rf'\b{source}: "([^"]+)"', c) for c in calls]
         assert calls and all(given), f'{where}: a call of {name} gives no literal {source}'
         return [g[1] for g in given]
+    view_row = re.fullmatch(r'"\\\((\w+)\)([\w.]+)"', source)
+    if view_row:   # a row of a view that several pages have: the page gives the first part of the name
+        view = re.findall(r'struct (\w+)', text[:at])[-1]
+        given = [name for p in sorted(APP.glob('*/*.swift')) for name in re.findall(rf'\b{view}\({view_row[1]}: "([^"]+)"', p.read_text())]
+        assert given, f'{where}: nobody uses {view}'
+        return [name + view_row[2] for name in given]
     if ' ? ' in source:
         return re.findall(r'"([^"]+)"', source)
     prefix = source.strip('"').split('\\(')[0]

@@ -26,13 +26,25 @@ static IOReturn takeReport(const uint8_t *report, CFIndex length) {
 #define IOHIDUserDeviceActivate(d) ((void)(d))
 #define IOHIDUserDeviceHandleReportWithTimeStamp(d, time, report, length) ((void)(d), (void)(time), takeReport(report, length))
 
+@interface NoItem : NSObject
+@property CGFloat length;
+@property(readonly) NSStatusBarButton *button;
+@end
+@implementation NoItem
+- (NSStatusBarButton *)button { return nil; }
+@end
+static NoItem *barItem;  // the one made last
 @interface NoBar : NSObject
 + (instancetype)systemStatusBar;
 - (NSStatusItem *)statusItemWithLength:(CGFloat)length;
 @end
 @implementation NoBar
 + (instancetype)systemStatusBar { return [self new]; }
-- (NSStatusItem *)statusItemWithLength:(CGFloat)length { (void)length; return nil; }
+- (NSStatusItem *)statusItemWithLength:(CGFloat)length {
+    barItem = [NoItem new];
+    barItem.length = length;
+    return (NSStatusItem *)barItem;
+}
 @end
 @interface NoServer : NSObject
 - (instancetype)initWithName:(NSString *)name bundleIdentifier:(NSString *)identifier;
@@ -857,6 +869,65 @@ static void testPenWrites(Keyboard *k) {
     down();
 }
 
+// By the icon alone, as the user chose (W-657). Nothing else raises or lowers it. When it comes, it is not over the text that the finger
+// found before, so the program in front is still made to look, and nobody is asked more.
+static void testByHand(Keyboard *k) {
+    const NSTimeInterval looked = NSEvent.doubleClickInterval + 0.15;
+    sendMode(OSK_AUTO);
+    if (k.isShown) [k toggle];
+    finishSlide(k);
+    assert(barItem.length == NSSquareStatusItemLength);
+    hostCFPrefsSet(CFSTR(OSK_BY_HAND_KEY), kCFBooleanTrue, CFSTR(OSK_BY_HAND_DOMAIN));
+    sendMode(OSK_MANUAL);
+    assert(barItem.length == 36);
+
+    FakeTextClient *low = [FakeTextClient new], *high = [FakeTextClient new];
+    FakeController *lowController = [FakeController of:low], *highController = [FakeController of:high];
+    low.textAt = NSMakeRect(100, 40, 1, 20);
+    for (int up = 0; up < 2; ++up) {
+        emptyEvents = hostFocusAsked = 0;
+        hostTouchMonitor();
+        [k enter:highController client:high];
+        pass(looked);
+        assert(emptyEvents == 2 && !hostFocusAsked && k.isShown == up);
+        hostTouchMonitor();
+        high.selection = NSMakeRange(up, 0);  // a tap in the field that has the focus
+        pass(looked);
+        penNear(YES), penTime += 2, penPress(YES, NO), penTime += 0.1, penPress(NO, NO), penNear(NO);
+        pass(looked);
+        assert(k.isShown == up);
+        [k leave:highController];
+        pass(0.05);
+        assert(k.isShown == up);
+        [k enter:lowController client:low];
+        pass(0.05);
+        [k sleep], [k wake];
+        assert(k.isShown == up && onScreen == up);
+        // The icon: up, and not over the text. In the second round down again.
+        [k toggle];
+        assert(k.isShown == !up);
+        if (!up) assert(k.isAtTop);
+        finishSlide(k);
+        [k leave:lowController];
+    }
+    assert(!k.isShown && !onScreen);
+    [k toggle];
+    const unsigned hide = keyOf(kTouchHide);
+    touch(k, @"hide", hide), [k.board lift:@"hide" at:20.05];
+    finishSlide(k);
+    assert(!k.isShown && !onScreen);
+    [sent removeAllObjects];
+
+    hostCFPrefsSet(CFSTR(OSK_BY_HAND_KEY), kCFBooleanFalse, CFSTR(OSK_BY_HAND_DOMAIN));
+    sendMode(OSK_MANUAL);  // without the choice it means that no keyboard is wanted now: nobody is made to look
+    emptyEvents = 0;
+    hostTouchMonitor();
+    pass(looked);
+    assert(!emptyEvents);
+    sendMode(OSK_AUTO);
+    assert(barItem.length == NSSquareStatusItemLength && !k.isShown);
+}
+
 // The floating keyboard is where the user left it when the keyboard's process starts again, and on a screen turned meanwhile still whole.
 static void testFloatingPlaceKept(void) {
     NSDictionary *const before = [hostDefaults copy];
@@ -1544,6 +1615,7 @@ int main(void) {
         testWindowWithoutField(k);
         testEmptyFieldElsewhere(k);
         testPenWrites(k);
+        testByHand(k);
         testModesFocusAndScreenshot(k, abc);
         testSplit(k, abc);
         testPlacedOnce(k);

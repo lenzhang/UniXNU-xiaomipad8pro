@@ -237,6 +237,12 @@ static inline bool osk_types_letters(const uint8_t *d, size_t length) {
 enum OskMode { OSK_MANUAL, OSK_AUTO, OSK_ALWAYS, OSK_HARDWARE };
 enum { OSK_MODE_BITS = 3 };
 
+// The user's choice for the desktop, which Piano Monitor writes: true, and the menu bar icon alone raises the keyboard (W-657). None or
+// false: a finger in a text too. The name is posted after each change.
+#define OSK_BY_HAND_DOMAIN "com.unixnu.piano-osk"
+#define OSK_BY_HAND_KEY "byHand"
+#define OSK_BY_HAND_NAME "com.unixnu.piano-osk.by-hand"
+
 // From piano-osk to PianoTouchKeyboard, in one login session: the state of this notification is the mode. piano-osk alone writes it.
 #define OSK_MODE_FORMAT "user.uid.%u.com.unixnu.piano.osk.mode"
 
@@ -257,12 +263,13 @@ typedef struct {
     bool displayOff;      // never raise a keyboard behind a dark panel
     bool lockNeedsInput;  // at loginwindow, or keybag is locked so a password prompt will stand
     bool pad;             // OSK_PAGE_PAD
+    bool byHand;          // OSK_BY_HAND_KEY: for the desktop alone, a password has to be typed somewhere
 } OskFacts;
 
 static inline enum OskMode osk_mode(OskFacts now) {
     if (now.keyboard) return OSK_HARDWARE;
     if (now.switchControl || now.coverUnknown || now.displayOff) return OSK_MANUAL;
-    if (!now.loginOrLocked) return OSK_AUTO;
+    if (!now.loginOrLocked) return now.byHand ? OSK_MANUAL : OSK_AUTO;
     return now.lockNeedsInput && !now.pad ? OSK_ALWAYS : OSK_MANUAL;
 }
 

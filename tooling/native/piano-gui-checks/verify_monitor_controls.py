@@ -40,9 +40,9 @@ ANSWERS = {'touch_mode': 'machdep.piano_touch_mode', 'panel_hz': 'machdep.piano_
            'keep_awake': "pmset -g assertions 'PianoMonitor Keep Awake'", 'monitor_pid': 'pgrep PianoMonitor', 'smooth': 'com.apple.universalaccess reduceTransparency',
            'reports': '~/Desktop/piano-feedback-*.tar.gz', 'clip': 'the clipboard', 'front': 'the frontmost app'}
 DEFAULTS = {'system.LidCloseOnBattery': 'sleep', 'system.PowerKeyShortPress': 'displayOff', 'system.AutomaticBrightness': 'on', 'system.ChargeLimit': 'off',
-            'system.AutoDeepSleepOnDisplayOff': 'on', 'system.DynamicIsland': 'off', 'osk.LayoutMode': 'docked', 'rotated.Locked': False, 'smooth': '0',
+            'system.AutoDeepSleepOnDisplayOff': 'on', 'system.DynamicIsland': 'off', 'osk.LayoutMode': 'docked', 'oskWhen.byHand': False, 'rotated.Locked': False, 'smooth': '0',
             'pref.BarNetDualStacked': False, 'pref.closedPollIntervalSeconds': 5.0, 'pref.TorchLevel': 100, 'piano.preferNativeAquaLockScreen': False}
-DOMAINS = {'com.unixnu.piano': 'piano', 'com.unixnu.piano-monitor': 'pref', 'com.unixnu.piano.TouchKeyboard': 'osk',
+DOMAINS = {'com.unixnu.piano': 'piano', 'com.unixnu.piano-monitor': 'pref', 'com.unixnu.piano.TouchKeyboard': 'osk', 'com.unixnu.piano-osk': 'oskWhen',
            'com.unixnu.piano-panel-rate': 'rate', 'com.unixnu.piano-rotated': 'rotated', 'system': 'system'}
 
 
@@ -141,6 +141,8 @@ CONTROLS = [
     opens('panel.settings', 'panel', 'settings.close', 'settings.close'),
     opens('panel.feedback', 'panel', 'feedback.window', 'close:feedback.window'),
     *[choose(f'osk.{n}', 'panel.keyboard', 'osk.LayoutMode', mode) for n, mode in OSK.items()],
+    choose('osk.when.byHand', 'panel.keyboard', 'oskWhen.byHand', True),
+    choose('osk.when.auto', 'panel.keyboard', 'oskWhen.byHand', False),
     *[choose(f'rate.{hz}', 'panel.rate', 'panel_hz', str(hz), RATE) for hz in RATES],
     leaves('panel.back', 'panel.keyboard'),
 
@@ -154,6 +156,8 @@ CONTROLS = [
     choose('settings.touch.direct', 'settings.touch', 'touch_mode', '0'),
     choose('settings.touch.trackpad', 'settings.touch', 'touch_mode', '1'),
     *[choose(f'settings.osk.{n}', 'settings.touch', 'osk.LayoutMode', mode) for n, mode in OSK.items()],
+    choose('settings.osk.when.byHand', 'settings.touch', 'oskWhen.byHand', True),
+    choose('settings.osk.when.auto', 'settings.touch', 'oskWhen.byHand', False),
     toggle('settings.reverseMouse', 'settings.touch', SWITCHES['reverse-mouse']),
     toggle('settings.reverseTrackpad', 'settings.touch', SWITCHES['reverse-trackpad']),
     front('settings.allowScroll', 'settings.touch', 'com.apple.systempreferences', 'shown only while macOS has not allowed a scroll direction that is switched on'),

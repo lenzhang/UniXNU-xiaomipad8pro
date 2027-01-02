@@ -169,6 +169,7 @@ final class PianoControlCenterStore: ObservableObject {
   @Published var touchMode: PianoTouchMode = .direct
   @Published var touchModeSeq: UInt32 = 0
   @Published var oskMode: PianoOskLayoutMode = .docked
+  @Published private(set) var oskByHand = false   // the keyboard's menu bar icon alone raises it
   @Published var unlockStatus: PianoUnlockSnapshot = PianoUnlockSnapshot()
   @Published var refreshPreset: PianoRefreshPreset = .balanced120
   @Published var refreshPresets: [PianoRefreshPreset] = []   // the panel's rates at the current size: one button each
@@ -235,6 +236,8 @@ final class PianoControlCenterStore: ObservableObject {
   var writeTouchMode: (PianoTouchMode) -> Void = PianoTouchModeBridge.write
   var readOskMode: () -> PianoOskLayoutMode = PianoOskModeBridge.read
   var writeOskMode: (PianoOskLayoutMode) -> Void = PianoOskModeBridge.write
+  var readOskByHand: () -> Bool = PianoOskModeBridge.readByHand
+  var writeOskByHand: (Bool) -> Void = PianoOskModeBridge.writeByHand
   var readAutoRotate: () -> Bool = PianoAutoRotateBridge.readEnabled
   var writeAutoRotate: (Bool) -> Void = PianoAutoRotateBridge.setEnabled
   var applyRate: (PianoRefreshPreset) -> Bool = PianoProMotionBridge.applyPreset
@@ -350,6 +353,7 @@ final class PianoControlCenterStore: ObservableObject {
   func refreshLocalControls() {
     touchMode = readTouchMode()
     oskMode = readOskMode()
+    oskByHand = readOskByHand()
     autoRotateOn = readAutoRotate()
     keepAwakeOn = keepAwake?.isOn() ?? false
     syncSmoothFirst()
@@ -442,6 +446,11 @@ final class PianoControlCenterStore: ObservableObject {
       guard let self, !Task.isCancelled else { return }
       self.lowerOsk()
     }
+  }
+
+  func selectOskByHand(_ byHand: Bool) {
+    writeOskByHand(byHand)
+    oskByHand = readOskByHand()
   }
 
   func openTouchUnlockSettings(preferredMode: String? = nil) {

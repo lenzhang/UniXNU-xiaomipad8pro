@@ -14,10 +14,24 @@ extension PianoOskLayoutMode {
   }
   var plainNote: String {
     switch self {
-    case .docked: PianoL10n.s(en: "Comes up when you tap a text field", zh: "点输入框时从底部出现")
+    case .docked: PianoL10n.s(en: "As wide as the screen, the largest keys", zh: "和屏幕一样宽，按键最大")
     case .split: PianoL10n.s(en: "For two thumbs", zh: "两只手拿着，用拇指打字")
     case .floating: PianoL10n.s(en: "Drag it where you like", zh: "可以拖到任何位置")
     }
+  }
+}
+
+/// When the on-screen keyboard comes up, on the panel's page and in the settings window.
+struct PianoOskWhenRows: View {
+  let id: String
+  @ObservedObject var store: PianoControlCenterStore
+
+  var body: some View {
+    PianoChoiceRow(id: "\(id).auto", title: PianoL10n.s(en: "Comes up by itself", zh: "自动弹出"),
+                   note: PianoL10n.s(en: "When you tap a text field", zh: "点输入框时出现"), chosen: !store.oskByHand) { store.selectOskByHand(false) }
+    PianoLine()
+    PianoChoiceRow(id: "\(id).byHand", title: PianoL10n.s(en: "Only from the keyboard icon in the menu bar", zh: "点顶栏键盘图标才弹出"),
+                   note: PianoL10n.s(en: "Tap it again to put the keyboard away", zh: "再点一下收起"), chosen: store.oskByHand) { store.selectOskByHand(true) }
   }
 }
 
@@ -60,6 +74,7 @@ struct PianoPanelView: View {
           }
         }
       }
+      VStack(spacing: 0) { PianoOskWhenRows(id: "osk.when", store: store) }.pianoCard()
       case .rate: choices(PianoL10n.s(en: "Refresh Rate", zh: "刷新率")) {
         ForEach(store.refreshPresets) { p in
           if p != store.refreshPresets.first { PianoLine() }

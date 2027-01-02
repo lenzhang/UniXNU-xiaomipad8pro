@@ -10,6 +10,7 @@ over Apple's pages, whose field is in the lower half, and at the bottom over our
 | --- | --- |
 | the cover attached, or a USB or Bluetooth keyboard | by its menu bar icon alone (`OSK_HARDWARE`) |
 | desktop, no physical keyboard | `PianoTouchKeyboard` (`OSK_AUTO`), in `/Library/Input Methods`, raised by a finger or a tap of the pen in a text field |
+| the same, with "only from the keyboard icon in the menu bar" chosen | `PianoTouchKeyboard` by its menu bar icon alone (`OSK_MANUAL`, below) |
 | Apple's login window, lit password lock screen | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the top of the screen in a space above `loginwindow` |
 | the touch lock's page for the PIN or the pattern | none |
 | that page after "使用系统密码" | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the bottom of the screen: the page keeps its clock, the field and the way back to the PIN above it (W-489); while it is not there, the page's own keyboard |
@@ -45,6 +46,45 @@ more than 8 points beside it raises nothing (Android's touch slop, `View.pointIn
 would raise the keyboard. As before, the keyboard comes when the place is not known: the program does not tell, no finger was reported,
 the element is narrower than 24 points (a terminal or an editor made of a web page types into such a one) or on no screen. A field that
 *gets* the focus raises the keyboard wherever the finger was, as on an iPad: a button for a new note, a new tab.
+
+**By the icon alone** (`W-657`). Piano Monitor has the choice, on the panel's keyboard page and in the settings under Touch & Keyboard:
+the keyboard comes up by itself (the default), or only from its icon in the menu bar. One place keeps it: `byHand` in the user's
+`com.unixnu.piano-osk` preferences, written by Piano Monitor, which then posts `com.unixnu.piano-osk.by-hand`; `piano-osk` reads it when
+it starts and at that word, so it counts at once and after a restart. The icon raises the keyboard, the icon or the hide key lowers it. No
+finger, pen, focus, new program, wake or cover that comes off raises it, and while it is up the focus may go anywhere. It is lowered as
+ever when a real keyboard comes or the screen locks. The login window, the lock screen and our password page do not look at the choice:
+the keyboard is there, or nobody could type the password. The layout (whole, halves, floating) is another choice and stays.
+
+- *The icon* is there in every desktop session, with the cover on or off. By hand it is 52 points wide with macOS's margin (7.7 mm on this
+  screen), else 38 (5.6 mm; both widths measured on macOS 27.2).
+- *A crowded menu bar.* macOS puts an item that does not fit behind "«" at the left of the menu bar items. That is a button (its label is
+  "Show Hidden Menu Bar Items"): a tap on it shows the icon. A new item goes to the left of those that are there (measured on macOS 27.2),
+  so programs started after the keyboard should lose their place first (inferred). Piano Monitor's item gives way by itself beside the Dynamic Island
+  ([island.md](island.md)).
+- *A full-screen app* hides the menu bar. The small bar that comes with a text field (the quick pill, below) is in full screen too, and
+  its last button raises the keyboard. Other ways: a pen button set to "keyboard" ([stylus.md](drivers/stylus.md)), three fingers down
+  from the top to leave full screen, or System Settings, Menu Bar, "Automatically hide and show the menu bar": Never.
+- After each tap the program in front is still sent the empty event that makes it look for its text, so that the keyboard does not come up over
+  a web page's field. Nothing more is asked of it.
+
+**A password dialog on the desktop** (SecurityAgent, "wants to make changes"). `SecurityAgent` runs in the user's own login session
+(its launchd agent), the keyboard's windows stand above its dialog, and the keys are a HID keyboard's, which a password field takes as from any
+keyboard. So typing works in both choices once the keyboard is up, and the icon raises it (from the code, not seen on a tablet). Whether the
+keyboard comes up there by itself is open: a password field allows only input sources for Roman letters, and macOS may not tell an input
+method of it.
+
+**Where it still comes up by itself without a field to be seen**, in automatic mode, by the code:
+
+| Case | Programs | Why |
+| --- | --- | --- |
+| a tap anywhere while an *empty* text has the focus whose place is not known | no answer by accessibility within 0.18 s, a field narrower than 24 points or off the screen: editors and terminals made of web pages (Electron, online documents), remote desktops, games with a hidden text field | `focusedFieldMissed` says false when it knows nothing |
+| a tap that moves the caret of such a hidden text | the same | `osk_looked`: a caret that moves is a tap in the text |
+| the program puts the focus in a text by itself: it opens, comes to the front, closes a dialog | any with a field it selects at the start | `osk_focused` asks only whether the last press was a finger's, however long ago |
+| the cover comes off, the screen is lit or unlocked with the focus in a text | any | `osk_set_mode` |
+
+None of these can be told from a wanted field by what the code knows now, so nothing was changed. A report should say: which program, what was
+tapped, whether the keyboard came at the tap or about half a second after it, and whether typed letters appeared anywhere. The log of
+`piano-osk` has only the modes, and problem reports leave out everything of the keyboard's processes, so this has to be written down by hand.
 
 **The pen** (`PenPolicy.h`, `W-620`) writes without the keyboard. Up to v1.3.10 each contact of it counted as a finger: the program in
 front was asked for its caret up to three times and sent two empty Apple events, and when a stroke on a canvas brought the focus to the

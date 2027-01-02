@@ -50,7 +50,7 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *devices;  // the HID dev
 static NSMutableDictionary<NSString *, NSMutableDictionary *> *sources;
 static NSMutableArray<dispatch_block_t> *later;
 static NSMutableArray<NSNumber *> *iterator;
-static notify_handler_t hostPageHandler;
+static notify_handler_t hostPageHandler, hostByHandHandler;
 static const io_service_t kCover = 1, kDisplay = 2, kRootDomain = 3;
 
 #pragma mark Preferences and Universal Access
@@ -123,6 +123,12 @@ static void addSource(NSString *identifier) { sources[identifier] = [@{@"id": id
 static uint32_t hostNotifyCheck(const char *name, int *token) { (void)name; *token = 11; return 0; }
 static uint32_t hostNotifyDispatch(const char *name, int *token, dispatch_queue_t queue, notify_handler_t handler) {
     (void)queue;
+    if (!strcmp(name, OSK_BY_HAND_NAME)) {  // the desktop's alone
+        assert(world.uid);
+        *token = 13;
+        hostByHandHandler = [handler copy];
+        return 0;
+    }
     assert(!world.uid && !strcmp(name, OSK_PAGE_NAME));
     *token = 12;
     hostPageHandler = [handler copy];
@@ -443,8 +449,8 @@ static void begin(uid_t uid) {
     clearWakeDevices();
     world.uid = uid;
     world.modeState = 0;
-    hostPageHandler = nil;
-    gRunning = gLocked = gCoverAttached = gCoverKnown = false;
+    hostPageHandler = hostByHandHandler = nil;
+    gRunning = gLocked = gByHand = gCoverAttached = gCoverKnown = false;
     gKeybagLocked = true;
     gDisplayOff = gDisplayKnown = gDisplayMarked = false;
     gCoverService = gCoverInterest = 0;
@@ -820,6 +826,41 @@ static void testDesktop(void) {
     onlyOurs();
 }
 
+// Piano Monitor's switch (W-657): at once, kept over a restart, for the desktop alone.
+static void testByHand(void) {
+    void (^const choose)(bool) = ^(bool byHand) {
+        prefs[@"com.unixnu.piano-osk|byHand"] = @(byHand);
+        hostByHandHandler(13);
+    };
+    fresh(@"by the icon alone, as the user chose");
+    begin(501);
+    assert(touchKeyboard());
+    choose(true);
+    assert(touchMode() == OSK_MANUAL && world.modePosts == 2);
+    for (int start = 0; start < 2; ++start) {
+        setCover(true);
+        assert(touchMode() == OSK_HARDWARE);
+        setCover(false);
+        assert(touchMode() == OSK_MANUAL);
+        setDisplayPower(false), setDisplayPower(true), lookAgain("wake");
+        assert(touchMode() == OSK_MANUAL);
+        setLocked(true);
+        assert(touchLockKeyboard());
+        setLocked(false);
+        assert(touchMode() == OSK_MANUAL);
+        begin(501);
+        assert(touchMode() == OSK_MANUAL);
+    }
+    choose(false);
+    assert(touchKeyboard());
+    onlyOurs();
+
+    fresh(@"the login window does not ask for it");
+    prefs[@"com.unixnu.piano-osk|byHand"] = @YES;
+    begin(0);
+    assert(touchLockKeyboard() && !hostByHandHandler);
+}
+
 // The input sources are the user's: Pinyin is neither added to an account without it nor taken from one that has it.
 static void testInputSources(void) {
     for (int has = 0; has <= 1; ++has) {
@@ -967,6 +1008,7 @@ int main(void) {
         testUnlockPage();
         testAccessories();
         testDesktop();
+        testByHand();
         testInputSources();
         testLoginWindow();
         testLookAgain();

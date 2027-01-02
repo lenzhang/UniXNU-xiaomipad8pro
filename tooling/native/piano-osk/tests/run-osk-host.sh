@@ -109,7 +109,13 @@ fault 'physical keyboard does not put touch keyboard in manual mode' OskPolicy.h
 fault 'the login keyboard opens before the cover reports' OskPolicy.h 'now.switchControl || now.coverUnknown' 'now.switchControl'
 fault 'a mouse click raises the desktop touch keyboard' OskPolicy.h 'k->up || !k->pointer' 'true'
 fault "Switch Control's keyboard with ours" OskPolicy.h 'now.switchControl || now.coverUnknown' 'now.coverUnknown'
-fault 'the lock screen taken for the desktop' OskPolicy.h 'if (!now.loginOrLocked) return OSK_AUTO;' 'return OSK_AUTO;'
+fault 'the lock screen taken for the desktop' OskPolicy.h 'if (!now.loginOrLocked) return now.byHand ? OSK_MANUAL : OSK_AUTO;' 'return now.byHand ? OSK_MANUAL : OSK_AUTO;'
+fault 'the keyboard comes by itself though the user chose the icon' OskPolicy.h 'now.byHand ? OSK_MANUAL : OSK_AUTO' 'OSK_AUTO'
+fault 'no keyboard for the password of the lock screen where the user chose the icon' OskPolicy.h 'if (now.switchControl || now.coverUnknown' 'if (now.byHand || now.switchControl || now.coverUnknown'
+fault "the user's choice counts from the next login only" piano-osk.m 'readByHand();
+            reconcile("by-hand");' 'reconcile("by-hand");'
+fault "the user's choice forgotten at a restart" piano-osk.m 'readByHand();
+        return;' 'return;'
 fault 'a keyboard behind a dark panel' OskPolicy.h ' || now.displayOff' ''
 fault 'a keyboard in the display-dim grace period' OskPolicy.h 'now.lockNeedsInput && ' ''
 fault 'a session behind another one goes on' piano-osk.m '!gRunning || !gActive' '!gRunning'
@@ -158,6 +164,9 @@ fault 'a one-point move down lost to rounding' TouchKeyboard.m 'floor(at.origin.
 fault 'the hidden half laid out with the whole keyboard' TouchKeyboard.m 'if (halves) {
                 at.' 'if (true) {
                 at.'
+fault 'the keyboard over the text that the finger found before the icon' TouchKeyboard.m ' || (byHand && rise.mode == OSK_MANUAL)' ''
+fault 'the program in front disturbed by every touch where no keyboard is wanted' TouchKeyboard.m '(byHand && rise.mode == OSK_MANUAL)' 'rise.mode == OSK_MANUAL'
+fault 'a small icon where it is the only way to the keyboard' TouchKeyboard.m 'byHand ? kByHandIcon : NSSquareStatusItemLength' 'NSSquareStatusItemLength'
 fault 'mouse click not recorded as pointer before focus entry' TouchKeyboard.m 'else if (event.type == NSEventTypeLeftMouseDown && !self->looks) osk_pressed(&self->rise, true);' ''
 fault 'a finger beside an empty field raises the keyboard' TouchKeyboard.m 'blank = !focusedFieldMissed(front, at)' 'blank = true'
 fault 'a field too narrow for a finger taken for the one that is meant' TouchKeyboard.m 'frame.size.width, frame.size.height);' 'MAX(frame.size.width, TOUCH_LEAST_FIELD), frame.size.height);'
