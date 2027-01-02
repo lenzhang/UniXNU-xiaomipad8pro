@@ -61,13 +61,14 @@ int piano_video_native_prepare(uint32_t session, const pianovideo::codec::Config
 int piano_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t size, uint64_t token,
                               pianovideo::stream::Visibility visibility, pianovideo::timing::Submission timing);
 // A null frame pumps without taking another completion. Always pump HFI, including while the guest owes Dbuf/Demt. 0=picture or no-output completion
-// (noOutput with memory=nullptr is an attributed corrupt drop: emit, never frame_release), 1=none.
+// (noOutput with memory=nullptr is an attributed corrupt drop: emit, never frame_release), 1=none,
+// 2=none, and the firmware has not reported the stream's format yet: inputs go in, no output can be armed.
 int piano_video_native_poll(uint32_t session, pianovideo::native::Frame *frame);
 int piano_video_native_frame_release(uint32_t session, pianovideo::native::Frame *frame);
 // Direct output (piano-video-direct, VideoDirect.h). The mode is latched per session at prepare.
 // direct_plan: None when the destination can take the picture in place (*offset = plane 0, *bytes = the whole
 // 4 KiB frames under the RAW slot), otherwise the reason to copy. Sizes are the allocation and its two planes.
-// output_arm: worker-only, once after each successful submit. memory (its first byte = plane 0, length = *bytes) is
+// output_arm: worker-only, once after each successful submit, and not before poll stops answering 2. memory (its first byte = plane 0, length = *bytes) is
 // retained, wired and installed under a RAW slot; nullptr or a refused memory arms the arena slot. 0 = the picture will be
 // written in place (Frame::direct), 1 = arena slot (copy or no output), negative = session error.
 bool piano_video_native_direct(uint32_t session, pianovideo::CopyReason *reason = nullptr);

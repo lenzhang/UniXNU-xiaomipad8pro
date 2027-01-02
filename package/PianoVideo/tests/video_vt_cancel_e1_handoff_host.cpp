@@ -570,9 +570,9 @@ Header cancelEpoch(Transport &vt, const DecodeFixture &fixture, unsigned epoch, 
   vt.request(cc("dinv"), 90);
   vt.request(cc("dinv"), 91);
   vt.request(cc("+dec"), 92, fixture.kind);
-  // Held original admissions and the duplicate-request replies can race on enqueue.
+  // Held admissions, accepted now so that their terminal Demt completes them, and the duplicate-request replies can race on enqueue.
   std::map<uint64_t, int> replies{{91, kBadState}, {92, kUnsupported}};
-  for (unsigned i = published + 1; i <= last; ++i) replies.emplace(10 + i, kDecodeError);
+  for (unsigned i = published + 1; i <= last; ++i) replies.emplace(10 + i, 0);
   std::deque<Header> terminals;
   if (successInFlight) {
     resident->waitForClose(priorCloses + 1);
@@ -596,7 +596,7 @@ Header cancelEpoch(Transport &vt, const DecodeFixture &fixture, unsigned epoch, 
     replies.erase(it);
   }
   Header previous = success;
-  for (unsigned i = first + successInFlight; i <= published; ++i) {
+  for (unsigned i = first + successInFlight; i <= last; ++i) {
     const auto demt = terminals.empty() ? vt.complete(base + i, kDecodeError) : terminals.front();
     terminals.clear();
     assert(vt.empty() && resident->closes == priorCloses + 1);
@@ -611,7 +611,7 @@ Header cancelEpoch(Transport &vt, const DecodeFixture &fixture, unsigned epoch, 
     assert(s->invalidateRequest == 90 && s->invalidateDeadline == testClockMs + 900);
     assert(s->guest.matches(demt.request, demt.type) && s->workerRunning);
     IOLockUnlock(s->lock);
-    if (dropTerminal && i == published) {
+    if (dropTerminal && i == last) {
       // Lose the guest response and run right up to the dinv watchdog.
       testClockMs += 899;
       assert(vt.ack(future) == -1 && vt.empty());

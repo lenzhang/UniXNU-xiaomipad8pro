@@ -63,10 +63,10 @@ static void pipelineCase(const char *scenario){
     // Install the fault on the worker at its next native poll.
     // Its shim delivers lastSubmit rather than the oldest live token.
     h.invalidating=true;h.holdAck=false;native.drop=true;
-    while(h.errors+h.originalErrors<5)h.pump();
-    h.workerThread.join();assert(s->firstError&&native.closes==1&&!native.loans&&h.originalErrors==1);
-    assert(h.emitOrder.size()==4);
-    for(unsigned i=0;i<4;++i)assert(h.emitOrder[i]==h.token(i+1));
+    while(h.errors<5)h.pump();
+    h.workerThread.join();assert(s->firstError&&native.closes==1&&!native.loans&&!h.originalErrors&&h.admissions==5);
+    assert(h.emitOrder.size()==5);
+    for(unsigned i=0;i<5;++i)assert(h.emitOrder[i]==h.token(i+1));
   }else{
     // Leave the guest ACK for picture one pending. Publication credit five
     // must stay held, yet output two must reach Dbuf (and copy or direct arm).
@@ -109,7 +109,7 @@ static void pipelineCase(const char *scenario){
         assert(std::all_of(data.begin(),data.end(),[=](uint8_t byte){return byte==i;}));
       }
     }
-    h.drain();assert(h.images==1&&h.admissions==4&&!h.dfinReplies);
+    h.drain();assert(h.images==1&&h.admissions==(is("loan-flush")?5u:4u)&&!h.dfinReplies);   // an invalidate lets the held call return
     if(is("slow-sync")){
       testClockMs=11200; // over an async admission's 900 ms budget, within the synchronous call's and the Demt's deadlines
       const auto polls=native.polls.load();
@@ -137,9 +137,9 @@ static void pipelineCase(const char *scenario){
       else if(is("invalidate"))h.requestType(cc("dinv"),351);
       awaitPipeline([&]{return native.closes==1;});
       assert(!h.dinvReplies);h.holdAck=false;if(!is("bad-ack"))assert(!h.acknowledge(first));
-      while(h.errors+h.originalErrors<4||((is("invalidate")||is("loan-flush"))&&!h.dinvReplies))h.pump();
+      while(h.errors<4||((is("invalidate")||is("loan-flush"))&&!h.dinvReplies))h.pump();
       h.workerThread.join();h.drain();
-      assert(!h.pending&&h.errors==3&&h.originalErrors==1&&h.dfinStatus==kDecodeError);
+      assert(!h.pending&&h.errors==4&&!h.originalErrors&&h.admissions==5&&h.dfinStatus==kDecodeError);
       if(is("fault"))assert(s->firstError==-19);
       else if(is("bad-ack")){
         assert(s->firstError==kDecodeError&&s->completionError);

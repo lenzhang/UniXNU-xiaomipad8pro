@@ -65,7 +65,7 @@ static void success(uint32_t flags) {
   assert(!p.frame->completion.claimEmit()&&p.ledger.retire(19));
 }
 static void failures() {
-  // Error/cancel before RAW: original reply owns completion; no Demt.
+  // Error/cancel before RAW: no successful Demt; the worker's epilogue owes the terminal one.
   {Peer p;p.selector3(0);p.workerSubmit();p.cancel();assert(!p.emit(true)&&p.emissions==0);}
   // Cancel after Dbuf ACK suppresses all successful emit/reply paths.
   {Peer p;p.selector3(0);p.workerSubmit();assert(p.request(cc("Dbuf")));p.cancel();assert(!p.emit(true)&&!p.reply(true));}
@@ -89,12 +89,13 @@ static void asynchronousRegression() {
   assert(order.submit(20,0)&&order.nextQueued()==later);
   assert(vtcontract::completionInfo(1,true,0)==1&&vtcontract::completionInfo(3,false,0)==3);
   // queue->enqueue false guarantees the attempted async Demt was not
-  // delivered. Its accepted token still needs the cleanup error emission;
-  // sync instead settles through its original reply, never a second Demt.
+  // delivered. Its accepted token still needs the cleanup error emission,
+  // and so does a synchronous one: its error reply ends the call, not the picture.
   stream::Completion async;async.begin(1,70,0);assert(async.claimEmit());async.sent(false);
   unsigned delivered=0;assert(async.needsErrorEmit());if(async.needsErrorEmit()){++delivered;async.sent(true);}
   assert(delivered==1&&!async.needsErrorEmit());
   stream::Completion syncFailure;syncFailure.begin(0,71,0);assert(syncFailure.claimEmit());syncFailure.sent(false);
+  assert(syncFailure.needsErrorEmit());syncFailure.sent(true);
   assert(!syncFailure.needsErrorEmit()&&syncFailure.claimReply(false,1)==71&&!syncFailure.claimReply(false,2));
   assert(vtcontract::completionInfo(0,true,0)==0&&vtcontract::completionInfo(2,false,0)==2);
 }

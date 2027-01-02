@@ -228,6 +228,7 @@ inline bool parseHevc(const uint8_t *p, uint32_t n, Config &c) {
 }
 struct Picture {
   bool idr = false, reference = false, showExisting = false, hiddenOnly = false, hasHidden = false;
+  bool intra = true;   // AVC only: false when a slice refers to another picture
   uint32_t nalType = 0, temporalId = 0, decodeFrames = 1, annexBytes = 0, prefixBytes = 0;
 };
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = nal::MaxAu) {
@@ -249,7 +250,7 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
     if (out.nalType == decode::hevc::NoPicture) return false;
     out.idr = out.nalType == 19 || out.nalType == 20;
   } else {
-    out.nalType = decode::avc::accessUnit(p, n, c.avc, out.annexBytes);
+    out.nalType = decode::avc::accessUnit(p, n, c.avc, out.annexBytes, &out.intra);
     if (!out.nalType) return false;
     out.idr = out.nalType == 5;
   }

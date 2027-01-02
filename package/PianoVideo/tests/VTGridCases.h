@@ -208,8 +208,13 @@ struct Peer {
   }
 };
 
-static void patterns(unsigned depth,bool arm){
-  native.reset();native.submitLimit=10;native.direct=arm;native.copyImages=!arm;
+static void waitSubmitted(unsigned count){
+  for(unsigned i=0;i<3000&&native.accepted<count;++i)IOSleep(1);
+  assert(native.accepted==count);
+}
+// formatAfter: the firmware reports the format behind this tile; the ones before it are all in, with no output armed.
+static void patterns(unsigned depth,bool arm,unsigned formatAfter=0){
+  native.reset();native.formatAfter=formatAfter;native.submitLimit=10;native.direct=arm;native.copyImages=!arm;
   native.copyFbdBudget=0;native.hold=true;
   Peer p(depth);
   native.fillRaw=[&](Frame &f){p.raw(f,depth==10);};
@@ -221,6 +226,7 @@ static void patterns(unsigned depth,bool arm){
     assert(!p.submit(tokens[i],regions[i],1,i%2));
     p.receive(cc("dtil"),0,tokens[i]);
     p.expect(expected,tokens[i],regions[i]);
+    if(i+1<formatAfter){waitSubmitted(i+1);assert(!native.arms);}
   }
   assert(p.submit(42)!=0&&target.kernel.held==4);
   assert(p.h.submitFrame(p.h.session()->uuid,123,1)!=0);
@@ -288,10 +294,6 @@ static void badCanvases(unsigned depth){
     else p.terminal(i);
   }
   assert(t.pixels.bytes!=clean);p.stop();
-}
-static void waitSubmitted(unsigned count){
-  for(unsigned i=0;i<3000&&native.accepted<count;++i)IOSleep(1);
-  assert(native.accepted==count);
 }
 static void reversedReturns(){
   native.reset();native.copyImages=true;native.submitLimit=2;native.copyFbdBudget=0;
@@ -405,7 +407,7 @@ static void pending(bool fault,bool deadline){
   assert(p.target.kernel.held==6);
   p.h.requestType(cc("dtfi"),31);
   if(fault)native.failPoll=1;
-  else if(deadline)testClockMs=10901;
+  else if(deadline)testClockMs=18001;   // the synchronous tile's; an asynchronous one only waits for its reply
   else p.h.requestType(cc("dinv"),32);
   p.receive(cc("dtil"),kDecodeError,5); // deferred admission
   for(unsigned i=1;i<=6;++i)p.terminal(i,kDecodeError,3);
@@ -508,6 +510,7 @@ static void dropped(bool skip){
 static void suite(){
   Pool pool;
   for(unsigned depth:{8,10})for(bool direct:{false,true})patterns(depth,direct);
+  for(bool direct:{false,true})patterns(8,direct,3);
   for(unsigned depth:{8,10})badCanvases(depth);
   reversedReturns();lookupRace();transportErrors();ordinarySibling();
   pending(false,false);pending(true,false);pending(false,true);

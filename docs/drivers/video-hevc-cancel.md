@@ -289,8 +289,10 @@ transaction:
 - Already-sent `Demt` messages keep their sole completion ownership; the
   worker joins their ACK instead of sending a second message. Every other
   successfully admitted async token receives exactly one null-image error
-  `Demt`. Synchronous originals and unpublished held admissions keep their
-  original error-reply path, with no duplicate `Demt`.
+  `Demt`. **Corrected 2027-01-02 (W-641):** so does every synchronous original
+  and every held admission. They used to get an error in the `dfrm` reply
+  only, and that completes nothing in the guest (see
+  [video.md](video.md), "Every accepted frame is answered").
 - Only matching, unexpired **`Demt` ACKs** remain admissible while stopping.
   Each ACK wait uses the existing **2-second guest deadline**, capped during
   invalidate by **900 ms from `dinv` arrival**, leaving 200 ms inside Apple's

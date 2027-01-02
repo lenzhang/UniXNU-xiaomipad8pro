@@ -248,6 +248,7 @@ struct Session {
   enum class Direct : uint8_t { Idle, Surface, Submit, Decode };
   bool direct=false, directHeld=false;
   Direct directStage=Direct::Idle;
+  bool awaitingFormat=false;   // the firmware has not reported the stream's format: inputs go in, no output exists yet
   int directInput=-1;
   uint8_t directUuid[16]={};
   contract::Surface directSurface;   // the last destination's layout, kept past its release for the emission and the log
@@ -764,6 +765,12 @@ void settleCurrent(Session *s){
   s->guest.clear();s->current=false;s->currentAccepted=false;s->currentEmitted=false;
   IOLockUnlock(s->lock);
 }
+// The reply that lets an asynchronous DecodeFrame return: the picture is ours from here on, and its Demt completes it.
+bool sendAccepted(Session *s,uint64_t id){
+  uint8_t b[128];Writer w(b,sizeof b);w.header(s->inputType(),FlagReply,s->uuid,id);
+  w.s32(cc(",err"),0);w.u32(cc(",inf"),1);
+  return send(s->client,w,b);
+}
 // Caller holds the session lock. A deferred async AU becomes DMA-eligible
 // after its reply is in the receive queue. Never wait inside selector3:
 // its caller holds the guest send mutex needed by Dbuf/Demt acknowledgement.
@@ -774,9 +781,7 @@ bool answerAdmission(Session *s,pianovideo::stream::Record &f,uint64_t id,bool d
   // With the legacy synchronous path the original reply still follows Demt.
   // Only its transition to a hardware-eligible phase needs to be deferred.
   const bool synchronous=f.completion.synchronous;
-  uint8_t b[128];Writer w(b,sizeof b);w.header(s->inputType(),FlagReply,s->uuid,id);
-  w.s32(cc(",err"),0);w.u32(cc(",inf"),1);
-  const bool sent=synchronous||send(s->client,w,b);
+  const bool sent=synchronous||sendAccepted(s,id);
   if(sent){
     if(synchronous)f.phase=pianovideo::stream::Phase::SyncQueued;
     else s->frames.publish(f.token);
@@ -819,7 +824,7 @@ bool waitForTerminalAck(Session *s){
 bool emitTerminalError(Session *s,uint64_t token,pianovideo::stream::Record *record=nullptr){
   if(s->abandoning&&!s->grid)return false;
   uint8_t b[160];const uint64_t id=s->client->takeRequest();Writer w(b,sizeof b);
-  completion(s,w,id,token,kDecodeError,3,record,nullptr);
+  completion(s,w,id,token,kDecodeError,s->grid?3:contract::completionInfo(record?record->flags:1,false,kDecodeError),record,nullptr);
   s->replyError=kDecodeError;s->replyHasSurface=false;
   const bool sent=s->guest.begin(id,s->emitType(),nowMs())&&send(s->client,w,b);
   if(sent&&s->grid)++s->grid->terminal;
@@ -966,6 +971,7 @@ int directStep(Session *s,bool &runnable){
     else emitFrame(s,s->directError,nullptr,s->directError!=0);
     return 1;
   }
+  if(s->directStage==Stage::Submit&&s->frame.noOutput){s->directStage=Stage::Decode;return 1;}   // dropped before it had an output
   if(s->directStage==Stage::Submit){
     auto &in=s->inputs[s->directInput];auto &record=s->frames.frames[s->directInput];
     IOLockLock(s->lock);const bool submitted=record.phase==pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
@@ -975,6 +981,11 @@ int directStep(Session *s,bool &runnable){
       if(rc)return 1;   // input back-pressure: nothing changed, try again
       in.release();
       IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
+    }
+    if(s->awaitingFormat){   // no output to arm yet: the parser goes on, and the firmware may need more than one AU
+      const int ahead=directRunAhead(s);
+      if(ahead<0)return -1;
+      runnable=ahead>0;return 1;
     }
     IOLockLock(s->lock);const uint32_t flags=record.flags;IOLockUnlock(s->lock);
     IOMemoryDescriptor *memory=s->directHeld&&!(flags&2)?directMemory(s):nullptr;
@@ -1000,8 +1011,7 @@ int directStep(Session *s,bool &runnable){
   // An AU directRunAhead already submitted is the oldest live record; it becomes current before any newer queued one.
   pianovideo::stream::Record *queued=nullptr;
   if(!s->stopping){
-    for(auto &f:s->frames.frames)
-      if(f.phase==pianovideo::stream::Phase::Submitted&&(!queued||f.serial<queued->serial))queued=&f;
+    queued=s->frames.oldestSubmitted();
     if(!queued)queued=s->frames.nextQueued();
   }
   const int chosen=queued?int(queued-s->frames.frames):-1;
@@ -1026,6 +1036,7 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer);
 void completeLeaseHandoff(Session *s);
 void worker(void *arg,wait_result_t){
   Session *s=static_cast<Session *>(arg);thread_set_thread_name(current_thread(),"piano-video-v6");
+  uint64_t finishSince=0;
   for(;;){
     IOLockLock(s->lock);
     const bool drained=(s->admissionDecline||s->retireWanted) && !s->frames.pending && !s->guest.type && !s->emitted.ack.type &&
@@ -1040,25 +1051,28 @@ void worker(void *arg,wait_result_t){
     const uint64_t now=nowMs();
     for(unsigned i=0;i<pianovideo::stream::Credits;++i){
       const auto &f=s->frames.frames[i];
-      if(f.phase!=pianovideo::stream::Phase::Free&&
-         (f.completion.expired(now)||(s->inputs[i].deadline&&now>=s->inputs[i].deadline)))expired=true;
+      if(f.phase!=pianovideo::stream::Phase::Free&&f.completion.expired(now))expired=true;
     }
     if(admission&&!s->stopping&&!s->invalidating&&!s->firstError){
       auto &in=s->inputs[unsigned(admission-s->frames.frames)];
       const bool synchronous=admission->completion.synchronous;
-      if(!expired&&(synchronous||(in.deadline&&s->frames.replyReady()))&&answerAdmission(s,*admission,in.reply,true))
+      // The window only paces the caller. A held reply goes out when its time is up, whatever the firmware still has to do.
+      if(!expired&&(synchronous||(in.deadline&&(s->frames.replyReady()||now>=in.deadline)))&&answerAdmission(s,*admission,in.reply,true))
         in.reply=in.deadline=0;
     }
     const bool admissionStopped=s->stopping||s->invalidating||s->firstError;
     IOLockUnlock(s->lock);
-    // QT's asynchronous PV request has a 1.1 s reply deadline. A held reply
-    // must fail explicitly while there is still time to wake that caller.
+    // The guest gives a synchronous call 10 s.
     if(expired){failure(s,77,kDecodeError);break;}
     if(admissionStopped)break;
     // StartSession already prepared input. Observe idle HFI errors too, before
     // the first AU and while waiting for a guest surface or Demt ACK.
     const uint64_t priorEmit=s->emitted.ack.request;
-    {const int rc=piano_video_native_poll(s->native,s->prepared.ready?nullptr:&s->frame);if(rc<0){failure(s,70,rc);break;}}
+    {
+      const int rc=piano_video_native_poll(s->native,s->prepared.ready?nullptr:&s->frame);
+      if(rc<0){failure(s,70,rc);break;}
+      if(rc)s->awaitingFormat=rc==2;
+    }
     // Observe any pending firmware fault before an ACK releases the next Demt.
     if(s->pipeline&&!advanceEmission(s))break;
     int chosen=-1;
@@ -1130,7 +1144,7 @@ void worker(void *arg,wait_result_t){
         s->current=true;s->currentAccepted=true;s->currentToken=s->frame.token;
         if(s->grid){
           auto &grid=*s->grid;
-          if(grid.armRaw&&(!grid.armed||grid.armedToken!=f->token)){failure(s,75,kBadData);break;}
+          if(grid.armRaw&&(grid.armed?grid.armedToken!=f->token:s->frame.memory!=nullptr)){failure(s,75,kBadData);break;}
           grid.armed=false;
           auto &canvas=grid.tile[f-s->frames.frames];
           const bool skip=flags&2;
@@ -1157,7 +1171,7 @@ void worker(void *arg,wait_result_t){
     }
     // Submit the oldest accepted AU. EBD releases DMA input, never frame credit.
     IOLockLock(s->lock);
-    auto *queued=s->stopping||(s->grid&&s->grid->armed)?nullptr:s->frames.nextQueued();chosen=queued?int(queued-s->frames.frames):-1;
+    auto *queued=s->stopping||(s->grid&&s->grid->armRaw&&!s->awaitingFormat&&s->frames.oldestSubmitted())?nullptr:s->frames.nextQueued();chosen=queued?int(queued-s->frames.frames):-1;
     const bool skip=takeSkipped(s,queued);
     if(chosen>=0&&s->inputs[chosen].dropNoOutput)chosen=-1;
     IOLockUnlock(s->lock);
@@ -1167,32 +1181,37 @@ void worker(void *arg,wait_result_t){
       const int rc=piano_video_native_submit(s->native,in.storage.data(),in.size,record.token,in.visibility,{&s->latency,in.acceptedUs,in.mediaMbps});
       if(rc<0){failure(s,70,rc);break;}
       if(!rc){
-        if(s->grid&&s->grid->armRaw){
-          IOLockLock(s->lock);
-          const bool cancelled=s->stopping||s->invalidating||s->firstError;
-          IOLockUnlock(s->lock);
-          if(cancelled)break;
-          // Direct-mode native sessions need an arm after submit. NULL
-          // selects the private arena slot. Never lend Iris the canvas.
-          const int arm=piano_video_native_output_arm(s->native,record.token,nullptr,0,&s->copyReason);
-          if(arm<0){failure(s,87,arm);break;}
-          s->grid->armed=true;
-          s->grid->armedToken=record.token;
-        }
         in.release();
         IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;
         runnable=s->frames.nextQueued()!=nullptr;IOLockUnlock(s->lock);
       }
     }
+    if(s->grid&&s->grid->armRaw&&!s->grid->armed&&!s->awaitingFormat){
+      IOLockLock(s->lock);
+      const bool cancelled=s->stopping||s->invalidating||s->firstError;
+      const auto *oldest=s->frames.oldestSubmitted();const uint64_t token=oldest?oldest->token:0;
+      IOLockUnlock(s->lock);
+      if(cancelled)break;
+      if(oldest){
+        // Direct-mode native sessions need an arm after submit. NULL
+        // selects the private arena slot. Never lend Iris the canvas.
+        const int arm=piano_video_native_output_arm(s->native,token,nullptr,0,&s->copyReason);
+        if(arm<0){failure(s,87,arm);break;}
+        s->grid->armed=true;
+        s->grid->armedToken=token;
+      }
+    }
     }
     IOLockLock(s->lock);
     const bool finish=s->finishWanted, rejectedPending=s->rejected.count!=0;
-    bool awaitingHfi=false;
-    if (!s->current || s->directStage==Session::Direct::Decode) {
-      for (const auto &frame : s->frames.frames)
-        if (frame.phase==pianovideo::stream::Phase::Submitted) { awaitingHfi=true; break; }
-    }
+    const bool submitted=s->frames.oldestSubmitted()!=nullptr;
+    const bool awaitingHfi=submitted&&!s->awaitingFormat&&(!s->current||s->directStage==Session::Direct::Decode);
     IOLockUnlock(s->lock);
+    // Waiting for the stream's format has no limit of its own, as in Linux iris. A finish is the one caller that nothing would
+    // release: no input follows it. It waits as long as iris waits for the firmware when it stops a queue.
+    if(!finish||!submitted||!s->awaitingFormat)finishSince=0;
+    else if(!finishSince)finishSince=nowMs();
+    else if(nowMs()-finishSince>=pianovideo::stream::HwResponseTimeoutMs){failure(s,70,pianovideo::kErrHfiTimeout);break;}
     if(finish&&chosen<0&&!s->current&&!s->emitted.ack.type&&!s->frame.memory&&!rejectedPending){
       // This endpoint requires decode-order output and one complete picture per
       // AU. Keep pumping those pictures and their guest ACKs; Finish is a join,
@@ -1226,12 +1245,14 @@ void worker(void *arg,wait_result_t){
   }else if(s->guest.type!=s->emitType())s->guest.clear();
   // The guest may still be waiting inside DecodeFrame for a held admission.
   // Release those callers before waiting on any frame callbacks or closing
-  // hardware. Only successfully published admissions own a terminal Demt.
+  // hardware. An error in this reply would end the call and leave the picture
+  // outstanding in VideoToolbox for ever (docs/drivers/video-hevc-cancel.md):
+  // accept it, and its terminal Demt below carries the error. A tile's error
+  // reply completes nothing either; its TDem follows it.
   for(unsigned i=0;i<pianovideo::stream::Credits;++i)if(s->inputs[i].deadline){
     Header h;h.type=s->inputType();h.request=s->inputs[i].reply;memcpy(h.uuid,s->uuid,16);
     s->inputs[i].reply=s->inputs[i].deadline=0;
-    if(!s->grid)s->frames.frames[i].phase=pianovideo::stream::Phase::Emitted;
-    if(!s->abandoning&&!status(s->client,h,kDecodeError))s->completionError=kDecodeError;
+    if(!s->abandoning&&!(s->grid?status(s->client,h,kDecodeError):sendAccepted(s,h.request)))s->completionError=kDecodeError;
   }
   IOLockUnlock(s->lock);
   if(s->grid)for(auto &canvas:s->grid->tile)vtsurface::release(canvas.target);
@@ -1266,12 +1287,15 @@ void worker(void *arg,wait_result_t){
   // A synchronous original always has one reply owner, including cancel,
   // native timeout, failed Dbuf/Demt send and failed guest ACK. Never emit a
   // second frame after a Demt attempt or authorize a late successful reply.
-  auto releaseOriginals=[&]{
-    for(auto &f:s->frames.frames)if(!s->abandoning&&f.phase!=pianovideo::stream::Phase::Free&&f.completion.synchronous){
-      syncReply(s,f,kDecodeError);f.phase=pianovideo::stream::Phase::Emitted;
-    }
+  // Its error reply completes no picture: one whose Demt never went out gets
+  // that first, below. A Demt behind the guest's own timeout is ignored there.
+  auto releaseOriginals=[&](bool all){
+    for(auto &f:s->frames.frames)
+      if(!s->abandoning&&f.phase!=pianovideo::stream::Phase::Free&&f.completion.synchronous&&(all||!f.completion.needsErrorEmit())){
+        syncReply(s,f,kDecodeError);f.phase=pianovideo::stream::Phase::Emitted;
+      }
   };
-  if(!s->grid)releaseOriginals();
+  if(!s->grid)releaseOriginals(false);
   contract::RejectedFrame rejection;
   while(s->rejected.pop(rejection))emitTerminalError(s,uint64_t(rejection.token));
   // Slot reuse can wrap the array mid-window. Terminal callbacks follow
@@ -1285,10 +1309,11 @@ void worker(void *arg,wait_result_t){
          (s->grid||f.completion.needsErrorEmit())&&(!next||f.serial<next->serial))next=&f;
     if(!next)break;
     emitTerminalError(s,next->token,next);
+    if(!s->grid&&!s->abandoning&&next->completion.synchronous)syncReply(s,*next,kDecodeError);
     next->phase=pianovideo::stream::Phase::Emitted;
   }
   if(s->grid){
-    releaseOriginals();
+    releaseOriginals(true);
     const auto &g=*s->grid;
     if (g.accepted!=g.terminal || frameLogging()) IOLog("PianoVideoVT grid: session %u accepted %llu terminal %llu images %llu copied %u maps %u\n",
           s->native,g.accepted,g.terminal,g.images,s->directCopies,s->maps);
@@ -2054,6 +2079,8 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
       IOLockUnlock(s->lock);r.decision="first-picture-not-IRAP";return kBadData;
     }
     skip=admission==hevc::Admission::Skip;
+  }else if(first&&!r.picture.intra){   // as Apple's decoder on a Mac: an I picture starts a stream, IDR or not
+    IOLockUnlock(s->lock);r.decision="first-picture-not-intra";return kBadData;
   }
   IOLockUnlock(s->lock);
   SamplePool::Lease storage;

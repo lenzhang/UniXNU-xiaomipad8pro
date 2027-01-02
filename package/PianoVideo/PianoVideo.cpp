@@ -2328,7 +2328,7 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
                                          stream::Visibility visibility, timing::Submission timing)
 {
   if (!piano_video_native_ready() || !bytes || !size || size > vtcontract::auCapBytes()) return -22;
-  NativeOp op;   // the ETB write, the packet ids and the first input's OPEN/PSC waits: one core operation
+  NativeOp op;   // the ETB write, the packet ids and the first input's OPEN waits: one core operation
   const int slot=gNative.find(sid);
   NativeOwner *owner=slot<0?nullptr:gNative.owner[slot];
   if(!owner || !owner->prepared || owner->error || size>owner->mem.layout.inputBytes())return -22;
@@ -2346,10 +2346,9 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
   if(!owner->tx.r.etb){
     if(!owner->tx.nativeInput(sid,bytes,size,token,visibility))return -22;
     const uint64_t inputUs=nowUs();
-    rc=owner->tx.transaction();
-    if (rc || frameLogging()) note("V9j3 native first-input session %08x status %d elapsed-us %llu output-ready %u qualification-trace %u uptime-us %llu",
-         sid,rc,(unsigned long long)(nowUs()-inputUs),unsigned(owner->tx.rawStarted),unsigned(owner->tx.qualificationTrace()),
-         (unsigned long long)nowUs());
+    rc=owner->tx.firstInput();
+    if (rc || frameLogging()) note("V9j3 native first-input session %08x status %d elapsed-us %llu qualification-trace %u uptime-us %llu",
+         sid,rc,(unsigned long long)(nowUs()-inputUs),unsigned(owner->tx.qualificationTrace()),(unsigned long long)nowUs());
     if(!rc)gNative.lease[slot].start(sid);
     if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
   }else rc=owner->tx.streamSubmit(bytes,size,token,visibility);
@@ -2397,10 +2396,21 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
   // Caller may already hold one output loan during a guest request. Pumping
   // continues without replacing it; other RAW completions remain in the ledger.
   if (o.tx.r.error) return o.tx.r.error;
-  const int rc=o.tx.pump();if(rc)return rc;
-  if(!frame||frame->memory||frame->noOutput)return 1;
+  const bool starting=o.tx.r.etb&&!o.tx.rawStarted;
+  int rc=o.tx.pump();
+  if(!rc&&o.tx.formatReported()){
+    rc=o.tx.startOutput();
+    if (rc || frameLogging()) note("V9j3 native output session %08x status %d inputs-before-format %u uptime-us %llu",
+         sid,rc,o.tx.r.etb,(unsigned long long)nowUs());
+  }
+  if(rc){
+    if(starting){o.error=rc;nativeSnapshot(o,false);}
+    return rc;
+  }
+  const int idle=o.tx.rawStarted?1:2;
+  if(!frame||frame->memory||frame->noOutput)return idle;
   const auto *next=o.tx.nextOutput();
-  if(!next)return 1;
+  if(!next)return idle;
   if(next->index>=stream::Raws) {
     // An attributed corrupt drop: a no-output completion with no RAW loan behind it (the firmware never
     // returned the picture). The consumer only emits the NULL-image callback and retires its own ledger.

@@ -269,7 +269,8 @@ public:
   // The original single-picture ladder verifies a sentinel and dumps packets.
   // Keep setup, teardown and fault receipts. Binary per-packet capture during
   // normal streaming is part of verbose diagnostics.
-  bool tracePacketHistory() const { return !rawStarted || accessUnit || cleanup || frameLogging(); }
+  bool tracePacketHistory() const { return !rawStarted || startingOutput || cleanup || frameLogging(); }
+  bool startingOutput = false;
   bool qualificationTrace() const { return !streaming || (!layout.general && frameLogging()); }
   uint32_t expectedPoc = 2, expectedProfile = 0, expectedLevel = 4;
   uint32_t expectedDepth = 8, expectedTier = 0;
@@ -1056,7 +1057,7 @@ public:
     // this completion matched its queue entry. The consumer has no loan yet.
     if (const int rc = buffer(b, false, 0, b.surfaceOnly)) return completionError(event, "raw-requeue", rc);
     event.verdict = CompletionVerdict::Requeued;
-    deadline = o.hw.nowUs() + 5000000;
+    progressed();
   }
   void completeBuffer(const uint32_t *v, Buffer *b, CompletionEvent &event)
   {
@@ -1112,7 +1113,7 @@ public:
       if (streaming) {
         ++r.ebd;
         const uint64_t ebdUs = o.hw.nowUs();
-        deadline = ebdUs + 5000000;
+        progressed();
         if (submission.histogram) submission.histogram->add(timing::SubmitEbd, inputSubmitUs[b->index], ebdUs);
         if (frameLogging())
           o.hw.note("V6 EBD session %08x index %u token %llu count %u", sessionId, b->index,
@@ -1269,7 +1270,7 @@ public:
         }
       }
     publishOutput(drop->token,~0u,0);
-    deadline = o.hw.nowUs()+5000000;
+    progressed();
     o.hw.note("V6 corrupt-drop session %08x token %llu no-FBD type %08x flags %08x port %u packet %u count %u attributed-sole 1",
               sessionId,(unsigned long long)drop->token,corruptType,corruptFlags,corruptPort,corruptId,r.corrupt);
     return 1;
@@ -1438,7 +1439,27 @@ public:
     deadline = UINT64_MAX; // an idle prepared session is not a missing picture
     return 0;
   }
+  // The firmware moved: a running stream has to move again within five seconds. Before its first format report there is no such
+  // limit, as in Linux iris: the firmware takes the next inputs, and the client decides how long it goes on.
+  void progressed() { deadline = streaming && !rawStarted ? UINT64_MAX : o.hw.nowUs() + 5000000; }
+  // The whole start in one call, for a caller with a single access unit: it alone must bring the format.
   int transaction()
+  {
+    if (const int rc = firstInput()) return rc;
+    if (wait([this] { return r.psc == 1; })) return r.error;
+    if (const int rc = startOutput()) return rc;
+    if (streaming) return 0;
+    stage(Draining);
+    drainSent = true;
+    if (tx(Drain, 7, 1, 0) ||
+        wait([this] { return r.decoded == 1 && r.ebd == 1 && r.drainAck && r.last && r.releases == 5; }, 5000))
+      return r.error;
+    o.hw.note("V4 frame gate PASS ETB %u EBD %u PSC %u decoded %u drain-ack %u LAST %u N %u", r.etb, r.ebd, r.psc, r.decoded,
+              unsigned(r.drainAck), unsigned(r.last), psc.n);
+    return 0;
+  }
+  // The first access unit goes in. Its format report comes with a later pump; startOutput follows it.
+  int firstInput()
   {
     if (r.error) return r.error;
     if (cleanup || r.etb || rawStarted || !accessUnit || !accessUnitBytes) return kErrArgument;
@@ -1462,8 +1483,19 @@ public:
     }
     ++r.etb;
     stage(FirstPsc); // RX may arrive immediately after ETB; the next pump sees this phase
-    if (buffer(input, false, accessUnitBytes) || wait([this] { return r.psc == 1; }))
-      return r.error;
+    if (streaming) progressed();
+    if (buffer(input, false, accessUnitBytes)) return r.error;
+    if (streaming) { accessUnit = nullptr; accessUnitBytes = 0; }   // copied; streamSubmit takes the next ones
+    return 0;
+  }
+  bool formatReported() const { return r.psc && !rawStarted; }
+  // iris answers the report the same way: the output side is set up for it, input resumes, the output queue starts.
+  int startOutput()
+  {
+    if (r.error) return r.error;
+    if (cleanup || !formatReported()) return kErrArgument;
+    startingOutput = true;
+    deadline = o.hw.nowUs() + 5000000;
     if (qualificationTrace()) o.hw.note("V4 acceptance OPEN CONFIG START BITSTREAM downstream-PSC 1");
     stage(Reconfigure);
     if (!adoptPscGeometry()) return fail(kErrHfi,Settings);
@@ -1523,25 +1555,16 @@ public:
       if (buffer(b))
         return r.error;
     }
-    if (streaming) {
-      accessUnit = nullptr; accessUnitBytes = 0;
-      if (qualificationTrace()) o.hw.note("V6 persistent OPEN ready session %08x PSC %u N %u decode-order 1 aperture %u entries %u",sessionId,r.psc,psc.n,layout.bytes,layout.used);
-      return 0;
-    }
-    stage(Draining);
-    drainSent = true;
-    if (tx(Drain, 7, 1, 0) ||
-        wait([this] { return r.decoded == 1 && r.ebd == 1 && r.drainAck && r.last && r.releases == 5; }, 5000))
-      return r.error;
-    o.hw.note("V4 frame gate PASS ETB %u EBD %u PSC %u decoded %u drain-ack %u LAST %u N %u", r.etb, r.ebd, r.psc, r.decoded,
-              unsigned(r.drainAck), unsigned(r.last), psc.n);
+    startingOutput = false;
+    if (streaming && qualificationTrace())
+      o.hw.note("V6 persistent OPEN ready session %08x PSC %u N %u decode-order 1 aperture %u entries %u",sessionId,r.psc,psc.n,layout.bytes,layout.used);
     return 0;
   }
   int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t,
                    stream::Visibility visibility = stream::Visibility::Unknown) {
     // The boot cap (auCapBytes), not the narrow constant: the c14t clip's second 1394590 B IDR arrived after the
     // finish barrier and died here at stage 70 (-22) while the first went through nativeInput's 7 MiB bound.
-    if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > layout.inputBytes() || size > vtcontract::auCapBytes()) return -22;
+    if (!streaming || !r.etb || cleanup || r.error || !bytes || !size || size > layout.inputBytes() || size > vtcontract::auCapBytes()) return -22;
     if (ledger.paused) {
       const uint32_t cause=Drain;
       if(tx(Resume,3,1,1,&cause,1)||tx(Resume,3,2,1,&cause,1)||!ledger.resume())return fail(kErrHfi);
@@ -1552,6 +1575,7 @@ public:
       }
       if (qualificationTrace()) o.hw.note("V6 resume session %08x BITSTREAM RAW cause DRAIN",sessionId);
     }
+    if (formatReported()) return 1;   // the firmware paused input with its report: startOutput resumes it
     const int index=ledger.freeInput();
     if(index<0 || ledger.pending==stream::Credits)return 1; // back-pressure, no mutation
     auto *frame = ledger.accept(t);
@@ -1564,7 +1588,7 @@ public:
     copyToArena(dst, bytes, size);
     if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(dst), size);
     else o.hw.barrier();
-    token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
+    token=t;++r.etb;progressed();
     if (frameLogging())
       o.hw.note("V6 ETB session %08x token %llu index %u bytes %u count %u input-reuse %u",sessionId,
               (unsigned long long)t,b.index,size,r.etb,ledger.inputReuse);

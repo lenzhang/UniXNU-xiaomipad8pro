@@ -66,8 +66,11 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   The GPU runs at its top clock and still needs more time than there is: the desktop takes about 9 ms a picture, and Weather's moving
   background 10 ms more, 30 times a second. Choosing 60 Hz should give an even picture and use less power; that is calculated from a user's report,
   not measured. Being worked on (`W-636`, `W-547`).
-- **UU Remote can stay at "transferring the picture"** when it connects to another computer: our video decoder driver gets no first answer
-  from the decoder chip and gives up after a second. The cause is open; a problem report made right after it helps (`W-641`).
+- **UU Remote can stay at "transferring the picture"** when it connects to another computer: our video decoder driver got no first answer
+  from the decoder chip. Why is **not proven**. Three things around it are repaired on the host and not yet seen on a tablet: after an error
+  every frame in flight is answered, so an app can start again; the driver goes on feeding while it waits for that answer, without the
+  one-second limit; an H.264 stream that does not begin with a key picture is refused at once. A problem report made right after it helps
+  (`W-641`).
 - **Videos in Safari, on pages with many short videos, sometimes stand still while the sound goes on, or begin again**. Neither Safari nor the
   video decoder reported an error in the one report there is, and the cause is not known (`W-637`).
 - **The Bilibili client uses much power for a video**: while its home window is open, it redraws at the display's rate all the time. Minimise

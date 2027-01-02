@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <set>
 #include <memory>
 #include <source_location>
 #include <vector>
@@ -53,6 +54,8 @@ struct NativeScript {
   std::deque<uint64_t> tokens[4];
   bool routeTokens=false;
   unsigned submitLimit=0;
+  std::atomic<unsigned> formatAfter{0};   // the firmware reports the stream's format once it has this many inputs
+  bool formatReported()const{return accepted>=formatAfter;}
   // Direct output (directCases): the model arms one picture and returns it on the next poll.
   std::atomic<bool> direct{false},noShow{false},armed{false},armedDirect{false},dbufAnswered{false},hold{false};
   std::atomic<bool> drop{false};   // the attributed corrupt drop: one memory-less no-output completion
@@ -69,7 +72,7 @@ struct NativeScript {
   std::mutex orderMutex;
   std::deque<uint64_t> unarmed;                      // submitted, output not armed yet: armed strictly in submit order
   std::vector<uint64_t> submitOrder,armOrder;
-  void reset(){refuse=false;accepted=0;{std::lock_guard<std::mutex> l(orderMutex);unarmed.clear();submitOrder.clear();armOrder.clear();}
+  void reset(){refuse=false;formatAfter=0;accepted=0;{std::lock_guard<std::mutex> l(orderMutex);unarmed.clear();submitOrder.clear();armOrder.clear();}
     copyFbdBudget=UINT32_MAX;fillRaw={};beforeClose={};dmaStopped=true;closeStatus=prepareStatus=0;prepareRefusals=0;refusedPrepares=0;loans=0;releases=0;closes=0;submits=0;opens=0;openAsks=0;prepares=0;polls=0;failPoll=0;cancelled=false;submitLimit=0;copyNoShow=copyImages=false;copyTokens.clear();routeTokens=false;for(auto &q:tokens)q.clear();
     direct=false;noShow=false;armed=false;armedDirect=false;dbufAnswered=false;hold=false;drop=false;plan=1;arms=0;armsDirect=0;plans=0;armedSid=0;armedToken=0;lastSubmit=0;
     loadAdmission=false;refusedLoad=0;writeDirectPixels=false;planScanlines=0;}
@@ -145,6 +148,7 @@ int piano_video_native_poll(uint32_t sid,pianovideo::native::Frame *f){
   ++native.polls;
   if(native.failPoll.exchange(0)>0)return -19;   // kErrHfi: the session's error register, exactly the tablet's stage-70 site
   if(beforeNativePoll)beforeNativePoll();
+  if(!native.formatReported())return 2;
   if(!f||f->noOutput)return 1;
   const bool ownsDirect=native.direct&&native.armed&&native.armedSid==sid;
   if(native.drop&&!f->memory&&(native.direct?ownsDirect:native.submits>0)){
@@ -213,7 +217,7 @@ pianovideo::CopyReason piano_video_native_direct_plan(uint32_t,uint64_t size,con
 int piano_video_native_output_arm(uint32_t sid,uint64_t token,IOMemoryDescriptor *memory,uint32_t id,pianovideo::CopyReason *){
   // After the picture's submit, never twice, and its destination was fetched before it entered the hardware.
   // The AU may have gone in earlier (run-ahead): the arm is for the oldest submitted AU without an output, one slot at a time.
-  assert(native.direct&&!native.armed);
+  assert(native.direct&&!native.armed&&native.formatReported());
   {std::lock_guard<std::mutex> l(native.orderMutex);assert(!native.unarmed.empty()&&native.unarmed.front()==token);
    native.unarmed.pop_front();native.armOrder.push_back(token);}
   ++native.arms;if(memory){assert(id>=69&&native.dbufAnswered);++native.armsDirect;}
@@ -317,6 +321,7 @@ struct Harness : SurfaceTask {
   Client *client=nullptr;
   std::unique_ptr<TestSurface> surfaces;   // null: this task sees no surface
   std::map<uint64_t,unsigned> completions;
+  std::set<uint64_t> syncTokens;   // submitted without the asynchronous bit, or by a client whose calls are all synchronous
   std::map<uint64_t,int> invalidateReplies;
   std::vector<Header> terminalHeaders;
   unsigned pending=0,admissions=0,images=0,errors=0,dinvReplies=0,dfinReplies=0,originalErrors=0;
@@ -327,8 +332,7 @@ struct Harness : SurfaceTask {
   Header lastImageAck{};
   int dinvStatus=999,dfinStatus=999;
   bool target=true,invalidating=false,holdAck=false,dropAck=false,failSend=false;
-  // Row 66: synchronous originals (the aerials client's session). An image Demt then carries ,inf 0, and an
-  // original that fails after its Demt is released by one error dfrm reply behind that error Demt.
+  // Row 66: synchronous originals (the aerials client's session). An image Demt then carries ,inf 0.
   bool syncOriginals=false;
   uint32_t dropMessageType=0;
   bool failNextTile=false;
@@ -483,7 +487,7 @@ struct Harness : SurfaceTask {
     stubAdmissionHash=true;
     const int rc=ingress(b,uint32_t(out-b));
     stubAdmissionHash=false;
-    if(!rc){assert(completions.emplace(t,0).second);++pending;}
+    if(!rc)track(t,flags);
     return rc;
   }
   // The VP9 lane's sample: one whole key frame, walked through the byte-0 prefix only.
@@ -505,7 +509,7 @@ struct Harness : SurfaceTask {
     stubAdmissionHash=true;
     const int rc=ingress(b,uint32_t(out-b));
     stubAdmissionHash=false;
-    if(!rc){assert(completions.emplace(t,0).second);++pending;}
+    if(!rc)track(t,flags);
     return rc;
   }
 
@@ -528,7 +532,7 @@ struct Harness : SurfaceTask {
     stubAdmissionHash=true;
     const int rc=ingress(b,uint32_t(out-b));
     stubAdmissionHash=false;
-    if(!rc){assert(completions.emplace(t,0).second);++pending;}
+    if(!rc)track(t,flags);
     return rc;
   }
   // IINA.md: FFmpeg/mpv (libavcodec videotoolbox) build every sample buffer with 0 size and
@@ -550,7 +554,7 @@ struct Harness : SurfaceTask {
     stubAdmissionHash=true;
     const int rc=ingress(b,uint32_t(out-b));
     stubAdmissionHash=false;
-    if(!rc){assert(completions.emplace(t,0).second);++pending;}
+    if(!rc)track(t,flags);
     return rc;
   }
   // G16 (au4mCases): the same dfrm layout carrying a caller-sized length-prefixed AU (a realistic 1.4 MiB IDR).
@@ -574,12 +578,16 @@ struct Harness : SurfaceTask {
     stubAdmissionHash=true;
     const int rc=ingress(b.data(),uint32_t(out-b.data()));
     stubAdmissionHash=false;
-    if(!rc){assert(completions.emplace(t,0).second);++pending;}
+    if(!rc)track(t,flags);
     return rc;
+  }
+  void track(uint64_t t,uint32_t flags){
+    assert(completions.emplace(t,0).second);++pending;
+    if(!(flags&1)||(client->live[0]&&client->live[0]->syncCompletion))syncTokens.insert(t);
   }
   void admit(unsigned i,uint32_t flags=9,bool held=false){
     auto *s=session();IOLockLock(s->lock);auto *f=s->frames.accept(token(i),flags,false);assert(f);
-    f->completion.begin(flags,100+i,nowMs());++pending;completions[token(i)]=0;
+    f->completion.begin(flags,100+i,nowMs());track(token(i),flags);
     if(flags&1){if(held){auto &in=s->inputs[unsigned(f-s->frames.frames)];in.reply=100+i;in.deadline=nowMs()+900;}
       else assert(answerAdmission(s,*f,100+i));}
     IOLockUnlock(s->lock);
@@ -623,8 +631,8 @@ struct Harness : SurfaceTask {
       assert((twoLive?findSession(client,h.uuid)!=nullptr:!std::memcmp(h.uuid,session()->uuid,16))&&(uint64_t(t)>>32)==epoch);
       assert(target&&completions.count(uint64_t(t))&&completions[uint64_t(t)]++==0&&pending);--pending;
       if(status){
-        assert(invalidating&&status==kDecodeError&&flags==3&&!image&&b.size()==112);
-        assert(native.cancelled&&native.closes==1&&!native.loans);
+        assert(invalidating&&status==kDecodeError&&flags==(syncTokens.count(uint64_t(t))?2:3)&&!image&&b.size()==112);
+        assert(native.cancelled&&native.closes&&!native.loans);
         {std::lock_guard<std::mutex> l(lookup.mutex);assert(!lookup.held);}
         ++errors;terminalHeaders.push_back(h);
       }else{assert(!invalidating&&image&&(flags==1||(syncOriginals&&!flags)));lastImageAck=h;++images;}
@@ -639,12 +647,11 @@ struct Harness : SurfaceTask {
     else if(h.type==cc("dfrm")){
       assert(h.flags==FlagReply&&(twoLive?findSession(client,h.uuid)!=nullptr:!std::memcmp(h.uuid,session()->uuid,16))&&h.request>100);
       if(status){
+        // VideoToolbox 27.3: an error in a dfrm reply ends the DecodeFrame call and nothing else. The picture stays
+        // outstanding until its Demt (docs/drivers/video-hevc-cancel.md), so the Demt has to be there first.
         assert(status==kDecodeError);
         const auto t=token(unsigned(h.request-100));assert(completions.count(t));
-        // A synchronous original released behind its own error Demt: that Demt already counted the completion.
-        const bool afterErrorDemt=syncOriginals&&completions[t]==1;
-        assert(afterErrorDemt||(completions[t]++==0&&pending));
-        if(!afterErrorDemt)--pending;
+        assert(syncTokens.count(t)&&completions[t]==1);
         ++originalErrors;
       }else ++admissions;
     }
@@ -784,9 +791,9 @@ static void epochCases(){
   assert(h.invalidateReplies.at(203)==kBadState&&h.target&&s->invalidateRequest==202);
   gate.resume();while(h.terminalHeaders.empty())h.pump();
   const Header old=h.terminalHeaders.front();
-  assert(!h.invalidateReplies.count(202)&&h.originalErrors==Credits-PublishedWindow&&h.pending==PublishedWindow-1);
+  assert(!h.invalidateReplies.count(202)&&h.admissions==Credits&&!h.originalErrors&&h.pending==Credits-1);
   h.holdAck=false;assert(!h.acknowledge(old));finishInvalidate(202,2);
-  assert(h.errors==PublishedWindow&&s->frames.cancelled==Credits);
+  assert(h.errors==Credits&&s->frames.cancelled==Credits);
   for(unsigned i=1;i<=Credits;++i)assert(h.completions.at(h.token(i))==1);
   const uint64_t oldToken=h.token(1);
 
@@ -794,16 +801,16 @@ static void epochCases(){
   assert(!s->frames.accepted&&!s->frames.find(oldToken));
   assert(h.submitFrame(old.uuid,oldToken,1)==kBadState);
   assert(!h.submitFrame(s->uuid,h.token(1),1));h.drain();
-  assert(s->frames.accepted==1&&s->frames.pending==1&&h.pending==1&&h.admissions==PublishedWindow+1&&!s->frames.find(oldToken));
+  assert(s->frames.accepted==1&&s->frames.pending==1&&h.pending==1&&h.admissions==Credits+1&&!s->frames.find(oldToken));
   h.holdAck=true;beginInvalidate(205);h.launch();
-  while(h.terminalHeaders.size()==PublishedWindow)h.pump();
+  while(h.terminalHeaders.size()==Credits)h.pump();
   const Header fresh=h.terminalHeaders.back();
     assert(old.request<fresh.request&&std::memcmp(old.uuid,fresh.uuid,16));
   assert(h.acknowledge(old)==-1);
   IOLockLock(s->lock);assert(s->guest.matches(fresh.request,fresh.type));IOLockUnlock(s->lock);
   assert(!h.invalidateReplies.count(205));
   h.holdAck=false;assert(!h.acknowledge(fresh));finishInvalidate(205);
-  assert(h.errors==PublishedWindow+1&&s->frames.cancelled==1&&h.completions.at(h.token(1))==1);
+  assert(h.errors==Credits+1&&s->frames.cancelled==1&&h.completions.at(h.token(1))==1);
 }
 
 static void sameUuidEpochCase(){
@@ -999,7 +1006,7 @@ static unsigned abandonedDecoderCases(){
       assert(paramS32(b.data(),uint32_t(b.size()),cc(",err"),error)&&error==kDecodeError);
     }
     h.workerThread.join();
-    assert(native.cancelled&&native.closes==1&&!native.loans);
+    assert(native.cancelled&&native.closes&&!native.loans);
     assert(h.messages.size()==(dropped?1u:2u));
     if(dropped)assert(!native.polls);
     assert(!h.createDecoder()&&h.session()&&!h.session()->started);
@@ -1718,13 +1725,13 @@ static void failureCases(){
     h.session()->workerRunning=true;h.requestType(cc("dinv"),115);
     h.workerThread=std::thread([&]{worker(h.session(),0);});
     while(h.terminalHeaders.empty())h.pump();teardown(h.session());h.workerThread.join();h.drain();assert(!h.dinvReplies);}
-  // Held async admissions and synchronous originals have their original reply
-  // owner. They get no second error Demt on invalidate.
+  // A held asynchronous admission is accepted first, so that its one error Demt completes it. A synchronous original gets
+  // the Demt and then its reply: the error reply alone would leave the picture outstanding in the guest.
   for(uint32_t flags:{0u,9u}){
     Harness h;native.reset();h.admit(1,flags,true);h.drain();h.invalidating=true;
     h.session()->workerRunning=true;h.requestType(cc("dinv"),115);
     h.workerThread=std::thread([&]{worker(h.session(),0);});
-    while(!h.dinvReplies)h.pump();h.workerThread.join();assert(h.dinvStatus==0&&h.originalErrors==1&&!h.errors&&!h.pending);
+    while(!h.dinvReplies)h.pump();h.workerThread.join();assert(h.dinvStatus==0&&h.errors==1&&h.originalErrors==unsigned(!flags)&&h.admissions==unsigned(!!flags)&&!h.pending);
   }
 }
 static void failedFinishCase(){
@@ -1754,11 +1761,11 @@ static void failedFinishCase(){
     assert(h.messages.size()==1);
     const auto &reply=h.messages.front();
     int32_t info=-1;
-    assert(paramS32(reply.data(),uint32_t(reply.size()),cc(",inf"),info)&&info==0);
+    assert(paramS32(reply.data(),uint32_t(reply.size()),cc(",inf"),info)&&info==1);
   }
   h.drain();
-  assert(s->firstError==-19&&h.originalErrors==1&&h.pending==PublishedWindow-1);
-  // The held DecodeFrame returned its original error while the earlier
+  assert(s->firstError==-19&&!h.originalErrors&&h.admissions==PublishedWindow+1&&h.pending==PublishedWindow);
+  // The held DecodeFrame returned, its picture still owed, while the earlier
   // Demt ACK is still pending. Finish arriving during CLOSE remains owned.
   h.requestType(cc("dfin"),200);
   h.drain();
@@ -1768,7 +1775,7 @@ static void failedFinishCase(){
   close.resume();
   while(!h.dfinReplies)h.pump();
   h.workerThread.join();
-  assert(!h.pending&&h.dfinStatus==kDecodeError&&h.errors==PublishedWindow-1&&native.closes==1&&!s->finishWanted);
+  assert(!h.pending&&h.dfinStatus==kDecodeError&&h.errors==PublishedWindow&&native.closes==1&&!s->finishWanted);
   for(const auto &[token,count]:h.completions){(void)token;assert(count==1);}
   h.requestType(cc("dfin"),201);h.drain();
   assert(h.dfinReplies==2&&h.dfinStatus==kDecodeError);
@@ -2516,7 +2523,7 @@ static void aerialsSynchronousCase(){
     {std::lock_guard<std::mutex> l(h.queueMutex);assert(h.messages.empty());}
     assert(h.admissions==6&&h.originalErrors==1&&h.images==6&&h.empties==1&&h.errors==1&&!h.completions.count(h.token(8)));
     assert(logged(log,"dfrm refused request 108")==1 && logged(log,"V7e: admission reply")==0 && logged(log,"V7e: admission held")==0);
-    // Invalidate with a picture armed in the hardware: its original gets one error reply and no Demt; dinv answers after it.
+    // Invalidate with a picture armed in the hardware: its original gets one error Demt and then its error reply; dinv answers after them.
     native.hold=true;
     assert(!h.submitFrame(uuid,h.token(8),8,9));
     {const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);   // answer its Dbuf on the way
@@ -2526,14 +2533,14 @@ static void aerialsSynchronousCase(){
     h.invalidating=true;h.allowEmpty=false;h.requestType(cc("dinv"),140);
     while(!h.dinvReplies)h.pump();
     h.workerThread.join();h.drain();
-    assert(h.dinvStatus==0&&!h.pending&&h.originalErrors==2&&h.admissions==6&&h.images==6&&h.errors==1&&h.empties==1);
+    assert(h.dinvStatus==0&&!h.pending&&h.originalErrors==2&&h.admissions==6&&h.images==6&&h.errors==2&&h.empties==1);
     assert(native.closes==1&&!native.loans&&native.cancelled&&native.releases==7&&s->directPictures==6&&s->directEmpty==1);
     assert(!s->workerRunning&&!s->native&&s->frames.pending==0);
     for(const auto &[t,n]:h.completions){(void)t;assert(n==1);}
     {std::lock_guard<std::mutex> l(lookup.mutex);assert(!lookup.held&&!lookup.locked);}
     assert(logged(log,"V6: accepted session")==8 && logged(log,"V9: sync admitted token")==8);   // eight frames, each a synchronous original
     assert(logged(workerLog,"V9: sync reply token")==8 && logged(workerLog,"status 0 after-Demt-ACK 1 sent 1")==6);
-    assert(logged(workerLog,"after-Demt-ACK 1")==7);   // six images and the failed picture: released behind their ACKed Demt
+    assert(logged(workerLog,"after-Demt-ACK 1")==8);   // six images, the failed and the cancelled picture: released behind their ACKed Demt
     ioLogCapture=nullptr;workerLogCapture=nullptr;pianovideo::decodeQuiet=1;
   }
   // 3. The nine other names under five identities: +dec creates a Session without syncCompletion, dsta turns the pipeline
@@ -4052,6 +4059,7 @@ static void cadenceAndTiming(){
   assert(!std::strcmp(text,"copy-frames 256 min/avg/max lookup-us 44/171/299 map-copy-unmap-us 88/343/598 close-us 132/514/897 demt-ack-wait-us 176/686/1196"));
 }
 #include "vt_pipeline_cases.h"
+#include "vt_answer_cases.h"
 
 // W-543: a caller that leaves kVTDecodeFrame_EnableAsynchronousDecompression clear reads its picture as soon as
 // VTDecompressionSessionDecodeFrame returns; VideoToolbox has no wait of its own behind the decoder call, so the dfrm reply
@@ -5162,9 +5170,10 @@ static void aerialShareCases(){
            logged(log,"admitted beside a live decoder")==0);
     wallpaper.invalidating=true;   // the picture ends as a terminal disposition on both shapes
     {std::lock_guard<std::mutex> l(lookup.mutex);lookup.proceed=true;lookup.cv.notify_all();}
+    while(!wallpaper.originalErrors)wallpaper.pump();
     wallpaper.workerThread.join();wallpaper.drain();
-    // The picture never reached the hardware: its synchronous original is released by one error dfrm reply, no Demt.
-    assert(!holder->workerRunning&&!nativeLive()&&native.closes==1&&wallpaper.errors==0&&wallpaper.originalErrors==1&&
+    // The picture never reached the hardware: its synchronous original gets one error Demt and then its error reply.
+    assert(!holder->workerRunning&&!nativeLive()&&native.closes==1&&wallpaper.errors==1&&wallpaper.originalErrors==1&&
            wallpaper.images==0&&wallpaper.empties==0&&wallpaper.pending==0&&wallpaper.dinvReplies==unsigned(shape==0));
     wallpaper.requestType(cc("-dec"),342);wallpaper.drain();
     assert(!wallpaper.client->live[0]&&!wallpaper.client->live[1]&&!wallpaper.client->parked[0]);
@@ -5510,6 +5519,7 @@ int main(int argc,char **argv){
   if(argc==2&&!std::strcmp(argv[1],"partial-page")){partialPageCases();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"sample-pool")){samplePoolCases();epochCases();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"sync-caller")){synchronousCallerCase(false);synchronousCallerCase(true);return 0;}
+  if(argc==2&&!std::strcmp(argv[1],"answers")){answersSuite();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"serial")){serialSwitchCase();return 0;}
   if(argc==2){pipelineCase(argv[1]);return 0;}
 
@@ -5560,6 +5570,7 @@ int main(int argc,char **argv){
   deadlineCases();
   failureCases();
   failedFinishCase();
+  answersSuite();
   foreignSurfaceCase(false);foreignSurfaceCase(true);
   retainedPoolCase(false);retainedPoolCase(true);
   serialDirectCloseCase();serialDirectCloseCase(true,true);serialDirectCloseCase(false);serialDirectCloseCase(true,true,true);

@@ -563,6 +563,29 @@ needs a picture still tracked after the call). Now the caller's own flag decides
 the window above. The rule by name stays as it was. Tests: `vt_cancel_host sync-caller`; on a Mac or the tablet
 `tooling/native/video-sync-call.m`, which a Mac passes with both wallpapers' movies. The tablet has not run it yet.
 
+**Every accepted frame is answered (W-641).** In VideoToolbox 27.3 (read from the binary) an error in the `dfrm` reply only ends
+the DecodeFrame call. The picture stays tracked and the session's count of outstanding frames stays up; only a `Demt`, or a
+transport error, which the guest completes itself, takes it down. Until 2027-01-02 a failed or cancelled session answered a held
+asynchronous admission and the synchronous originals with an error reply alone, and `VTDecompressionSessionWaitForAsynchronousFrames`
+then never returned. Measured on tablet 1: an H.264 stream that starts at a P picture, stage 77, -12911, three minutes until it was
+ended. Now a held admission is accepted when the session fails, and every token without a picture gets one terminal `Demt` with the
+error; a synchronous caller's reply follows its `Demt`. The guest looks the token up before it acts and ignores one it no longer
+has, so the terminal `Demt` is safe in every state. A held reply that reaches its 900 ms is accepted too and no longer fails the
+session; stage 77 is left to the eight-second deadline of a synchronous request. Tests: `vt_cancel_host answers`.
+
+**The first format report (W-641).** As in Linux iris, inputs go to the firmware while the first source change is awaited, and the
+wait has no limit: `iris_vdec_qbuf` (`iris_vdec.c:435`) queues at once on a streaming queue, and input pauses only when the report has come
+(`iris_state.c:187`). Until 2027-01-02 we submitted one access unit, waited one second and failed with stage 70. Invalidate and
+a client that leaves end the wait at once through the usual teardown. One guard is left: a finish that waits with no report gives
+up after 1000 ms, stage 70, because no input follows it. The number is `HW_RESPONSE_TIMEOUT_VALUE` (`iris_platform_common.h:15`), which
+iris uses in `iris_wait_for_session_response` (`iris_utils.c:78`) when it stops or closes a session. Consequence: an app that stops feeding
+and neither finishes nor invalidates waits as long as it likes, as on Linux. The five-second progress limit of a session that
+already decodes is our own and unchanged.
+
+**How an H.264 stream may begin (W-641).** The first picture must have only I slices; anything else gets -12909 at once, the answer
+HEVC gives. Measured on a Mac with Apple's decoder: a start at an I picture that is no IDR plays, with and without a recovery
+point SEI; a start at a P picture is refused, also with that SEI.
+
 A client's IOSurface is reached with the client's own rights: the ID it names goes to `IOSurfaceRoot::lookupSurface` with
 the task that opened the VideoToolbox user client, and a surface that task may not see is refused (`PianoVideoVT: surface N
 refused to pid P`). No IOSurfaceRoot client is opened in that task: stopping one clears the creator of every surface the

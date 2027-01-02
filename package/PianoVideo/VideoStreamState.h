@@ -13,6 +13,8 @@ constexpr unsigned Credits = 11, Inputs = 4, DefaultInputs = 2, Raws = 64;
 // The next request can reserve a credit but stays Admitting until its reply;
 // selector3 must return so the earlier frames' guest replies remain routable.
 constexpr unsigned PublishedWindow = 4;
+// Linux iris, HW_RESPONSE_TIMEOUT_VALUE (iris_platform_common.h): how long it waits for the firmware's answer when it stops a queue.
+constexpr unsigned HwResponseTimeoutMs = 1000;
 enum class FinishDecision { Schedule, Failed, BadState };
 inline FinishDecision finishDecision(bool started, bool invalidating, bool failed, bool running, bool stopping, bool pending) {
   // During failure the worker still owns accepted frames. A finish that
@@ -48,11 +50,10 @@ struct Completion {
   bool expired(uint64_t now) const {return synchronous&&!replied&&now>=deadline;}
   bool claimEmit() {if(emitAttempted||replied)return false;emitAttempted=true;return true;}
   void sent(bool ok) {emitSent=ok;if(!ok)failed=true;}
-  bool needsErrorEmit() const {return !synchronous&&!emitSent;}
+  bool needsErrorEmit() const {return !emitSent;}
   bool ack() {if(!emitSent||acknowledged||replied)return false;acknowledged=true;return true;}
-  // An error reply is the sole completion owner if emission never began.
-  // After a Demt was sent it only releases the waiting original call; it never
-  // authorizes a second emit. Claim under the session lock before transport.
+  // An error reply only releases the waiting original call, behind the Demt
+  // that completes the picture. Claim under the session lock before transport.
   uint64_t claimReply(bool success,uint64_t now) {
     if(!synchronous||replied||!request||(success&&(!acknowledged||failed||expired(now))))return 0;
     replied=true;if(!success)failed=true;return request;
@@ -88,6 +89,11 @@ struct Ledger {
     for(auto &f:frames)if((f.phase==Phase::Admitting||f.phase==Phase::Queued||f.phase==Phase::SyncQueued)&&(!next||f.serial<next->serial))next=&f;
     // A later synchronous AU cannot overtake an older held async admission.
     return next&&next->phase!=Phase::Admitting?next:nullptr;
+  }
+  Record *oldestSubmitted() {
+    Record *oldest=nullptr;
+    for(auto &f:frames)if(f.phase==Phase::Submitted&&(!oldest||f.serial<oldest->serial))oldest=&f;
+    return oldest;
   }
   bool replyReady() const {return !stopped&&published()<PublishedWindow;}
   Record *accept(uint64_t t, uint32_t flags = 1, bool published = true) {

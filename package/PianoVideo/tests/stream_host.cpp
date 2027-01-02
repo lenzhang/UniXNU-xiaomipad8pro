@@ -63,6 +63,7 @@ struct Peer {
   std::vector<uint32_t> headers,packets,comvCounts,comvSizes;
   uint32_t sid=0;
   std::vector<Words> wire;
+  unsigned pscAt=1;   // the input behind which the firmware reports the stream's format
   unsigned n=4,etbs=0,ftbs=0,dpbs=0,opens=0,closes=0,stops=0,drains=0;
   unsigned settingsResume=0,drainInputResume=0,drainRawResume=0;
   uint32_t pscPoc=0,pscProfile=2,pscLevel=4;
@@ -150,7 +151,7 @@ struct Peer {
       if(b[0]==Bitstream){
         CHECK(b[1]<2&&!inputPending[b[1]]&&b[7]&&b[7]<=vtcontract::auCapBytes());
         inputs[b[1]]=b;inputPending[b[1]]=true;++etbs;
-        if(autoEbd)ebd(b[1]);if(etbs==1)psc();
+        if(autoEbd)ebd(b[1]);if(etbs==pscAt)psc();
       } else if(b[0]==Raw){CHECK(b[1]<64&&!rawPending[b[1]]&&b[7]==0);raws[b[1]]=b;rawPending[b[1]]=true;++ftbs;}
       else if(b[0]==Dpb){CHECK(b[1]<n);++dpbs;}
       else if(b[0]==Comv)comvSizes.push_back(b[5]);
@@ -1211,6 +1212,41 @@ struct TimeoutWitness {
     s.saved.print(t.o.hw,"current");
   }
 };
+// The format report comes with the second or third input, or not at all. Linux iris queues on meanwhile without a limit.
+static void lateFormatTests() {
+  for(unsigned at:{1u,2u,3u}) {
+    Fixture f;f.peer.pscAt=at;
+    const auto token=[](unsigned i){return 0x100000000ull+i;};
+    CHECK(f.tx.nativeInput(f.sid,kAccessUnit,sizeof kAccessUnit,token(1)));
+    CHECK(f.tx.firstInput()==0&&f.peer.hw.clock<1000);
+    for(unsigned i=2;i<=at;++i) {
+      f.peer.hw.clock+=60000000;f.pump();   // a minute of silence ends nothing
+      CHECK(!f.tx.formatReported()&&!f.tx.r.error&&f.tx.startOutput()==kErrArgument&&!f.tx.r.error);
+      CHECK(f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,token(i))==0);
+    }
+    f.pump();CHECK(f.tx.formatReported()&&f.tx.r.ebd==at);
+    CHECK(f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,token(at+1))==1&&f.peer.etbs==at);   // input is paused behind the report
+    CHECK(f.tx.startOutput()==0&&f.tx.rawStarted&&f.peer.settingsResume==1&&f.tx.startOutput()==kErrArgument&&!f.tx.r.error);
+    CHECK(f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,token(at+1))==0);
+    for(unsigned i=1;i<=at+1;++i){f.peer.output(token(i));f.pump();f.releaseAll();}
+    CHECK(f.tx.r.decoded==at+1&&!f.tx.ledger.pending);
+    CHECK(f.tx.shutdown()==0&&f.tx.r.closed);
+  }
+  // Closed while it waits, with inputs the firmware still holds: STOP of the input queue alone, then CLOSE.
+  for(bool reported:{false,true}) {
+    Fixture f;f.peer.autoEbd=false;f.peer.pscAt=reported?2:9;
+    CHECK(f.tx.nativeInput(f.sid,kAccessUnit,sizeof kAccessUnit,1)&&f.tx.firstInput()==0);
+    CHECK(f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,2)==0&&f.tx.streamSubmit(kAccessUnit,sizeof kAccessUnit,3)==1);
+    if(reported){f.pump();CHECK(f.tx.formatReported());}
+    f.tx.cleanup=true;CHECK(f.tx.startOutput()==kErrArgument);
+    f.tx.ledger.cancel();
+    CHECK(f.tx.shutdown(true)==0&&f.tx.r.closed&&f.peer.stops==1&&f.peer.closes==1&&!f.peer.ftbs&&f.peer.hw.clock<1000);
+  }
+  // A caller with one access unit still learns within a second that it brings no format.
+  {Fixture f;f.peer.pscAt=2;CHECK(f.tx.nativeInput(f.sid,kAccessUnit,sizeof kAccessUnit,1));
+   CHECK(f.tx.transaction()==kErrHfiTimeout&&f.peer.hw.clock==1000000);f.tx.shutdown();}
+  std::puts("Late format PASS: a report behind input 1, 2 and 3 with a minute between them, close in the wait, one-shot start bounded");
+}
 static void firstTimeoutObservationTests() {
   std::vector<uint32_t> referenceUc;
   for(bool hooked:{false,true}) {
@@ -1292,7 +1328,7 @@ int main(int argc,char **argv) {
   decodeQuiet=0;productionWorkTests();decodeQuiet=1;
   nativeCleanupFailureTests();
   stockReplyWindowTests();
-  firstTimeoutObservationTests();passiveHardwareTests();
+  lateFormatTests();firstTimeoutObservationTests();passiveHardwareTests();
   ancillaryPictureTests();
   finishDispositionTests();
   admissionPublication();

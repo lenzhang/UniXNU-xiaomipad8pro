@@ -136,13 +136,21 @@ inline bool config(const uint8_t *p, uint32_t n, Config &c) {
   c.sets.bytes = 0;
   return false;
 }
-// Compute the expanded size during the same walk that identifies the picture.
-inline uint32_t accessUnit(const uint8_t *p, uint32_t n, const Config &c, uint32_t &bytes) {
+inline bool intraSlice(const uint8_t *unit, uint32_t length) {
+  nal::Bits b{unit + 1, length - 1};
+  b.ue();   // first_mb_in_slice
+  const uint32_t type = b.ue();
+  return b.good && type % 5 == 2;
+}
+// Compute the expanded size during the same walk that identifies the picture. intra: every slice is an I slice.
+inline uint32_t accessUnit(const uint8_t *p, uint32_t n, const Config &c, uint32_t &bytes, bool *intra = nullptr) {
   uint32_t type = 0;
   bytes = 0;
+  if (intra) *intra = true;
   const bool whole = nal::each(p, n, [&](const uint8_t *unit, uint32_t length) {
     const uint32_t t = unit[0] & 31;
     if (!type && (t == 1 || t == 5)) type = t;
+    if (intra && t == 1 && !intraSlice(unit, length)) *intra = false;
     bytes += 4 + length;
   }, c.lengthSize);
   return whole && bytes <= nal::MaxAu ? type : 0;
