@@ -114,6 +114,8 @@ struct VtStats {
   const char *rejection="none";
   uint32_t lastRejectedCodec=0, lastRejectedWidth=0, lastRejectedHeight=0, lastRejectedHevc=0;
   int lastRejectedPid=0;
+  // last-failed (W-641): the stream of the newest session that ended in an error, and the pictures it gave before that.
+  uint32_t failedCodec=0, failedWidth=0, failedHeight=0, failedBits=0, failedProfile=0, failedLevel=0, failedDpb=0, failedPictures=0;
 } gVt;
 constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
 struct DecodeStats {
@@ -411,7 +413,17 @@ void failure(Session *s, uint32_t stage, int error) {
   droidvm_vthost_errors = droidvm_vthost_errors + 1;
   droidvm_vthost_error_stage = stage;
   droidvm_vthost_error_value = error;
-  if (s) { IOLockLock(s->lock); if (!s->firstError) s->firstError = error; IOLockUnlock(s->lock); }
+  if (s) {
+    IOLockLock(s->lock);
+    if (!s->firstError) {
+      s->firstError = error;
+      const auto &f = s->config;
+      gVt.failedCodec = s->selectedCodec; gVt.failedWidth = f.s.codedWidth; gVt.failedHeight = f.s.codedHeight;
+      gVt.failedBits = f.depth; gVt.failedProfile = f.s.profile; gVt.failedLevel = f.s.level; gVt.failedDpb = f.s.maxDpb;
+      gVt.failedPictures = s->directPictures + s->directCopies;
+    }
+    IOLockUnlock(s->lock);
+  }
   IOLog("PianoVideoVT V5a: first-error stage %u status %d session %u\n", stage, error, s ? s->native : 0);
 }
 bool send(Client *c, const Writer &w, const uint8_t *b) {
@@ -2317,6 +2329,13 @@ void piano_video_vt_report(char *text,unsigned long size){
     const unsigned long named=strlen(text);
     if(v.lastRejectedHevc&&named+1<size)snprintf(text+named,size-named,"last-rejected-hevc profile %u chroma %u bits %u\n",
       v.lastRejectedHevc>>16,(v.lastRejectedHevc>>8)&255,v.lastRejectedHevc&255);
+  }
+  if (v.failedCodec) {
+    const unsigned long used=strlen(text);
+    const uint32_t f=v.failedCodec;
+    if(used+1<size)snprintf(text+used,size-used,"last-failed %c%c%c%c coded %ux%u bits %u profile %u level %u dpb %u pictures %u\n",
+      char(f>>24),char((f>>16)&255),char((f>>8)&255),char(f&255),v.failedWidth,v.failedHeight,v.failedBits,v.failedProfile,
+      v.failedLevel,v.failedDpb,v.failedPictures);
   }
   DecodeStats *codecs[] = {&avcStats, &hevcStats, &vp9Stats};
   for (auto *stats : codecs) {
