@@ -462,6 +462,38 @@ static void testDragAfterTap()
   }
 }
 
+// W-618 (GitHub #49, the report's fingerprint): a one-finger touch lies still, lifts, and a two-finger scroll begins one or
+// two reports later. The two fingers are the scroll, not a click.
+static void testTapThenScroll()
+{
+  const P at{1500, 900};
+  using Clicks = std::vector<uint8_t>;
+  for (const bool mt : {true, false}) {
+    for (const int still : {32, 96, 136}) {
+      const int up = 100 + still;
+      for (const int gap : {8, 16}) {
+        Run r(mt);
+        const Path upper = along(up + gap, up + gap + 320, {{1500, 1200}, {1500, 500}}, 16);
+        r.play({lying(100, up, {1500, 1200}), upper, beside(upper, {300, 300}, up + gap, up + gap + 320)}, up + 420);
+        EXPECT(r.clicks.empty());
+        EXPECT(mt ? r.starts == 2 && r.ends == 1 : r.wheel != 0);
+      }
+    }
+    {   // a lone tap still clicks
+      Run r(mt);
+      r.play({lying(100, 160, at)}, 400);
+      EXPECT((r.clicks == Clicks{1}));
+    }
+    {   // a tap followed by two fingers once the hold is over is a click, as before
+      Run r(mt);
+      const Path upper = along(300, 620, {{1500, 1200}, {1500, 500}}, 16);
+      r.play({lying(100, 160, {1500, 1200}), upper, beside(upper, {300, 300}, 300, 620)}, 700);
+      EXPECT((r.clicks == Clicks{1}));
+      EXPECT(mt ? r.starts == 2 : r.wheel != 0);
+    }
+  }
+}
+
 int main(int argc, char **argv)
 {
   gVerbose = argc > 1 && std::string_view(argv[1]) == "-v";
@@ -478,6 +510,7 @@ int main(int argc, char **argv)
   run("presses and taps", testPressesAndTaps);
   run("three fingers, and what comes later", testThreeFingersAndLater);
   run("a drag after a tap", testDragAfterTap);
+  run("a tap before a two-finger scroll", testTapThenScroll);
   std::printf("cover_rest_host: %u failure(s)\n", gFailed);
   return gFailed != 0;
 }
