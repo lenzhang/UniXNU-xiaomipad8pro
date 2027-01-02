@@ -144,12 +144,13 @@ def split_boot(image):
 
 
 def changed_environment(members, src):
-    """The files of ENVIRONMENT that are not the same in the image's own copy of its sources and in SRC."""
+    """The files of ENVIRONMENT that are not the same in the image's own copy of its sources and in SRC. Without the licence texts beside
+    the patches: build-environment reads none, and source_files() puts none in an image."""
     def chosen(name):
-        return any(name == path or name.startswith(path + '/') for path in ENVIRONMENT)
+        return not name.endswith('.license') and any(name == path or name.startswith(path + '/') for path in ENVIRONMENT)
     old = {name[len(SOURCE):]: digest(data) for name, (mode, data) in members.items()
            if name.startswith(SOURCE) and mode & 0o170000 == FILE and chosen(name[len(SOURCE):])}
-    new = {name: sha256(src / name) for name in git(src, 'ls-files', '--', *ENVIRONMENT).splitlines()}
+    new = {name: sha256(src / name) for name in git(src, 'ls-files', '--', *ENVIRONMENT).splitlines() if chosen(name)}
     return sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
 
 

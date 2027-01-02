@@ -169,6 +169,7 @@ class Initramfs(unittest.TestCase):
             for name in names:
                 (repo / name).parent.mkdir(parents=True, exist_ok=True)
                 (repo / name).write_text(name)
+            (repo / (names[1] + '.license')).write_text('no image of build-environment has this')
             subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
             subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
             image = {build.SOURCE + name: (0o100644, name.encode()) for name in names} | {build.SOURCE + 'README.md': (0o100644, b'old')}
