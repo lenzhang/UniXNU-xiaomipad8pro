@@ -3,8 +3,9 @@
 ## A still desktop (W-497, 2027-01-01)
 
 Tablet 1, v1.3.8 test build, battery 85 %, brightness 0.5, nothing running, 40 s each (`piano-energy`): 4231 +-255 mW with the panel at
-120 Hz, 3659 +-165 mW with a still picture at 30 Hz. The 30 Hz are on for every start now. How they begin and end, and what the first
-picture after a pause can cost: [dpu.md 4.9](drivers/dpu.md).
+120 Hz, 3659 +-165 mW with a still picture at 30 Hz. Since W-631 a still picture is at 60 Hz, because a BOE panel flickered with 30 and
+HyperOS does not go lower with this timing. Inferred, with the power proportional to the frames: 60 of the 90 frames a second are still saved, so about
+0.38 of the 0.57 W. A selected 60 Hz has no gain any more. Why, and how it begins and ends: [dpu.md 4.9](drivers/dpu.md).
 
 ### What wakes the processors on a still desktop
 
@@ -54,14 +55,14 @@ With the new kernel collection and graphics driver, charger out, 120 Hz, as root
 
 ```sh
 E="bash piano-energy.sh --only desktop --seconds 60 --settle 20"; S=/private/var/tmp/w497
-# 1a what the still picture is worth: the second line must be lower by more than both errors (3659 against 4231 mW before)
+# 1a what the still picture is worth: the second line must be lower by more than both errors (about 3.85 against 4.23 W expected)
 sysctl machdep.piano_dpu_still=0; $E --keep $S-still0
 sysctl machdep.piano_dpu_still=1; $E --keep $S-still1 --against $S-still0
 # 1b its end: tap the desktop 15 times, 4 s apart, between the two readings
-#    pass: still_exits grew by about 15, still_lost=0, still_max_us <= 31000
+#    pass: still_exits grew by about 15, still_lost=0, still_max_us <= 13000
 sysctl -n machdep.piano_dpu_idle_state; sleep 70; sysctl -n machdep.piano_dpu_idle_state
 # 1c by eye, at 60, 90, 120 and 144 Hz, at a low and a high brightness, on a BOE and a CSOT panel: leave the desktop alone for 5 s, then touch.
-#    pass: no flicker, no step in brightness; then the power key after 5 s of a still picture: the panel sleeps and comes back
+#    pass: no flicker, no step in brightness, the menu bar included (W-631); then the power key after 5 s of a still picture: the panel sleeps and comes back
 # 3  a Bluetooth mouse connected and at rest: turns/s about 20 with idle=uart (1000 before); then move it: the pointer must not hesitate,
 #    and 10 s of music after 10 s of silence must begin without a gap
 sysctl -n machdep.piano_bt_poll_state; sleep 30; sysctl -n machdep.piano_bt_poll_state

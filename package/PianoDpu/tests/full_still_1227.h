@@ -48,7 +48,7 @@ Irq gIrq = Irq::wrap;
 
 struct Panel : Rig {
   static constexpr uint32_t pixelHz = 159667200;
-  static constexpr uint32_t longClocks = pixelHz / 30;
+  static constexpr uint32_t longClocks = pixelHz / 60, longUs = 1000000 / 60 + 1;
   static constexpr unsigned kLead = 67, kLag = 12;   // INTF2 runs up to 12 lines behind INTF1
   unsigned h = 576, base = 2310;
   uint32_t lines = 2310, elapsed = 2310, live[2]{};   // this frame's lines (known from its porch on), the last frame's
@@ -167,16 +167,33 @@ struct Panel : Rig {
   unsigned full() const { return longClocks / h; }
 };
 
+// HyperOS's own numbers for both panels (the live device tree of a BOE tablet, mi,mdss-dsi-supported-fps-list): the 120 Hz timing is
+// stretched to 60 Hz and no further; 50, 48 and 30 Hz belong to the 90 Hz timing and its own B2/B3 words. A still picture was at
+// 50 or 60 Hz, never at 30. So no long frame here may leave the panel longer without a scan than 48 Hz in the 90 Hz timing does.
+void stockPorch()
+{
+  constexpr unsigned kScan = kVsync + kVbp + kPanelHeight, kPorch48Us = 1000000 / 48 - kScan * 768 * 10 / 1597;   // 10.1 ms
+  for (unsigned hz : {144u, 120u, 90u, 60u}) {
+    Panel p;
+    p.start(hz);
+    p.quiet();
+    const unsigned porchUs = unsigned(uint64_t(p.elapsed - kScan) * p.h * 1000 / 159667);
+    std::printf("still %u Hz: a long frame has %u lines, %u us of them without a scan\n", hz, p.elapsed, porchUs);
+    VERIFY(porchUs <= kPorch48Us);
+    if (hz == 120) VERIFY(p.longScan() && p.elapsed == modeVtotal(*modes::modeByHz(60)) && p.h == 576);
+  }
+}
+
 void modesAndInput()
 {
-  for (unsigned hz : {144u, 120u, 90u, 60u, 50u, 48u}) {
+  for (unsigned hz : {144u, 120u, 90u}) {
     Panel p;
     const unsigned before = p.dpu.flushWrites;
     p.start(hz);
     VERIFY(!p.dpu.pendingFlush && p.dpu.flushWrites == before + 1);
     for (unsigned l = 0; l < 2; ++l) {
       VERIFY(p.rd(dsiReg(l, kDsiVidCfg0)) == (0x41u | (1u << 29)));
-      VERIFY(p.rd(intfReg(l + 1, kIntfAvrMode)) == 0 && p.live[l] == 5322240);
+      VERIFY(p.rd(intfReg(l + 1, kIntfAvrMode)) == 0 && p.live[l] == 2661120);
     }
     p.advance(10);
     VERIFY(p.normal() && (p.dpu.en & kVsyncIntf1));
@@ -195,7 +212,7 @@ void modesAndInput()
     VERIFY(p.elapsed == p.full());
     p.advance(1);
     VERIFY(p.normal() && p.leaves == 2 && p.elapsed == p.base && p.rd(intfReg(1, kIntfVsyncPeriod)) == p.h * p.base);
-    VERIFY(p.f.still.stats.exits == 1 && !p.f.still.stats.atOnce && p.f.still.stats.lastUs < 33400 - p.lineUs(p.base));
+    VERIFY(p.f.still.stats.exits == 1 && !p.f.still.stats.atOnce && p.f.still.stats.lastUs < p.longUs + 3000 - p.lineUs(p.base));
 
     // In the picture: at once, and that very frame is an ordinary one.
     p.quiet();
@@ -232,7 +249,8 @@ void everyLine()
       p.step();
       VERIFY(p.normal() && p.elapsed == p.base);
     }
-    VERIFY(!p.cuts && !p.f.still.stats.lost && waited <= 33400 - p.lineUs(idle::kPictureEnd));
+    const uint64_t rest = p.longUs - p.lineUs(idle::kPictureEnd - Panel::kLag), frame = p.lineUs(p.base);   // of the long frame, or one frame
+    VERIFY(!p.cuts && !p.f.still.stats.lost && waited <= (rest > frame ? rest : frame));
     std::printf("still %u Hz: %u touches over a long frame; the next frame starts within %u us (1 frame: %llu us)\n", hz, n, waited,
                 (unsigned long long)p.lineUs(p.base));
   }
@@ -271,7 +289,7 @@ void flushAndCursor()
   FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
   p.start(120);
   p.quiet();
-  p.line(4600);
+  p.line(4500);
   p.dpu.writes.clear();
   auto q = req(&a);
   VERIFY(p.f.request(q) == kPianoDpuFlipShown && !p.dpu.pendingFlush);
@@ -286,7 +304,7 @@ void flushAndCursor()
   VERIFY(p.normal());
   p.hw.advance(2200000);
   VERIFY(p.longScan());
-  p.line(9000);
+  p.line(4400);
   auto move = cursorReq(&glyph, 180, 185);
   VERIFY(p.f.requestCursor(move, true) == PianoDpuCursorResult::shown && move.moved && move.flushed);
   VERIFY(p.f.still.vblank.idleLeft > 200);   // a pointer that moves is input
@@ -328,7 +346,7 @@ void penAndResume()
   p.f.writeEn(p.hw.clientBits);
   p.start(144);
   p.quiet();
-  p.line(8500);
+  p.line(5100);
   p.f.still.pen(true);
   VERIFY(p.longScan());
   p.advance(20);
@@ -336,7 +354,7 @@ void penAndResume()
   p.f.still.pen(false);
   p.quiet();
   VERIFY(p.longScan());
-  p.line(7400);
+  p.line(4400);
   VERIFY(p.f.still.hold() && p.normal() && !p.cuts);
   p.f.still.pen(true);  // held through sleep
   p.input();
@@ -348,7 +366,7 @@ void penAndResume()
   VERIFY(p.normal() && p.live[0] == p.longClocks && p.live[1] == p.longClocks);
   p.f.still.pen(false);
   p.quiet();
-  VERIFY(p.longScan() && p.full() == 6930 && p.elapsed == 6930);
+  VERIFY(p.longScan() && p.full() == 3465 && p.elapsed == 3465);
   p.activity();
   p.advance(2);
   VERIFY(p.normal() && p.elapsed == 2310 && !p.cuts);
@@ -360,13 +378,13 @@ void boundaries()
   p.start(120);
   p.quiet();
   // Quiet again before the long frame under way ended: nothing was written for either.
-  p.line(5000);
+  p.line(3500);
   p.activity();
   p.f.still.ask(true);
   p.advance(2);
   VERIFY(p.longScan() && !p.leaves && p.enters == 2);
   // The other way round: activity between the last quiet frame and the look.
-  p.line(5000);
+  p.line(3500);
   p.activity();
   p.advance(2);
   VERIFY(p.normal());
@@ -383,7 +401,7 @@ void boundaries()
   p.quiet();
   VERIFY(p.longScan());
   // hold() needs neither the interrupt nor the thread call, at any line.
-  for (unsigned line : {20u, 1900u, 2000u, 2243u, 2400u, 8000u, 9200u}) {
+  for (unsigned line : {20u, 1900u, 2000u, 2243u, 2400u, 4000u, 4600u}) {
     Panel q;
     q.start(120);
     q.quiet();
@@ -394,7 +412,7 @@ void boundaries()
   }
   // Without the interrupt nothing stretches any more, and the long frame under way still ends.
   p.hw.irqDead = true;
-  p.line(5000);
+  p.line(3500);
   p.activity();
   p.advance(2);
   VERIFY(p.normal() && !p.cuts);
@@ -409,7 +427,7 @@ void noPictureLine()
   p.start(120);
   p.quiet();
   VERIFY(p.longScan());
-  p.line(5000);
+  p.line(3500);
   const auto lines = p.hw.observeRead;
   p.hw.observeRead = [&](uint64_t pa, uint32_t v) { return pa == intfReg(2, kIntfLineCount) ? UINT32_MAX : lines(pa, v); };
   p.activity();
@@ -418,7 +436,7 @@ void noPictureLine()
   VERIFY(!p.f.still.hold());
   p.hw.observeRead = lines;
   p.f.still.stretches = true;
-  p.line(5000);
+  p.line(3500);
   p.activity();
   p.advance(2);
   VERIFY(p.normal() && !p.cuts);
@@ -439,7 +457,7 @@ void unavailable()
     if (problem == 2) p.refuse = dsiReg(1, kDsiVidCfg0);
     if (problem == 3) p.dpu.pendingFlush = 1, p.dpu.latchNever = true;
     const unsigned before = p.dpu.flushWrites;
-    p.start(problem == 4 ? 30 : 120);
+    p.start(problem == 4 ? 60 : 120);
     p.advance(16);
     VERIFY(p.normal() && !p.enters && !p.f.still.prepared);
     VERIFY(p.dpu.flushWrites == before + (problem == 1));
@@ -463,6 +481,7 @@ static void testFullStill()
   for (const Irq irq : kIrqs) {
     gIrq = irq;
     std::printf("still: the vsync interrupt %s\n", irq == Irq::wrap ? "at the wrap" : irq == Irq::lateFetch ? "67 lines before the wrap" : "at line 2243 of every frame");
+    run("stock porch", stockPorch);
     run("timings and input", modesAndInput);
     run("every line", everyLine);
     run("input holds", inputHolds);

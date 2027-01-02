@@ -41,8 +41,9 @@ constexpr unsigned kBootModeHz = 60, kInheritedModeHz = 120, kHighModeHz = 144;
 constexpr bool dynamicRate(uintptr_t hz) { return hz == kBootModeHz || hz == kInheritedModeHz; }
 
 // The idle refresh (DpuIdle.h): any rate of the 120 Hz VFP family, i.e. the 120 Hz line (HFP 234, the same B2/B3 rate group) with
-// the vertical front porch stretched to a whole number of lines: vtotal = 277200 / hz (2310 lines at 120 Hz). The stock DT lists
-// 120/60/50/48/30 Hz of this family as one seamless group (dfps_immediate_porch_mode_vfp); 60 is kModes' own entry, word for word.
+// the vertical front porch stretched to a whole number of lines: vtotal = 277200 / hz (2310 lines at 120 Hz). The stock DT has
+// only 60 Hz in this family (kModes' own entry, word for word). Its 50, 48 and 30 Hz stretch the 90 Hz line with that mode's B2/B3
+// (mi,mdss-dsi-supported-fps-list of both panels, W-631), so a rate below 60 Hz here is for a dark panel.
 // 90 is excluded (kModes' 90 is the HFP mode, a different line), and so is anything below 10 Hz (a 100 ms frame is the longest the
 // transaction's frame budgets and the flip latch were sized for).
 constexpr uint32_t kFamilyLinesPerSecond = 120u * 2310u;   // 277200: one second of 120 Hz-family lines
@@ -66,8 +67,8 @@ static_assert(familyMode(60).vfp == kModes[3].vfp && familyMode(60).hfp == kMode
 static_assert(familyVtotal(10) == 27720 && familyVtotal(30) == 9240 && !vfpRate(90) && !vfpRate(144) && !vfpRate(9) && !vfpRate(29),
               "family rates");
 
-// Piano's stock DFPS group. Keep other integral stretches private to idle.
-// Derive each low rate from the 120 Hz line and panel command group.
+// The rates of Piano's stock DFPS list. Keep other integral stretches private to idle. The low ones are derived from the 120 Hz
+// line and panel command group here, not from the 90 Hz ones as in the stock DT.
 constexpr Mode kPanelModes[] = {kModes[0], kModes[1], kModes[2], kModes[3],
                                 familyMode(50), familyMode(48), familyMode(30)};
 constexpr unsigned kModeCount = sizeof kPanelModes / sizeof kPanelModes[0];

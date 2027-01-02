@@ -17,7 +17,7 @@ constexpr unsigned kInputSeconds = 2;   // after input the selected rate stays t
 // AVR_CONTROL changes only while both links read picture lines, this many before the front porch (1 ms at 120 Hz, as modes::kPositionHi).
 constexpr unsigned kPictureEnd = slices::kVActiveEnd - 300;
 // The look for such a line. Shorter than the picture at every rate (1942 lines are 5.8 ms at 144 Hz), so no frame passes unseen.
-constexpr uint32_t kLookMs = 3, kLooks = 24;   // 72 ms: two long frames
+constexpr uint32_t kLookMs = 3, kLooks = 24;   // 72 ms: four long frames
 
 // The constant pixel clock gives the same AVR_VTOTAL in every mode, including the
 // two different HFP timings. Never change the line or the selected mode to idle.
@@ -28,6 +28,8 @@ constexpr bool compatible(unsigned hz)
   const unsigned lines = modeVtotal(*m) * hz;
   return lines % kStillHz == 0 && modes::kPixelClockHz % lines == 0;
 }
+static_assert(kStillClocks == modeVtotal(*modes::modeByHz(60)) * (modes::kPixelClockHz / modes::kFamilyLinesPerSecond),
+              "from 120 Hz the long frame is the stock 60 Hz timing");
 
 // Continuous AVR. The slice owner excludes every other CTL flush. The hosts
 // must wait for the late frame and both engines must take the period before

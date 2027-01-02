@@ -126,6 +126,9 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   v1.3.11 (`W-619`, GitHub #60). We have no such pen and wait for a user's word.
 - **The on-screen keyboard comes up while you write with the pen** up to v1.3.10. Changed since v1.3.11 (`W-620`, GitHub #61); not verified on a
   tablet yet.
+- **The menu bar flickers when the picture comes to rest or moves again**, on tablets with the BOE panel (GitHub #63), from v1.3.8 to v1.3.11.
+  Changed after v1.3.11 (`W-631`): a still picture is shown at 60 Hz, as HyperOS does, and not at 30; not verified on a tablet yet. Until then,
+  `sudo sysctl machdep.piano_dpu_still=0` stops it until the next start.
 - **The display may flicker a few times after unlocking** (one user). Record it once with `Report a Problem`; `v1.3.7` keeps what we need.
 - **Fingerprint unlock** is new in `v1.3.9`. Adding a finger and unlocking are not verified on a tablet yet. It needs one update with the installer. App Store purchases and
   Apple Pay ask for the password. A photo can fool the face unlock.

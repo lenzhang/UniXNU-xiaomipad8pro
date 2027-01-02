@@ -73,7 +73,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <PianoGpuBoost.h>   // the contacts' floor before HID delivery (TouchNative.h NativeGpuBoost), the per-report hint for the pen
-extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz
+extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's lower rate
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>

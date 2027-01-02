@@ -363,7 +363,7 @@ and DDR/MDP votes for 4K60 (+2 GB/s). B1b's flip machinery and SMMU windows are 
 
 **4.8 Idle refresh (2026-11-29, `DpuIdle.h`, opt-in).** The panel is a video-mode LCD: it has no command mode, no self-refresh and
 no VRR, so the DPU must stream every frame. What it does have is the stock DFPS family: the 120 Hz line with the vertical front porch
-stretched (120/60/50/48/30 Hz in the stock list). The idle refresh uses that family below macOS: macOS keeps the one published
+stretched to 60 Hz (below that the stock system stretches the 90 Hz line, 4.9). The idle refresh uses that family below macOS: macOS keeps the one published
 120 Hz timing (`IOMFBDisplayRefresh`, the software VBL, flip completions), and PianoDpu alone lowers the rate while nothing changes.
 - **Rates.** Any rate of the family with a whole number of lines: vtotal = 277200 / Hz (`modes::familyMode`, 10..120 Hz, 90 excluded
   because kModes' 90 Hz is the HFP mode). Inside the family, B2/B3 stay the same, so a switch sends no DCS command.
@@ -408,23 +408,36 @@ stretched (120/60/50/48/30 Hz in the stock list). The idle refresh uses that fam
   switch in between), an unverified scanout or a refusal turns the mechanism off. Writing the bits again re-arms it, at most
   three times a boot, and only while presentation and M3 are healthy (EBUSY otherwise).
 
-**4.9 A still picture at 30 Hz (W-497, `DpuStill.h`; on for every start since 2027-01-01).** The timing engines stretch the front porch
-by themselves (`INTF_AVR_CONTROL`, `INTF_AVR_VTOTAL`), from any selected rate of 48 Hz or more. No DCS command and no timing word changes.
-At 120, 60, 50 and 48 Hz the long frame is the stock device tree's own 30 Hz timing (9240 lines); at 144 and 90 Hz it is the same length
-with that mode's line, which the stock system does not use.
+**4.9 A still picture at 60 Hz (W-497, W-631, `DpuStill.h`; on for every start since 2027-01-01).** The timing engines stretch the front
+porch by themselves (`INTF_AVR_CONTROL`, `INTF_AVR_VTOTAL`), from a selected rate of 90, 120 or 144 Hz. No DCS command and no timing word
+changes. At 120 Hz the long frame is the stock device tree's own 60 Hz timing (4620 lines); at 144 and 90 Hz it is the same length with that
+mode's line, which the stock system does not use. A selected 60 Hz stays as it is.
+- **Why 60 (W-631, GitHub #63).** Up to v1.3.11 it was 30 Hz, and on a BOE panel (35-02-0b) the top of the screen flickered each time the
+  picture came to rest or moved again. What HyperOS does on this panel:
+
+  | | HyperOS | up to v1.3.11 | now |
+  |---|---|---|---|
+  | lowest rate of the 120 Hz timing (B2/B3 = 91/40) | 60 Hz | 30 Hz | 60 Hz |
+  | 50, 48, 30 Hz | the 90 Hz timing, B2/B3 = 00/80 | | |
+  | 144 Hz timing (00/00) | never stretched | 30 Hz | 60 Hz |
+  | still picture | 50 or 60 Hz, 1.1 s after the last picture | 30 Hz, 0.1 s | 60 Hz, 0.1 s |
+  | time without a scan in a long frame | 9.2 ms at 50, 8.6 ms at 60 Hz | 25.2 ms at 120, 26.6 ms at 144 Hz | 8.6 ms at 120, 9.9 ms at 144, 5.9 ms at 90 Hz |
+
+  Sources: `mi,mdss-dsi-supported-fps-list` and `qcom,mdss-dsi-timing-switch-video-command` of each timing in the live device tree of a BOE
+  tablet with HyperOS 3.0.303 (the CSOT node has the same values); the kernel log of that tablet (`dsi_display_set_mode`): 120, 60, 50, 90
+  and 144 Hz and never 30; SurfaceFlinger's idle timer, 1100 ms, and its time at 50 Hz, 9.7 of 16.5 minutes. So HyperOS lists 30 Hz but was
+  not seen to use it, and it never gives the panel 30 Hz with the B2/B3 words of 120 Hz. That the long time without a scan and those words
+  are what makes the change visible is inferred: an LTPS LCD loses charge until the next scan, the gate drivers rest meanwhile, and the top
+  lines are the first ones scanned after it. At 90 Hz, where the long frame was HyperOS's own 30 Hz timing with the right words, the reporter saw much less of it.
 - **When.** Twelve frames with no picture, or two seconds after the last input. Input is every report of PianoTouch (from the first frame
   with a contact, a resting finger included), PianoKeyboard, PianoDwc3 and PianoInput, and every move of the pointer plane, which is how
   a Bluetooth mouse is seen. The keys of a Bluetooth keyboard are not seen: each is a picture. A linked pen out of its place keeps the rate.
 - **The way back.** The panel and the touch controller are one chip, the touch firmware scans in the front porch, and the reference
   counted one touch watchdog reset in 15 porches cut short (`efaf434b`). So the bit changes only while both links read picture lines
-  (up to line 1942). In the first 5.8 to 7 ms of a long frame the change is immediate and that very frame is an ordinary one. Later the
-  long frame runs to its end. From the event to the next frame start that is at most 26.3 ms at 120 Hz and 27.5 ms at 144 Hz (host
-  model), against 8.3 and 6.9 ms of an ordinary frame. Every later frame has the selected rate.
-- **What it can cost.** Only the first picture after two seconds without input. The path from a touch to its picture takes 13 ms at
-  144 Hz and 18 ms at 120 Hz (W-494, medians, the wait for the frame included), so most of the long frame passes meanwhile. Inferred
-  for a picture that is ready 9.5 ms after the touch, at 144 Hz: a wait of 6.6 ms on average and 18 ms at most instead of 3.5 and 6.9; at
-  120 Hz, ready after 14 ms: 5.2 and 12.3 instead of 4.2 and 8.3. With `kStillHz = 60` the waits would be today's, for about two thirds of
-  the gain (inferred: the power is taken as proportional to the frames).
+  (up to line 1942). In the first 5.8 to 9.3 ms of a long frame the change is immediate and that very frame is an ordinary one. Later the
+  long frame runs to its end. From the event to the next frame start that is at most 9.7 ms at 120 Hz and 10.8 ms at 144 Hz (host
+  model), against 8.3 and 6.9 ms of an ordinary frame; at 90 Hz it is no longer than an ordinary frame. Every later frame has the selected rate.
+- **What it costs.** About two thirds of the gain of 30 Hz are left (inferred, [power.md](../power.md)). For input the wait is now almost that of the selected rate.
 - **Why it was off.** On 2026-12-27 flips latched after 21 ms on average and the panel refused to sleep ("still frame did not end"). The
   exit ran in the vsync interrupt and wanted a picture line there. On this tablet that interrupt comes at the programmable fetch start,
   67 lines before the wrap (W-203), so the exit could miss every time and the panel stayed at 30 Hz (inferred; the fix of that day read

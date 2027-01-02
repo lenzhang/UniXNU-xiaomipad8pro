@@ -30,7 +30,7 @@
 //                                        machdep.piano_dpu_panel_state reads the gate, the counts and the last transition
 //   piano-dpu-panel-test=N               standalone level-1 DCS test, 5 s asleep and 5 s awake each
 //   piano-dpu-idle-refresh=N             bit 0 selects the dark transaction. The lit still frames have their own word.
-//   no argument: lit still frames at 30 Hz (DpuStill.h); machdep.piano_dpu_still=0 stops them until the next start
+//   no argument: lit still frames at 60 Hz (DpuStill.h); machdep.piano_dpu_still=0 stops them until the next start
 //   piano-dpu-cold=0                     system sleep leaves the MDSS on, the panel gets its sleep commands only (default 1: both lose their power)
 //   piano-dpu-idle-dark-hz=HZ, -idle-ms=MS   dark rate and wake-key hold (30, 1100)
 // Platform functions (IOService::callPlatformFunction on the PianoDpu service, registered when a slice is on; no link dependency):
@@ -1550,7 +1550,7 @@ void registerIdleSysctls()
   s.oid_name = "piano_dpu_still";
   s.oid_handler = stillSysctl;
   s.oid_fmt = "I";
-  s.oid_descr = "PianoDpu lit still frames at 30 Hz (0 or 1)";
+  s.oid_descr = "PianoDpu lit still frames at 60 Hz (0 or 1)";
   s.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&s);
   struct sysctl_oid &o = oids[3];
