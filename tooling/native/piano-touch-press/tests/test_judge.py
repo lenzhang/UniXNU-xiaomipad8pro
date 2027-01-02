@@ -53,6 +53,10 @@ class Judge(unittest.TestCase):
         self.assertEqual(code, 2, text)
         self.assertIn('no press', text)
 
+    def test_steps_back(self):
+        self.assertEqual(judge.movement([(0, 0), (3, 0), (3, 0), (0, 0), (0, 2), (1, 2)])[2], 1)
+        self.assertEqual(judge.movement([(0, 0), (1, 0), (2, 1), (2, 3)])[2], 0)
+
     def test_torn_and_short(self):
         self.assertEqual(judge.frames(line(1, 30, 0)[:60] + '\n\n'), [])
         self.assertEqual(run([line(i, 30, presses(i)) for i in range(1, 50)])[0], 2)

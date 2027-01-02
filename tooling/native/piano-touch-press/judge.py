@@ -6,7 +6,7 @@
 
 Per contact, from MS (500) after it came down to 200 ms before its end: the movement macOS was given, the movement the decoder saw, and
 what the 3 x 3 rule of v1.3.7 makes of the same nodes (without the panel's edge mapping). Movement is the diagonal of the box around all
-positions; a step is from one frame to the next. Exit 1: a contact moved more than MM (0.30). Exit 2: nothing that proves anything.
+positions; a step is from one frame to the next, and one back turns against the last: a finger that rests gives none. Exit 1: a contact moved more than MM (0.30). Exit 2: nothing that proves anything.
 """
 import argparse
 import math
@@ -54,10 +54,12 @@ def old_rule(f):
 
 
 def movement(points):
-    """(the diagonal of their box, the longest step)"""
+    """(the diagonal of their box, the longest step, how many steps went back against the one before)"""
     xs, ys = [p[0] for p in points], [p[1] for p in points]
     steps = [math.dist(a, b) for a, b in zip(points, points[1:])]
-    return math.hypot(max(xs) - min(xs), max(ys) - min(ys)), max(steps, default=0)
+    ways = [(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:]) if a != b]
+    back = sum(a[0] * b[0] + a[1] * b[1] < 0 for a, b in zip(ways, ways[1:]))
+    return math.hypot(max(xs) - min(xs), max(ys) - min(ys)), max(steps, default=0), back
 
 
 def contacts(all_frames):
@@ -91,7 +93,7 @@ def main():
         lost = run[-1]['frame'] - run[0]['frame'] + 1 - len(run)
         print(f"contact {run[0]['id']}: {(t1 - t0) / 1000:.1f} s, {len(run)} frames ({lost} not recorded), peak {min(peaks)} to {max(peaks)}, "
               f"area {min(areas)} to {max(areas)} nodes, held still in {100 * sum(f['still'] for f in part) // len(part)} % of the frames")
-        print(f"  given to macOS:     moved {given[0]:.2f} mm, longest step {given[1]:.2f}")
+        print(f"  given to macOS:     moved {given[0]:.2f} mm, longest step {given[1]:.2f}, steps back {given[2]}")
         print(f"  decoded:            moved {decoded[0]:.2f} mm, longest step {decoded[1]:.2f}")
         if any(any(f['nodes']) for f in part):
             old = movement([(x * MM_PER_NODE, y * MM_PER_NODE) for x, y in map(old_rule, part)])
