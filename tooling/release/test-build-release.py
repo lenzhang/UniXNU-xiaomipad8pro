@@ -26,8 +26,9 @@ LOADER = importlib.machinery.SourceFileLoader('build_release', str(HERE / 'build
 build = importlib.util.module_from_spec(importlib.util.spec_from_loader('build_release', LOADER))
 LOADER.exec_module(build)
 
-NAMES = ['/Users/somebody', '/Volumes/disk', 'Somebodys-Mac']
+HOME = '/Users/' + 'somebody'
 KEY = bytes(range(128, 256)) * 2
+NAMES = [HOME, '/Volumes/disk', 'Somebodys-Mac']
 
 
 def tar_of(files):
@@ -146,14 +147,14 @@ class Initramfs(unittest.TestCase):
 class Public(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.dist, self.private = self.tmp / 'dist', self.tmp / 'private'
+        self.dist, self.secret = self.tmp / 'dist', self.tmp / 'private'
         self.dist.mkdir()
-        (self.private / 'power').mkdir(parents=True)
-        self.key = self.private / 'power/mipps-keys.bin'
+        (self.secret / 'power').mkdir(parents=True)
+        self.key = self.secret / 'power/mipps-keys.bin'
         self.key.write_bytes(KEY)
 
     def found(self, known=(), tracked=()):
-        return build.leaks(self.dist, self.private, [self.key], set(known), set(tracked), NAMES)
+        return build.leaks(self.dist, self.secret, [self.key], set(known), set(tracked), NAMES)
 
     def put(self, data):
         """DATA in each place a set has for a file: an archive, an archive in it, the initramfs, the pack, and alone."""
@@ -174,7 +175,7 @@ class Public(unittest.TestCase):
         self.assertEqual(self.found(), [])
 
     def test_names_are_found_everywhere(self):
-        for name in (b'/Users/somebody/x.c', b'Somebodys-Mac.local', b'/Volumes/disk/x'):
+        for name in (HOME.encode() + b'/x.c', b'Somebodys-Mac.local', b'/Volumes/disk/x'):
             data = b'\0' + name + b'\0'
             places = self.put(data)
             # Published before or not: that is no reason for a name or a key.
@@ -192,7 +193,7 @@ class Public(unittest.TestCase):
 
     def test_a_private_file_is_found_everywhere(self):
         data = b'the calibration of one tablet, which is long enough'
-        (self.private / 'calibration').write_bytes(data)
+        (self.secret / 'calibration').write_bytes(data)
         places = self.put(data)
         self.assertEqual({row[0] for row in self.found()}, places)
         self.assertEqual({row[2] for row in self.found()}, {'is a file of private/'})
