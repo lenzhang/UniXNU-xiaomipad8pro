@@ -3,7 +3,8 @@
  * and device values as 4-byte little-endian property data, the key names Chrome's ANGLE and Dawn search for, Dawn's QualcommPCI
  * architecture rule (mask 0xFF000000, 0x44 = Adreno 8xx) on the A830 chip id, that the vendor is none Dawn's name fallback or
  * Chrome's macOS lists treat as Apple/Intel/AMD/NVIDIA, and that NativeAdrenoPublish.cpp sets both keys on the published service
- * before registerService (a source check: the publish shell needs the whole kernel stack to run).
+ * before registerService (a source check: the publish shell needs the whole kernel stack to run). W-648: the same for what Unreal
+ * Engine looks for, the class AppleARMIODevice and the device_type "sgx" as data (tooling/native/unreal-gpu-list runs its search).
  * host-test: NativeAdrenoPciIdentity.h */
 #include "NativeAdrenoPciIdentity.h"
 #include <stdio.h>
@@ -59,6 +60,15 @@ int main()
     CHECK(registerAt != std::string::npos && vendorAt < deviceAt && deviceAt < registerAt);
     CHECK(text.find("#endif", vendorAt) > deviceAt && text.find("#endif", vendorAt) < registerAt);
     CHECK(text.find("#include \"NativeAdrenoPciIdentity.h\"") != std::string::npos);
+
+    /* W-648: an Apple GPU's device type, with its zero byte, and the class, on the same service in the same block */
+    CHECK(!strcmp(NativeAdrenoGpuDeviceTypeKey, "device_type") && sizeof NativeAdrenoGpuDeviceType == 4 &&
+          !memcmp(NativeAdrenoGpuDeviceType, "sgx", 4));
+    CHECK(!strcmp(NativeAdrenoGpuModelKey, "model"));
+    const size_t typeAt = text.find("service->setProperty(NativeAdrenoGpuDeviceTypeKey,data)");
+    CHECK(typeAt != std::string::npos && deviceAt < typeAt && typeAt < text.find("#endif", vendorAt) && typeAt < registerAt);
+    CHECK(text.find("typedef AppleARMIODevice NativeAdrenoGpuPublishedSuper;") != std::string::npos);
+    CHECK(text.find("OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,NativeAdrenoGpuPublishedSuper)") != std::string::npos);
     printf("PASS: browser GPU identity: vendor-id 0x5143 / device-id 0x44050001 as LE32 property data (Dawn: Adreno 8xx), "
            "no Apple/Intel/AMD/NVIDIA identity, both keys on NativeAdrenoGpuPublished before registerService (%d checks)\n", checks);
     return 0;

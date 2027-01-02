@@ -84,7 +84,8 @@ elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K27_BASE}" ]; then
   # The mini-link keeps every stock kext the keep list pulls in. Since a83a3fc8 keep AppleCredentialManager,
   # that closure includes AppleSEPManager, whose chained pointer to _gIOPlatformRootUnmountActionKey cannot
   # resolve (the k273 kernel does not export it: "no unique kernel symbol"). The real link drops AppleSEPManager
-  # (ARMPlatformStandIn's stands_in_for): give the mini-link the same stand-in, so the closure matches. Built
+  # (ARMPlatformStandIn's stands_in_for): give the mini-link the same stand-in, so the closure matches; PianoA830 takes
+  # AppleARMIODevice from it too. Built
   # before this kext (configs/k27-native-kexts.txt order); its absence would fail the link as before.
   STANDIN=""
   if [ -f "$D/out/native-kexts/ARMPlatformStandIn/objects.json" ]; then

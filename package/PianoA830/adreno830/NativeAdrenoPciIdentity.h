@@ -16,6 +16,19 @@ inline constexpr uint32_t NativeAdrenoPciVendorQualcomm = 0x5143;
 inline constexpr char NativeAdrenoPciVendorKey[] = "vendor-id";
 inline constexpr char NativeAdrenoPciDeviceKey[] = "device-id";
 
+/* W-648: how Unreal Engine (4.27 to 5.8, FMacPlatformGPUManager) lists the GPUs of an Apple silicon Mac. It matches
+ * IOServiceMatching("AppleARMIODevice"), keeps a service whose own "device_type" is data that begins with "sgx", and takes the child
+ * whose own IOMatchCategory is "IOAccelerator". Of that child's own properties it reads MetalPluginName (without it the GPU is left
+ * out), "vendor-id" (data), "model" (a string), IOGLBundleName and CFBundleIdentifier, and keeps its registry entry ID. Its Metal setup
+ * then takes the first entry without asking whether there is one: with an empty list every such game ends there, reading address 0x28.
+ * So NativeAdrenoGpuPublished is an AppleARMIODevice with that type, and AGXAccelerator carries the vendor and the model itself, as
+ * Apple's does; before this it had them only from its parents. */
+inline constexpr char NativeAdrenoGpuDeviceTypeKey[] = "device_type";
+inline constexpr char NativeAdrenoGpuDeviceType[] = "sgx";   /* as in Apple's device trees, with its zero byte */
+/* On a Mac "model" is MTLDevice.name, and programs look for the one in the other: this is the Direct plugin's name. */
+inline constexpr char NativeAdrenoGpuModelKey[] = "model";
+inline constexpr char NativeAdrenoGpuModel[] = "Piano A830 Direct (Apple Metal)";
+
 struct NativeAdrenoPciBytes {
     uint8_t b[4];
 };

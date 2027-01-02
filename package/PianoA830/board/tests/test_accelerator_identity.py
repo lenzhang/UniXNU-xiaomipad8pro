@@ -6,7 +6,8 @@ Metal hands our plugin the IOAccelerator service (AGXAccelerator), and the plugi
 entry ID (pinned by the bundle test: "Direct registration changed the accelerator identity"). IOSurface reports the entry ID of the
 device cache's key. This runs the production AGXAccelerator::start and the publish shell's function behind it against the IOSurface
 model: the key must be the accelerator itself, not the service it matched on, and must be set before a client can open it. The same start publishes "gpu-core-count" before anybody can find the service: PyTorch's MPS
-device and system_profiler read it there, as a number."""
+device and system_profiler read it there, as a number. W-648: so are "vendor-id" (data) and "model" (a string), on the accelerator itself:
+Unreal Engine reads them there and not from its parents."""
 import os
 from pathlib import Path
 import re
@@ -39,10 +40,19 @@ enum : IOReturn {kIOReturnSuccess,kIOReturnNoMemory,kIOReturnBadArgument,kIORetu
 '''
 FIXTURE = r'''
 extern "C" int proc_selfpid(void) {return 1;}
+#include <string>
 #include "NativeAdrenoABI.h"   /* start() logs NATIVE_ADRENO_PLUGIN_NAME */
 #include "NativeAdrenoSurfaceSync.cpp"
 #include "HostIOSurface.h"
+#include "NativeAdrenoPciIdentity.h"
 #include <cstdio>
+struct OSData {
+    std::string bytes;
+    static int live;
+    static OSData *withBytes(const void *from,unsigned count) {++live;return new OSData{{static_cast<const char *>(from),count}};}
+    void release() {--live;delete this;}
+};
+int OSData::live;
 #define EXPECT(x) do {if(!(x)) {std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}} while(0)
 struct IOService : HostRegistryEntry {
     int retained=0;
@@ -52,7 +62,9 @@ struct IOService : HostRegistryEntry {
     void release() {--retained;}
     unsigned long long cores=0;
     unsigned core_bits=0;
-    void setProperty(const char *,const char *) {}
+    std::string model{},vendor{};
+    void setProperty(const char *key,const char *value) {if(!std::strcmp(key,"model"))model=value;}
+    void setProperty(const char *key,OSData *value) {if(!std::strcmp(key,"vendor-id"))vendor=value->bytes;}
     void setProperty(const char *key,unsigned long long value,unsigned bits)
     {
         if(!std::strcmp(key,"gpu-core-count")) {cores=value;core_bits=bits;}
@@ -88,6 +100,8 @@ int main()
     accelerator.id=0x100000a11;                       /* MTLDevice.registryID */
     accelerator.on_register=[](IOService *service) {
         EXPECT(service->cores==6 && service->core_bits==32);   /* the Adreno 830's shader processors */
+        EXPECT(service->model=="Piano A830 Direct (Apple Metal)");   /* MTLDevice.name of the Direct plugin */
+        EXPECT(service->vendor==std::string("\x43\x51\0\0",4) && !OSData::live);   /* Qualcomm, as the parent says */
         imported=import();
     };
     HostSurface *surface=hostSurfaces.create(7,{&hostSurfaces});
@@ -99,7 +113,7 @@ int main()
     EXPECT(NativeAdrenoSurfaceSyncStart(&published,surfaceRoot,&surfaceWaiter)==kIOReturnBusy);
     native_adreno_surface_ops.detach(imported);
     surface->asSurface()->release();
-    std::puts("PASS: a surface the GPU wrote reports the accelerator's registry ID; gpu-core-count 6 is there before the service is found");
+    std::puts("PASS: a surface the GPU wrote reports the accelerator's registry ID; gpu-core-count 6, the vendor and the model are there before the service is found");
     std::fflush(stdout);
     std::_Exit(0);                                    /* the sync thread still waits: glibc's destructors would wait for it */
 }

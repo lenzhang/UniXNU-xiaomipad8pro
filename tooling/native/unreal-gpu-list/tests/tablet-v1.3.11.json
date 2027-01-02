@@ -1,0 +1,45 @@
+{
+ "about": "The tablet with v1.3.11, before W-648: the published GPU and its accelerator (ioreg).",
+ "metal": {
+  "name": "Piano A830 Direct (Apple Metal)",
+  "registryID": 4294967839
+ },
+ "nodes": [
+  {
+   "classes": [
+    "NativeAdrenoGpuPublished"
+   ],
+   "id": 4294967838,
+   "properties": {
+    "vendor-id": {
+     "data": "43510000"
+    },
+    "device-id": {
+     "data": "01000544"
+    },
+    "NativeAdrenoImportClean": 1
+   },
+   "children": [
+    {
+     "classes": [
+      "AGXAccelerator",
+      "IOAccelerator"
+     ],
+     "id": 4294967839,
+     "properties": {
+      "IOClass": "AGXAccelerator",
+      "IOMatchCategory": "IOAccelerator",
+      "IOProviderClass": "NativeAdrenoGpuPublished",
+      "CFBundleIdentifier": "com.unixnu.driver.PianoA830",
+      "MetalPluginName": "NativeAdrenoMetal6",
+      "MetalPluginClassName": "NativeAdrenoMetalDevice",
+      "IOGLBundleName": "AppleMetalOpenGLRenderer",
+      "IOGLESBundleName": "AppleMetalGLRenderer",
+      "gpu-core-count": 6
+     },
+     "children": []
+    }
+   ]
+  }
+ ]
+}

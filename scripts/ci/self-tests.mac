@@ -74,6 +74,7 @@ tooling/native/tests/test_boot_join.py  # Apple's toolchain (xcrun, arm64 Mach-O
 tooling/native/tests/test_desk_login.py  # BSD's date -r
 tooling/native/tests/test_desk_login_transport.py  # BSD's date -r
 tooling/native/tests/test_login_ui_tree.py  # Apple's toolchain (xcrun, arm64 Mach-O)
+tooling/native/unreal-gpu-list/tests/test_unreal_gpu_list.py  # macOS headers and frameworks
 tooling/persist/test-install-preflight-invariants.py  # fcntl F_NOCACHE
 tooling/persist/test-k273-only.py  # fcntl F_NOCACHE; Linux's mtools do not give the same image twice (cause not looked into)
 tooling/persist/test-maint-fast-io.py  # runs an arm64 static ELF

@@ -1,0 +1,50 @@
+{
+ "about": "An M5 Pro Mac (macOS 27.2): the GPU's device and its accelerator, the keys a lister reads (ioreg).",
+ "metal": {
+  "name": "Apple M5 Pro",
+  "registryID": 4294969007
+ },
+ "nodes": [
+  {
+   "classes": [
+    "AppleARMIODevice"
+   ],
+   "id": 4294968919,
+   "properties": {
+    "device_type": {
+     "data": "73677800"
+    },
+    "compatible": {
+     "data": "6770752c743630353000"
+    }
+   },
+   "children": [
+    {
+     "classes": [
+      "AGXAcceleratorG17X",
+      "AGXAccelerator",
+      "IOGPU",
+      "IOAccelerator"
+     ],
+     "id": 4294969007,
+     "properties": {
+      "IOClass": "AGXAcceleratorG17X",
+      "IOMatchCategory": "IOAccelerator",
+      "CFBundleIdentifier": "com.apple.AGXG17X",
+      "vendor-id": {
+       "data": "6b100000"
+      },
+      "model": "Apple M5 Pro",
+      "MetalPluginName": "AGXMetalG17X",
+      "MetalPluginClassName": "AGXG17SDevice",
+      "IOGLBundleName": "AppleMetalOpenGLRenderer",
+      "IOGLESBundleName": "AppleMetalGLRenderer",
+      "gpu-core-count": 20,
+      "IOSourceVersion": "362.5.1"
+     },
+     "children": []
+    }
+   ]
+  }
+ ]
+}

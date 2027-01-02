@@ -482,6 +482,9 @@ void PianoGLSurfaceClient::noteUnsupported(uint32_t selector)
 #include "NativeAdrenoPagedLine.h"   /* UniXNU-piano: GPU-PAGED P1 */
 #include "NativeAdrenoPoolBypass.h"   /* UniXNU-piano: GPU-PAGED P0b */
 #include "NativeAdrenoPciIdentity.h"   /* UniXNU-piano: BR1 */
+#ifdef ADRENO830_MACOS
+#include "AppleARMIODevice.h"   /* UniXNU-piano: W-648 */
+#endif
 #include <libkern/c++/OSNumber.h>
 #include <sys/proc.h>
 #else
@@ -901,13 +904,20 @@ static_assert(uint32_t(NativeAdrenoSubmitRangeQueues)==uint32_t(NativeAdrenoAbiM
 static_assert(NativeAdrenoPlaceMap(UINT64_C(1)<<48).count()<=NativeAdrenoSubmitRangeLimit,"every place of the largest aperture is a submit range");
 #endif
 
-class NativeAdrenoGpuPublished : public IOService {
+#ifdef ADRENO830_MACOS
+/* UniXNU-piano (W-648): an Apple GPU's device is an AppleARMIODevice of the type "sgx" with the accelerator below it, and Unreal Engine
+ * looks for the GPUs of a Mac as that (NativeAdrenoPciIdentity.h). */
+typedef AppleARMIODevice NativeAdrenoGpuPublishedSuper;
+#else
+typedef IOService NativeAdrenoGpuPublishedSuper;
+#endif
+class NativeAdrenoGpuPublished : public NativeAdrenoGpuPublishedSuper {
     OSDeclareDefaultStructors(NativeAdrenoGpuPublished)
 public:
     IOReturn newUserClient(task_t owningTask,void *securityID,UInt32 type,
         OSDictionary *properties,IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 };
-OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,IOService)
+OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,NativeAdrenoGpuPublishedSuper)
 OSDefineMetaClassAndStructors(NativeAdrenoReadOnlyPages,IOBufferMemoryDescriptor)
 
 #ifdef ADRENO830_MACOS
@@ -3531,6 +3541,10 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         const NativeAdrenoPciBytes device=NativeAdrenoPciLe32(device_id);
         if(OSData *data=device_id?OSData::withBytes(device.b,sizeof device.b):nullptr) {
             service->setProperty(NativeAdrenoPciDeviceKey,data);
+            data->release();
+        }
+        if(OSData *data=OSData::withBytes(NativeAdrenoGpuDeviceType,sizeof NativeAdrenoGpuDeviceType)) {
+            service->setProperty(NativeAdrenoGpuDeviceTypeKey,data);
             data->release();
         }
     }

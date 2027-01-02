@@ -55,6 +55,7 @@
 #include "Adreno830Device.h"
 #include "Adreno830Start.h"
 #include "NativeAdrenoPublish.h"
+#include "NativeAdrenoPciIdentity.h"   // W-648: the accelerator's vendor and model
 #include "A830Fence.h"
 #include "NativeAdrenoFrameLedger.h"   // machdep.piano_gpu_frames
 #include "NativeAdrenoSurfaceSync.h"   // machdep.piano_surface_sync
@@ -3222,6 +3223,13 @@ bool AGXAccelerator::start(IOService *provider)
   // The processes an XNU sandbox-grant patch would let open the user client (inert without one; NativeAdrenoPublish.h, macOS list).
   setProperty("NativeSandboxGrantProcess", NativeAdrenoSandboxGrantList);
   setProperty(NativeAdrenoGpuCoreCountKey, NativeAdrenoGpuCoreCount, 32);
+  // W-648: the vendor and the name on the accelerator itself, as Apple's has them (NativeAdrenoPciIdentity.h: who reads them).
+  setProperty(NativeAdrenoGpuModelKey, NativeAdrenoGpuModel);
+  const NativeAdrenoPciBytes vendor = NativeAdrenoPciLe32(NativeAdrenoPciVendorQualcomm);
+  if (OSData *data = OSData::withBytes(vendor.b, sizeof vendor.b)) {
+    setProperty(NativeAdrenoPciVendorKey, data);
+    data->release();
+  }
   native_adreno_accelerator_start(this);   // before a client can open it; a failure is logged and refuses IOSurface imports only
   if (!gUtilizationLock) gUtilizationLock = IOLockAlloc();   // W-097: before any reader can see the service
   registerService();

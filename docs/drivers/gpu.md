@@ -147,6 +147,8 @@ macOS-27 deltas (compiled only with `-DADRENO830_MACOS`; host tests build both w
 - WindowServer is the render server (the six "backboardd" sites, as Adreno740 7487f72); macOS client lists (`NativeAdrenoPublish.h`).
 - `AGXAccelerator` (and the VM path's accelerator) publishes `gpu-core-count` = 6, the property Apple's accelerators carry and
   `gpuCoreCount` answers from: the A830 has six shader processors (Mesa's `num_ccu`, two in each of three slices).
+- `NativeAdrenoGpuPublished` is an `AppleARMIODevice` of the type "sgx", and `AGXAccelerator` carries `vendor-id` and `model` itself:
+  [how Unreal Engine finds the GPU](#how-unreal-engine-finds-the-gpu-w-648-2027-01-02).
 - The 128 KiB cmd-db snapshot and the 128 KiB BO-pool extent table on the heap (the KC's largest native `__DATA` gap is ~166 KiB).
 - k27 KPIs: none missing for this code (`check-kext-imports.py`: 0 unresolved); `armcpu_spi_attach/count` bind the kernel's exports
   — the k27 kernel defines both (docs/power-irq.md §2.1) and `build-native-piano-a830.sh` passes `coalesce-weak.py --externalize`
@@ -1103,3 +1105,55 @@ Scenes: idle desktop 60 s, a Maps pan, a window drag. Then a 15 min mixed run wi
   `oob 1` and a flat `machdep.piano_gpu_ifpc` entry count while a lease applies; a killed client's lease gone at once
   (`leases 0`); a lid close and open during a lease (the sleep taken, `in_force` back to 1 after the wake); the temperature and
   the thermal ceiling over a long hold.
+
+#### How Unreal Engine finds the GPU (W-648, 2027-01-02)
+
+Games made with Unreal Engine ended 0.9 s after their start on v1.3.11, always in `FMetalDynamicRHI`'s constructor, reading address 0x28.
+The constructor takes the first entry of the engine's list of GPUs and reads the vendor in it; the list was empty. In the report's
+registers the list's pointer is 0, and the instructions are `ldr w8,[x25,#0x28]` and the compare with the adapter's vendor.
+
+How the list is made (`FMacPlatformGPUManager`, the same in 4.27, 5.0, 5.7 and 5.8 on Apple silicon; read in the sources and in the
+arm64 code of Epic's own installer, which stores the vendor at 0x28, the device number at 0x2c and the memory at 0x30 of an entry, the
+three places the crashing code reads):
+
+1. every service of the class **`AppleARMIODevice`** whose own `device_type` is **data** that begins with "sgx";
+2. below it, the first child whose own `IOMatchCategory` is the string `IOAccelerator`; its registry entry ID is kept;
+3. from that child's **own** properties `MetalPluginName` (a string; without it the GPU is left out), `vendor-id` (data), `model` (a
+   string), `IOGLBundleName` and `CFBundleIdentifier`. The memory is three quarters of `hw.memsize`, the device number the first four
+   letters of `hw.targettype`.
+
+On Apple silicon nothing is matched against the `MTLDevice`: the engine asks for the default device and uses entry 0. Only on Intel does
+it compare `registryID`. No count is checked in a shipped game.
+
+| | Apple's | ours before | ours now |
+|---|---|---|---|
+| class of the device above the accelerator | `AppleARMIODevice` | `NativeAdrenoGpuPublished : IOService` | `NativeAdrenoGpuPublished : AppleARMIODevice` |
+| its `device_type` | data "sgx" | none | data "sgx" |
+| the accelerator's own `vendor-id` | 0x106b | only on its parent | 0x5143 (Qualcomm), and still on its parent |
+| the accelerator's own `model` | the `MTLDevice`'s name | none | the `MTLDevice`'s name, `Piano A830 Direct (Apple Metal)` |
+
+The accelerator's keys alone would not have helped: step 1 fails first. The class was there already, in `ARMPlatformStandIn`, for the
+Apple kexts that link against it (`package/include/AppleARMIODevice.h`); PianoA830 now names that kext as a library. That Unreal looks
+there was first reported in yzddmr6/onepluspad-2pro-macos #608, and that project publishes its GPU the same way since 0.16.0; this
+code is our own. Apple's `IOSourceVersion`, `GPUConfigurationVariable`, `SCMVersionNumber` and the counter bundles are left out: they
+describe Apple's driver and GPU, and nothing true can be put there. `device-id` stays on the parent: Apple's accelerator has none.
+
+Who else looks there:
+
+- No Apple driver starts on the new class. In Apple's 27.3 collection 190 personalities ask for `AppleARMIODevice`; each also asks for a
+  name or the `device_type` "lan-sync", which ours does not have, and none names "sgx".
+- MetalPerformanceShadersGraph looks for a number on both classes (`gpu-core-count`, inferred); it is on `AGXAccelerator` as before.
+- ANGLE (Chrome) takes `vendor-id` from `AGXAccelerator` or its parents, and Dawn from the parents: the same value as before.
+- System Information has `model`, `vendor-id` and `gpu-core-count` among its strings; `thermalmonitord` has `AGXAccelerator`, as before.
+
+The vendor stays Qualcomm's. The device's name has "Apple" in it, so the engine expects 0x106b, finds 0x5143, writes "GPU descriptor …
+failed to match Metal" into its log and does not take the size of the memory: the texture pool is then the game's fixed
+`r.Streaming.PoolSize`. Nothing ends because of it.
+
+Check: [`unreal-gpu-list`](../../tooling/native/unreal-gpu-list/unreal-gpu-list.m) does the same search (this Mac or the tablet: PASS or what is missing); its
+host test runs it over a Mac's node, the old node of the tablet, the new one, and ten incomplete ones. **Host only.** Tablet row:
+
+1. `unreal-gpu-list` says PASS, one GPU, the registry ID of the Metal device; on v1.3.11 it says "Unreal finds no GPU".
+2. System Information → Graphics names the GPU and six cores; Activity Monitor's GPU column moves; Chrome's `chrome://gpu` still has
+   hardware acceleration; the desktop, sleep and wake are as before.
+3. An Unreal game gets past the start; if it still ends, the new report names the next place.

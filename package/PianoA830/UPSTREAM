@@ -272,3 +272,7 @@ and terms in patches/k27/UPSTREAM.rail-1228. The driver records its own level.
 UniXNU-piano's own (W-540, 2027-01-01, docs/drivers/ddr-gears.md): Sm8750RpmhDdrLeaveOut, Sm8750RpmhDdrLeftOut and ddr_word in
 platform/sm8750/Sm8750Rpmh.c/.h, their call in Adreno830Start.cpp (macOS only) and the GMU's AB condition in A830Hfi.cpp: no word for MC0
 asks for a gear of the DRAM that this tablet must not use. Without the two boot arguments every word is as before.
+
+UniXNU-piano's own (W-648, 2027-01-02, docs/drivers/gpu.md): NativeAdrenoGpuPublished is an AppleARMIODevice with the device_type "sgx"
+(NativeAdrenoPublish.cpp, macOS only), and the accelerator carries vendor-id and model (board/PianoA830.cpp, NativeAdrenoPciIdentity.h).
+yzddmr6/onepluspad-2pro-macos #608 and d98fc4b7 found that Unreal Engine looks for these and publish them too; no source copied.
