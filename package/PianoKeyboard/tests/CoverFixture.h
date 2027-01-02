@@ -60,7 +60,17 @@ class CoverFixture {
     for (unsigned i = 0; i < count; ++i)
       if (!validPayload(reports[i])) return false;
     for (unsigned i = 0; i < count; ++i) dispatch(reports[i], ms);
+    flushTap(ms);
     return true;
+  }
+
+  // W-618: the click of a plain one-finger tap goes out when its hold is over; a two-finger touch in the hold cancelled it.
+  void flushTap(uint64_t ms)
+  {
+    if (!pointer_.tapHeld() || ms < pointer_.tapDue()) return;
+    uint8_t out[2][kPointerBytes];
+    const unsigned n = pointer_.takeHeldTap(out);
+    for (unsigned i = 0; i < n; ++i) std::copy_n(out[i], kPointerBytes, pointer.emplace_back().begin());
   }
 
   // Replay the same WN8030 bytes across arbitrary stream chunks. Keep a possible sync byte after a failed candidate.
