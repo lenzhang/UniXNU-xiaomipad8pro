@@ -50,6 +50,7 @@ struct Family {
         return kIOReturnUnsupported;
     }
     IOReturn get_block_size(task *, unsigned, unsigned *) { return kIOReturnUnsupported; }
+    uint32_t protection_bits() { return 7; }   // [binary, 26C60] mov w0, #7; what get_protection_options hands to WindowServer
 };
 struct NativeGopDisplay : Family {
     static constexpr uint32_t kColorID = 100;
@@ -124,6 +125,8 @@ int main()
           "a short output mode");
     check(d.get_block(nullptr, gopmodes::kOutModeBlock, 0, nullptr, 0, bytes, sizeof words) == kIOReturnSuccess && words[1] == 100 &&
               words[2] == 7, "the output mode");
+    // No output of ours protects content. A protected film's surface is mapped into no program: Metal refuses it, the desktop stops.
+    check(d.protection_bits() == 0, "the output claims content protection");
     if (!failures) std::puts("ICC blocks: 22 made-up blocks declined, the output mode answered");
     return failures != 0;
 }
@@ -151,6 +154,9 @@ def main():
         if f'IOReturn NativeGopDisplay::{name}(' in source:
             methods.append(body(f'IOReturn NativeGopDisplay::{name}('))
             members.append(f'    IOReturn {name}({arguments});')
+    if 'uint32_t NativeGopDisplay::protection_bits(' in source:
+        methods.append(body('uint32_t NativeGopDisplay::protection_bits('))
+        members.append('    uint32_t protection_bits();')
     with tempfile.TemporaryDirectory() as temp:
         include = ''
         if 'struct BlockState {' in source:   # the decoder this change removed

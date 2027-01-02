@@ -103,4 +103,6 @@ dd60138e6fbde25e825d571fc9ac025e94c5ed41 drivers/soc/display/NativeGopDisplay/Go
 onepluspad-2pro-macos, BSD-2-Clause-Patent) -> GopCompose.h (the formats of a full-screen layer, convertPixels, plainFormat) and
 tests/gop_host.cpp (testPixels). Not taken: the DPU and 2D-engine programs for the 10-bit formats. The idea of b308b130d51a52f3412a
 (a frame on a part of the panel) is done on the CPU path here: GopLayerRoles.h placementOf, GopScale.h Stretch, new code.
+Content protection (W-654, 2027-01-02): GuangYiDing/OPPO-Pad-Mini-macOS-Release PR #223 (BSD-2-Clause-Patent) found that the base class
+claims it; protection_bits() here is new code.
 SPDX-License-Identifier: BSD-2-Clause-Patent

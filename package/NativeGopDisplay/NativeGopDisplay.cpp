@@ -471,6 +471,7 @@ public:
     IOReturn setBrightnessCorrection(unsigned int) override;                            // slot 314: its brightness correction
     IOReturn get_block(task *, unsigned int, unsigned int, unsigned long long const *, unsigned int, unsigned char *,
                        unsigned long) const override;                                   // slot 333: the output mode in use
+    uint32_t protection_bits() override;                                                // slot 367: the content protection of the output
     IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned int) override;
     IOReturn supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) override;
 #if NATIVE_GOP_IOMFB_ABI == 2
@@ -10498,6 +10499,14 @@ IOReturn NativeGopDisplay::get_block(task *, unsigned int block, unsigned int, u
     const uint32_t words[gopmodes::kOutModeSize / 4] = {0, kColorID, chosenTimingID()};
     memcpy(payload, words, sizeof words);
     return kIOReturnSuccess;
+}
+
+// Apple's class answers 7: this output protects content. QuartzCore and CoreMedia (IOMobileFramebufferGetProtectionOptions) then give a
+// protected film protected surfaces, which IOSurface maps into no program, so Metal refuses the texture: the desktop stands still and
+// WindowServer aborts when the screen locks. Neither the panel nor the USB-C output protects anything.
+uint32_t NativeGopDisplay::protection_bits()
+{
+    return 0;
 }
 
 IOReturn NativeGopDisplay::nightShiftCall(const char *name, void *value)

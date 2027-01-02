@@ -638,6 +638,14 @@ The key and its default come from yzddmr6/onepluspad-2pro-macos `01f0001a` ([NOT
 Test: `tests/test_gop_icc_blocks.py`. **Host tested only.** On a tablet, look for `ICC Support Enabled: NO` in WindowServer's log, no
 `Failed to set ICC` lines, and check the pointer and Night Shift.
 
+## 5g. Content protection (W-654)
+
+`IOMobileFramebuffer::protection_bits()` (slot 367) answers 7 in Apple's base class, and `get_protection_options` hands that to
+WindowServer and CoreMedia [binary, 26C60]. The driver overrides it with 0. With 7 a protected film gets a protected surface; IOSurface
+maps such a surface into no program (any nonzero `IOSurfaceProtectionOptions`: `IOSurfaceGetBaseAddress` is NULL, measured on a Mac), so
+DirectMetal cannot import it. On the OPPO port opening TV.app then froze the desktop for 19 s and ended the session at the next lock
+(OPPO-Pad-Mini-macOS-Release #223). Test: `tests/test_gop_icc_blocks.py`. Not yet run on a tablet.
+
 ## 6. Risks
 
 1. **WindowServer needs a Metal device. Natively there is none, and this blocks the desktop, not the display.** In the
