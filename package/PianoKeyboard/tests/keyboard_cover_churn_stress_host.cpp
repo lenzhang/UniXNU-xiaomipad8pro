@@ -103,6 +103,7 @@ static void interruptChord(CoverFixture &cover, unsigned round, uint64_t ms, con
   // A fresh tap needs no idle wait even if the interrupted chord had just started the typing guard.
   const auto fresh = contacts(0, 1, {{1, 800, 900}});
   send(cover, ms + 45, {fresh, kLift});
+  send(cover, ms + 70, {kLift});   // W-618: the tap's click waits kTapHoldMs, then goes out
   CHECK(cover.pointer.size() == released.pointer + 2 && cover.pointer[released.pointer][0] == kPress);
   CHECK(cover.pointer.back() == kPointerUp && cover.gestures.back().tap == kPress);
 }
