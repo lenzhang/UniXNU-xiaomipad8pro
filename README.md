@@ -29,11 +29,13 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 ---
 
 > [!IMPORTANT]
-> **v1.3.12 正式版（2027-01-02 · macOS 27.3.1 / 26C91），建议所有用户升级：**
-> - **屏幕不再一直黑到重启**：切换刷新率失败后，按一次电源键就能重新点亮。已在平板上确认。
-> - **京东方屏幕的菜单栏不再闪**；放音乐时**插上充电器，声音不再中断**；平板睡眠之后，**蓝牙鼠标和键盘能重新连上**。
+> **v1.3.12 正式版（2027-01-03 · macOS 27.3.1 / 26C91），建议所有用户升级：**
+> - **触摸和屏幕键盘**：触屏不再突然没有反应，触点不再偏到旁边；屏幕键盘可以改成只在点顶栏图标时才弹出。
+> - **蓝牙和过夜**：平板睡一觉，蓝牙连接不再断；用电池时，别的程序不能再让平板整夜醒着（能省多少电还没有测过）。
+> - **充电和显示**：小米原装充电器不再停在约 14 W；切换刷新率失败后，屏幕不再一直黑到重启；4K 显示器上指针处处可见。更新后屏幕颜色会**淡一点**，这是正常的。
+> - **应用**：远程桌面能用上硬件编码，用虚幻引擎做的游戏不再一打开就退出，很响的音乐在最大音量时不再破音。
 > - 从 `v1.3.10` 或更早的版本更新时，如果看到「升级包预下载未完成 … python3 is not available」，请点「直接重启进入升级向导」，再点「检查新版本」，连上 Wi-Fi 后按提示更新；只会遇到这一次。
-> - 除了黑屏这一条，其余的主要在电脑上检查过，欢迎反馈。详见 [v1.3.12](docs/release-notes/v1.3.12.md) 发布说明；之前的版本见 [v1.3.11](docs/release-notes/v1.3.11.md)、[v1.3.10](docs/release-notes/v1.3.10.md)、[v1.3.9](docs/release-notes/v1.3.9.md)、[v1.3.8](docs/release-notes/v1.3.8.md)、[v1.3.7](docs/release-notes/v1.3.7.md)、[v1.3.6](docs/release-notes/v1.3.6.md)、[v1.3.5](docs/release-notes/v1.3.5.md)、[v1.3.4](docs/release-notes/v1.3.4.md)、[v1.3.3](docs/release-notes/v1.3.3.md)、[v1.3.2](docs/release-notes/v1.3.2.md)、[v1.3.1](docs/release-notes/v1.3.1.md)、[v1.3.0](docs/release-notes/v1.3.0.md) 发布说明。
+> - 黑屏这一条已在平板上确认；其余的主要在电脑上检查过，欢迎反馈。详见 [v1.3.12](docs/release-notes/v1.3.12.md) 发布说明；之前的版本见 [v1.3.11](docs/release-notes/v1.3.11.md)、[v1.3.10](docs/release-notes/v1.3.10.md)、[v1.3.9](docs/release-notes/v1.3.9.md)、[v1.3.8](docs/release-notes/v1.3.8.md)、[v1.3.7](docs/release-notes/v1.3.7.md)、[v1.3.6](docs/release-notes/v1.3.6.md)、[v1.3.5](docs/release-notes/v1.3.5.md)、[v1.3.4](docs/release-notes/v1.3.4.md)、[v1.3.3](docs/release-notes/v1.3.3.md)、[v1.3.2](docs/release-notes/v1.3.2.md)、[v1.3.1](docs/release-notes/v1.3.1.md)、[v1.3.0](docs/release-notes/v1.3.0.md) 发布说明。
 
 ## 安装与升级
 

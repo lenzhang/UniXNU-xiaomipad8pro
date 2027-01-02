@@ -29,11 +29,13 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 ---
 
 > [!IMPORTANT]
-> **v1.3.12 (2027-01-02 · macOS 27.3.1 / 26C91). Every user should update:**
-> - **The screen no longer stays black until a restart** when a change of the refresh rate fails: one press of the power key lights it again. Verified on a tablet.
-> - **The menu bar no longer flickers** on tablets with a BOE screen; **music goes on** when the charger is plugged in; **a Bluetooth mouse and keyboard connect again** after the tablet slept.
+> **v1.3.12 (2027-01-03 · macOS 27.3.1 / 26C91). Every user should update:**
+> - **Touch and on-screen keyboard**: touch no longer stops answering all of a sudden or lands beside your finger; the keyboard can come up only when you tap its icon in the menu bar.
+> - **Bluetooth and the night**: Bluetooth connections last while the tablet sleeps; on battery, another program can no longer keep it awake all night (how much that saves is not measured yet).
+> - **Charging and display**: the original Xiaomi charger no longer stays at about 14 W; the screen no longer stays black until a restart when a change of the refresh rate fails; on a 4K monitor the pointer is visible everywhere. After the update the screen's colours look **a little calmer**; that is as it should be.
+> - **Apps**: remote desktops get the hardware video encoder, games made with Unreal Engine no longer quit as soon as they open, and very loud music no longer crackles at full volume.
 > - Updating from `v1.3.10` or older, you may see "Pre-Download Did Not Complete … python3 is not available": choose "Restart into Wizard Anyway", tap "Check for update", join the Wi-Fi and follow the steps. It happens only once.
-> - Everything but the black screen is checked on a computer only. Please tell us how it goes. See the [v1.3.12](docs/release-notes/v1.3.12.en.md) release notes; earlier versions: [v1.3.11](docs/release-notes/v1.3.11.en.md), [v1.3.10](docs/release-notes/v1.3.10.en.md), [v1.3.9](docs/release-notes/v1.3.9.en.md), [v1.3.8](docs/release-notes/v1.3.8.en.md), [v1.3.7](docs/release-notes/v1.3.7.en.md), [v1.3.6](docs/release-notes/v1.3.6.en.md), [v1.3.5](docs/release-notes/v1.3.5.en.md), [v1.3.4](docs/release-notes/v1.3.4.en.md), [v1.3.3](docs/release-notes/v1.3.3.en.md), [v1.3.2](docs/release-notes/v1.3.2.en.md), [v1.3.1](docs/release-notes/v1.3.1.en.md), [v1.3.0](docs/release-notes/v1.3.0.en.md).
+> - The black screen is verified on a tablet; everything else is checked mainly on a computer. Please tell us how it goes. See the [v1.3.12](docs/release-notes/v1.3.12.en.md) release notes; earlier versions: [v1.3.11](docs/release-notes/v1.3.11.en.md), [v1.3.10](docs/release-notes/v1.3.10.en.md), [v1.3.9](docs/release-notes/v1.3.9.en.md), [v1.3.8](docs/release-notes/v1.3.8.en.md), [v1.3.7](docs/release-notes/v1.3.7.en.md), [v1.3.6](docs/release-notes/v1.3.6.en.md), [v1.3.5](docs/release-notes/v1.3.5.en.md), [v1.3.4](docs/release-notes/v1.3.4.en.md), [v1.3.3](docs/release-notes/v1.3.3.en.md), [v1.3.2](docs/release-notes/v1.3.2.en.md), [v1.3.1](docs/release-notes/v1.3.1.en.md), [v1.3.0](docs/release-notes/v1.3.0.en.md).
 
 ## Install and upgrade
 

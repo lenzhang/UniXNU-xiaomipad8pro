@@ -1,6 +1,6 @@
 # Known issues
 
-What you can run into with `v1.3.11`, and what has changed since `v1.3.7`. Checked on 2027-01-02 against the code, our two
+What you can run into with `v1.3.12`, and what has changed since `v1.3.7`. Checked on 2027-01-03 against the code, our two
 tablets and the reports users sent. Older entries are in Git's history. What works: [Support status](STATUS.md).
 
 "Since v1.3.8", and the same for a later version, means: the change is in that version and tested on a computer. It has run on a tablet only where it says "verified".
@@ -32,11 +32,14 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 ## Battery, sleep and charging
 
 - **The battery falls by about 2 to 3 % an hour while the tablet sleeps** up to v1.3.7. Since v1.3.8 the chip's main supply is off for
-  94.3 % of the time asleep, verified on a tablet in sleeps of 30 to 710 seconds; a whole night is not measured yet (`W-522`).
+  94.3 % of the time asleep, verified on a tablet in sleeps of 30 to 710 seconds (`W-522`). Since v1.3.12 the tablet wakes less often, and on
+  battery a program such as a remote desktop keeps it awake for ten minutes at most (`W-649`); not verified on a tablet yet. A whole night is not
+  measured yet.
 - **After a sleep, AirDrop, Handoff and Find My may no longer see the tablet, and Bluetooth uses power for nothing**, until you restart,
   up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-534`).
-- **After a sleep a Bluetooth mouse or keyboard may not connect again**, until you restart. On battery the tablet sleeps soon after
-  its display goes off. Changed since v1.3.12; not verified with a real mouse or keyboard yet (`W-630`).
+- **After a sleep a Bluetooth mouse or keyboard may not connect again** up to v1.3.11, until you restart. On battery the tablet sleeps soon
+  after its display goes off. Changed since v1.3.12: the Bluetooth chip keeps its power, so the connections last (`W-639`); not verified on a
+  tablet yet, and what the chip uses in a night is not measured.
 - **A Bluetooth keyboard or mouse does not wake a sleeping tablet.** Press the power key. The Bluetooth chip would have to go to its light
   sleep by itself, and on our tablet it does not; the cause is being looked for (`W-639`).
 - **Connecting USB does not wake a sleeping tablet, and neither does a USB keyboard or mouse.** Press the power key or a key on the keyboard
@@ -52,8 +55,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **On the official HyperOS 4 the original Xiaomi charger stops at about 21 W** up to v1.3.9: the installer did not recognise the table of keys
   in that HyperOS. Changed since v1.3.10 (`W-525`; it needs one update with the installer); checked with 17 official firmwares, not verified on
   a tablet yet.
-- **The original Xiaomi charger may stay at 9 V and about 14 W although it was verified**, up to v1.3.12. Plugging it in again below 90 % charge
-  may help. Changed since then (`W-633`, GitHub #40); not verified on a tablet yet.
+- **The original Xiaomi charger may stay at 9 V and about 14 W although it was verified**, up to v1.3.11. Plugging it in again below 90 % charge
+  may help. Changed since v1.3.12 (`W-633`, GitHub #40); not verified on a tablet yet.
 - **Some PD and PPS chargers charge at 5 V only (about 5 W)** up to v1.3.7, so the battery can fall while the tablet is in use. Most likely these tablets have a newer HyperOS 4 charger firmware (seen in 4.0.6), which numbers part of its values differently; macOS read the wrong ones. Plugging in again does not help. Since v1.3.8 macOS recognizes that firmware; the numbering is verified on both tablets (`W-525`).
 - **Some third-party PPS chargers need about 20 s before fast charging begins**, and may fall back to 5 V for some seconds, up to v1.3.7. Since v1.3.8 it should begin after about 5 s (`W-556`); not verified on a tablet yet.
 - **The tablet gets warm under long heavy load** (3D, large language models, some animated backgrounds such as Weather). It lowers its
@@ -71,28 +74,29 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   background 10 ms more, 30 times a second. Choosing 60 Hz should give an even picture and use less power; that is calculated from a user's report,
   not measured. Being worked on (`W-636`, `W-547`).
 - **UU Remote can stay at "transferring the picture"** when it connects to another computer: our video decoder driver got no first answer
-  from the decoder chip. Why is **not proven**. Three things around it are repaired on the host and not yet seen on a tablet: after an error
-  every frame in flight is answered, so an app can start again; the driver goes on feeding while it waits for that answer, without the
-  one-second limit; an H.264 stream that does not begin with a key picture is refused at once. A problem report made right after it helps
-  (`W-641`).
+  from the decoder chip. Why is **not known**. Changed since v1.3.12, not verified on a tablet yet: after an error every frame in flight is
+  answered, so an app can start again; the driver goes on feeding while it waits for that answer, without the one-second limit; an H.264 stream
+  that does not begin with a key picture is refused at once (`W-641`); and an app gets the hardware encoder in each of the ways it can ask for
+  it (`W-651`, GitHub #65). If it still happens, send a problem report right after it.
 - **Videos in Safari, on pages with many short videos, sometimes stand still while the sound goes on, or begin again**. Neither Safari nor the
-  video decoder reported an error in the one report there is, and the cause is not known (`W-637`). One fault that ends a web video is repaired on
-  the host (a few stray bytes behind a picture), and reports now count refused pictures; whether this was the cause is not proven.
+  video decoder reported an error in the one report there is, and the cause is not known (`W-637`). Since v1.3.12 a few stray bytes behind a
+  picture no longer end a web video, and reports count refused pictures; whether this was the cause is not proven.
 - **The Bilibili client uses much power for a video**: while its home window is open, it redraws at the display's rate all the time. Minimise
   that window and switch the comments off: about 7.5 W became about 5.5 W, measured on tablet 1 (`W-533`).
-- **Noise from the speakers in Soda Music** (`W-599`). Open; it did not happen on our tablet. If you hear it, please send a problem report while
-  the music plays: since v1.3.10 its summary shows the counters of playback.
+- **Noise from the speakers in Soda Music** (`W-599`), up to v1.3.11. It did not happen on our tablet. One possible cause is changed since v1.3.12: at
+  full volume the peaks of very loud music were cut off; not verified on a tablet yet. If you still hear noise, please send a problem report while the
+  music plays: its summary shows the counters of playback.
 - **There is no Dolby processing**, so the speakers still sound different from HyperOS.
 - **GoodNotes closes when a PDF is opened** up to v1.3.7. Changed since v1.3.8 (`W-531`); not tried with GoodNotes itself yet.
 - **The wallpaper cannot be changed or downloaded, and dictation and voices do not download** up to v1.3.7. Changed since v1.3.8,
   verified on a tablet with a 605 MB wallpaper (`W-530`).
 - **Large apps such as WPS Office and System Settings take about 1 to 1.7 seconds to open again.**
-- **Bluetooth headphones may crackle for a moment while a video plays** (GitHub #64). In the one report we have, the chip gave up a few sound
-  packets that it could not get across in time; why is not known yet. The version after v1.3.12 counts this: right after a crackle, send a problem
-  report (`W-638`).
-- **A pen's line changes its width more slowly during a call with a Bluetooth headset** (GitHub #60). Strokes still begin and end where the pen
-  touches. Connecting the pen anew can help for a while. Why is not known yet; the version after v1.3.12 records the pen's link, so send a problem report while it is
-  slow (`W-660`).
+- **Bluetooth headphones may crackle for a moment while a video plays** (GitHub #64). Open. In the one report we have, the chip gave up a few
+  sound packets that it could not get across in time; why is not known yet. Since v1.3.12 a report counts this: right after a crackle, send a
+  problem report (`W-638`).
+- **A pen's line changes its width more slowly during a call with a Bluetooth headset** (GitHub #60). Open. Strokes still begin and end where the
+  pen touches. Connecting the pen anew can help for a while. Why is not known yet; since v1.3.12 a report has the pen's link, so send one while
+  it is slow (`W-660`).
 - **Microphone during a Bluetooth call, and left and right in Bluetooth headphones**, were wrong in November and were not measured
   again. Tell us what you hear.
 - **Wi-Fi without a password, or with a login page, drops about every 11 seconds** up to v1.3.9. Changed since v1.3.10 (`W-603`); not verified
@@ -102,8 +106,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **Photo Booth shows the rear camera mirrored as well.** Apple's Photo Booth flips every camera's picture, and a camera cannot tell it not
   to. For text and for the rear camera use Piano Camera, which does not mirror it. For pictures taken in Photo Booth,
   Edit › Auto Flip New Items turns the saved ones round (`W-634`).
-- **A tap does not focus the rear camera in Piano Camera, and in dim light a far subject often stays blurred** up to v1.3.12. Changed since
-  (`W-635`); not verified on a tablet yet. Other apps have no tap to focus: macOS offers none for such a camera.
+- **A tap does not focus the rear camera in Piano Camera, and in dim light a far subject often stays blurred** up to v1.3.11. Changed
+  since v1.3.12 (`W-635`); not verified on a tablet yet. Other apps have no tap to focus: macOS offers none for such a camera.
 - **USB sticks are not recognised** up to v1.3.7 when the tablet was started or woken with nothing in its USB-C port: no power reaches the
   stick. Unplugging a computer or charger right before plugging the stick in may help. Changed since v1.3.8 (`W-585`); not
   verified on a tablet yet.
@@ -117,38 +121,51 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **A part of DaVinci Resolve's window, such as the timeline, stays black** up to v1.3.7. Since v1.3.8 the kind of shader
   that failed there works, verified on tablet 1; DaVinci Resolve itself has not been tried (`W-574`). Up to v1.3.11 a second feature it
   draws with is refused; changed since v1.3.12, not verified on a tablet yet (`W-632`).
-- **Video that a camera recorded in 4:2:2 (HEVC, 10 bits) has no picture in DaVinci Resolve** up to v1.3.12. Changed since then, not verified
-  on a tablet yet. **Its playback stuttered for one user**; that cause is open. The tablet's video decoder takes 4:2:0 only, so the processor
+- **Video that a camera recorded in 4:2:2 (HEVC, 10 bits) has no picture in DaVinci Resolve** up to v1.3.11. Changed since v1.3.12, not
+  verified on a tablet yet. **Its playback stuttered for one user**; that cause is open. The tablet's video decoder takes 4:2:0 only, so the processor
   decodes it: a 4K test file took 11 ms a frame on tablet 1, which is fast enough, but it uses more power. If it stutters, record in
   4:2:0, or convert the file to HEVC 4:2:0 with 10 bits first, for example with `ffmpeg -i in.mov -pix_fmt yuv420p10le -c:v libx265 -tag:v hvc1 -c:a copy out.mov`
   (`W-632`).
 - **The installer of the Doubao input method vanishes right after it opens** up to v1.3.7. It refuses the folder our graphics driver
   was in. Changed since v1.3.8, verified on tablet 1 (`W-581`).
 - **Chess closes right after it starts** up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-550`).
+- **Games made with Unreal Engine quit as soon as they open** up to v1.3.11: they did not find the graphics chip. Changed since v1.3.12
+  (`W-648`); whether a game can be played has to be tested.
+- **`ANECompilerService` keeps a processor core busy for hours** up to v1.3.11. Changed since v1.3.12 (`W-659`, GitHub #70); not verified on a
+  tablet yet.
 - **Not checked lately**: Blender's 3D view, VLC, Telegram, Zoom, fast zoom in Maps, rain and snow in Weather,
   and VP9 / AV1 video after hours of use. They had faults in December; changes for some of them are in, but nobody has looked again.
 
 ## Display, touch and pen
 
+- **Touch does not answer at all, until the screen was off and on again** up to v1.3.11. Changed since v1.3.12 (`W-656`); not verified on
+  a tablet yet. Why the look of the glass changes is not known. If it happens, press the power key to turn the screen off, and again to turn it on.
+- **Touches land beside the finger for a while, and then all is well again** up to v1.3.11. Two causes are changed since v1.3.12 (`W-646`); not
+  verified on a tablet yet. If the whole screen moves only the pointer, it is in trackpad mode: a double tap with four fingers leaves it.
 - **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since v1.3.11 (`W-615`): verified on
   tablet 1 with a program acting as the lifting finger, not with a real one yet.
 - **The screen goes black about 2 seconds after the start and the power key does not light it; only a restart helps** up to v1.3.11, seldom.
   Repaired since v1.3.12 (`W-627`, GitHub #62); verified on tablet 1 with a change made to fail.
-- **With two fingers on the keyboard cover's trackpad, a slide sometimes clicks** up to v1.3.12 (`W-618`, GitHub #49). Changed since then: the
+- **With two fingers on the keyboard cover's trackpad, a slide sometimes clicks** up to v1.3.11 (`W-618`, GitHub #49). Changed since v1.3.12: the
   pad leaves out one report when the second finger lands, and the driver took that for a tap. Pending user verification.
+- **The trackpad of another maker's keyboard may do nothing** (`W-661`, one report). Open; the cause is not known yet. Since v1.3.12 a report says
+  what the keyboard itself declares: please send one with it connected.
 - **The sound stops for about 1.6 s when a charger is connected** up to v1.3.11; one user then heard distorted sound
   until the speakers had been fully off once (`W-667`, GitHub #72). Since v1.3.12 a charger no longer stops the sound (`W-629`, `W-667`); not
   verified on a tablet yet. Why the sound was distorted is not proven.
 - **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
 - **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Repaired since v1.3.10 (`W-609`); verified on tablet 1.
 - **The on-screen keyboard comes up by itself in Maps, Weather and other programs made with UIKit** up to v1.3.9. Changed since v1.3.10
-  (`W-607`); not verified on a tablet yet.
+  (`W-607`); not verified on a tablet yet. Up to v1.3.11 a tap on an empty place could raise it too; changed since v1.3.12 (`W-647`), which also
+  lets you choose that it comes up only from its icon in the menu bar (`W-657`).
 - **The picture trembles while a finger is held still** up to v1.3.9. Smaller since v1.3.10 (`W-598`): with
   a simulated finger on tablet 1 the longest step went from 0.37 to 0.22 mm. Not checked with a real finger yet.
 - **An external display stays black while it mirrors** up to v1.3.9. Changed since v1.3.10 (`W-593`, GitHub #45); not verified on a tablet yet.
-- **A monitor on one USB-C cable charges the tablet but stays without a picture** (`W-652`, one report with v1.3.11). The cause is not known yet. The next version no
-  longer sends Xiaomi's charger messages to a monitor, and its problem report says at which step the picture stopped. Connect the monitor, wait half a minute, and send a
-  report while it is connected.
+- **A monitor on one USB-C cable charges the tablet but stays without a picture** (`W-652`, one report with v1.3.11). Open; the cause is not known
+  yet. Since v1.3.12 the tablet no longer sends Xiaomi's charger messages to a monitor, and a problem report says at which step the picture
+  stopped. Connect the monitor, wait half a minute, and send a report while it is connected.
+- **On a 4K monitor the pointer is visible in the upper left part only, and a monitor may stay black after a failed change of resolution** up to
+  v1.3.11. Changed since v1.3.12 (`W-658`); not verified on a tablet yet.
 - **With some display sizes ("More Space" and others) moving windows is less smooth** than with the default size. Being worked on.
 - **An external display at 60 Hz may show fewer than 60 pictures a second** up to v1.3.7. Changed since v1.3.8 (`W-511`); not verified on
   a tablet yet.
@@ -164,7 +181,9 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   Changed since v1.3.12 (`W-631`): a still picture is shown at 60 Hz, as HyperOS does, and not at 30; not verified by eye yet. If it still flickers,
   `sudo sysctl machdep.piano_dpu_still=0` stops it until the next start; please tell us.
 - **The display may flicker a few times after unlocking** (one user). Record it once with `Report a Problem`; `v1.3.7` keeps what we need.
-- **Fingerprint unlock** is new in `v1.3.9`. Adding a finger and unlocking are not verified on a tablet yet. It needs one update with the installer. App Store purchases and
+- **Fingerprint unlock** is new in `v1.3.9`. Adding a finger and unlocking are not verified on a tablet yet.
+  One user could not add a finger; the cause is not known yet, and since v1.3.12 a report says how each attempt ended (`W-661`). It needs one
+  update with the installer. App Store purchases and
   Apple Pay ask for the password. A photo can fool the face unlock.
 
 ## Not available
