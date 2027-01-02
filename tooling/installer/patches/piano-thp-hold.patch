@@ -15,12 +15,10 @@
  struct Profile {
      std::array<int, 11> value{};
  };
-@@ -443,6 +451,22 @@
-             peaks.push_back(Peak{index, value});
-     }
+@@ -445,6 +453,22 @@
      return peaks;
-+}
-+
+ }
+ 
 +bool hasWeakPeak(const Matrix &delta, const NodeSet &nodes) {
 +    for (int index = 0; index < kNodes; ++index) {
 +        const int value = delta[index];
@@ -35,9 +33,11 @@
 +            return true;
 +    }
 +    return false;
- }
- 
++}
++
  bool hasLocalPeak(const Matrix &delta) {
+     for (int index = 0; index < kNodes; ++index) {
+         const int value = delta[index];
 @@ -1448,7 +1472,7 @@
  }
  
@@ -47,7 +47,21 @@
      std::vector<TrackedSlot> *tracked_slots) {
      std::vector<int> active_numbers;
      std::vector<std::pair<int, int>> predictions;
-@@ -1496,14 +1520,29 @@
+@@ -1475,6 +1499,13 @@
+             };
+             x += floor_div_three((slot.contact.x - slot.previous_x) * 2);
+             y += floor_div_three((slot.contact.y - slot.previous_y) * 2);
++        }
++        // Without a contact near it, a held one takes no part: it would change places with the finger beside it.
++        if (slot.held && std::none_of(contacts.begin(), contacts.end(), [&](const Contact &contact) {
++                return contactDistance(contact.x, contact.y, x, y) <= kHoldNodes * calibration_.column_maximum / kColumns;
++            })) {
++            active_numbers.pop_back();
++            continue;
+         }
+         predictions.emplace_back(x, y);
+     }
+@@ -1496,14 +1527,29 @@
      for (auto [slot_index, contact_index] : assignments) {
          const int number = active_numbers[slot_index];
          const Contact &contact = contacts[contact_index];
@@ -65,8 +79,8 @@
                                     previous.contact.x, previous.contact.y,
                                     previous.age + 1};
      }
-+    for (int number : active_numbers) {
-+        if (next[number].active || !delta || tracker_[number].age < 2)
++    for (int number = 0; number < kFingerSlots; ++number) {
++        if (!tracker_[number].active || next[number].active || !delta || tracker_[number].age < 2)
 +            continue;
 +        TrackerSlot slot = tracker_[number];
 +        ++slot.age;
@@ -78,7 +92,7 @@
      std::vector<int> free_numbers;
      free_numbers.reserve(kFingerSlots);
      for (int number = 0; number < kFingerSlots; ++number)
-@@ -1601,7 +1640,9 @@
+@@ -1601,7 +1647,9 @@
              result.contacts.push_back(std::move(*contact));
          }
      }

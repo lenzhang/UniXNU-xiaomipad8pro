@@ -169,6 +169,40 @@ int main() {
         }
         expect(frames == 9, "what stays behind at 200 holds no contact for longer than the baseline takes", frames);
     }
+    {   // "ll", "aa": a tap every 100 ms on one key, each coming and going with slopes, one with a weak frame in it: ten are ten
+        Glass g;
+        for (int tap = 0; tap < 10; ++tap)
+            for (int height : {140, 360, 600, 210, 600, 340, 190, 90, 30, 0, 0, 20})
+                g.show({{20, 30, height}});
+        g.lift();
+        expect(g.ids.size() == 10 && g.presses.size() == 10, "ten taps on one key, 100 ms apart, are ten", int(g.presses.size()));
+    }
+    {   // how late a real lift is: before, a contact ended at the frame with 190
+        Glass g;
+        g.hold(8, {{20, 30, 600}});
+        g.show({{20, 30, 340}});
+        int frames = 0;
+        for (int height : {190, 90, 30, 0, 0, 0, 0, 0, 0}) {
+            g.show({{20, 30, height}});
+            if (++frames, g.slots.empty())
+                break;
+        }
+        expect(frames == 4, "a lift with a slope ends three frames, 25 ms, later than before", frames);
+    }
+    {   // fast typing along a row: the first finger lifts, the second is still there and rolls a little towards it, the third comes down
+        for (int gap : {1, 2}) {
+            Glass g;
+            const Finger first{20, 24, 600}, second{20, 30, 600}, third{20, 37, 600};
+            g.hold(6, {first});
+            g.hold(6, {first, second});
+            g.hold(gap, {second});
+            g.hold(6, {second, {20, 29, 60}, third});
+            g.lift();
+            expect(g.ids.size() == 3 && g.presses.size() == 3, "three keys in a row, one after the other, are three; frames after the first", gap);
+            expect(g.presses.size() == 3 && abs(g.presses[1].x - 1626) < 20 && abs(g.presses[2].x - 2000) < 20, "and each at its own place",
+                   g.presses.size() == 3 ? g.presses[2].x : -1);
+        }
+    }
     {   // another key at once: no drag, and both taps
         Glass g;
         g.hold(8, {{20, 30, 600}});

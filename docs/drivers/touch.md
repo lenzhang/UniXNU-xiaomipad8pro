@@ -1069,6 +1069,7 @@ source of the pinned package with `patches/piano-thp-hold.patch`, in the tracker
 | A contact starts at | 300 | 300 |
 | It goes on, at its place, while there is a peak of | 220 | 160 in its nodes: below that the port's frame filter counts a node as low. At most 8 frames, after which the port takes what is there for the glass without a finger |
 | With less than that it ends | in that frame | in the third one, as in `PianoTouch` (`hold`): 17 ms later at 120 frames a second |
+| A real lift is late by | - | 17 ms; 25 ms with one weak frame on the way up; 67 ms at most, if 160 to 220 stays behind that long |
 | What comes back is the same finger | - | within 2 nodes (107 pixels) of where it was heading; farther away it is another one, and a tap of its own |
 
 Two taps with three frames or more without a finger between them stay two. Of the 14 recorded gaps 7 had one or two frames without a contact
