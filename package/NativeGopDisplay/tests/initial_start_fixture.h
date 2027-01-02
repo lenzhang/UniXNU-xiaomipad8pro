@@ -124,8 +124,8 @@ static unsigned cursorLimits;
 struct OSArray;
 struct OSDictionary : OSObject {
   bool setObject(const char *, OSArray *);
-  uint64_t maxLayers = 0;
-  unsigned maxLayersBits = 0;
+  uint64_t maxLayers = 0, fullFrame = 0;
+  unsigned maxLayersBits = 0, fullFrameBits = 0;
   static OSDictionary *withCapacity(unsigned)
   {
     static OSDictionary object;
@@ -185,6 +185,10 @@ bool appendNumber(OSDictionary *dictionary, const char *key, uint64_t value, uns
   if (!strcmp(key, "MaxNumLayers")) {
     dictionary->maxLayers = value;
     dictionary->maxLayersBits = bits;
+  }
+  if (!strcmp(key, "FullFrameRequired")) {
+    dictionary->fullFrame = value;
+    dictionary->fullFrameBits = bits;
   }
   if (!strcmp(key, "NativeFormatHorizontalPixels"))
     lastNativeWidth = unsigned(value);
@@ -474,6 +478,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       if (!acceptLayerProperty) return false;
       maxLayers = dictionary->maxLayers;
       maxLayersBits = dictionary->maxLayersBits;
+      fullFrame = dictionary->fullFrame;
+      fullFrameBits = dictionary->fullFrameBits;
       ++layerPublications;
     }
     return true;
@@ -626,8 +632,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   unsigned yuvSupportPublications = 0, yuv420Publications = 0, yuvPackedPublications = 0;
   bool acceptIccProperty = true;
   unsigned iccDeclined = 0;
-  uint64_t maxLayers = 0;
-  unsigned maxLayersBits = 0, layerPublications = 0, fMaxLayers = 1;
+  uint64_t maxLayers = 0, fullFrame = 0;
+  unsigned maxLayersBits = 0, fullFrameBits = 0, layerPublications = 0, fMaxLayers = 1;   // fullFrameBits 0: FullFrameRequired is absent
 };
 
 struct {
@@ -882,6 +888,8 @@ void testCursorLayerPolicy()
     // Every display publishes one composed layer, a 32-bit 1, once. The ordinary built-in path (i == 5) and the USB-C display
     // (i == 1) have a pointer plane besides, which GPLite alone names.
     assert(!d.sclCursor && d.maxLayers == 1 && d.maxLayersBits == 32 && d.layerPublications == 1);
+    // Only the USB-C display asks for the mirrored picture at its full size (W-593); on the others the key is absent.
+    assert(d.fullFrame == (i == 1 ? 1 : 0) && d.fullFrameBits == (i == 1 ? 32u : 0u));
     assert(d.fMaxLayers == (i == 5 || i == 1 ? 2 : 1));
     // The dedicated cursor plane is published exactly where createDisplayAttributes chose one (i == 1, 4 and 5), and i == 4 (no
     // work-loop source: flip mode lost in start_hardware) took it back, both before registration.
@@ -1058,6 +1066,7 @@ void testDpModePublication()
   assert(d.timing == hd);
   // The output flips single-plane BGRA at its own size and has a cursor plane: BT.709, sRGB, no scaling, two layers.
   assert(lastColorSpace == 1 && lastSRGB && lastMinScale == 1 && lastMaxScale == 1 && d.fMaxLayers == 2);
+  assert(d.maxLayers == 1 && d.fullFrame == 1 && d.fullFrameBits == 32);   // no scaling and no placing: WindowServer sends the whole frame
   assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && !d.dpModeCalls);
   assert(d.set_digital_out_mode(100, uhd) == kIOReturnSuccess);
   assert(d.current() == uhd);   // its own mode, not the panel's

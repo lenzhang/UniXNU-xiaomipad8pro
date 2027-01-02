@@ -9979,7 +9979,11 @@ bool NativeGopDisplay::createDisplayAttributes()
         // here shows one: a full-screen movie that its app draws in RGB was black. With 1, WindowServer draws such pictures into the
         // desktop on the GPU, as it does in a window. The pointer does not need 2: each pointer path that reads the detaching bit asks
         // for the dedicated cursor plane first.
-        if (!appendNumber(numLayers, "MaxNumLayers", 1, 32) || !setProperty("IOMFBNumLayers", numLayers))
+        // FullFrameRequired: while it mirrors, WindowServer hands the picture over at the size that fits the mode (1618x1080 on
+        // 1920x1080) for the display to place, or, with this key, at the mode's size with the bars drawn in
+        // (IOMFBDisplay::clone_update). The USB-C output places nothing and shows only whole frames (GopLayerRoles.h slotKind).
+        if (!appendNumber(numLayers, "MaxNumLayers", 1, 32) ||
+            (fPhysical && !appendNumber(numLayers, "FullFrameRequired", 1, 32)) || !setProperty("IOMFBNumLayers", numLayers))
             break;
         // QuartzCore 27.3's AppleDisplay constructor reads this boolean (the AppleDisplay::sub_18def4f68 query at 0x18def5bf0, the
         // branch a real device takes) into the byte its dedicated_cursor_plane slot returns (display+0x7870, read at 0x18e20c588).
