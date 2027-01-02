@@ -1411,10 +1411,10 @@ def pmset_tests(tmp):
         base, env = rig(CUSTOM_BATTERY + CUSTOM_AC)
         owner(base, env, '-b', 'powernap', '1')
         code, out, calls = run(base, env)
-        check(calls == AC_SET and prefs(base, 'Battery Power', 'DarkWakeBackgroundTasks') == '1' and
-              mark(base)[0] == 'battery skipped Power Nap was set there first', f'{tag}: the owner\'s Power Nap first: kept\n{calls}')
+        check(calls == AC_SET + NAP_SET and prefs(base, 'Battery Power', 'DarkWakeBackgroundTasks') == '0' and mark(base)[0] == NAP_LINE,
+              f'{tag}: a Power Nap of 1 in powerd\'s files is macOS\'s default: off, once\n{calls}')
         code, out, calls = run(base, env)
-        check(calls == [] and out == '', f'{tag}: ...for good')
+        check(calls == [] and out == '', f'{tag}: ...and not again')
         base, env = rig(CUSTOM_BATTERY + CUSTOM_AC)
         run(base, env)
         owner(base, env, '-b', 'powernap', '1')

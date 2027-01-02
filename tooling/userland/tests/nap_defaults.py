@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Offline source and upgrade fixtures for piano-pmset-defaults. Run with python3 -I."""
 from pathlib import Path
-import hashlib
 import plistlib
 import subprocess
 import tempfile
@@ -69,26 +68,17 @@ esac''',
         self.assertEqual(self.boot(BATTERY.replace(" powernap          1\n", "") + AC), ["-c sleep 0", "-c displaysleep 15"])
         self.assertNotIn("battery", self.mark.read_text())
 
-    def test_nap_written_along_with_our_timers(self):
-        """pmset wrote the battery's values along with the AC timers it was asked for: nobody's choice. Written since: somebody's."""
-        for later, calls, line in ((False, ["-b powernap 0"], "battery applied powernap 0"),
-                                   (True, [], "battery skipped Power Nap was set there first")):
-            self.prefs.write_bytes(plistlib.dumps({
-                "Battery Power": {"DarkWakeBackgroundTasks": 1},
-                "AC Power": {"System Sleep Timer": 0, "Display Sleep Timer": 15},
-            }))
-            ours = hashlib.sha256(self.prefs.read_bytes()).hexdigest()
-            self.mark.write_text("ac applied sleep 0 displaysleep 15\nprefs %s\n" % ours)
-            if later:
-                self.prefs.write_bytes(self.prefs.read_bytes() + b"\n")
-            self.assertEqual(self.boot(BATTERY + AC), calls)
-            self.assertEqual(self.mark.read_text().splitlines()[0], line)
-            self.assertEqual(self.boot(BATTERY + AC), [])
+    def test_a_default_in_powerds_files_is_no_choice(self):
+        """System Settings and pmset write macOS's 1 along with any other battery value (tablet 1, 2027-01-02): off, once."""
+        self.prefs.write_bytes(plistlib.dumps({"Battery Power": {"DarkWakeBackgroundTasks": 1, "Display Sleep Timer": 2}}))
+        self.assertEqual(self.boot(BATTERY + AC)[-1], "-b powernap 0")
+        self.assertEqual(self.mark.read_text().splitlines()[0], "battery applied powernap 0")
+        self.assertEqual(self.boot(BATTERY + AC), [])
 
     def test_battery_choices_without_timer_keys(self):
         choices = {"Standby Enabled": 1, "Hibernate Mode": 3, "DarkWakeBackgroundTasks": 1, "TCPKeepAlivePref": 1}
         self.prefs.write_bytes(plistlib.dumps({"Battery Power": choices}))
-        self.assertEqual(self.boot(AC + BATTERY), ["-c sleep 0", "-c displaysleep 15"])
+        self.assertEqual(self.boot(AC + BATTERY), ["-c sleep 0", "-c displaysleep 15", "-b powernap 0"])
 
     def test_upgrade_with_unfinished_battery_settings(self):
         self.mark.write_text(OLD.replace(" standby 0", "").replace(" powernap 0", "") +

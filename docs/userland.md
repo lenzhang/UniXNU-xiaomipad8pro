@@ -619,11 +619,12 @@ the same script with `--live`, and `--check` changes nothing.
 PianoHelper runs this once per boot. The AC defaults are `sleep 0 displaysleep 15`
 (no idle system sleep, display off after 15 minutes). On battery it writes one value, once per Data volume:
 `powernap 0`. With Power Nap on, powerd plans an AppRefresh wake every 15 to 18 minutes for a tablet asleep on battery
-([sleep-wake-audit.md](drivers/sleep-wake-audit.md), "A night on battery"). The owner's choice stands, before and after:
+([sleep-wake-audit.md](drivers/sleep-wake-audit.md), "A night on battery"). A 1 in powerd's files is no sign
+of a choice: System Settings writes macOS's defaults for the battery along with any other value. Afterwards the owner's choice stands:
 `sudo pmset -b powernap 1` switches it back on for good. No other battery setting is written.
 Older battery records describe applied values and cannot restore earlier choices; where there is one, nothing is seeded.
 
-`/private/var/db/piano-userland/pmset-defaults` records `battery applied powernap 0` (or `battery skipped ...`) and
+`/private/var/db/piano-userland/pmset-defaults` records `battery applied powernap 0` and
 `ac applied sleep 0 displaysleep 15` (or `ac skipped ...`), plus the preferences hash after a write. A settled run writes
 nothing. An update writes only changed AC timers.
 
@@ -985,7 +986,7 @@ The parts:
    - the receipt's removals.
 3. `piano-pmset-defaults.sh` with a pmset stand-in that writes powerd's settings file:
    - the first boot sets the AC timers and Power Nap on battery, and the second writes nothing,
-   - the owner's Power Nap on battery, set before the first boot or after it;
+   - Power Nap on battery: off once whatever powerd's files say, and the owner's after that;
    - a key this model lacks, a key pmset refuses (the next boot writes it alone);
    - the AC profile appearing later,
    - the owner's timers first;

@@ -6,14 +6,16 @@
 # timers alone if either is already the owner's. Missing AC or refused keys can
 # wait for the next run.
 #
-# Battery settings belong to the owner. The one exception is Power Nap, seeded
-# once per Data volume where nobody has set it: with it on, powerd wakes a
-# tablet on battery three times an hour (W-649). Whatever it reads later stays.
+# Battery settings belong to the owner. The one exception is Power Nap, switched
+# off once per Data volume: with it on, powerd wakes a tablet on battery three
+# times an hour (W-649). A 1 in powerd's files is no sign of a choice: System
+# Settings writes macOS's defaults for the battery along with any one of them.
+# Whatever Power Nap reads after that once stays.
 # Old battery lines recorded what we applied, not what was there before. Never
 # infer a restore value from them, and seed nothing where there is one.
 # AC Power Nap has its own one-time receipt in piano-boot-quiet.sh.
 #
-# State: "battery applied powernap 0" or "battery skipped ..."; "ac applied
+# State: "battery applied powernap 0"; "ac applied
 # sleep 0 displaysleep 15" (or "left KEY ..." for absent keys), or "ac skipped
 # ..."; then the prefs hash after the last write.
 set -u
@@ -83,9 +85,7 @@ record() {   # the state file: the lines there are, in order, when they changed
 # Power Nap on battery, after the timers: pmset may write a source's other values along with the one it was asked for.
 battery_nap() {
   [ -z "$battery" ] && section "Battery Power" | grep -Eq '^[[:space:]]*powernap[[:space:]]' || return 0
-  if [ -n "$theirs" ]; then
-    battery="skipped Power Nap was set there first"
-  elif pmset -b powernap 0 > /dev/null 2>&1; then
+  if pmset -b powernap 0 > /dev/null 2>&1; then
     battery="applied powernap 0"
     prefs=$(prefs_sum)
     say "Battery Power: set powernap 0"
@@ -99,9 +99,6 @@ line=$(state ac)
 battery=$(state battery)
 prefs=$(state prefs)
 case $battery:$line in ?*:skipped*) exit 0 ;; esac
-# Power Nap is somebody's when powerd's files have it for the battery and were written since our last write. Looked at before ours.
-theirs=''
-if [ -z "$battery" ] && timer DarkWakeBackgroundTasks "Battery Power" > /dev/null && [ "$(prefs_sum)" != "$prefs" ]; then theirs=1; fi
 custom=$(pmset -g custom 2> /dev/null) || exit 1
 case $line in skipped*) battery_nap; exit ;; esac
 section=$(section "AC Power")

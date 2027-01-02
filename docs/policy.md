@@ -321,7 +321,7 @@ The powerd service selects the profile from PianoPower's `ExternalConnected`. Th
 battery sleep and display timers, standby, hibernate mode, Power Nap and TCP keepalive. Previously
 applied battery values remain until changed. `piano-pmset-defaults` seeds the AC idle timers
 (`sleep 0 displaysleep 15`) unless the owner set either timer first, and since W-649 Power Nap off on battery, once,
-where nobody has set it (`userland.md` §6).
+whatever its files say (`userland.md` §6).
 
 With the screen dark on battery `piano-sleepd` asks for the sleep itself, 10 s after the display went off, because the power key
 turns the panel off without a lid that macOS could see (`tooling/native/piano-sleepd/`). It looks at the power assertions first and,
