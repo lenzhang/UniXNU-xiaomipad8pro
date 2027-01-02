@@ -105,6 +105,7 @@ struct Result {
   unsigned from = 0;
   const char *why = nullptr;
   const char *restoreWhy = nullptr;
+  const char *commandWhy = nullptr;   // after a way back: the old rate group is not known to have reached the panel, no verdict on the scan-out
   const char *clockWhy = nullptr;
   bool clockUnsafe = false;       // the retune and PLL0 restore could not establish a locked clock
   bool reverted = false;
@@ -139,6 +140,7 @@ void logFailure(const Result &r, unsigned hz, Log log)
         r.restoreWhy ? "scanout unverified: " : r.reverted ? "old mode restored" : "refused",
         r.restoreWhy ? r.restoreWhy : "");
   }
+  if (r.commandWhy) log("mode: %u Hz: the panel's rate command of the way back: %s", r.from, r.commandWhy);
 }
 
 // Use one bonded FIFO transfer of the group's short packets. The final header owns the last-packet flag.
@@ -165,7 +167,6 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
   bool prepared = true;
   bool triggered[2] = {};
   bool done[2] = {};
-  uint64_t blankStart = 0, blankUs = 0;
   for (unsigned l = 0; l < 2; ++l) {
     if (!ready[l]) continue;
     const auto &s = saved[l];
@@ -195,8 +196,6 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
       const unsigned a = io.rd(intfReg(1, kIntfLineCount)), b = io.rd(intfReg(2, kIntfLineCount));
       const bool blank = a >= lo && a <= hi && b >= lo && b <= hi;
       if (blank) {
-        blankUs = uint64_t(vtotal - (a > b ? a : b) - 1) * lineNs(timing.htotal) / 1000;
-        blankStart = io.nowUs();
         for (unsigned l = 0; l < 2; ++l)
           if (ready[l]) triggered[l] = io.wr(dsiReg(l, kDsiTrigDma), 1);
       }
@@ -210,17 +209,16 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
       io.delayUs(25);
     }
   }
+  // Done is what the hosts say, whenever this thread gets to read it: triggered in the porch, the engine ends the transfer by itself. A time
+  // limit of one porch (62 lines, 220 us at 120 Hz) measured the thread, and right after a start it refused good changes (W-627, GitHub #62).
+  // Xiaomi's dsi_ctrl_dma_cmd_wait_for_done() waits for the same bit, without regard to the line.
   const uint64_t start = io.nowUs();
   do {
     for (unsigned l = 0; l < 2; ++l)
       done[l] = !triggered[l] ||
                 ((io.rd(dsiReg(l, kDsiIntrCtrl)) & kIntDmaDone) && !(io.rd(dsiReg(l, kDsiStatus0)) & kStatusDmaBusy));
-    const uint64_t now = io.nowUs();
-    if (done[0] && done[1]) {
-      if (!why && now - blankStart >= blankUs) why = "DSI DMA completion was not observed inside the common front porch";
-      break;
-    }
-    if (now - blankStart < blankUs && now - start < 250) io.delayUs(2);
+    if (done[0] && done[1]) break;
+    if (io.nowUs() - start < 250) io.delayUs(2);
     else io.sleepMs(1);
   } while (io.nowUs() - start < kDmaDoneTimeoutUs);
   for (unsigned l = 0; l < 2; ++l) {
@@ -850,9 +848,11 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   const auto &window = recovery.link[0].period == before[0].period ? before[0] : after[0];
   bool restoreTimedOut = false;
   // If the command was triggered, a partial transfer may have changed either panel half: the old group goes out with the old timing.
+  // A failure of that command alone leaves the old timing running: the checks below decide about the picture, the log has the command.
   r.restoreWhy = stageTiming(io, p, after, before, db, window, r.timingTouched, o.runtime, restoreTimedOut, [&]() -> const char * {
     bool restoredCommand = false;
-    return commandTriggered ? sendRateGroup(io, rateGroup(previous), commandPorch, restoredCommand, true) : nullptr;
+    if (commandTriggered) r.commandWhy = sendRateGroup(io, rateGroup(previous), commandPorch, restoredCommand, true);
+    return nullptr;
   });
   if (!r.restoreWhy) r.restoreWhy = verifyTiming(io, p, before, o.hwGatedAhb);
   if (!r.restoreWhy && groupChanges) {

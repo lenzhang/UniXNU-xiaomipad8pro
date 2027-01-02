@@ -1868,9 +1868,9 @@ bool panelWake()
   ++gPanelWakes;
   if (!r.ok) ++gPanelWakeFails;
   if (r.notSent) {
-    flipPanelEnd(true);   // The panel is still asleep, as after a refused vote above. Nothing is broken: the next display-on asks again.
+    flipPanelEnd(true);   // The panel is still asleep, as after a refused vote above. Nothing is broken: the next wake request asks again.
     publish();
-    note("panel: wake not sent: the panel stays dark, its scan-out runs on; the next display-on tries again");
+    note("panel: wake not sent: the panel stays dark, its scan-out runs on; the next wake request tries again");
     return false;
   }
   gAsleep = false;
@@ -1888,7 +1888,7 @@ bool panelWake()
 // The panel's wake after holdTiming, the backlight still off: the selected rate's timing is written once, also when it reads back so, and
 // checked as at a start: five windows of four frames, each link by itself, up to three times. When that
 // passes the scan-out is in the state every rate change starts from and the flips go on. When it does not, the display stays dark and the
-// next display-on comes here again. The idle refresh stays off as after its other failures.
+// next wake request (a display-on, the power key) comes here again. The idle refresh stays off as after its other failures.
 __attribute__((noinline)) bool recoverTiming()   // its frame is not the worker's
 {
   const HeldTiming held = gTimingHeld;
@@ -1919,8 +1919,8 @@ __attribute__((noinline)) bool recoverTiming()   // its frame is not the worker'
     note("mode: %u Hz written again and verified at the wake, both links %u.%03u Hz (%u/%u frames); the display goes on", gHz, whole, frac,
          r.rate.frames[0], r.rate.frames[1]);
   else
-    note("mode: %u Hz written again at the wake, not verified: %s (%u.%03u Hz, %u/%u frames); the display stays dark, the next display-on "
-         "tries again", held.hz, r.why ? r.why : "the path did not read back", whole, frac, r.rate.frames[0], r.rate.frames[1]);
+    note("mode: %u Hz written again at the wake, not verified: %s (%u.%03u Hz, %u/%u frames); the display stays dark, the next wake "
+         "request tries again", held.hz, r.why ? r.why : "the path did not read back", whole, frac, r.rate.frames[0], r.rate.frames[1]);
   if (ok) {
     ++gSwitches;
     IOLockLock(gLock);
@@ -2165,7 +2165,7 @@ void serve()
       }
       // Offline: this wake left the flips paused (split or stopped scan-out, panel still asleep), so nothing may light the
       // panel. IOError on a wake: the panel missed a command over verified scan-out, backlight-only power goes on. NotReady: still dark,
-      // NativeGopDisplay keeps the lamps off, the touch parked and its display attached, and asks again at the next display-on.
+      // NativeGopDisplay keeps the lamps off, the touch parked and its display attached, and asks again at the next wake request.
       const bool dark = want && (flipPanelPaused() || flipPresentationQuarantined());
       gS.panelResult = panelOk ? kIOReturnSuccess : stillDark ? kIOReturnNotReady : dark ? kIOReturnOffline : kIOReturnIOError;
       gS.panelDone = true;

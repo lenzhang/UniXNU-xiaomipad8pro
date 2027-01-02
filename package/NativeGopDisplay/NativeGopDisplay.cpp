@@ -526,6 +526,7 @@ private:
     void commitDynamicMode(unsigned index);
     void disconnectMode(gopmodes::Presentation);
     void holdPanel();
+    bool retryWake();
     bool fPanelHeld = false;   // work loop: from holdPanel to the next completed wake
     void closeModes();
     gopmodes::Presentation presentationState() const
@@ -1817,6 +1818,8 @@ IOReturn NativeGopDisplay::callPlatformFunction(const OSSymbol *name, bool wait,
         *static_cast<pianodark::Block **>(p1) = &gDarkIdle;
         return kIOReturnSuccess;
     }
+    if (name && name->isEqualTo("PianoDisplayWake"))
+        return retryWake() ? kIOReturnSuccess : kIOReturnNotReady;
     return IOMobileFramebufferLegacy::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
@@ -10313,8 +10316,7 @@ void NativeGopDisplay::closeModes()
 
 // PianoDpu could verify neither a new rate nor the old one and holds the flips. The display goes dark but stays attached, and the panel's
 // wake is asked for again: it writes the timing and checks it as at a start (PianoDpu's recoverTiming), and a pass ends as every wake does.
-// A refusal leaves the display as after a wake that was not sent: dark, and the next display-on asks again. This one request is made here
-// because the power key cannot make it: with a dark display PianoPolicy asks for a wake, and to macOS the display is on.
+// A refusal leaves the display as after a wake that was not sent: dark, and the next display-on or wake key (retryWake) asks again.
 void NativeGopDisplay::holdPanel()
 {
     GOPLOG("no refresh rate is verified: the display goes dark and the panel's wake is asked for again\n");
@@ -10327,6 +10329,22 @@ void NativeGopDisplay::holdPanel()
     fPanelPower.hold();
     IOLockWakeup(fCopyLock, &fSlot, true);
     IOLockUnlock(fCopyLock);
+}
+
+// PianoPolicy's wake (the power key, the cover, its keyboard, motion) after one that left the panel dark. macOS has the display on then
+// and sends no power change for its user-active request, so this is the only way such a wake gets here (W-627, GitHub #62).
+bool NativeGopDisplay::retryWake()
+{
+    if (!fCopyLock)
+        return false;
+    IOLockLock(fCopyLock);
+    const bool again = fPanelPower.wantedOn && fPanelPower.request(true);
+    if (again)
+        IOLockWakeup(fCopyLock, &fSlot, true);
+    IOLockUnlock(fCopyLock);
+    if (again)
+        GOPLOG("the panel's last wake failed: a wake request runs it again\n");
+    return again;
 }
 
 void NativeGopDisplay::disconnectMode(gopmodes::Presentation state)

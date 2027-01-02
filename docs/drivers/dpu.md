@@ -326,11 +326,15 @@ end, without a deadline: until then the touch stays parked and the backlight off
 With the engines running, a wake command that was not sent (no front porch within 50 ms, a busy host) is tried three times. If it still was
 not sent, nothing reached the panel and the scan-out never stopped: the panel stays asleep, the flips stay paused, and PianoDpu answers
 `kIOReturnNotReady`. NativeGopDisplay then keeps the backlight off and the touch parked but the display attached, so block 0x41 and
-`set_digital_out_mode` go on answering, and the next display-on asks again (W-451). A refused bandwidth vote before the wake ends the same way.
+`set_digital_out_mode` go on answering, and the next wake request asks again (W-451). A refused bandwidth vote before the wake ends the same way.
 A rate change whose check fails, and the check of the way back too, ends in the same dark but attached state (W-462): `holdTiming` pauses
 the flips with every window still pinned, and NativeGopDisplay's `holdPanel` turns the lamps off and asks for the panel's wake once. That wake
 (`recoverTiming`) writes the wanted rate again through the ordinary CTL flush, also when the registers already read it, and checks it as at a
-start: five windows of four frames, each link by itself, up to three times. A pass resumes the flips; a refusal waits for the next display-on.
+start: five windows of four frames, each link by itself, up to three times. A pass resumes the flips; a refusal waits for the next wake request.
+Every wake request runs the panel's wake again after one that left the panel dark (W-627). To macOS the display is on then, so the power key's
+user-active request brings no power change. PianoPolicy therefore also calls NativeGopDisplay (`PianoDisplayWake`) with each wake it asks
+for (power key, cover, its keyboard, motion), and `PanelPower::request` takes a repeated "on" after a refused wake. On a lit display, and on
+one that macOS has off, the call does nothing. Until v1.3.11 only a display off and on came back here, and only a restart helped (GitHub #62).
 The timing engines are not stopped for it, because a wake after stopped engines can be grey. The idle refresh stays off for the boot, as after
 its other failures. An MDP clock in an unknown state, and every flush or SMMU state of the pipes that could not be proven, still end the
 presentation for the boot: a display off and on says nothing about the memory the pipes read.

@@ -70,6 +70,12 @@ using namespace pianodpu::slices;
 // What a rate check can meet after the registers read back right.
 struct FaultIo : model::Dpu {
   enum Fault { none, apart, wrongCadence, split } fault = none;
+  uint32_t awayUs = 0;   // a busy start: this long passes before the thread runs again after its interrupts-off part
+  void irqRestore(uintptr_t irq)
+  {
+    model::Dpu::irqRestore(irq);
+    tick(uint64_t(awayUs) * 1000);
+  }
   uint32_t rd(uint64_t pa)
   {
     const uint32_t v = model::Dpu::rd(pa);
@@ -213,6 +219,19 @@ struct NativeGopDisplay {
     void publishDisplayPower(bool on) { published = on; }
     void queueScanoutRepair(bool always) { repairs += always; }
     void holdPanel();
+    bool retryWake();
+    // PianoPolicy's side of a wake request (the production lines), and the call it makes.
+    struct { bool act = true; } fConfig;
+    struct Wake {
+        NativeGopDisplay *d;
+        int callPlatformFunction(const char *name, bool, void *, void *, void *, void *)
+        {
+            return !std::strcmp(name, "PianoDisplayWake") && d->retryWake() ? kIOReturnSuccess : kIOReturnNotReady;
+        }
+        void release() {}
+    } wake{this};
+    Wake *copyDisplay(bool *marked) { *marked = true; return &wake; }
+    void wakeKey();
     void backlightCallout(bool on) { lit = on; }
     void swap_begin_gated() {}
     IOReturn restoreDynamicMode() { return kIOReturnSuccess; }   // no deferred selection

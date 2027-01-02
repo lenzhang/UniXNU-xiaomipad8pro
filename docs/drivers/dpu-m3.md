@@ -234,6 +234,13 @@ only after the slower timing is verified.
 changes no line length, so it never showed there. That this caused the measured underrun (`0x14000000`) is inferred. An underrun inside the switching
 frame alone is now logged (`underrun status ... in the switch itself`) and does not end the switch.
 
+**When the rate command counts as sent.** Both hosts say so (`INTR_CTRL` bit 0, `STATUS0` not busy, no new error) within 50 ms. It is triggered
+inside the front porch with interrupts off, and the host itself ends the transfer there. Until v1.3.11 our thread also had to see the bit
+before the porch was over, 220 us at most at 120 Hz. A thread that was away for that long, as in the busy first seconds after a start, then refused the change,
+the way back and the check at the wake: a black screen (W-627, GitHub #62). Xiaomi's `dsi_ctrl_dma_cmd_wait_for_done()` waits up to 1200 ms for the
+same bit, does not look at the line, and after a timeout writes a log line and goes on. When the command of a way back reports an error, the old
+timing is still checked as always; if that passes, the old rate is back with the picture on and the log names the command.
+
 **A refused rate.** Store-free refusals and verified rollbacks keep the old rate and its published identity, and the selector answers success:
 QuartzCore's `IOMFBDisplay::update_framebuffer_locked` calls `abort()` on any error of a built-in display ([binary] 26B131; the 2026-12-28 reports of
 WindowServer end there), and WindowServer then starts over with the panel's highest rate. `PianoRefreshRefused` (Hz, 0: none) and `PianoRefreshHz` on

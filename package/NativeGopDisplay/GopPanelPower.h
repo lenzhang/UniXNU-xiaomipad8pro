@@ -10,15 +10,16 @@ struct PanelPower {
     bool pending = false;
     bool ready = true;
     bool wakeComplete = false;
+    bool refused = false;   // the wanted wake ended with the panel dark: the next request for it counts although nothing else changed
     bool offline = false;   // a wake without verified scan-out: final, nothing lights the panel
 
     bool request(bool on)
     {
-        if (on == wantedOn)
+        if (on == wantedOn && !(on && refused))
             return false;
         wantedOn = on;
         pending = true;
-        wakeComplete = false;
+        refused = wakeComplete = false;
         return true;
     }
 
@@ -39,6 +40,7 @@ struct PanelPower {
         offline = !scanout;
         ready = on && scanout;
         wakeComplete = ready && wantedOn && !pending;
+        refused = scanout && !ready && wantedOn && !pending;
     }
 
     // The panel is awake, but its scan-out is not verified after a rate change: nothing is presented, and its wake is asked for again, once.

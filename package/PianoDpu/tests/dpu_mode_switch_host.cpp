@@ -449,10 +449,20 @@ void rollback()
   CHECK(io.glitches == 0 && io.commandsInFrame == 0);
 
   io = model::modeSwitchFixture();
-  io.lateDmas = 2;
+  io.lateDmas = 2;   // both completions are seen after the porch: done is done
   r = m::switchTiming(io, 144, kAllTimings);
-  CHECK(r.why && std::strstr(r.why, "front porch") && r.reverted && !r.restoreWhy);
-  checkMode(io, 120);
+  CHECK(!r.why && !r.reverted);
+  checkMode(io, 144);
+
+  // A link that reports an error for the rate command, and for the one of the way back: the old rate was verified and runs on.
+  for (unsigned errors = 1; errors <= 2; ++errors) {
+    io = model::modeSwitchFixture();
+    io.ackErrors = errors;
+    r = m::switchTiming(io, 144, kAllTimings);
+    CHECK(r.why && std::strstr(r.why, "reported an error") && r.reverted && !r.restoreWhy);
+    CHECK(!r.commandWhy == (errors == 1) && m::outcome(r) == m::ModeOutcome::rolledBack);
+    checkMode(io, 120);
+  }
 
   io = model::modeSwitchFixture();
   io.flushStuck = true;

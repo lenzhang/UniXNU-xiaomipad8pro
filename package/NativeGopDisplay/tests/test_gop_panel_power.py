@@ -12,6 +12,8 @@ checks it as at a start, and the picture is back.
 fault: the same with a scan-out that really runs wrong. It stays dark, with one request per display-on, until a wake finds it right.
 split-rate: the same with two links that no longer agree. It stays dark.
 down: 120 -> 30 Hz of a dark display and the way back are refused. The next display-on lights it.
+key: after a failed wake macOS has the display on. PianoPolicy's wake request, and a repeated power-on, run the panel's wake again every time.
+busy: the thread is away for longer than a front porch after each trigger (GitHub #62). The change is verified, the display stays lit.
 mode: a refused change of the selected rate whose way back is refused too: the old rate's timing and panel group are written again."""
 
 from argparse import ArgumentParser
@@ -80,6 +82,16 @@ void worker()
 @SETPOWER@
 
 @HOLDPANEL@
+
+@RETRYWAKE@
+
+void NativeGopDisplay::wakeKey()
+{
+    using IOService [[maybe_unused]] = Wake;
+    using dpu::note;
+    [[maybe_unused]] const struct { const char *why; } x{"power key"};
+@POLICY@
+}
 
 void NativeGopDisplay::copyWorkerEdge()
 {
@@ -187,6 +199,54 @@ int main(int argc, char **argv)
         CHECK(gAsleep && gPaused);
         edge(true);
         CHECK(isLit() && gHz == 120 && noted("no rate is verified") == 1 && noted("written again and verified") == 1);
+    } else if (mode == "key") {
+        const unsigned old = gHz, next = old == 120 ? 90 : 120;
+        // Nothing to do on a lit display, nor on one that macOS has off: its own power-on follows the request.
+        d.wakeKey();
+        CHECK(!d.fPanelPower.pending && isLit());
+        edge(false);
+        d.wakeKey();
+        CHECK(!d.fPanelPower.pending && gAsleep);
+        edge(true);
+        CHECK(isLit());
+        gIo.fault = FaultIo::wrongCadence;
+        CHECK(doModeSwitch(next, old, false, true) == kIOReturnNotReady);
+        d.holdPanel();
+        asked();
+        CHECK(isHeld() && noted("stays dark") == 1);
+        for (unsigned again = 2; again < 5; ++again) {
+            if (again % 2) d.power(true);   // WindowServer, which has it on already
+            else d.wakeKey();
+            d.wakeKey();                    // one wake for both
+            asked();
+            CHECK(isHeld() && noted("stays dark") == again);
+        }
+        gIo.fault = FaultIo::none;
+        d.wakeKey();
+        asked();
+        CHECK(isLit() && gHz == old && noted("written again and verified") == 1);
+        d.wakeKey();
+        CHECK(!d.fPanelPower.pending);
+        // The same after a wake whose commands found no front porch: the panel is asleep.
+        edge(false);
+        gIo.porchHiddenUntil = UINT64_MAX;
+        edge(true);
+        CHECK(gAsleep && !d.lit && !d.fPanelPower.pending);
+        gIo.porchHiddenUntil = 0;
+        d.wakeKey();
+        asked();
+        CHECK(isLit() && !gAsleep);
+    } else if (mode == "busy") {
+        const unsigned old = gHz, next = old == 120 ? 90 : 120;
+        gIo.awayUs = 400;   // a porch is 220 us at 120 Hz
+        const IOReturn r = doModeSwitch(next, old, false, true);
+        if (gTimingHeld.hz) {   // as v1.3.10 went on
+            d.holdPanel();
+            asked();
+        }
+        CHECK(r == kIOReturnSuccess && isLit() && gHz == next && modes::matchesScanout(gIo, readPath(gIo), next));
+        CHECK(!gSwitchFailures && !noted("no rate is verified") && !gIo.commandsInFrame);
+        for (const auto &half : gIo.half) CHECK(half.b2 == modes::modeByHz(next)->b2 && half.b3 == modes::modeByHz(next)->b3);
     } else if (mode == "mode") {
         const unsigned old = gHz, next = old == 120 ? 90 : 120;
         for (bool wrong : {false, true}) {
@@ -295,7 +355,7 @@ def main():
         if args.revision:
             tree = Path(temp) / 'tree'
             tree.mkdir()
-            packages = ['package/' + name for name in ('NativeGopDisplay', 'PianoDpu', 'PianoA830/adreno830/platform', 'include')]
+            packages = ['package/' + name for name in ('NativeGopDisplay', 'PianoDpu', 'PianoPolicy', 'PianoA830/adreno830/platform', 'include')]
             archive = subprocess.run(['git', 'archive', args.revision, *packages], cwd=ROOT, check=True,
                                      stdout=subprocess.PIPE, env=GIT_ENV).stdout
             subprocess.run(['tar', '-xf', '-', '-C', tree], input=archive, check=True)
@@ -310,6 +370,8 @@ def main():
         found = 'match ? IOService::copyMatchingService(match) : nullptr', 'match ? &touchService : nullptr'
         done = '\nvoid NativeGopDisplay::jobDoneAction('
         holds = ' recoverTiming()   //' in dpu
+        policy = (tree / 'package/PianoPolicy/PianoPolicy.cpp').read_text()
+        retries = 'NativeGopDisplay::retryWake()' in gop
         parts = {
             'RESULT': power,
             'REREAD': method(dpu, 'bool reread('),
@@ -331,6 +393,8 @@ def main():
                 method(dpu, 'void refreshPanelOptions(')]),
             'DISPLAYWAKE': method((tree / 'package/PianoDpu/DpuColdKernel.inc').read_text(), 'bool displayWake('),
             'HOLDPANEL': method(gop, 'void NativeGopDisplay::holdPanel(') if holds else 'void NativeGopDisplay::holdPanel() {}',
+            'RETRYWAKE': method(gop, 'bool NativeGopDisplay::retryWake(') if retries else 'bool NativeGopDisplay::retryWake() { return false; }',
+            'POLICY': between(policy, '\nvoid PianoPolicy::perform(', '        if (fConfig.act) {\n', '        break;\n') if retries else '',
             'SETPOWER': method(gop, power + ' NativeGopDisplay::setPanelPower(').replace(*matching).replace(*found),
             'EDGE': between(gop, '\nvoid NativeGopDisplay::copyThread', '        if (fPanelPower.begin(on)) {',
                             '        auto &job = '),
@@ -347,8 +411,8 @@ def main():
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', temp,
                         '-I', tree / 'package/NativeGopDisplay/tests', '-I', tree / 'package/PianoDpu', source, '-o', binary], check=True)
         cases = [(name,) for name in ('split', 'late')]
-        cases += [(name, hz) for name in ('normal', 'missed', 'never', 'mode') for hz in ('30', '60', '90', '120', '144')
-                  if (name, hz) != ('mode', '30')]
+        cases += [(name, hz) for name in ('normal', 'missed', 'never', 'mode', 'key', 'busy') for hz in ('30', '60', '90', '120', '144')
+                  if name not in ('mode', 'key', 'busy') or hz != '30']
         cases += [('down', '120')] + [(name, hz) for name in ('rate', 'fault', 'split-rate') for hz in ('30', '60')]
         return max([abs(subprocess.run([binary, *case], timeout=30).returncode) for case in cases])
 

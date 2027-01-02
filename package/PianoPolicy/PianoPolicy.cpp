@@ -831,6 +831,15 @@ void PianoPolicy::perform(const Actions &a, const Inputs &in, bool fromThread)
         __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
         if (fConfig.act && root) root->requestUserActive(this, x.why);
         note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
+        // macOS answers that with a power change only when it has the display off. After a wake that left the panel dark it has it on.
+        if (fConfig.act) {
+          bool marked;
+          if (IOService *display = copyDisplay(&marked)) {
+            if (display->callPlatformFunction("PianoDisplayWake", false, nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess)
+              note("the panel's last wake had failed: NativeGopDisplay runs it again (%s)", x.why);
+            display->release();
+          }
+        }
         break;
       case Kind::displaySleep: {
         // No kernel call puts the display to sleep (no wrangler): the counter property and its message are what piano-power-settings

@@ -95,6 +95,10 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 
 - **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since v1.3.11 (`W-615`): verified on
   tablet 1 with a program acting as the lifting finger, not with a real one yet.
+- **The screen goes black about 2 seconds after the start and the power key does not light it; only a restart helps** up to v1.3.11, seldom.
+  Changed since then (`W-627`, GitHub #62); not verified on a tablet yet.
+- **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since v1.3.11 (`W-615`); not verified on a
+  tablet yet.
 - **With two fingers on the keyboard cover's trackpad, a slide sometimes clicks** (`W-618`). Open; the cause is not known. Reports of v1.3.11 carry
   a line for every touch: please send one when it happens.
 - **The screen stays black after a change of the refresh rate that failed, about 2 s after a start** (one tablet, once, v1.3.10, GitHub #62): hold the power

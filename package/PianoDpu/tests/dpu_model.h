@@ -73,6 +73,7 @@ struct Dpu {
   uint32_t oversleepUs = 0;             // every blocking sleep ends this much late (IOSleep's own latency)
   uint64_t porchHiddenUntil = 0;        // until then no read of INTF1's line counter falls in the front porch (every window missed)
   unsigned lateDmas = 0;               // delay this many DMA completions past a short front porch
+  unsigned ackErrors = 0;              // DSI1 reports an error for this many transfers
   bool countEnableIgnored[2] = {false, false};   // COUNT_EN writes do not change the readback or live counters
   bool ctlResetStuck = false;
   // The M5 dark wake (private M5-WAKE.md): a CTL_SW_RESET drops the latched pixel path (the mixers' blend stages, the pipes, DSC);
@@ -411,6 +412,9 @@ struct Dpu {
     }
     d.fifo.clear();
     d.intr |= 1u;
+    if (l == 1 && ackErrors) {
+      regs[dsiReg(l, kDsiAckErr)] |= 1u << --ackErrors;
+    }
   }
   void trigger(unsigned l)
   {

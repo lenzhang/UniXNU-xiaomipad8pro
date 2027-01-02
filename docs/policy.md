@@ -75,7 +75,7 @@ mode (WindowServer would treat the panel as an external display in clamshell mod
 |---|---|---|
 | k27 is built `NO_KERNEL_HID`: no display wrangler; display power is WindowServer's (IOMobileFramebuffer → NativeGopDisplay) | verified | `drivers/backlight.md` §5 |
 | No kernel request puts the display to sleep; the root domain's `kPMSetDisplayPowerOn` / `kPMSetDisplayState` go userland → kernel | verified | `RootDomainUserClient.cpp` |
-| `requestUserActive(device, reason)` without a wrangler messages powerd (`kIOPMMessageRequestUserActive`, "name:reason"), which makes the user active: the display wakes | verified (source); needs-boot (the wake) | `IOPMrootDomain.cpp` |
+| `requestUserActive(device, reason)` without a wrangler messages powerd (`kIOPMMessageRequestUserActive`, "name:reason"), which makes the user active: the display wakes. After a wake that left the panel dark macOS has the display on and nothing follows, so each such request also calls NativeGopDisplay's `PianoDisplayWake` ([dpu.md](drivers/dpu.md), W-627) | verified (source); needs-boot (the wake) | `IOPMrootDomain.cpp` |
 | A Mac's WindowServer turns the built-in panel off on a closed clamshell; NativeGopDisplay's display is published as external | inferred: it likely stays lit; needs-boot | `drivers/backlight.md` §5 |
 
 Choice (least invasive): the clamshell state of §2.2 and, in userland, `pmset displaysleepnow` when the clamshell closes without
