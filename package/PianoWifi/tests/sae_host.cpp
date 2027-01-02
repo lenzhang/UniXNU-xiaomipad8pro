@@ -2392,7 +2392,11 @@ static void testStaleGroupKey()
     CHECK(r.stays() && !r.count(kStaRepGroupMissed, 2));
     staGroupKeyInstalled(r.s);
     missGroup(r, 200, 100);
-    CHECK(r.stays());
+    CHECK(r.stays() && !r.count(kStaRepGroupMissed, 2));
+    // the first frame under the new key can come in one turn with frames of the old one: those do not turn the watch off
+    staGroupFrames(r.s, 1, 16, 2, r.now);
+    missGroup(r, 51, 100);
+    CHECK(r.s.disconnect == kStaDiscGroupKey && r.count(kStaRepGroupMissed, 2) == 1);
   }
   // a key change that reaches us late: the frames missed until the new key is in do not count, and the new key is watched
   {
