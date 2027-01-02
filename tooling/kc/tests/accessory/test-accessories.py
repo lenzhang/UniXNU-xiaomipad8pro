@@ -67,7 +67,7 @@ def collection():
 
 
 class AccessoryTests(unittest.TestCase):
-    def check(self, bundles):
+    def check(self, bundles, fallback_score=None):
         rows = [{'CFBundleIdentifier': IOKIT, 'OSKernelResource': True}]
         for name, (libraries, personalities) in bundles.items():
             rows.append({'CFBundleIdentifier': name, 'OSBundleLibraries': dict.fromkeys((IOKIT, *libraries), '1.0'),
@@ -76,6 +76,10 @@ class AccessoryTests(unittest.TestCase):
                 rows[-1]['_PrelinkExecutableLoadAddr'] = -(1 << 36)
         for name in ('PianoUsbHostStackA2', 'PianoXhciHost'):
             spec = json.loads((K27 / f'kext/{name}.json').read_text())
+            if fallback_score is not None:
+                for rule in spec['personalities'].values():
+                    if rule.get('IOClass') == 'IOUSBHostHIDDevice':
+                        rule['IOProbeScore'] = fallback_score
             rows.append({'CFBundleIdentifier': spec['bundle'], 'OSBundleLibraries': spec['libraries'],
                          'IOKitPersonalities': spec['personalities']})
             if 'objects' in spec:
@@ -97,6 +101,11 @@ class AccessoryTests(unittest.TestCase):
     def test_every_accessory_has_its_driver(self):
         code, output = self.check(collection())
         self.assertEqual(code, 0, output)
+
+    def test_the_hid_fallback_leaves_a_security_key_to_the_extension(self):
+        code, output = self.check(collection(), fallback_score=2000)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count("comes before Apple's HID driver extension"), 2, output)
 
     def test_the_keep_list_names_them(self):
         self.assertLessEqual({*ADDED}, {*(TOOLS / 'kc-keep.txt').read_text().split()})

@@ -7,8 +7,9 @@
     "HID, mass-storage (+ the SCSI block-commands device: IOSCSIPeripheralDeviceType00, without which a stick stops at its",
     "IOSCSIPeripheralDeviceNub and no IOMedia appears), USB-Ethernet and USB-audio drivers. The kernel's IOUSBHostHIDDevice has only a",
     "boot-keyboard personality (deferred until the IOKit daemon is up); stock macOS serves other HID interfaces with driver",
-    "extensions, untested on this port. Apple's rules for the Magic accessories name vendor and product and win over these three.",
-    "So the kernel path here: IOUSBHostHIDDevice on any HID interface (class 3, subclass 0 or 1) and IOHIDFamily's IOHIDEventDriver",
+    "extensions, whose probe score is 1. Apple's rules for the Magic accessories name vendor and product and win over these three.",
+    "So the kernel path here: IOUSBHostHIDDevice on any HID interface (class 3, subclass 0 or 1) that no extension takes, hence its",
+    "score 0 (it sends a security key's reports to endpoint 0, which does not answer), and IOHIDFamily's IOHIDEventDriver",
     "(the class our own HID devices use) for a USB keyboard, mouse or consumer control (Transport USB). All three matches require",
     "an ancestor of class PianoUsbHostNub. That waits for the host handoff and excludes PianoDwc3's USB-transport input devices."
   ],
@@ -34,7 +35,7 @@
       "IOParentMatch": {"IOProviderClass": "PianoUsbHostNub"},
       "bInterfaceClass": 3,
       "bInterfaceSubClass": 0,
-      "IOProbeScore": 2000,
+      "IOProbeScore": 0,
       "HIDDefaultBehavior": ""
     },
     "USB HID interface, boot subclass (fallback)": {
@@ -44,7 +45,7 @@
       "IOParentMatch": {"IOProviderClass": "PianoUsbHostNub"},
       "bInterfaceClass": 3,
       "bInterfaceSubClass": 1,
-      "IOProbeScore": 2000,
+      "IOProbeScore": 0,
       "HIDDefaultBehavior": ""
     },
     "USB keyboard, mouse and consumer events (fallback)": {

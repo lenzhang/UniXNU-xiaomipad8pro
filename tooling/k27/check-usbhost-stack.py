@@ -118,6 +118,10 @@ def check_a2_consumers(by_id):
                 p.get('IOClass') == 'IOUSBHostHIDDevice' and p.get('IOProviderClass') == 'IOUSBHostInterface' and
                 p.get('bInterfaceClass') == 3 and p.get('HIDDefaultBehavior') == ''):
             interfaces.add(p.get('bInterfaceSubClass'))
+            # AppleUserHIDDrivers.dext claims the same interfaces with 1. It writes to a security key's interrupt endpoint; the
+            # kernel driver writes to endpoint 0, where the key does not answer.
+            if p.get('IOProbeScore', 0) > 0:
+                problems.append(f'A2: "{name}" comes before Apple\'s HID driver extension, whose probe score is 1')
         if (p.get('CFBundleIdentifier') == 'com.apple.iokit.IOHIDFamily' and p.get('IOClass') == 'IOHIDEventDriver' and
                 p.get('IOProviderClass') == 'IOHIDInterface' and p.get('IOPropertyMatch') == {'Transport': 'USB'}):
             usages = {(u.get('DeviceUsagePage'), u.get('DeviceUsage')) for u in p.get('DeviceUsagePairs', [])}
