@@ -10,7 +10,7 @@ effect, not the same text.
 | 0002 | launchd's end at power-off is no panic | **missing**; not seen here |
 | 0003 | the number of core groups without SME (BNNS, `mediaanalysisd`) | **missing**: `bsdthread_ctl` still answers ENOTSUP; candidate, small |
 | 0004 | preferred cores | same: 0100, 0101, 0147, 0151, 0180, 0181 |
-| 0005 | type of one EndpointSecurity hook | **missing**; matters only when that extension is loaded |
+| 0005 | type of one EndpointSecurity hook | same: **0248** |
 | 0006, 0007, 0008 | swap on Data, a Mac's VM options, compressor room | same: 0146, 0155, 0197 to 0200 |
 | 0009, 0028 | text console | does not apply: another console (0055, 0175) |
 | 0010 | all cores check a signed file | same: 0223 |

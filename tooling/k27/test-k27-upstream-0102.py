@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Test k27 0241 to 0247 (the faults of stock XNU that the sister projects repaired, W-654) with the kernel's own code.
+"""Test k27 0241 to 0248 (the faults of stock XNU that the sister projects repaired, W-654, W-665) with the kernel's own code.
 
 The functions the patches add or change are cut out of the patched tree and run on the host under ASan and UBSan:
 files whose compressed header could not be read (0243, upstream-0102/decmpfs_looks.c), libdispatch's question who holds a
-queue (0245, workloop_question.c), the clusters of a CPU without SME (0247). The check of a program's signed pointer (0241) is compiled for
+queue (0245, workloop_question.c), the clusters of a CPU without SME (0247), the policies' answer when a program connects to a
+service (0248, service_port_check.c). The check of a program's signed pointer (0241) is compiled for
 arm64e and must hold no instruction that can trap. 0246 is read from the sources. Each has a control: the same test must fail
 with the line of before the patch. 0242 is in test-k27-user-pages.py.
 
@@ -17,6 +18,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -30,7 +32,8 @@ import k27_xnu_input  # noqa: E402
 HEADER, CLUSTERS = 'osfmk/arm/machine_routines.h', 'bsd/pthread/pthread_workqueue.c'
 DECMPFS, EVENT = 'bsd/kern/decmpfs.c', 'bsd/kern/kern_event.c'
 SYSCTLS = ('bsd/kern/kern_sysctl.c', 'bsd/kern/sys_sched.c', 'bsd/vm/vm_unix.c')
-NEEDED = [HEADER, CLUSTERS, DECMPFS, EVENT, *SYSCTLS]
+SERVICE, POLICY, POLICY_CALLS = 'osfmk/ipc/ipc_service_port.c', 'security/mac_policy.h', 'security/mac_process.c'
+NEEDED = [HEADER, CLUSTERS, DECMPFS, EVENT, *SYSCTLS, SERVICE, POLICY, POLICY_CALLS]
 
 # Sysctls of the kernel's own tests that every program could write: they lock another program's memory for good, cap the swap,
 # park a thread for ever, raise a guard exception or turn a panic off.
@@ -160,6 +163,19 @@ class Upstream(unittest.TestCase):
         self.assertTrue(self.run_c(program % function))
         refusal = 'if (flags & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) { return ENOTSUP; }\n\tif (flags & QOS_PARALLELISM_REALTIME) {'
         self.assertFalse(self.run_c(program % once(function, 'if (flags & QOS_PARALLELISM_REALTIME) {', refusal)))
+
+    def test_a_connection_to_a_service(self):
+        function = (self.function(SERVICE, 'ipc_service_port_string_name_is_empty') +
+                    self.function(SERVICE, 'ipc_service_port_derive_sblabel'))
+        passes = lambda text: self.run_c('service_port_check.c', {'service_port.h': text})
+        self.assertTrue(passes(function))
+        self.assertFalse(passes(once(function, 'return KERN_DENIED;', '')))
+        self.assertFalse(passes(once(function, 'mach_msg_filter_dealloc_service_port_sblabel_callback(label->iol_connection);', '')))
+        # Slot 44 has the type macOS 27's EndpointSecurity signs its function with: an int of two pointers.
+        sys.path.insert(0, str(HERE.parent / 'kc'))
+        check = runpy.run_path(str(HERE.parent / 'kc/check-mac-hooks.py'))
+        self.assertEqual(check['hooks'](self.source(POLICY))[44], ('mpo_proc_check_service_port_derive', 0xe4fe))
+        self.assertIn('MAC_CHECK(proc_check_service_port_derive,', self.function(POLICY_CALLS, 'mac_proc_check_service_port_derive'))
 
 
 if __name__ == '__main__':

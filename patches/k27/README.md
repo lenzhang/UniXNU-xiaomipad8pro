@@ -804,7 +804,7 @@ kernel's own code and controls: `tooling/k27/test-k27-fault-cost.py`. Row for th
   tablet was reset 32 s later. The watchdog's owner is asked now, and the watch ends before the sleep takes its own hold. From
   yzddmr6/onepluspad-2pro-macos `294ca6c0`. Host test: `tooling/k27/test-piano-suspend.py`, scenario `wake-watch`. Not run on a tablet yet.
 
-### Faults of the base that the sister projects repaired (0241 to 0247)
+### Faults of the base that the sister projects repaired (0241 to 0248)
 
 W-654 compared every fix of the OnePlus Pad 2 Pro and the OPPO Pad Mini projects since 2026-12-27 with this tree. These faults were
 here too. Host test with the kernel's own code and controls: `tooling/k27/test-k27-upstream-0102.py`. Not run on a tablet yet.
@@ -818,3 +818,6 @@ here too. Host test with the kernel's own code and controls: `tooling/k27/test-k
   asked for any more. OPPO's patch 0054, origin OnePlus `529fb4024`.
 - [0246](0246-k27-the-switches-of-the-kernels-own-tests-only-with-debug.patch): the sysctls of Apple's own kernel tests that every program could write are built with `DEBUG` only. OnePlus `1582f39d`.
 - [0247](0247-k27-the-clusters-are-counted-on-a-cpu-without-sme.patch): `dispatch_apply()` by cluster gets its answer on a CPU without SME; libdispatch ended the program before. OnePlus `2c4f1b11`.
+- [0248](0248-k27-a-service-port-connection-is-checked-not-announced.patch): the security policies can refuse when a program connects to a service, as in macOS 27. The sources declare that
+  hook without a result, and the type is part of a pointer's signature: with Apple's EndpointSecurity extension loaded, the first connection stopped the kernel. `tooling/kc/check-mac-hooks.py`
+  compares the type of every hook of every extension; this was the only one that differed in 26C5035r and 26C91. OnePlus `6544300d`, `fb47694a`.
