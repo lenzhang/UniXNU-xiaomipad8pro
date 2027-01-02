@@ -129,6 +129,7 @@ POSSIBILITY OF SUCH DAMAGE.
 - 0244 External power ends the low battery condition. yzddmr6/onepluspad-2pro-macos [`fb8f5aa1`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/fb8f5aa1b41fcd0dc588c422f5bfd74ee7369a8f), `pmrd-external-power-ends-the-low-battery-condition.patch`. APSL-2.0, 2026 yzddmr6 and contributors.
 - 0245 A question who holds a queue names no owner. GuangYiDing/OPPO-Pad-Mini-macOS-Release [pull request 282](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/282), its patch 0054 (APSL-2.0, 2026-2027 GuangYiDing and contributors), origin yzddmr6/onepluspad-2pro-macos `529fb4024`. Takes out the part of 0156 for `bsd/kern/kern_event.c`.
 - 0246 The switches of the kernel's own tests only with DEBUG. yzddmr6/onepluspad-2pro-macos [`1582f39d`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/1582f39d5762bfa54a86dcb3a6276072b23d79f2), `sysctl-build-test-switches-anybody-can-write-only-for-DEBUG.patch`; its part for `vm.footprint_suspend` was 0200 here. APSL-2.0, 2026 yzddmr6 and contributors.
+- 0247 The clusters are counted on a CPU without SME. yzddmr6/onepluspad-2pro-macos [`2c4f1b11`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/2c4f1b1198178f973528427fc39d313d0c183fc2), `pthread-say-how-many-clusters-there-are-on-a-CPU-without-SME.patch`. APSL-2.0, 2026 yzddmr6 and contributors.
 
 yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 

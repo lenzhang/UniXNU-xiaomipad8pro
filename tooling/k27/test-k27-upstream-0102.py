@@ -192,6 +192,20 @@ class Upstream(unittest.TestCase):
         # footprint(1) writes this one
         self.assertEqual(debug_only(text, 'region_footprint'), [False])
 
+    def test_clusters_of_a_cpu_without_sme(self):
+        function = self.function(CLUSTERS, 'bsdthread_get_max_parallelism')
+        function = re.sub(r'\tstatic_assert\([^;]*;\n', '', function)
+        program = ('#include <errno.h>\n#include <assert.h>\n'
+                   'enum { QOS_PARALLELISM_COUNT_LOGICAL = 1, QOS_PARALLELISM_REALTIME = 2, QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE = 4,\n'
+                   '       THREAD_QOS_UNSPECIFIED = 0, THREAD_QOS_LAST = 7 };\ntypedef unsigned thread_qos_t;\n'
+                   'static int qos_max_parallelism(thread_qos_t q, unsigned long f) { (void)q; return f & 4 ? 2 : 8; }\n%s\n'
+                   'int main(void) { int n = 0; assert(bsdthread_get_max_parallelism(4, 4, &n) == 0 && n == 2);\n'
+                   ' assert(bsdthread_get_max_parallelism(4, 1, &n) == 0 && n == 8 && bsdthread_get_max_parallelism(4, 8, &n) == EINVAL);\n'
+                   ' assert(bsdthread_get_max_parallelism(0, 4, &n) == EINVAL); return 0; }\n')
+        self.assertTrue(self.run_c(program % function))
+        refusal = 'if (flags & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) { return ENOTSUP; }\n\tif (flags & QOS_PARALLELISM_REALTIME) {'
+        self.assertFalse(self.run_c(program % once(function, 'if (flags & QOS_PARALLELISM_REALTIME) {', refusal)))
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

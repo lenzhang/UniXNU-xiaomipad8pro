@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 23:55:00 +0800
+Subject: [PATCH] k27 0247: the clusters are counted on a CPU without SME
+
+SPDX-License-Identifier: APSL-2.0
+
+A program can ask dispatch_apply() for one thread per cluster. libdispatch asks
+the kernel how many there are, and ends the program when there is no answer. The
+kernel refused the question on every CPU without SME, but the scheduler has the
+number without it. The refusal is gone.
+
+From yzddmr6/onepluspad-2pro-macos 2c4f1b1198178f973528427fc39d313d0c183fc2
+(APSL-2.0, 2026 yzddmr6 and contributors).
+tooling/k27/test-k27-upstream-0102.py,
+test_clusters_of_a_cpu_without_sme.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/pthread/pthread_workqueue.c | 7 -------
+ 1 file changed, 7 deletions(-)
+
+diff --git a/bsd/pthread/pthread_workqueue.c b/bsd/pthread/pthread_workqueue.c
+index cb27db6..b79bf03 100644
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -2787,13 +2787,6 @@ bsdthread_get_max_parallelism(thread_qos_t qos, unsigned long flags,
+ 		return EINVAL;
+ 	}
+ 
+-#if !HAS_ARM_FEAT_SME
+-	/* No units are present */
+-	if (flags & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) {
+-		return ENOTSUP;
+-	}
+-#endif /* !HAS_ARM_FEAT_SME */
+-
+ 	if (flags & QOS_PARALLELISM_REALTIME) {
+ 		if (qos) {
+ 			return EINVAL;
+-- 
+2.50.1
+

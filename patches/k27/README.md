@@ -821,3 +821,4 @@ here too. Host test with the kernel's own code and controls: `tooling/k27/test-k
 - [0245](0245-k27-a-question-who-holds-a-queue-names-no-owner.patch): libdispatch's question who holds a queue changes nothing in the kernel. 0156 noted a tentative owner, for which no thread was
   asked for any more. OPPO's patch 0054, origin OnePlus `529fb4024`.
 - [0246](0246-k27-the-switches-of-the-kernels-own-tests-only-with-debug.patch): the sysctls of Apple's own kernel tests that every program could write are built with `DEBUG` only. OnePlus `1582f39d`.
+- [0247](0247-k27-the-clusters-are-counted-on-a-cpu-without-sme.patch): `dispatch_apply()` by cluster gets its answer on a CPU without SME; libdispatch ended the program before. OnePlus `2c4f1b11`.
