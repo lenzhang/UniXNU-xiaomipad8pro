@@ -286,23 +286,24 @@ class Network:
             self.send(self.wifi(error='proxy'))
             return
         self.use_proxy(f'http://{proxy[1]}:{int(proxy[2])}' if typed else None)
+
+        def failed(error):   # the download must not go through a proxy that is no longer on the screen
+            self.use_proxy(None)
+            self.send(self.wifi(error=error))
         self.send(self.wifi(connecting=ssid))
         try:
             self.piano_net('connect', '--', ssid, psk)
         except RuntimeError as error:
             reason = str(error).split()[0] if str(error).split() else 'timeout'
-            self.send(self.wifi(error=reason if reason in ('auth', 'dhcp', 'dns', 'timeout') else 'timeout'))
-            return
+            return failed(reason if reason in ('auth', 'dhcp', 'dns', 'timeout') else 'timeout')
         except subprocess.TimeoutExpired:
-            self.send(self.wifi(error='timeout'))
-            return
+            return failed('timeout')
         if typed:
             try:
                 socket.create_connection((proxy[1].strip('[]'), int(proxy[2])), timeout=PROXY_TIMEOUT).close()
             except OSError as error:
                 self.report(f'HTTP proxy: {error}')
-                self.send(self.wifi(error='proxy'))
-                return
+                return failed('proxy')
         self.last_wifi = dict(ssid=ssid, psk=psk, proxy=typed)
         # Back from the next screen shows the list, not the connection that has finished.
         self.history[-1] = self.wifi()
@@ -332,6 +333,7 @@ class Network:
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
             # TimeoutExpired includes the connect command with the saved SSID and password.
             self.report(f'Auto-reconnect Wi-Fi failed: {type(error).__name__}')
+            self.use_proxy(None)
             return False
         self.last_wifi = dict(ssid=ssid, psk=psk, proxy=typed)
         return True

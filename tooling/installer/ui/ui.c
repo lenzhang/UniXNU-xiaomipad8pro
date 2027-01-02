@@ -451,6 +451,14 @@ static lv_obj_t *amber_button(lv_obj_t *p, int w, int h, const char *s, lv_event
     return b;
 }
 
+static void disable(lv_obj_t *b)
+{
+    lv_obj_set_clickable(b, false);
+    lv_obj_set_style_opa(b, LV_OPA_40, 0);
+    if (input_group)
+        lv_group_remove_obj(b);
+}
+
 /* A check mark drawn in a circle of the given size. */
 static void check(lv_obj_t *circle, int size)
 {
@@ -725,6 +733,7 @@ static int shares, resizable, resizing;
 static int entered, entry, entry_whole, syncing_size_ta, drawing;
 static size_t size_ta_prev_len;
 #define FIELD_MAX 128
+static int connecting;   /* the Wi-Fi screen waits for the answer to Connect */
 static char sel_ssid[128], tried_ssid[128], psk[FIELD_MAX], proxy[FIELD_MAX];
 static int psk_shown, kb_mode, typing_proxy;
 static lv_obj_t *ta, *proxy_ta, *kb, *focused_field, *size_ta;
@@ -1745,7 +1754,7 @@ static void on_show(lv_event_t *e)
 static void on_connect(lv_event_t *e)
 {
     (void)e;
-    if (!sel_ssid[0])
+    if (!sel_ssid[0] || connecting)
         return;
     snprintf(tried_ssid, sizeof tried_ssid, "%s", sel_ssid);
     cJSON *m = cJSON_CreateObject();
@@ -1767,10 +1776,11 @@ static void keyboard(void);
 static void build_wifi(const cJSON *m)
 {
     char a[256], size[32];
-    const char *connecting = jstr(m, "connecting");
+    const char *joining = jstr(m, "connecting");
     const char *error = jstr(m, "error");
+    connecting = joining != NULL;
     if (connecting)
-        snprintf(sel_ssid, sizeof sel_ssid, "%s", connecting);
+        snprintf(sel_ssid, sizeof sel_ssid, "%s", joining);
 
     lv_obj_t *l = text(root, T(S_WIFI_TITLE), F96, C_FG, 0);
     lv_obj_set_pos(l, M, 190);
@@ -1781,6 +1791,15 @@ static void build_wifi(const cJSON *m)
     lv_obj_set_pos(l, M, 330);
     lv_obj_t *scan = button(root, 300, 120, T(S_SCAN), 0, on_action, "wifi_scan");
     lv_obj_set_pos(scan, M + 1500 - 300, 200);
+    /* The backend answers one action at a time: a tap during the attempt would act on the screen after it. */
+    if (connecting)
+        disable(scan);
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "can_back"))) {
+        lv_obj_t *bk = button(root, 300, 120, T(S_BACK), 0, on_action, "back");
+        lv_obj_set_pos(bk, M + 1500 - 300 - 28 - 300, 200);
+        if (connecting)
+            disable(bk);
+    }
 
     lv_obj_t *list = box(root, M, 450, 1500, 760, C_IDLE, C_BDR, 2, 28);
     lv_obj_set_scrollable(list, true);
@@ -1797,11 +1816,12 @@ static void build_wifi(const cJSON *m)
             continue;
         int sel = !strcmp(ssid, sel_ssid);
         lv_obj_t *row = box(list, 0, 0, 1464, 128, sel ? C_SEL : -1, sel ? C_BDR_SEL : -1, 3, 20);
-        lv_obj_set_clickable(row, true);
+        lv_obj_set_clickable(row, !connecting);
         lv_obj_set_style_bg_color(row, lv_color_hex(C_SEL), LV_STATE_PRESSED);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_STATE_PRESSED);
         lv_obj_add_event_cb(row, on_ssid, LV_EVENT_CLICKED, (void *)ssid);
-        focusable(row);
+        if (!connecting)
+            focusable(row);
         signal_bars(row, (int)jnum(n, "signal", 0));
         l = text(row, ssid, F52, C_FG, 0);
         lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
@@ -1845,13 +1865,10 @@ static void build_wifi(const cJSON *m)
 
     lv_obj_t *go = button(root, rw, 150, T(S_CONNECT), 1, on_connect, NULL);
     lv_obj_set_pos(go, rx, go_y);
-    if (!sel_ssid[0] || connecting) {
-        lv_obj_set_style_bg_opa(go, LV_OPA_40, 0);
-        if (input_group)
-            lv_group_remove_obj(go);
-    }
+    if (!sel_ssid[0] || connecting)
+        disable(go);
     if (connecting)
-        snprintf(a, sizeof a, T(S_CONNECTING), connecting);
+        snprintf(a, sizeof a, T(S_CONNECTING), joining);
     else if (error && !strcmp(sel_ssid, tried_ssid))
         snprintf(a, sizeof a, "%s", !strcmp(error, "auth") ? T(S_ERR_AUTH) : !strcmp(error, "dhcp") ? T(S_ERR_DHCP) :
                                      !strcmp(error, "dns") ? T(S_ERR_DNS) : !strcmp(error, "proxy") ? T(S_ERR_PROXY) :

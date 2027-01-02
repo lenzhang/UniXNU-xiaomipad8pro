@@ -183,6 +183,13 @@ class SessionProxy(unittest.TestCase):
         closed.close()
         self.assertEqual(self.join(f'127.0.0.1:{port}'), 'proxy')
         self.assertEqual(self.calls.read_text().split(), ['connect', '--', 'home', 'secret'])
+        self.assertFalse(set(PROXY_VARIABLES) & set(os.environ))
+
+    def test_a_network_that_was_not_joined_leaves_no_proxy(self):
+        self.assertEqual(self.join(f'127.0.0.1:{self.proxy.port}', ssid='no-dns'), 'dns')
+        self.assertFalse(set(PROXY_VARIABLES) & set(os.environ))
+        self.assertFalse(self.server.reconnect_saved_wifi(dict(ssid='no-dns', psk='secret', proxy=f'127.0.0.1:{self.proxy.port}')))
+        self.assertFalse(set(PROXY_VARIABLES) & set(os.environ))
 
     def test_hyphens_in_wifi_credentials(self):
         self.server.connect('-Home', '-example01', '')

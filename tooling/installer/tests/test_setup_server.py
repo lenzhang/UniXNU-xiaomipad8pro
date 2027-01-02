@@ -34,7 +34,8 @@ class Protocol(Case):
                     'change': (dict, NONE), 'update_check': (dict, NONE), 'can_reboot_android': bool},
         'layouts': {'disk_gb': int, 'options': list, 'selected': str, 'region': str, 'regions': list},
         'account': {'error': (str, NONE)},
-        'wifi': {'networks': list, 'connecting': (str, NONE), 'error': (str, NONE), 'download_mib': int},
+        'wifi': {'networks': list, 'connecting': (str, NONE), 'error': (str, NONE), 'download_mib': int,
+                 'can_back': bool},
         'confirm': {'mode': str, 'erase': list, 'keep': list, 'sizes': list, 'minutes': int, 'reserved': list,
                     'change': (dict, NONE), 'target_version': (str, NONE)},
         'host_busy': {},
@@ -228,6 +229,7 @@ class Protocol(Case):
         said = {}
         for mode, more in (('install', [dict(action='layout', id='macos'), account]), ('update', []), ('restore-android', []),
                            ('reinstall-macos', [dict(action='layout', id='android-linux-macos'), account])):
+            server.send(server.welcome())
             self.act(server, dict(action='mode', value=mode), *more)
             message = self.check(sent[-1])
             said[mode] = sorted(message['erase']), sorted(message['keep'])
@@ -270,6 +272,7 @@ class Protocol(Case):
                            ('update', []),
                            ('restore-android', []),
                            ('reinstall-macos', [dict(action='layout', id='android-windows-linux-macos'), account])):
+            again.send(again.welcome())
             self.act(again, dict(action='mode', value=mode), *more)
             msg = self.check(sent2[-1])
             said[mode] = sorted(msg['erase']), sorted(msg['keep'])
@@ -284,6 +287,7 @@ class Protocol(Case):
         server.probe = mock.Mock()
         server.layouts, server.confirm = lambda: dict(screen='layouts'), lambda: dict(screen='confirm')
         server.online = lambda: True
+        server.send(dict(screen='welcome'))
         self.act(server, dict(action='mode', value='reinstall-macos'), dict(action='layout', id='macos'))
         self.assertEqual(server.current()['screen'], 'account')
         for name in ('root', 'www', 'calendar'):
@@ -298,6 +302,7 @@ class Protocol(Case):
         self.act(server, dict(action='default_account'))
         self.assertFalse(server.account)
         for mode in ('update', 'restore-android'):
+            server.send(dict(screen='welcome'))
             self.act(server, dict(action='mode', value=mode))
             self.assertEqual(server.current()['screen'], 'confirm')
 
@@ -305,6 +310,7 @@ class Protocol(Case):
         sent = []
         server = setup.Server(sent.append, net='/nonexistent/piano-net', mark=lambda: None)
         server.probe = mock.Mock(new_macos=lambda: None)
+        server.send(dict(screen='welcome'))
         self.act(server, dict(action='mode', value='update'))
         error = self.check(sent[-1])
         self.assertEqual((error['screen'], error['step']), ('error', 'check'))
@@ -621,6 +627,63 @@ class Protocol(Case):
         self.assertTrue(server.installer.resumed)
         self.assertFalse(any(e[0] in ('table', 'mkfs.fat') for e in t.log[len(before):]))
         self.assertFalse(server.probe.channel.writable)
+
+    def test_back_from_wifi_before_and_after_partitioning(self):
+        t = self.tablet()
+        release = Release(t)
+        release.assemble = mock.Mock(side_effect=RuntimeError('download stopped'))
+        server, sent = self.server(t, release=release)
+        server.online = lambda: False
+        shown = lambda: json.loads(sent[-1])   # noqa: E731
+        self.act(server, dict(action='check_update'))
+        self.assertTrue(self.check(sent[-1])['can_back'])
+        self.act(server, dict(action='back'))
+        self.assertEqual(shown()['screen'], 'welcome')
+        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='macos', region='en_GB'),
+                 dict(action='default_account'), dict(action='wifi_scan'))
+        self.assertTrue(shown()['can_back'])
+        self.act(server, dict(action='back'))
+        self.assertEqual((shown()['screen'], t.log), ('account', []))
+        self.act(server, dict(action='default_account'))
+        with mock.patch.dict(os.environ), mock.patch.object(server, 'piano_net'):
+            self.act(server, dict(action='wifi_connect', ssid='home'))
+        self.act(server, dict(action='confirm'))
+        self.assertEqual((shown()['screen'], shown()['step']), ('error', 'download'))
+        server.online = lambda: True
+        self.act(server, dict(action='back'))   # Retry
+        self.assertEqual(shown()['screen'], 'confirm')
+        self.act(server, dict(action='back'))   # the Wi-Fi screen from before the write
+        self.assertEqual((shown()['screen'], shown()['can_back']), ('wifi', False))
+
+    def test_back_after_a_retry_without_a_network(self):
+        t = self.tablet()
+        server, sent = self.server(t)
+        server.options['assembly']['preflight'] = mock.Mock(side_effect=RuntimeError('no kernel'))
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='macos'), dict(action='default_account'),
+                 dict(action='confirm'))
+        self.assertEqual(json.loads(sent[-1])['step'], 'check')
+        server.online = lambda: False
+        self.act(server, dict(action='back'))   # Retry
+        self.assertEqual(json.loads(sent[-1])['screen'], 'wifi')
+        with mock.patch.dict(os.environ), mock.patch.object(server, 'piano_net'):
+            self.act(server, dict(action='wifi_connect', ssid='home'))
+        shown = []
+        while len(server.history) > 1:
+            shown.append(json.loads(sent[-1])['screen'])
+            self.act(server, dict(action='back'))
+        self.assertEqual(shown, ['confirm', 'wifi', 'account', 'layouts'])
+
+    def test_a_tap_made_on_the_screen_before_does_nothing(self):
+        server, sent = self.server(self.tablet())
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='macos'), dict(action='default_account'))
+        self.assertEqual(json.loads(sent[-1])['screen'], 'confirm')
+        count = len(sent)
+        with mock.patch.object(server, 'piano_net', side_effect=AssertionError('the network was touched')):
+            self.act(server, dict(action='wifi_scan'), dict(action='wifi_connect', ssid='home'), dict(action='check_update'),
+                     dict(action='mode', value='restore-android'))
+        self.assertEqual((len(sent), server.mode), (count, 'install'))
 
     def test_same_system_update_reuses_only_the_download_directory(self):
         t = self.installed()

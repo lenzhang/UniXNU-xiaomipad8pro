@@ -217,6 +217,8 @@ class Server(tablet.Events, Network):
         return dict(version_to=self.target_release['version']) if self.mode == 'update-installer' and self.target_release else {}
 
     def send(self, message, remember=True):
+        if message['screen'] == 'wifi':   # from the history too: once a run has begun, nothing leads back to the choices before it
+            message['can_back'] = self.worker is None
         with self.lock:
             self.send_line(json.dumps(message | self.other_version(message['screen']), separators=(',', ':')))
         self.problem = message if message['screen'] == 'error' else None
@@ -933,7 +935,7 @@ class Server(tablet.Events, Network):
                 if self.esp.get('default') != target:
                     raise RuntimeError('Could not verify the default system on the ESP')
                 self.send(self.welcome(saved=True))
-        elif kind == 'check_update':
+        elif kind == 'check_update' and screen == 'welcome':
             self.mode = 'check-update'
             self.change = self.target_release = None
             if self.online():
@@ -945,7 +947,7 @@ class Server(tablet.Events, Network):
             # then back here; the check runs again on its own once a network is chosen.
             self.mode = 'check-update'
             self.send(self.wifi(networks=self.scan()))
-        elif kind == 'mode':
+        elif kind == 'mode' and screen == 'welcome':
             self.mode = action['value']
             self.change = self.target_release = None
             self.account = {}
@@ -976,9 +978,9 @@ class Server(tablet.Events, Network):
             # Back from the next screen shows the fields, not a fault that has been corrected.
             self.history[-1] = dict(screen='account', error=None)
             self.send(self.wifi(networks=self.scan()) if self.needs_network() and not self.online() else self.confirm())
-        elif kind == 'wifi_scan':
+        elif kind == 'wifi_scan' and screen == 'wifi':
             self.send(self.wifi(networks=self.scan()))
-        elif kind == 'wifi_connect':
+        elif kind == 'wifi_connect' and screen == 'wifi':
             self.connect(action['ssid'], action.get('psk', ''), action.get('proxy', ''))
         elif kind == 'toggle_shared' and screen == 'confirm':
             if self.shared_policy and self.shared_policy.get('can_merge'):
@@ -1021,6 +1023,7 @@ class Server(tablet.Events, Network):
                 self.change = self.probe.new_macos()   # none is left once the new system was committed
                 self.esp = self.probe.read_esp()
             if self.needs_network() and not self.online():
+                self.history.pop()   # the confirmation, which follows the Wi-Fi screen
                 self.send(self.wifi(networks=self.scan()))
             else:
                 self.send(self.confirm())

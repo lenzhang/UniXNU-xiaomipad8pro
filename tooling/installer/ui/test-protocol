@@ -145,11 +145,14 @@ def main():
         # a, shift, S, shift, s, backspace, d; in the proxy 1, symbols, :, 2; back in the password, backspace
         key(2, 357), key(3, 412), key(2, 692), key(3, 412), key(2, 692), key(3, 2980), key(2, 1026),
         PROXY, key(0, 340), key(4, 442), key(2, 3050), key(0, 641), {'tap': '显示'}, PASSWORD, key(3, 3050),
-        {'tap': '连接'}, dict(wifi, connecting='Home-5G', error=None),
+        {'tap': '连接'},
+        # While it connects, no tap sends anything or clears the password.
+        dict(wifi, connecting='Home-5G', error=None), {'tap': '返回'}, {'tap': '刷新'}, {'tap': '咖啡馆 Wi‑Fi'}, {'tap': '连接'}, {'key': '\n'},
+        dict(wifi, error='timeout'), {'tap': '连接'}, dict(wifi, connecting='Home-5G', error=None),
         # Physical keyboard typing into Wi-Fi password and open Wi-Fi one-tap connect.
         dict(wifi, error=None), {'tap': 'Home-5G'}, {'key': 'abc\bd\n'},
         dict(wifi, error=None), {'tap': '咖啡馆 Wi‑Fi'}, {'tap': '开放网络，无需输入密码'}, {'tap': '连接'},
-        wifi, dict(wifi, error='dhcp'),
+        wifi, {'tap': '返回'}, dict(wifi, error='dhcp'),
         dict(wifi, error='timeout'), dict(wifi, error='dns'), dict(wifi, error='proxy'), dict(wifi, networks=[]),
         *reserved, first['confirm'], {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
         next(m for m in reserved if 'windows' in m['reserved'] and m['screen'] == 'confirm'),
@@ -234,9 +237,9 @@ def main():
         {'action': 'layout', 'id': 'android-macos', 'region': 'zh_CN'}, {'action': 'layout', 'id': 'macos', 'region': 'zh_CN', 'sizes': {'shared': 4}},
         {'action': 'account', 'user': 'a', 'password': '1', 'confirm': '1'}, {'action': 'default_account'},
         {'action': 'account', 'user': 'leo', 'password': 'pw124', 'confirm': 'pw124'},
-        {'action': 'wifi_scan'}, {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'},
+        {'action': 'wifi_scan'}, *[{'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'}] * 2,
         {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aSabd', 'proxy': '1:2'},
-        {'action': 'wifi_connect', 'ssid': '咖啡馆 Wi‑Fi', 'psk': '', 'proxy': '1:2'},
+        {'action': 'wifi_connect', 'ssid': '咖啡馆 Wi‑Fi', 'psk': '', 'proxy': '1:2'}, {'action': 'back'},
         {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
         {'action': 'reboot'}, {'action': 'reboot'}, {'action': 'mode', 'value': 'update'}, {'action': 'reboot'},
         {'action': 'reboot'}, {'action': 'reboot'},
@@ -246,6 +249,10 @@ def main():
     ]
     if run.returncode or got != want:
         sys.exit(f'exit {run.returncode}\n{run.stderr}\ngot  {got}\nwant {want}')
+    check = subprocess.run(command, input=json.dumps(dict(wifi, can_back=False), ensure_ascii=False) + '\n{"tap":"返回"}\n', text=True,
+                           capture_output=True)
+    if check.returncode != 3:
+        sys.exit(f'Back once an installation has begun: exit {check.returncode}\n{check.stderr}')
     # Open Wi-Fi must hide the password field and touch keyboard until the proxy field is tapped.
     for label in ('密码', '显示'):
         check = subprocess.run(command, input=f'{json.dumps(wifi, ensure_ascii=False)}\n{json.dumps({"tap": "咖啡馆 Wi‑Fi"}, ensure_ascii=False)}\n'
@@ -280,7 +287,7 @@ def main():
         # Enter on a fresh error page never sends the log.
         errors[2], {'keycode': 'enter'}, errors[2], {'keycode': 'up'}, {'keycode': 'enter'},
         errors[0], {'keycode': 'down'}, {'keycode': 'enter'},
-        dict(wifi, error=None), {'keycode': 'tab'}, {'keycode': 'tab'}, {'keycode': 'tab'}, {'keycode': 'tab'},
+        dict(wifi, error=None), {'keycode': 'tab'}, {'keycode': 'tab'}, {'keycode': 'tab'}, {'keycode': 'tab'}, {'keycode': 'tab'},
         {'keycode': 'enter'}, {'key': 'secret\n'},
     ]
     kbd_run = subprocess.run(command, input='\n'.join(json.dumps(x, ensure_ascii=False) for x in kbd_feed) + '\n',
