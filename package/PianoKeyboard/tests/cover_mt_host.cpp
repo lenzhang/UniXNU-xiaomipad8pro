@@ -85,6 +85,8 @@ static void testLegacyFallbackByteIdentical()
   const auto one = contacts(0, 1, {{1, 1600, 800}});
   CHECK(taps.i2cRead(packet({one}), 3000));
   CHECK(taps.i2cRead(packet({kLift}), 3120));   // 120 ms, no travel: a tap
+  CHECK(taps.pointer.empty());                   // W-618: its click waits kTapHoldMs for a two-finger touch
+  CHECK(taps.i2cRead(packet({kLift}), 3140));    // the hold is over: the click goes out
   CHECK((taps.pointer == std::vector<PointerReport>{{1, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0}}));
   CHECK(taps.mt.empty());
 }
