@@ -67,6 +67,7 @@ uint64_t piano_video_direct_dbuf_unavailable = 0;
 uint64_t piano_video_direct_missing_destination = 0;
 // machdep.piano_video_vt_state: what happened to every decoder request, independent of the kernel log.
 void piano_video_vt_report(char *text, unsigned long size);
+void piano_video_encoder_refusals(char *text, unsigned long size);
 bool piano_video_vt_timing_init();
 void piano_video_vt_timing_report(char *text, unsigned long size);
 }
@@ -2427,6 +2428,7 @@ void piano_video_vt_report(char *text,unsigned long size){
     if(count)snprintf(text+used,size-used,"cpu-copy-reason %s %llu\n",copyReasonName(CopyReason(i)),count);
   }
 }
+void piano_video_encoder_refusals(char *text,unsigned long size){encoder::refusals.report(text,size);}
 void droidvm_vthost_uuid_removed(void *host,const uint8_t *uuid){
   auto *c=static_cast<Client *>(host);
   if(!c)return;

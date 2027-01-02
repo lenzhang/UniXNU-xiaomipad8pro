@@ -757,7 +757,8 @@ inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 24
   return s.format == format && (format == enc::k420v || format == enc::k420f || ten) &&
     biPlanarSurface(s,width,height,ten);
 }
-// An encoder source. Validate the complete active layout before mapping pixels.
+// An encoder source. Validate the complete active layout before mapping pixels. The size is the one the application asked for, which
+// may be odd: the coded picture then leaves out the last column or row (docs/drivers/video.md section 21).
 inline bool encoderSurface(const Surface &v, uint32_t width, uint32_t height, bool tenBit) {
   if (!allocationBounds(v)) return false;
   const auto &y = v.plane[0];
@@ -785,7 +786,7 @@ inline bool encoderSurface(const Surface &v, uint32_t width, uint32_t height, bo
     enc::InputPlane planes[3];
     for (unsigned i = 0; i < 3; ++i) {
       const auto &p = v.plane[i];
-      if (p.width != (i ? width / 2 : width) || p.height != (i ? height / 2 : height) ||
+      if (p.width != (i ? enc::chromaSamples(width) : width) || p.height != (i ? enc::chromaSamples(height) : height) ||
           p.nonlinear || p.bytesPerElement != 1) return false;
       planes[i] = {p.offset, p.stride};
     }

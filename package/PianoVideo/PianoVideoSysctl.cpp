@@ -46,6 +46,7 @@ bool piano_video_vt_timing_init();
 void piano_video_vt_timing_report(char *, unsigned long);
 void piano_video_latency_report(char *, unsigned long);
 void piano_video_vt_report(char *text, unsigned long size);
+void piano_video_encoder_refusals(char *text, unsigned long size);   // appended, a line for each kind of refusal there was
 // The video clock (PianoVideo.cpp): the operating point the core runs and its counters, the thermal cap on it (-1 none, else the
 // OPP it allows), the lowers the cap made and the evaluations of its own triggers, appended to the text above.
 void piano_video_clock_report(char *text, unsigned long size);
@@ -185,12 +186,13 @@ int vtStateHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
   using Trace = pianovideo::session::CompletionTrace;
-  constexpr size_t size = 4096 + (Trace::Recent + Trace::Opening) * 320;
+  constexpr size_t refusals = 16 * 160, size = 4096 + refusals + (Trace::Recent + Trace::Opening) * 320;
   if (!req->oldptr) return SYSCTL_OUT(req, nullptr, size);
   auto *text = static_cast<char *>(IOMallocData(size));
   if (!text) return ENOMEM;
   piano_video_vt_report(text, 4096);
   piano_video_clock_report(text, 4096);
+  piano_video_encoder_refusals(text, 4096 + refusals);
   piano_video_completion_report(text, size);
   const int rc = SYSCTL_OUT(req, text, strnlen(text, size) + 1);
   IOFreeData(text, size);

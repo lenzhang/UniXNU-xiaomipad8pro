@@ -5,6 +5,7 @@
 // tablet's (GitHub #65, docs/drivers/video.md section 21). The bundle encodes nothing. Info.plist gives VideoToolbox the names of
 // Apple's two hardware encoders, and the one function behind them hands back the encoder PianoVideo publishes, which VideoToolbox
 // lists as "paravirtualized:<name>". Apple's own record of these names needs Apple's encoder in the IORegistry, so it is dropped here.
+// Version 2: of two records with one name the registry keeps the higher version, and the earlier one, Apple's, when they are equal.
 // Rating -1: VideoToolbox never picks a record by itself, only by name.
 #include <VideoToolbox/VideoToolbox.h>
 

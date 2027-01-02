@@ -835,6 +835,9 @@ type, quantiser and reference pictures of every frame themselves.
 - *Which encoder they open.* In a virtual Mac the `paravirtualized:` one, and VideoProcessing knows a virtual Mac by `compatible` of
   `/arm-io` beginning with `arm-io,vmapple`. Our device tree gives that node no `compatible`, so `publishGuestBus` sets `arm-io,vmapple` at
   run time, just before the VideoToolbox service appears, and only when the node has none. The device tree of the boot stays as it is.
+- *What comes with every H.264 frame.* A map of quantisers, `UserQpMap`, 16 bytes for each macroblock: 130560 bytes at 1920x1080 (measured
+  on a Mac; HEVC has none). We do not use it, but the other options are in the same property list. Our reader took lists of 16 KiB at most,
+  so on tablet 1 (2027-01-03) every H.264 frame failed with -12902 while HEVC worked. The list now has only the message's own limit.
 - *Who else reads it.* In the whole shared cache of macOS 27.2.1 only VideoProcessing has the string. Of the kexts only AppleVirtualPlatform
   has it, and it matches the whole string `arm-io,vmapple1`, which ours is not.
 - *What our encoder does for it.* `EnableUserRefForFacetime` turns the firmware's rate control off (one key frame, then only what the app asks
@@ -849,12 +852,25 @@ type, quantiser and reference pictures of every frame themselves.
 process) leads the two names without the prefix, `ave.avc` and `ave.hevc`, to the same encoder. It encodes nothing. Both have rating -1:
 VideoToolbox takes them only by name, so an app that asks for nothing special gets the encoder exactly as before.
 
+- *Version 2.* Apple's AppleVideoEncoder.bundle has records with the same names and version 1, and its folder is read first. CoreMedia's
+  registry puts a higher version in front and drops an equal one (`_figRegistryAddResultItem`, 27.3). Ours had version 1 at first and was
+  never asked: -12908 on tablet 1, with no word in the log. `test-stage.py` compares the two.
+
 - *Why it is accepted.* VideoToolbox takes an encoder bundle only when its signature satisfies `anchor apple` (or an Apple certificate).
   Security's rule for that is also true for code whose CDHash is in the trust cache (AMFI call 95; `reqinterp.cpp`, `inTrustCache`), and
   `stage.py` puts both slices there. A stock Mac ignores the bundle. The service's sandbox profile permits that call.
 
 **Key frames an app asks for.** `kVTEncodeFrameOptionKey_ForceKeyFrame` is the string `EncoderForceKeyframe`. Our encoder looked for
 `ForceKeyFrame` and so never saw the wish: a viewer who joined late or lost a packet waited for the next regular key frame. Corrected.
+
+**Odd sizes.** A Mac's encoder asks for pictures of the size the app named, 1401x935, and codes the even one below it, 1400x934 (measured).
+Ours asked for 1400x934, got the app's picture of 1401x935 anyway, and refused it with -12902. It now asks as a Mac's does and leaves out the
+last column and row.
+
+**What was refused.** `machdep.piano_video_vt_state` has one line for each kind of refusal, and none when there was none:
+`encoder-refused <message> <setting or cause> status <code> count <n> pid <pid>`. The message is the one between VideoToolbox and the driver:
+`eset` a property set, `ecop` one read, `efrm` a frame (its options, its references or its picture), `+enc` and `esta` the start.
+`vtenc-probe --asks` prints these lines when an ask fails.
 
 **What is not there.** More than two long-term pictures or layers. Sizes below 128x128 (H.264) and 96x96 (HEVC) go to the software encoder; a
 Mac's hardware takes 64x64. The OPPO project appends a filler NAL of 1024 bytes to each picture, because its rate control refused samples
@@ -863,7 +879,10 @@ with -12703 without it; OnePlus needs none, and neither do we until a tablet sho
 **Evidence.** On a Mac with "running in a guest" answered yes and our names in the list, -12902, -12908 and the order of the bundle's
 arguments came back; the bundle built from this source was loaded there with 27.3's scan option. Low latency over our encoder is proven by the
 sister projects on their tablets (by their own account) and by host tests here: the kernel side gets the option lists of a low latency session
-and answers with the samples and the list of pictures. Apple's rate control itself has not met our encoder yet. **Pending on a tablet.**
+and answers with the samples and the list of pictures. Apple's rate control was also run on a Mac with our reader of its options, our choice
+of references and our list of pictures put in place of its encoder's: 120 of 120 frames with H.264 and HEVC, with one layer and with two;
+with the limit of 16 KiB put back, every H.264 frame failed with the tablet's error. On tablet 1 (2027-01-03, v1.3.12-rc8) the plain
+questions, 1400x934, key frames and HEVC low latency passed. **H.264 low latency, Apple's names and odd sizes are pending on a tablet.**
 
 **Tablet row.** `vtenc-probe --asks` asks in 28 ways, four frames each with the third asked for as a key frame, and prints
 `VTENC result PASS` only when every one gets a Mac's answer: the encoder, the size, all four frames, key frames exactly at one and three.

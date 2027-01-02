@@ -67,12 +67,12 @@ constexpr bool bgraInputFits(InputPlane plane, uint32_t width, uint32_t height, 
 
 constexpr bool planarInputFits(const InputPlane (&planes)[3], uint32_t width, uint32_t height, uint64_t size)
 {
-  if (!valid420Dimensions(width, height)) return false;
+  if (!width || !height) return false;
   uint64_t ends[3]{};
   for (unsigned i = 0; i < 3; ++i) {
     const auto [offset, stride] = planes[i];
-    const uint32_t rows = i ? height / 2 : height;
-    const uint32_t rowBytes = i ? width / 2 : width;
+    const uint32_t rows = i ? chromaSamples(height) : height;
+    const uint32_t rowBytes = i ? chromaSamples(width) : width;
     if (!planeFits(offset, stride, rows, rowBytes, size)) return false;
     ends[i] = offset + (rows - 1) * stride + rowBytes;
     for (unsigned j = 0; j < i; ++j)

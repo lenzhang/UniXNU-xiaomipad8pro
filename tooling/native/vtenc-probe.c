@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <time.h>
 
 static void line(const char *key, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -421,6 +422,18 @@ static bool ask(const char *question, bool hevc, int w, int h, OSType fmt, CFStr
   return good;
 }
 
+// What the kernel's side says it refused, a line for each (machdep.piano_video_vt_state; a Mac has none).
+static void refusals(void)
+{
+  size_t size = 0;
+  if (sysctlbyname("machdep.piano_video_vt_state", NULL, &size, NULL, 0)) return;
+  char *text = calloc(1, size + 1);
+  if (text && !sysctlbyname("machdep.piano_video_vt_state", text, &size, NULL, 0))
+    for (char *at = strtok(text, "\n"); at; at = strtok(NULL, "\n"))
+      if (!strncmp(at, "encoder-refused ", 16)) line("kernel", "%s", at);
+  free(text);
+}
+
 static int asks(void)
 {
   const CFStringRef need = kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
@@ -453,6 +466,7 @@ static int asks(void)
       good += ask(rows[i].question, hevc, rows[i].w, rows[i].h, rows[i].fmt, rows[i].key1, rows[i].value1, rows[i].key2, rows[i].id, rows[i].hardware);
     CFRelease(hwName);
   }
+  if (good != all) refusals();
   line("result", "%s %d of %d asks answered as a Mac answers them", good == all ? "PASS" : "FAIL", good, all);
   return good == all ? 0 : 1;
 }

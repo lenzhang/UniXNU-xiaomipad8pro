@@ -105,6 +105,8 @@ struct Time {
 
 // Flat property lists only. Bound object and reference counts and constrain
 // every read to its own object, including lists with unordered offsets.
+// The list's length is the message's, which the transport has bounded: macOS's low-latency rate control puts a map with 16 bytes for
+// each macroblock (UserQpMap) into the options of every H.264 frame, 130560 bytes at 1920x1080.
 class PropertyList {
   const uint8_t *bytes = nullptr;
   uint32_t table = 0, count = 0, offsetWidth = 0, refWidth = 0;
@@ -143,7 +145,7 @@ class PropertyList {
 public:
   unsigned top = 0;
   explicit PropertyList(Param p) {
-    if (p.size < 42 || p.size > MessageLimit || memcmp(p.value, "bplist00", 8)) return;
+    if (p.size < 42 || memcmp(p.value, "bplist00", 8)) return;
     const auto *trailer = p.value + p.size - 32;
     offsetWidth = trailer[6];
     refWidth = trailer[7];

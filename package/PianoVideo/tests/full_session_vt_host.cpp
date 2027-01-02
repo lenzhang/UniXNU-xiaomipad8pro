@@ -203,6 +203,7 @@ bool pageCopy(bool src10, bool dst10)
   if (!vtcontract::encoderSurface(view, w, h, dst10)) return false;
   encoder::EncoderSession s{};
   assert(s.geometry.configure(w,h,enc::CodecEncodeHevc,enc::RcVbrCfr,dst10));
+  s.sourceWidth = w; s.sourceHeight = h;
   Bytes expected(s.geometry.rawBytes, 0xcd), raw(expected.size(), 0xef);
   s.raw = expected.data();
   assert(s.stageSource(view, pixels.data()+prefix));
@@ -258,6 +259,7 @@ bool padded(uint32_t w, uint32_t h, bool src10, bool dst10)
   if (!valid()) return false;
   encoder::EncoderSession s{};
   assert(s.geometry.configure(w,h,enc::CodecEncodeHevc,enc::RcVbrCfr,dst10));
+  s.sourceWidth = w; s.sourceHeight = h;
   const auto &g = s.geometry;
   Bytes raw(g.rawBytes + 1, 0xcd);
   s.raw = raw.data();

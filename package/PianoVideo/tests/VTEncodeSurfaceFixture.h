@@ -108,12 +108,13 @@ struct EncoderSurfaceFixture {
   }
 
   void checkRaw(const uint8_t *raw, const pianovideo::enc::Geometry &g, bool fullRange = false) const {
-    assert(g.width == width && g.height == height);
+    // The encoder leaves out an odd last column and row; the copy alone takes odd pictures whole.
+    assert((g.width == width || g.width == (width & ~1u)) && (g.height == height || g.height == (height & ~1u)));
     for (unsigned p = 0; p < 2; ++p) {
       const auto *dst = raw + (p ? g.uvOffset : 0);
       const size_t sampleBytes = g.tenBit ? 2 : 1;
-      const size_t activeBytes = (p ? (size_t(width) + 1) / 2 * 2 : width) * sampleBytes;
-      for (size_t row = 0; row < rows(p); ++row) {
+      const size_t activeBytes = (p ? (size_t(g.width) + 1) / 2 * 2 : g.width) * sampleBytes, activeRows = p ? (g.height + 1) / 2 : g.height;
+      for (size_t row = 0; row < activeRows; ++row) {
         for (size_t x = 0; x < activeBytes; ++x) {
           uint8_t expected = uint8_t(17 * p + 11 * row + 3 * x);
           if (planeCount == 2 && pianovideo::enc::isP010(format) != g.tenBit)
@@ -136,7 +137,7 @@ struct EncoderSurfaceFixture {
         assert(std::all_of(dst + row * g.stride + activeBytes, dst + (row + 1) * g.stride,
                            [](uint8_t b) { return b == 0; }));
       }
-      assert(std::all_of(dst + rows(p) * g.stride, raw + (p ? g.rawBytes : g.uvOffset),
+      assert(std::all_of(dst + activeRows * g.stride, raw + (p ? g.rawBytes : g.uvOffset),
                          [](uint8_t b) { return b == 0; }));
     }
   }

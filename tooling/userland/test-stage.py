@@ -259,6 +259,12 @@ def manifest_tests(tmp):
           all(r['CMFactoryFunction'] == 'PianoVideoEncoderCreate' and r['CMMatchingInfo']['VTRating'] == -1 for r in records.values()) and
           all(records[n]['CMMatchingInfo'].get('VTIsHardwareAccelerated') is True for n in published),
           "the bundle has the driver's two names, taken by name only")
+    # VideoToolbox's registry drops a record whose name it has with the same version, and it reads Apple's folder first.
+    apple = Path('/System/Library/Video/Plug-Ins/AppleVideoEncoder.bundle/Contents/Info.plist')
+    theirs = {r['CMClassImplementationID'].removeprefix('com.apple.videotoolbox.videoencoder.'): r['CMClassImplementationVersion']
+              for r in plistlib.loads(apple.read_bytes())['CMClassImplementations']} if apple.exists() else {}
+    check(all(records[n]['CMClassImplementationVersion'] > theirs.get(n, 1) for n in published),
+          f"the bundle's records are newer than Apple's of the same names ({theirs})")
     # A kit without the unit: the login rule is the stock one again before the plugin goes, and the plugin stays if that fails.
     other = dict(plan, units=[names['piano-job-lists']])
     other_stage = write_tree(tmp / 'unlock-without', stage.staging_tree(other, stage.build_all(other, tmp)))

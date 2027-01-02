@@ -34,7 +34,7 @@
 			<key>CMClassImplementationName</key>
 			<string>PianoVideo behind com.apple.videotoolbox.videoencoder.ave.avc</string>
 			<key>CMClassImplementationVersion</key>
-			<integer>1</integer>
+			<integer>2</integer>
 			<key>CMExecutableArchitectures</key>
 			<array>
 				<string>arm64e</string>
@@ -66,7 +66,7 @@
 			<key>CMClassImplementationName</key>
 			<string>PianoVideo behind com.apple.videotoolbox.videoencoder.ave.hevc</string>
 			<key>CMClassImplementationVersion</key>
-			<integer>1</integer>
+			<integer>2</integer>
 			<key>CMExecutableArchitectures</key>
 			<array>
 				<string>arm64e</string>

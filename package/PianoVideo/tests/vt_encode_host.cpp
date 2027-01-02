@@ -527,7 +527,7 @@ struct Harness {
     put32(dimensions.data()+4, height);
     parameter(b, cc(",vdi"), cc("=wxh"), dimensions);
     assert(!send(b));
-    expectAttributes(width & ~1u, height & ~1u, tenBit, true);
+    expectAttributes(width, height, tenBit, true);
     expect(cc("esta"), 0);
   }
   void expectAttributes(uint32_t width, uint32_t height, bool tenBit, bool starting = false) {
@@ -1595,8 +1595,14 @@ void directIOSurfaceSize(unsigned width, unsigned height) {
   }
 }
 
-// An odd size becomes the even one below it, as on a Mac (measured there: 1401x935 gives a 1400x934 stream). VideoToolbox hands over
-// pictures of the size the attributes name.
+std::string refusedByEncoder() {
+  char text[4096] = {};
+  piano_video_encoder_refusals(text, sizeof text);
+  return text;
+}
+
+// An odd size becomes the even one below it, as on a Mac (measured there: a session of 1401x935 asks for pictures of 1401x935 and
+// gives a 1400x934 stream).
 void oddSize() {
   for (const auto [width, height] : {std::pair{1401u, 935u}, {1401u, 934u}, {1400u, 935u}}) {
     iris.args = Enabled;
@@ -1604,12 +1610,37 @@ void oddSize() {
     h.create(false, nullptr, width, height);
     h.control(cc("epfr"), 0);
     assert(iris.preparedGeometry.width == 1400 && iris.preparedGeometry.height == 934);
-    const EncoderSurfaceFixture pixels(1400, 934, enc::k420v, 128, false, false, &iris.preparedGeometry);
+    const EncoderSurfaceFixture pixels(width, height, enc::k420v, 128);
     paddedSource = &pixels;
     assert(!h.send(h.frame(), SurfaceID));
     h.expect(cc("efrm"), 0);
     const auto [id, sample] = h.emission(0, true);
     assert(!sample.empty() && !h.ack(id));
+    h.close();
+  }
+  // The application's own pictures have the odd size, in every format.
+  for (const auto format : {enc::k420v, enc::k420f, enc::kf420, enc::kBgra}) {
+    iris.args = Enabled;
+    Harness h;
+    h.create(false, nullptr, 1401, 935);
+    const EncoderSurfaceFixture pixels(1401, 935, format, 128);
+    paddedSource = &pixels;
+    assert(!h.send(h.frame(), SurfaceID));
+    h.expect(cc("efrm"), 0);
+    const auto [id, sample] = h.emission(0, true);
+    assert(!sample.empty() && !h.ack(id));
+    h.close();
+  }
+  // A picture of another size is refused, and the state says which.
+  {
+    iris.args = Enabled;
+    Harness h;
+    h.create(false, nullptr, 1401, 935);
+    const EncoderSurfaceFixture pixels(1400, 934, enc::kBgra, 128);
+    paddedSource = &pixels;
+    assert(!h.send(h.frame(), SurfaceID));
+    h.expect(cc("efrm"), vtencode::Parameter);
+    assert(refusedByEncoder().find("encoder-refused efrm surface BGRA 1400x934 for 1401x935 status -12902 count 1 pid ") != std::string::npos);
     h.close();
   }
   paddedSource = nullptr;
@@ -1651,9 +1682,34 @@ Pictures reportedPictures(const Bytes &bytes)
   return out;
 }
 
+// The list with the string `name` replaced by `size` bytes of data, as CoreFoundation writes them: our own writer's lists are short.
+Bytes withData(const Bytes &list, std::string_view name, uint32_t size)
+{
+  const auto *trailer = list.data() + list.size() - 32;
+  assert(trailer[6] == 2);
+  const auto table = size_t(be64(trailer + 24)), count = size_t(be64(trailer + 8));
+  const auto at = size_t(std::search(list.begin(), list.end(), name.begin(), name.end()) - list.begin()) - 1;
+  Bytes out(list.begin(), list.begin() + at);
+  for (const uint32_t b : {0x4fu, 0x12u, size >> 24, size >> 16, size >> 8, size}) out.push_back(uint8_t(b));
+  out.insert(out.end(), size, 0x40);
+  out.insert(out.end(), list.begin() + at + 1 + name.size(), list.begin() + table);
+  const uint32_t moved = uint32_t(out.size() - table);
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t offset = be16(list.data() + table + 2 * i);
+    if (offset > at) offset += moved;
+    out.resize(out.size() + 4);
+    put32(out.data() + out.size() - 4, offset);
+  }
+  out.insert(out.end(), trailer, trailer + 32);
+  out[out.size() - 26] = 4;
+  put32(out.data() + out.size() - 4, uint32_t(table + moved));
+  return out;
+}
+
+using Set = std::initializer_list<std::pair<const char *, int64_t>>;
 struct PictureSet { int64_t index = -1; std::vector<int> back; };   // one of the sequence, or how far back each picture is
 Bytes frameOptionList(std::initializer_list<std::pair<const char *, int64_t>> set, std::initializer_list<int64_t> refs,
-                      const PictureSet &held = {})
+                      const PictureSet &held = {}, uint32_t qpMapBytes = 0)
 {
   Plist p;
   int k[12], v[12], l0[6];
@@ -1681,7 +1737,9 @@ Bytes frameOptionList(std::initializer_list<std::pair<const char *, int64_t>> se
     const int name = p.string("RPSData"), data = p.dict(sk, sv, 3);
     k[n] = p.string("RPSInfo"); v[n++] = p.dict(&name, &data, 1);
   }
-  return plistBytes(p, p.dict(k, v, n));
+  if (qpMapBytes) { k[n] = p.string("UserQpMap"); v[n++] = p.string("the map"); }
+  const auto list = plistBytes(p, p.dict(k, v, n));
+  return qpMapBytes ? withData(list, "the map", qpMapBytes) : list;
 }
 
 void referencePictures()
@@ -1812,16 +1870,21 @@ void lowLatencySession()
       return reportedPictures(sample);
     };
     iris.lastControls.clear();
+    // For H.264 the rate control sends a map with 16 bytes for each macroblock in every frame (measured on a Mac: 130560 bytes at
+    // 1920x1080, none for HEVC). The quantisers in it are not used, the options beside it are.
+    const uint32_t map = hevc ? 0 : 130560;
+    const auto frameOptionList = [&](auto set, std::initializer_list<int64_t> refs) { return ::frameOptionList(set, refs, {}, map); };
     const std::pair<const char *, int64_t> idr{"UserFrameType", 3}, p{"UserFrameType", 1}, attach{"AttachDPB", 1};
-    assert((coded(frameOptionList({idr, attach, {"SliceQP", 30}}, {})) == Pictures{{0, 1}}));
+    assert((coded(frameOptionList(Set{idr, attach, {"SliceQP", 30}}, {})) == Pictures{{0, 1}}));
     const auto &settings = iris.preparedSettings;
     assert(settings.rc == enc::RcOff && settings.gop == enc::kClientGop && settings.ltrCount == 2 && !settings.layers);
     assert(iris.preparedGeometry.stage == enc::Stage1 && (!hevc || settings.level == 12));
-    assert((coded(frameOptionList({p, attach, {"SliceQP", 31}, {"MarkCurrentFrameAsLTR", 1}}, {0})) == Pictures{{1, 2}, {0, 1}}));
-    assert(coded(frameOptionList({p, {"SliceQP", 32}}, {1})).empty());   // a list only where one is asked for
-    send(frameOptionList({p, attach}, {0}));                             // frame 0 is gone after frame 1
+    assert((coded(frameOptionList(Set{p, attach, {"SliceQP", 31}, {"MarkCurrentFrameAsLTR", 1}}, {0})) == Pictures{{1, 2}, {0, 1}}));
+    assert(coded(frameOptionList(Set{p, {"SliceQP", 32}}, {1})).empty());   // a list only where one is asked for
+    send(frameOptionList(Set{p, attach}, {0}));                             // frame 0 is gone after frame 1
     h.expect(cc("efrm"), vtencode::Parameter);
-    assert((coded(frameOptionList({p, attach}, {1})) == Pictures{{3, 1}, {1, 2}, {2, 1}, {0, 1}}));
+    assert(refusedByEncoder().find("encoder-refused efrm picture to predict from is gone status -12902 count ") != std::string::npos);
+    assert((coded(frameOptionList(Set{p, attach}, {1})) == Pictures{{3, 1}, {1, 2}, {2, 1}, {0, 1}}));
     const auto &c = iris.lastControls;
     assert(c.size() == 4 && c[0].key && !c[1].key && !c[2].key && c[0].qp == 30 && c[1].qp == 31 && c[2].qp == 32);
     assert(c[0].markLtr == -1 && c[1].markLtr == 0 && !c[2].useLtr && c[3].useLtr == 1);

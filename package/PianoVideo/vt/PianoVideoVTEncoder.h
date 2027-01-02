@@ -13,6 +13,46 @@ namespace encoder {
 using namespace pianovideo;
 using namespace pianovideo::vtencode;
 
+// What the encoder refused lately, for machdep.piano_video_vt_state: VideoToolbox makes one status of very different causes, and a
+// rate control of Apple's goes on or gives up without a word about it. One entry for each message type, name and status.
+class Refusals {
+  struct Entry { uint32_t type = 0, count = 0, turn = 0; int status = 0, pid = 0; char name[48] = {}, value[48] = {}; };
+  Entry entries[16];
+  uint32_t turn = 0;
+  bool busy = false;
+  bool enter() { return !__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE); }
+  void leave() { __atomic_clear(&busy, __ATOMIC_RELEASE); }
+public:
+  void note(uint32_t type, int status, int pid, const char *name, const char *value) {
+    if (!enter()) return;   // another session is writing: one note less, never a wait under a session's lock
+    Entry *at = entries;
+    for (auto &e : entries) {
+      if (e.type == type && e.status == status && !strncmp(e.name, name, sizeof e.name - 1)) { at = &e; break; }
+      if (e.turn < at->turn) at = &e;   // else the one not seen for the longest time
+    }
+    if (at->type != type || at->status != status || strncmp(at->name, name, sizeof at->name - 1)) *at = {};
+    at->type = type;
+    at->status = status;
+    at->pid = pid;
+    at->turn = ++turn;
+    ++at->count;
+    snprintf(at->name, sizeof at->name, "%s", name);
+    snprintf(at->value, sizeof at->value, "%s", value);
+    leave();
+  }
+  void report(char *text, unsigned long size) {
+    if (!enter()) return;
+    for (const auto &e : entries) {
+      const unsigned long used = strlen(text);
+      if (!e.count || used + 1 >= size) continue;
+      snprintf(text + used, size - used, "encoder-refused %c%c%c%c%s%s%s%s status %d count %u pid %d\n", char(e.type >> 24), char(e.type >> 16),
+               char(e.type >> 8), char(e.type), *e.name ? " " : "", e.name, *e.value ? " = " : "", e.value, e.status, e.count, e.pid);
+    }
+    leave();
+  }
+};
+static Refusals refusals;
+
 struct EncoderSession {
   Client *client;
   EncoderSession *next = nullptr;   // the client's other sessions, newest first (Client::encoderSession)
@@ -26,6 +66,7 @@ struct EncoderSession {
   Hints hints;
   uint64_t estaRequest = 0, epbaRequest = 0;
   enc::Geometry geometry;
+  uint32_t sourceWidth = 0, sourceHeight = 0;   // the size the application asked for, which its pictures have; the coded one is even
   uint32_t sid = 0;
   uint64_t serial = 0;
   uint8_t *raw = nullptr, *annexB = nullptr, *sampleData = nullptr, *fragmentData = nullptr, *codecConfig = nullptr;
@@ -130,20 +171,25 @@ struct EncoderSession {
   }
   // Name each refused setting once: this is where a sender asks for something the encoder does not have.
   void noteRefusal(const char *key, unsigned index, const PropertyList &list, unsigned value, int status) {
-    if (index < PropertyCount ? refusedKeys >> index & 1 : unknownKeys >= 8) return;
-    if (index < PropertyCount) refusedKeys |= 1u << index;
-    else ++unknownKeys;
     char name[80], text[48];
     const auto printable = [](char *s) { for (; *s; ++s) if (*s < 32 || *s == 127) *s = '?'; };
     snprintf(name, sizeof name, "%s", key);
     if (!list.string(value, text, sizeof text)) text[0] = 0;
     printable(name);
     printable(text);
+    refusals.note(cc("eset"), status, client->pid, name, text);
+    if (index < PropertyCount ? refusedKeys >> index & 1 : unknownKeys >= 8) return;
+    if (index < PropertyCount) refusedKeys |= 1u << index;
+    else ++unknownKeys;
     IOLog("PianoVideoVT encoder pid %d refused setting %s%s%s status %d\n", client->pid, name, *text ? " = " : "", text, status);
   }
 
   bool send(const Writer &w, const uint8_t *bytes) {
     return w.ok() && client->send(client->transport, bytes, w.size());
+  }
+  // `why` names the cause where the message's type does not. A session that is ending refuses what is left: no news.
+  void noteRefused(uint32_t type, int error, const char *why = "") const {
+    if (error && error != InvalidSession) refusals.note(type, error, client->pid, why, "");
   }
   bool answer(uint32_t type, uint64_t request, int error) {
     uint8_t bytes[96];
@@ -351,7 +397,7 @@ struct EncoderSession {
     const bool found = vtsurface::resolve(client->task, id, source);
     const auto &view = source.layout;
     bool ready = false;
-    if (found && vtcontract::encoderSurface(view, geometry.width, geometry.height, settings.tenBit) &&
+    if (found && vtcontract::encoderSurface(view, sourceWidth, sourceHeight, settings.tenBit) &&
         !source.memory->prepare()) {
       if (vtsurface::waitForGpu(source)) {
         vtsurface::lock(source, vtsurface::kLockReadOnly);
@@ -377,6 +423,13 @@ struct EncoderSession {
       }
       ready = !source.memory->complete() && ready;
     }
+    if (!ready) {
+      const auto c = [&](unsigned shift) { const int v = int(view.format >> shift & 255); return v >= 32 && v < 127 ? v : '?'; };
+      char why[64];
+      snprintf(why, sizeof why, "surface %c%c%c%c %ux%u for %ux%u", c(24), c(16), c(8), c(0), unsigned(view.plane[0].width),
+               unsigned(view.plane[0].height), sourceWidth, sourceHeight);
+      noteRefused(cc("efrm"), Parameter, why);
+    }
     if (!ready && !sourceNoted) {
       sourceNoted = true;
       IOLog("PianoVideoVT V9k: encoder surface %u pid %d %s format %08x planes %u p0 %llux%llu off %llu bpr %llu "
@@ -385,7 +438,7 @@ struct EncoderSession {
             (unsigned long long)view.plane[0].offset, (unsigned long long)view.plane[0].stride,
             (unsigned long long)view.plane[1].width, (unsigned long long)view.plane[1].height,
             (unsigned long long)view.plane[1].offset, (unsigned long long)view.plane[1].stride,
-            (unsigned long long)view.size, geometry.width, geometry.height, settings.tenBit ? 10u : 8u);
+            (unsigned long long)view.size, sourceWidth, sourceHeight, settings.tenBit ? 10u : 8u);
     }
     vtsurface::release(source);
     return ready;
@@ -536,6 +589,7 @@ struct EncoderSession {
       IOLockLock(lock);
       if (!released && !rc) rc = fault = Malfunction;
     }
+    if (rc != Parameter) noteRefused(cc("efrm"), rc);   // readSource has named the surface
     deferReply(cc("efrm"), input.request, rc, rc ? nullptr : slot);
     input = {};
   }
@@ -797,7 +851,10 @@ int propertyRequest(EncoderSession &s, const Message &m)
         const PropertyList value(m.get(cc(",val"), cc("=pls")));
         error = setProperty(index, value, value.top, staged, hints, frozen);
         if (error) s.noteRefusal(text, index, value, value.top, error);
-      } else if (index == PropertyCount || !available(Properties[index], s.settings)) error = Unsupported;
+      } else if (index == PropertyCount || !available(Properties[index], s.settings)) {
+        error = Unsupported;
+        refusals.note(type, error, s.client->pid, text, "");
+      }
       else {
         p = new Plist();
         if (p) root = propertyValue(*p, Properties[index], s.settings, s.hints, error);
@@ -869,7 +926,7 @@ bool pixelAttributes(EncoderSession &s, bool tenBit, uint64_t request)
   uint8_t bytes[PixelAttributesMessageLimit];
   Writer w(bytes, sizeof bytes);
   w.header(cc("Epba"), request ? FlagHostRequest : 0, s.uuid, request);
-  w.plist(cc(",pba"), *p, attributes(*p, s.hints.width, s.hints.height, tenBit, s.isHevc() && tenBitLane()));
+  w.plist(cc(",pba"), *p, attributes(*p, s.sourceWidth, s.sourceHeight, tenBit, s.isHevc() && tenBitLane()));
   const bool sent = s.send(w, bytes);
   delete p;
   return sent;
@@ -879,7 +936,10 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
 {
   const auto type = m.h.type;
   const auto request = m.h.request;
-  auto answer = [&](int error) { return s.answer(type, request, error) ? 0 : Malfunction; };
+  auto answer = [&](int error, const char *why = "") {
+    s.noteRefused(type, error, why);
+    return s.answer(type, request, error) ? 0 : Malfunction;
+  };
   if (type == cc("Epba")) {
     // The selector cannot block waiting for another call on this client.
     if (!s.estaRequest || s.epbaRequest != request || surfaces) return Parameter;
@@ -887,6 +947,7 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     const int status = error ? int32_t(be32(error)) : 0;
     const uint64_t start = s.estaRequest;
     s.estaRequest = s.epbaRequest = 0;
+    s.noteRefused(cc("Epba"), status);   // the guest's answer to the pixel buffer attributes
     if (!s.answer(cc("esta"), start, status)) return Malfunction;
     s.configured = !status;
     return 0;
@@ -912,11 +973,13 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     if (s.configured || s.estaRequest) return answer(InvalidSession);
     if (!dimensions) return answer(Parameter);
     enc::Geometry g;
-    // 4:2:0 has no odd size: a Mac's encoder takes the even one below it, and the attributes ask VideoToolbox for pictures of that size.
+    // 4:2:0 has no odd size: a Mac's encoder takes pictures of the size asked for and codes the even one below it.
     const int rc = admitDimensions(s.settings.codec, be32(dimensions) & ~1u, be32(dimensions + 4) & ~1u,
                                    s.isHevc() ? piano_video_native_wide_hevc() : piano_video_native_wide_avc(), g);
     if (rc) return answer(rc);
     s.geometry = g;
+    s.sourceWidth = be32(dimensions);
+    s.sourceHeight = be32(dimensions + 4);
     s.hints.width = g.width;
     s.hints.height = g.height;
     derive(s.hints, s.settings);
@@ -946,8 +1009,13 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
         !duration.read(m, cc(",dur")) || !duration.validDuration()) return answer(Parameter);
     FrameOptions how;
     if (options) {
-      const int rc = how.parse(m.get(cc(",fpr"), cc("=pls")));
-      if (rc) return answer(rc);
+      const auto list = m.get(cc(",fpr"), cc("=pls"));
+      const int rc = how.parse(list);
+      if (rc) {
+        char why[40];
+        snprintf(why, sizeof why, "options of %u bytes", list.size);
+        return answer(rc, why);
+      }
     }
     if (!s.configured) return answer(InvalidSession);
     if (s.fault) return answer(s.fault);
@@ -957,7 +1025,7 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     job.frame.control = {.key = how.key, .qp = how.qp, .layers = how.temporalId ? how.temporalId + 1 : 0};
     job.frame.pictures.count = 0;
     if (s.settings.rc == enc::RcOff &&
-        !s.references.code(how, s.settings.ltrCount, job.frame.control, job.frame.pictures)) return answer(Parameter);
+        !s.references.code(how, s.settings.ltrCount, job.frame.control, job.frame.pictures)) return answer(Parameter, "picture to predict from is gone");
     if (!how.reportPictures) job.frame.pictures.count = 0;
     if (!s.startWorker()) return answer(Allocation);
     job.request = request;
@@ -1019,6 +1087,7 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
   if (!m.valid()) return Parameter;
   reapAbandoned(c);
   auto answer = [&](int error) {
+    if (error && error != InvalidSession) refusals.note(h.type, error, c->pid, "", "");
     uint8_t out[96];
     Writer w(out, sizeof out);
     w.header(h.type, FlagReply, h.uuid, h.request);
