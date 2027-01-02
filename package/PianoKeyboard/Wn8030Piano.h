@@ -833,6 +833,8 @@ struct MtFrameClock {
 //   - one finger within kTapDragMs of a one-finger tap, where the tap was (W-618), holds the left button until every finger is up, once it
 //     is no tap any more; until then the pointer waits, so a drag begins where the tap was. A second tap is a second click. macOS's own
 //     drag ("Use trackpad for dragging") cannot do it here: its plug-in never sees one finger.
+//   - a plain one-finger tap's click waits kTapHoldMs before it goes out (W-618): a two-finger touch in that time is the scroll's, and the
+//     click is dropped; the loop's flushTap sends it once the hold is over (captured in tapHeld / tapDue / takeHeldTap).
 constexpr unsigned kPointerBytes = 7;
 constexpr int32_t kYNum = 2, kYDen = 3;
 constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb comes down
@@ -993,6 +995,9 @@ struct Gesture {
   Swipe swipe;                           // a three-finger swipe recognised (sent only with gestures on)
 };
 constexpr uint32_t kTapDragMs = 300;   // the glass trackpad's (TouchTrackpad.h kDragGapMs)
+// A plain one-finger tap's click waits this long before it goes out: a two-finger touch that begins in that time is the
+// scroll's fingers landing a report or two after the first lifted, not a click (W-618, GitHub #49).
+constexpr uint32_t kTapHoldMs = 20;
 class Pointer {
  public:
   explicit Pointer(const PointerConfig &c = PointerConfig()) : cfg_(c) {}
@@ -1000,7 +1005,7 @@ class Pointer {
   // The multitouch route (piano-keyboard-mt): the detach/blank end sequence for whatever is still tracked, and its counters.
   void mtRelease(CoverMtOut *o) { mt_.release(o); }
   // If HID missed a transition the next delivered set needs fresh starts.
-  void mtRestart() { mt_ = CoverMt(); frameClaim_ = false; tapDisqualified_ = true; }
+  void mtRestart() { mt_ = CoverMt(); frameClaim_ = false; tapDisqualified_ = true; heldTap_ = 0; }
   unsigned mtFrames() const { return mt_.frames(); }
   unsigned mtGestures() const { return mt_.gestures(); }
   // After each touch(): whether the counted fingers and the buttons as they are now ask for the GPU's touch floor. 10 X counts and 15 Y
@@ -1119,6 +1124,10 @@ class Pointer {
     }
     if (fingers) { x /= int32_t(fingers); y /= int32_t(fingers); }
     const bool replaced = continued < fingers && continued < fingers_;
+    if (heldTap_ && fingers >= 2) {   // the two fingers of a scroll after a one-finger lift: not a click (W-618)
+      heldTap_ = 0;
+      tapped_ = false;
+    }
     uint8_t tapButton = 0;
     // A new set starts its own gesture. An explicit lift can also finish the outgoing tap.
     if (fingers && !continued) {
@@ -1257,8 +1266,17 @@ class Pointer {
       ++taps_;
       if (!claimedTap || !mtTapPulsed) {
         n = 0;   // at a lift or replacement, the tap's two reports are all
-        put(out[n++], tapButton, 0, 0, 0, 0);
-        put(out[n++], 0, 0, 0, 0, 0);
+        if (tapButton == 1) {   // a plain one-finger tap: held; a two-finger touch soon after cancels the click (W-618)
+          if (heldTap_) {       // an earlier tap still waiting: its click goes out now, before this one waits
+            put(out[n++], heldTap_, 0, 0, 0, 0);
+            put(out[n++], 0, 0, 0, 0, 0);
+          }
+          heldTap_ = 1;
+          heldTapAt_ = ms;
+        } else {
+          put(out[n++], tapButton, 0, 0, 0, 0);
+          put(out[n++], 0, 0, 0, 0, 0);
+        }
       }
     }
     if (mt) *mt = mo;
@@ -1271,6 +1289,19 @@ class Pointer {
     gestureDone_ = false;
     *g = finished_;
     return true;
+  }
+  // The click of a plain one-finger tap is held for kTapHoldMs (W-618): a two-finger touch within that time cancels it, an
+  // otherwise empty hold lets it out. takeHeldTap writes its two reports (button down, then up).
+  bool tapHeld() const { return heldTap_ != 0; }
+  uint64_t tapDue() const { return heldTap_ ? heldTapAt_ + kTapHoldMs : 0; }
+  unsigned takeHeldTap(uint8_t out[2][kPointerBytes])
+  {
+    if (!heldTap_) return 0;
+    const uint8_t b = heldTap_;
+    heldTap_ = 0;
+    put(out[0], b, 0, 0, 0, 0);
+    put(out[1], 0, 0, 0, 0, 0);
+    return 2;
   }
   // A three-finger swipe to send (gestures on), once.
   Swipe takeSwipe()
@@ -1400,6 +1431,8 @@ class Pointer {
   bool tapped_ = false;      // the last touch was a one-finger tap, at tapMs_ (finished_ has where)
   bool afterTap_ = false, dragging_ = false;   // this touch follows it; it holds the left button
   uint64_t tapMs_ = 0;
+  uint8_t heldTap_ = 0;      // a plain one-finger tap's button, waiting for kTapHoldMs (W-618)
+  uint64_t heldTapAt_ = 0;
   bool afterDrag_ = false;   // the touch began while macOS might hold a three-finger drag's button
   bool frameClaim_ = false, claimedTouch_ = false;   // this frame's MT claim; the touch has been claimed at all
   int32_t x_ = 0, y_ = 0, moveX_ = 0, moveY_ = 0, scrollX_ = 0, scrollY_ = 0, swipeX0_ = 0, swipeY0_ = 0;
