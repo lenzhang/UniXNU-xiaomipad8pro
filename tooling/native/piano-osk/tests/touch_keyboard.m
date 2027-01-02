@@ -289,6 +289,7 @@ static unsigned placed, rightPlaced;
 @interface FakeTextClient : NSObject <IMKTextInput>
 @property NSInteger textLength;
 @property NSRect textAt;
+@property NSRange selection;
 @end
 @implementation FakeTextClient
 - (instancetype)init {
@@ -303,7 +304,7 @@ static unsigned placed, rightPlaced;
     *lineRect = self.textAt;
     return @{};
 }
-- (NSRange)selectedRange { return NSMakeRange(0, 0); }
+- (NSRange)selectedRange { return self.selection; }
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange { (void)string, (void)replacementRange; }
 - (void)setMarkedText:(id)string selectionRange:(NSRange)selectionRange replacementRange:(NSRange)replacementRange {
     (void)string, (void)selectionRange, (void)replacementRange;
@@ -552,6 +553,93 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
     sendMode(OSK_MANUAL);
     [k toggle];
     assert(onScreen);
+}
+
+// A UIKit program (Maps, Weather) is one client for its whole window, which enters without a field too, and no field of it enters or leaves.
+// Without a field it has no length, which the system turns into 0, no selection and no caret (HIToolbox, UIKitMacHelper, macOS 27.2.1).
+static void testWindowWithoutField(Keyboard *k) {
+    const NSTimeInterval looked = NSEvent.doubleClickInterval + 0.15;
+    const NSRange none = NSMakeRange(INT_MAX, INT_MAX);
+    void (^const down)(void) = ^{ if (k.isShown) [k toggle]; finishSlide(k); assert(!k.isShown && !onScreen); };
+    FakeTextClient *window = [FakeTextClient new];
+    FakeController *controller = [FakeController of:window];
+    void (^const field)(BOOL) = ^(BOOL there) {
+        window.selection = there ? NSMakeRange(0, 0) : none;
+        window.textAt = there ? NSMakeRect(100, 600, 1, 20) : NSZeroRect;
+    };
+    sendMode(OSK_AUTO);
+    down();
+    field(NO);
+    hostTouchMonitor();  // its icon in the Dock
+    [k enter:controller client:window];
+    pass(0.05);
+    assert(!k.isShown && !k.quickPillNow.visible);
+    pass(looked);
+    for (int i = 0; i < 2; ++i) {  // a finger anywhere in it
+        hostTouchMonitor();
+        pass(looked);
+        assert(!k.isShown);
+    }
+    // The finger finds its search field.
+    hostTouchMonitor();
+    field(YES);
+    pass(looked);
+    assert(k.isShown && onScreen);
+    // Sent away, and the field is left for the map: it stays away, until the field is found again.
+    down();
+    field(NO);
+    for (int i = 0; i < 2; ++i) {
+        hostTouchMonitor();
+        pass(looked);
+        assert(!k.isShown && !k.quickPillNow.visible);
+    }
+    hostTouchMonitor();
+    field(YES);
+    pass(looked);
+    assert(k.isShown);
+    down();
+    [k leave:controller];
+
+    // From a text in another program, whose field leaves only after this window has entered.
+    FakeTextClient *note = [FakeTextClient new];
+    FakeController *noteController = [FakeController of:note];
+    hostTouchMonitor();
+    [k enter:noteController client:note];
+    pass(0.05);
+    assert(k.isShown);
+    field(NO);
+    [k enter:controller client:window];
+    pass(0.05);
+    [k leave:noteController];
+    finishSlide(k);
+    pass(looked);
+    assert(!k.isShown);
+    hostTouchMonitor();
+    field(YES);
+    pass(looked);
+    assert(k.isShown);
+    [k leave:controller];
+    assert(!k.isShown);
+    down();
+
+    // Each of these is a text, and has the keyboard as soon as it enters: an empty field; one that says no selection, as some terminals
+    // do; one that does not know its place yet, as a web page may; one with text and nothing else.
+    const struct { NSInteger length; NSRange selection; NSRect at; } texts[] = {
+        {0, {0, 0}, {{100, 600}, {1, 20}}}, {0, none, {{100, 600}, {0, 20}}}, {0, {0, 0}, NSZeroRect}, {5, none, NSZeroRect},
+    };
+    for (unsigned i = 0; i < sizeof(texts) / sizeof(*texts); ++i) {
+        FakeTextClient *text = [FakeTextClient new];
+        FakeController *its = [FakeController of:text];
+        text.textLength = texts[i].length, text.selection = texts[i].selection, text.textAt = texts[i].at;
+        hostTouchMonitor();
+        [k enter:its client:text];
+        pass(0.05);
+        assert(k.isShown && onScreen);
+        [k leave:its];
+        finishSlide(k);
+        pass(looked);
+        assert(!k.isShown);
+    }
 }
 
 // Fingers on the glass as the system brings them: each to the window under it, in an event of its own. AppKit's own manager is asked
@@ -1207,6 +1295,7 @@ int main(void) {
         [k lift:e at:11];
         assert(!sent.count && !k.window.visible);
         testAway(k, abc);
+        testWindowWithoutField(k);
         testModesFocusAndScreenshot(k, abc);
         testSplit(k, abc);
         testPlacedOnce(k);

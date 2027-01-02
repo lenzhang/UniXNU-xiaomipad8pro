@@ -137,7 +137,7 @@ static Keyboard *keyboard;
 
     OskRise rise;
     TouchFocus focus;  // its client is the controller (resolves two-client save panels and session away state)
-    __weak IMKInputController *activeController;
+    __weak IMKInputController *activeController, *behindController;
     NSRect caret;      // where the client's text is, empty when it does not tell
     unsigned looks;    // still to come after a finger
 }
@@ -717,7 +717,7 @@ static Keyboard *keyboard;
     if (rise.up != shown) [self settleAfter:0];
     if (rise.mode != OSK_AUTO) return;
     IMKInputController *controller = activeController;
-    const BOOL asks = !rise.up && rise.text && controller != nil;
+    const BOOL asks = !rise.up && controller != nil;
     const NSRange before = asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0);
     for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)]) {
         ++looks;
@@ -730,6 +730,14 @@ static Keyboard *keyboard;
                                 returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
             [nothing sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract timeout:0 error:nil];
             if (!asks || self->rise.up || !controller || self->activeController != controller) return;
+            // A UIKit program does not tell when the finger finds one of its fields or leaves it.
+            const bool text = takesText(controller.client);
+            if (text != self->focus.takesText) {
+                self->focus.takesText = text;
+                osk_focused(&self->rise, text);
+                [self settleAfter:0];
+                return;
+            }
             const NSRange now = controller.client.selectedRange;
             osk_looked(&self->rise, now.length != 0, !NSEqualRanges(now, before), !controller.client.length);
             if (self->rise.up) [self settleAfter:0];
@@ -737,14 +745,23 @@ static Keyboard *keyboard;
     }
 }
 
+static bool takesText(id<IMKTextInput> client) {
+    NSRect line = NSZeroRect;
+    [client attributesForCharacterIndex:0 lineHeightRectangle:&line];
+    // A selection that is nowhere is at NSNotFound, or at INT_MAX when the client told none. A caret may have no width.
+    return touch_takes_text(client.length, client.selectedRange.location < INT_MAX, NSHeight(line) > 0,
+                            [client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"]);
+}
+
 - (void)enter:(id)controller client:(id<IMKTextInput>)client {
     touch_enter(&focus, (__bridge const void *)controller);
     // The client is still busy with the focus change it reports.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->focus.last != (__bridge const void *)controller) return;
-        const bool text = touch_takes_text(client.length == INT_MAX,
-                                           [client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"]);
-        if (!touch_learn(&self->focus, (__bridge const void *)controller, text)) return;
+        if (!touch_learn(&self->focus, (__bridge const void *)controller, takesText(client))) {
+            self->behindController = controller;
+            return;
+        }
         self->activeController = controller;
         [self readCaret];
         osk_focused(&self->rise, self->focus.takesText);
@@ -759,7 +776,7 @@ static Keyboard *keyboard;
 
 - (void)leave:(id)controller {
     if (!touch_leave(&focus, (__bridge const void *)controller)) return;
-    activeController = nil;
+    activeController = focus.client ? behindController : nil;
     caret = NSZeroRect;
     osk_focused(&rise, false);
     [self settleAfter:rise.up ? 0 : kNextField];

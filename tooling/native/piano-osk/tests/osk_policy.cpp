@@ -158,8 +158,12 @@ static void testFocus() {
     assert(!touch_is_up(&f));
     const auto enter = [&](int *client, bool noField, bool floating) {
         touch_enter(&f, client);
-        assert(touch_learn(&f, client, touch_takes_text(noField, floating)));
+        assert(touch_learn(&f, client, touch_takes_text(noField ? INT_MAX : 0, true, true, floating)));
     };
+    // A UIKit program's window without a field; an empty field, by its selection or its caret; a text that tells neither.
+    assert(!touch_takes_text(0, false, false, false));
+    assert(touch_takes_text(0, true, false, false) && touch_takes_text(0, false, true, false) && touch_takes_text(5, false, false, false));
+    assert(!touch_takes_text(INT_MAX, true, true, false) && !touch_takes_text(0, true, true, true));  // no client; the Finder's icons
     enter(&note, false, false);
     assert(touch_is_up(&f));  // a text field
     assert(touch_leave(&f, &note) && !touch_is_up(&f));
@@ -181,7 +185,21 @@ static void testFocus() {
     touch_enter(&f, &window);
     touch_learn(&f, &window, false);
     assert(touch_is_up(&f));
-    assert(touch_leave(&f, &note) && !touch_is_up(&f) && !touch_leave(&f, &window));
+    // The window has the focus after the field, until it leaves too: in a UIKit program a finger may find a field in it.
+    assert(touch_leave(&f, &note) && !touch_is_up(&f) && f.client == &window);
+    assert(touch_leave(&f, &window) && !f.client && !f.last);
+    // Or it leaves first.
+    enter(&note, false, false);
+    touch_enter(&f, &window);
+    touch_learn(&f, &window, false);
+    assert(!touch_leave(&f, &window) && touch_is_up(&f) && touch_leave(&f, &note) && !f.client && !f.last);
+    // Another field enters before the first one leaves: the focus is that one's.
+    enter(&note, false, false);
+    touch_enter(&f, &window);
+    touch_learn(&f, &window, false);
+    touch_enter(&f, &search);
+    assert(!touch_leave(&f, &note) && touch_learn(&f, &search, true) && touch_is_up(&f));
+    assert(touch_leave(&f, &search) && !f.client && !f.last && !touch_leave(&f, &window));
     // The next ones: the window first.
     enter(&window, true, false);
     enter(&note, false, false);

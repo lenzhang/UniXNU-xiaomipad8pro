@@ -32,7 +32,10 @@ that follow from every other view's gesture recognizer while one view's has a fi
 one half made the other half dead; the boards now opt out (`NSView.exclusiveGestureBehavior`, `W-580`). The left half counts the
 fingers of both, so a pinch can have one on each. On the desktop, tapping inside an already-focused field (when it moves the caret or
 taps an empty field, not when scrolling or selecting text) raises a lowered keyboard again, and the keyboard symbol in the menu bar
-raises or lowers it at any time. When unlocked on the desktop, pressing **Power + Volume Down** (`PianoInput`'s
+raises or lowers it at any time. A program made with UIKit (Maps, Weather) is one text client for its whole window, with a field in the
+focus or not. Without one it tells no length, and the system gives an input method 0 for that, the length of an empty field; up to
+v1.3.9 the keyboard came up when such a program was opened, and again after every tap in it (`W-607`). Now such a window counts as a text
+only with text, a selection or a caret, and a finger in it looks again, as UIKit does not tell when one of its fields gets the focus. When unlocked on the desktop, pressing **Power + Volume Down** (`PianoInput`'s
 `"piano-input-screenshots"`) types `⇧⌘3` through `PianoTouchKeyboard`'s HID device so the system's screenshot shortcut stays the user's
 to customize.
 

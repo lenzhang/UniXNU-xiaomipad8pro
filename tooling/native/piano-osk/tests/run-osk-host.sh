@@ -163,6 +163,11 @@ fault 'the keyboard over the clock of our password page' TouchKeyboard.m ' && pa
 fault "the keyboard stays at the bottom over Apple's login window" TouchKeyboard.m '(void)token;
         [self letGo];
         [self settleAfter:0];' '(void)token;'
+fault 'a window without a field taken for an empty field' TouchKeyboard.m 'client.selectedRange.location < INT_MAX,' 'true,'
+fault 'an empty field that tells no selection taken for none' TouchKeyboard.m 'NSHeight(line) > 0' 'false'
+fault 'an empty field that tells no caret taken for none' TouchKeyboard.m 'client.selectedRange.location < INT_MAX,' 'false,'
+fault 'a field that the finger finds in a UIKit program not seen' TouchKeyboard.m 'if (text != self->focus.takesText) {' 'if (false) {'
+fault 'a window forgotten that entered before the field left' TouchKeyboard.m 'focus.client ? behindController : nil' 'nil'
 finish
 echo "$count of $count found"
 
