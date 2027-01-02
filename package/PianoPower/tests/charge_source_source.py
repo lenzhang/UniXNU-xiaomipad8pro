@@ -10,7 +10,7 @@ source, out = pathlib.Path(sys.argv[1]).read_text(), pathlib.Path(sys.argv[2])
 
 
 def function(name, optional=False):
-    found = re.search(r"^[\w :*]+[ *]PianoPower::" + name + r"\([^;{]*\)(?: const)?\n\{", source, re.M)
+    found = re.search(r"^(?:__attribute__\(\(noinline\)\) )?[\w :*]+[ *]PianoPower::" + name + r"\([^;{]*\)(?: const)?\n\{", source, re.M)
     if not found:
         if optional:
             return ""
@@ -26,4 +26,4 @@ awake = re.search(r"^static IOPMDriverAssertionID gAwakeId;.*?^\}\n", source, re
 (out / "mipps_attach_code.inc").write_text("".join(function(n, True) for n in (
     "mippsWait", "mippsEligibleNow", "mippsFirstTurn", "mippsResultCurrent", "mippsExchangeCurrent", "mippsFailedCurrent", "serviceMipps",
     "mippsText", "cpMcaAuthPending", "cpMcaAuthCurrent", "cpStandardCurrent", "buckStandardCurrent", "offerFirmwarePdos",
-    "pumpText", "pumpInputMw", "runCpSession")))
+    "pumpText", "pumpInputMw", "runCpSession", "followOffers")))

@@ -95,6 +95,13 @@ struct PianoPanelView: View {
           .foregroundStyle(hot ? AnyShapeStyle(PianoPanelColor.warning) : AnyShapeStyle(.primary)).layoutPriority(1)
           Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold)).foregroundStyle(.tertiary).padding(.leading, 14)
         }
+        if let split = r.split {
+          VStack(alignment: .leading, spacing: 3) {
+            Text(split).monospacedDigit()
+            if let sentence = r.limitSentence { Text(sentence) }
+          }
+          .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.leading).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+        }
         if let sentence = r.heatSentence {
           Label(sentence, systemImage: "thermometer.high").font(.system(size: 14, weight: .medium)).foregroundStyle(PianoPanelColor.warning)
             .lineLimit(2).fixedSize(horizontal: false, vertical: true)

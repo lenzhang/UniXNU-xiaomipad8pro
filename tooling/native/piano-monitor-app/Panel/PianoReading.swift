@@ -22,6 +22,8 @@ struct PianoReading: Equatable {
   var power: [Line] = []
   var speed: [Line] = []
   var battery: [Line] = []
+  var split: String?           // the charger's power in one line, while the battery takes or gives
+  var limitSentence: String?   // why the battery does not get more; nil while nothing limits
 
   init() {}
 
@@ -51,10 +53,27 @@ struct PianoReading: Equatable {
     func ghz(_ mhz: Double) -> String { String(format: "%.2f GHz", mhz / 1000) }
     func add(_ lines: inout [Line], _ title: String, _ value: String?) { if let value { lines.append(Line(title: title, value: value)) } }
 
-    if online { add(&power, t("From the charger", "充电器输入"), b.inputMw.map { watts($0 / 1000) }) }
-    add(&power, t("Whole tablet uses", "整机用电"), b.sysWatts.map(watts))
-    add(&power, t("Into the battery", "充入电池"), b.packWatts.flatMap { $0 >= 0.05 ? watts($0) : nil })
-    add(&power, t("Out of the battery", "电池放电"), b.packWatts.flatMap { $0 <= -0.05 ? watts(-$0) : nil })
+    if online, let input = b.inputMw, let pack = b.packWatts {   // the tablet's part is the rest of the two numbers as they are shown
+      let x = (input / 100).rounded() / 10, y = (pack * 10).rounded() / 10
+      add(&power, t("From the charger", "充电器输入"), watts(x))
+      add(&power, t("Into the battery", "充入电池"), y > 0 ? watts(y) : nil)
+      add(&power, t("Out of the battery", "电池放电"), y < 0 ? watts(-y) : nil)
+      add(&power, t("Tablet and losses", "平板用电和损耗"), watts(max(0, x - y)))
+      let from = Int(x.rounded()), into = Int(y.rounded())
+      if supply == .charging, into > 0, from >= into {
+        split = t("Charger \(from) W = battery \(into) W + tablet and losses \(from - into) W",
+                  "充电器 \(from) W = 充入电池 \(into) W + 平板用电和损耗 \(from - into) W")
+      } else if supply == .helping, into < 0 {
+        split = t("Charger \(from) W + battery \(-into) W = tablet and losses \(from - into) W",
+                  "充电器 \(from) W + 电池 \(-into) W = 平板用电和损耗 \(from - into) W")
+      }
+      if supply == .charging || supply == .helping { limitSentence = Self.limit(s.charge, inputW: x) }
+    } else {
+      if online { add(&power, t("From the charger", "充电器输入"), b.inputMw.map { watts($0 / 1000) }) }
+      add(&power, t("Whole tablet uses", "整机用电"), b.sysWatts.map(watts))
+      add(&power, t("Into the battery", "充入电池"), b.packWatts.flatMap { $0 >= 0.05 ? watts($0) : nil })
+      add(&power, t("Out of the battery", "电池放电"), b.packWatts.flatMap { $0 <= -0.05 ? watts(-$0) : nil })
+    }
 
     add(&speed, t("Body temperature", "机身温度"), skinC.map(celsius))
     add(&speed, t("CPU load", "CPU 占用"), samples.cpu.valid.boolValue ? String(format: "%.0f%%", samples.cpu.totalPercent) : nil)
@@ -69,6 +88,57 @@ struct PianoReading: Equatable {
     add(&battery, t("Battery temperature", "电池温度"), s.battMC.map { celsius($0 / 1000) })
     add(&battery, t("Health", "健康度"), p.healthValid.boolValue ? String(format: "%.0f%%", p.healthPct) : nil)
     add(&battery, t("Charge cycles", "循环次数"), p.cyclesValid.boolValue ? "\(p.cycleCount)" : nil)
+  }
+
+  /// What a list gives at the voltage in use: the current of the entry that reaches it, and the power with that.
+  private static func most(_ offers: [ChargeState.Offer], _ c: ChargeState) -> (ma: Double, watts: Double)? {
+    if c.pumpRuns {
+      guard let ask = c.askMv, let bus = c.busMv, let ma = offers.filter({ $0.minMv <= ask && ask <= $0.maxMv }).map(\.ma).max() else { return nil }
+      return (ma, ma * bus / 1e6)
+    }
+    // Without the pump the tablet takes 9 V at most.
+    return offers.filter { $0.minMv <= 9000 }.map { ($0.ma, $0.ma * min($0.maxMv, 9000) / 1e6) }.max { $0.1 < $1.1 }
+  }
+
+  /// The one place that says what limits a charge. A charger does not tell why it lowers its offer, or how warm it is.
+  static func limit(_ c: ChargeState, inputW: Double) -> String? {
+    func t(_ en: String, _ zh: String) -> String { PianoL10n.s(en: en, zh: zh) }
+    let warm = t("It is warm, so it charges more slowly.", "温度偏高，充电放慢了。")
+    let cold = t("The battery is cold, so it charges more slowly.", "电池太凉，充电放慢了。")
+    let full = t("The battery is nearly full, so it charges more slowly.", "电池快充满了，充电会慢下来。")
+    let unverified = t("This charger did not pass Xiaomi's fast charging check, so the tablet does not take its full power.",
+                       "这个充电器没有通过小米快充验证，平板不会用它的全部功率。")
+    let isCold = (c.batteryC ?? 25) < 18, nearlyFull = (c.cellMv ?? 0) >= 4470   // the rows of ChargePumpSession.c
+
+    func offer() -> String? {
+      guard let now = most(c.offers, c) else { return nil }
+      let n = Int(max(now.watts, inputW).rounded()), before = most(c.bestOffers, c).map { Int($0.watts.rounded()) } ?? 0
+      if before > n {
+        return t("The charger gives at most \(n) W now. It lowered this itself from \(before) W, usually because it is hot.",
+                 "充电器现在最多给 \(n) W。这是它自己从 \(before) W 降下来的，通常是因为发热。")
+      }
+      if abs(now.ma - 3000) < 50 {
+        return t("The charger or its cable gives at most 3 A: \(n) W at this voltage.", "充电器或充电线最多给 3 A，在现在的电压下是 \(n) W。")
+      }
+      return t("The charger gives at most \(n) W now.", "充电器现在最多给 \(n) W。")
+    }
+
+    if c.pumpRuns {
+      switch c.limit {
+      case "source":   // the tablet's own ceiling for other chargers counts as the source's too: then it asks for less than is offered
+        guard let asked = c.askMa, let now = most(c.offers, c) else { return nil }
+        return asked >= now.ma - 50 ? offer() : c.verified ? nil : unverified
+      case "third": return unverified
+      case "skin": return warm
+      case "pack-temp": return isCold ? cold : warm
+      case "cv": return full
+      case "row": return isCold ? cold : (c.batteryC ?? 0) >= 48 ? warm : nearlyFull ? full : nil
+      default: return nil
+      }
+    }
+    if ["battery-temp", "connector", "die-temp"].contains(c.gate) { return isCold ? cold : warm }
+    if let now = most(c.offers, c), inputW >= 0.85 * now.watts { return offer() }
+    return ["soc", "tail"].contains(c.gate) || nearlyFull || (c.turnGate == "soc" && (c.cellMv ?? 0) >= 4400) ? full : nil
   }
 
   var supplyText: String {

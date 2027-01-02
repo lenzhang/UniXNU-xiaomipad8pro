@@ -28,6 +28,10 @@
 #include "ChargeLink.h"
 #include "ChargeHistory.h"
 #include "ChargeLog.h"
+#if __has_include("ChargeOffer.h")   // W-644
+#include "ChargeOffer.h"
+#define FOLLOW_OFFERS 1
+#endif
 #include "ChargerData.h"
 #include "AcDebounce.h"
 #include "AdspHealth.h"
@@ -116,9 +120,17 @@ uint64_t nowMs() {return gNow;}
 uint64_t sessionTimeMs() {return gNow;}
 void thread_wakeup(event_t) {}
 bool gVerbose = std::getenv("CHARGE_SOURCE_LOG") != nullptr;
+std::vector<std::string> *gNotes = nullptr;   // where a case keeps the log
 __attribute__((format(printf, 1, 2))) void note(const char *fmt, ...)
 {
   va_list ap;
+  if (gNotes) {
+    char line[512];
+    va_start(ap, fmt);
+    std::vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    gNotes->push_back(line);
+  }
   va_start(ap, fmt);
   if (gVerbose) {std::printf("%8llu ", (unsigned long long)gNow); std::vprintf(fmt, ap); std::printf("\n");}
   va_end(ap);
@@ -191,6 +203,9 @@ namespace {
 #endif
 Sc8541 *gCpHook;
 void *gIo;
+#if defined MIPPS_ATTACH && defined FOLLOW_OFFERS
+pianopower::ChargeOffers gOffers;
+#endif
 IOLock gLock, *gChargeLogLock;
 char gPsText[512];
 bool gPortReads = true;            // the charger PMIC's Type-C block answers over SPMI
@@ -470,7 +485,12 @@ class PianoPower : public IOService {
     return true;
   }
   void publishLastCharge() {}
+#if defined MIPPS_ATTACH && defined FOLLOW_OFFERS
+  void followOffers(uint64_t now, int32_t inMw);
+  void publishCharge(uint64_t now, const piano_board_temps *) {followOffers(now, 0);}
+#else
   void publishCharge(uint64_t, const piano_board_temps *) {}
+#endif
   void logPolicy(const LinkOutcome &, uint64_t) {}
   void wakeOnPlug(int) {}
   void critStep(const BatteryValues *) {}

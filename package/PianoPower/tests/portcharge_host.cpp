@@ -26,6 +26,7 @@
 #include "ChargeMipps.h"
 #include "ChargeLink.h"
 #include "ChargeHistory.h"
+#include "ChargeLog.h"
 #include "BatteryTelemetry.h"
 #include "GaugeAlerts.h"
 #include "UsbcObservation.h"
@@ -45,6 +46,7 @@ const char *gCase = "";
 #define CHECK(x) do {++gChecks; if (!(x)) {++gFailed; std::printf("FAIL %s: line %d: %s\n", gCase, __LINE__, #x);}} while (0)
 
 #include "ChargeBench.h"
+namespace pianolog {bool piano_log_verbose() {return false;}}   // the kernel side of PianoLogVerbose.h
 using namespace pianopower;
 
 // ---- the kernel's side
@@ -170,6 +172,7 @@ class PianoPower {
   PianoMca fMca{};
   PianoChargeContract fContract{};
   ChargeLink fLink;
+  ChargeLog fLog;
   SleepHandover fHandover;
   ChargeHistory fHistory{};
   GaugeAlerts fAlerts;

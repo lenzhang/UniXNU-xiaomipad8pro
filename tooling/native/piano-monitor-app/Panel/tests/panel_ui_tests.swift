@@ -160,6 +160,25 @@ final class Tablet {
     return settings
   }
 
+  /// The owner's tablet on 2027-01-02 at 19:59 (machdep.piano_power_charge), with what a case changes in it.
+  static let charge = """
+    input-power: now=31882 mW avg10s=33215 mW (16 readings) battery=16384 mW avg10s=18428 mW (11 readings)
+    battery-temp: warm=36.5 cool=36.4 pack0=36.5 pack1=36.4 board=41.9 firmware=41.0 guard=packs
+    pump state=cc gate=running adapter=PD PPS auth=yes rung=pump ask=9340mV/3950mA bus=8366mV/2317mA buck=1494mA want=7900mA/2456mA load=0mA \
+    by=source chgr=3 batt=4021mA cell=4073-4077mV tbat=365 tconn=340 tskin=346 tdie=475 sessions=4 carried=4 errors=0 last=none \
+    exits=connector:1,source-lost:2 turn=connector@1104ms
+    source-lists: now=3600-10000/3950,3600-11000/3900,5000/3000,9000/3000 before=3600-10000/4950,3600-11000/4850,5000/3000,9000/3000 lists=4 \
+    age_ms=0 this_attach=1 best=3600-10000/4950,3600-11000/4850,5000/3000,9000/3000
+    """
+  func charge(_ changes: [(String, String)] = []) {
+    var text = Self.charge
+    for (a, b) in changes { check(text.contains(a), a); text = text.replacingOccurrences(of: a, with: b) }
+    (power.charging, power.online, power.percent, power.timeToFullMin) = (true, true, 50, 0)
+    sample.charge = MonitorParse.chargeState(text)
+    sample.battery = BatteryState(netMw: 16384, inputMw: 31882, external: true, loadMw: 15498).averaged(sample.charge)   // as MonitorRead.sample does
+    read()
+  }
+
   /// One round of readings, as main.m makes them.
   func read() {
     var s = PianoSamples()
@@ -363,6 +382,7 @@ struct PanelUITests {
     guide()
     clock()
     readings()
+    charging()
   }
 
   @MainActor static func panel() {
@@ -999,6 +1019,85 @@ struct PanelUITests {
   }
 }
 
+// MARK: - Where the charger's power goes
+
+extension PanelUITests {
+  @MainActor static func charging() {
+    let t = Tablet()
+    func watts(_ title: String) -> Double? { t.store.reading.power.first { $0.title == title }.flatMap { Double($0.value.dropLast(2)) } }
+    func limit(_ changes: [(String, String)], line: Int = #line) -> String? { t.charge(changes); return t.store.reading.limitSentence }
+    let lowered = "充电器现在最多给 33 W。这是它自己从 41 W 降下来的，通常是因为发热。"
+    let unverified = "这个充电器没有通过小米快充验证，平板不会用它的全部功率。"
+    let warm = "温度偏高，充电放慢了。", cold = "电池太凉，充电放慢了。", full = "电池快充满了，充电会慢下来。"
+
+    // The question of that evening: why only 16 W?
+    check(limit([]) == lowered, t.store.reading.limitSentence ?? "nothing")
+    check(t.store.reading.power.map { "\($0.title) \($0.value)" } == ["充电器输入 33.2 W", "充入电池 18.4 W", "平板用电和损耗 14.8 W"], "\(t.store.reading.power)")
+    check(t.store.reading.split == "充电器 33 W = 充入电池 18 W + 平板用电和损耗 15 W", t.store.reading.split ?? "nothing")
+    PianoL10n.overrideIsChinese = false
+    check(limit([]) == "The charger gives at most 33 W now. It lowered this itself from 41 W, usually because it is hot.", t.store.reading.limitSentence ?? "nothing")
+    check(t.store.reading.split == "Charger 33 W = battery 18 W + tablet and losses 15 W", t.store.reading.split ?? "nothing")
+    check(limit([("auth=yes", "auth=no"), ("by=source", "by=third")])!.contains("did not pass Xiaomi's"), "English")
+    PianoL10n.overrideIsChinese = true
+
+    // The numbers as they are shown add up, whatever they are
+    for i in 0..<400 {
+      let input = 4000 + i * 137, pack = -3000 + (i * 7919) % (input + 3000)
+      t.charge([("avg10s=33215", "avg10s=\(input)"), ("avg10s=18428", "avg10s=\(pack)")])
+      let x = watts("充电器输入")!, y = (watts("充入电池") ?? 0) - (watts("电池放电") ?? 0), z = watts("平板用电和损耗")!
+      check(abs(x - y - z) < 0.001 && abs(x - Double(input) / 1000) <= 0.051, "\(x) = \(y) + \(z)")
+      if let split = t.store.reading.split {
+        let n = split.matches(of: /[0-9]+/).map { Int($0.output)! }
+        check(n.count == 3 && (n[0] == n[1] + n[2] || n[0] + n[1] == n[2]), split)
+      }
+    }
+
+    // Each reason of the pump, and silence without one
+    let same = ("best=3600-10000/4950,3600-11000/4850", "best=3600-10000/3950,3600-11000/3900")
+    check(limit([same]) == "充电器现在最多给 33 W。", "an offer it began with: \(t.store.reading.limitSentence ?? "nothing")")
+    check(limit([("3600-10000/3950,3600-11000/3900", "3600-11000/3000"), ("best=3600-10000/4950,3600-11000/4850", "best=3600-11000/3000"), ("3950mA", "3000mA"),
+                 ("avg10s=33215", "avg10s=24800")]) == "充电器或充电线最多给 3 A，在现在的电压下是 25 W。", "3 A: \(t.store.reading.limitSentence ?? "nothing")")
+    check(limit([("auth=yes", "auth=no"), ("ask=9340mV/3950mA", "ask=9340mV/3000mA")]) == unverified, "our own ceiling for other chargers")
+    check(limit([("ask=9340mV/3950mA", "ask=9340mV/3000mA")]) == nil, "a verified one before its full budget")
+    check(limit([("by=source", "by=third"), ("auth=yes", "auth=no")]) == unverified, "third")
+    check(limit([("by=source", "by=skin")]) == warm && limit([("by=source", "by=pack-temp")]) == warm, "warm")
+    check(limit([("by=source", "by=pack-temp"), ("tbat=365", "tbat=121")]) == cold && limit([("by=source", "by=row"), ("tbat=365", "tbat=170")]) == cold, "cold")
+    check(limit([("by=source", "by=row"), ("tbat=365", "tbat=484")]) == warm, "the warm row")
+    check(limit([("by=source", "by=row"), ("4073-4077mV", "4470-4481mV")]) == full && limit([("state=cc", "state=cv")]) == full, "nearly full")
+    for quiet in ["row", "pack", "none"] { check(limit([("by=source", "by=" + quiet)]) == nil, quiet) }
+
+    // Without the pump: the offer up to 9 V when the input is near it, and why the pump does not start
+    let buck = [("state=cc gate=running", "state=idle gate=source"), ("rung=pump", "rung=PD 9 V"), (" by=source chgr=3", "")]
+    let nine = [("3600-10000/3950,3600-11000/3900,5000/3000,9000/3000", "5000/3000,9000/2000"),
+                ("best=3600-10000/4950,3600-11000/4850,5000/3000,9000/3000", "best=5000/3000,9000/2000")]
+    check(limit(buck + nine + [("avg10s=33215", "avg10s=16900")]) == "充电器现在最多给 18 W。", "9 V, 2 A: \(t.store.reading.limitSentence ?? "nothing")")
+    check(limit(buck + nine + [("avg10s=33215", "avg10s=12000")]) == nil, "9 V, 2 A, not reached")
+    check(limit(buck + nine + [("avg10s=33215", "avg10s=12000"), ("gate=source", "gate=battery-temp")]) == warm, "a warm battery")
+    check(limit(buck + nine + [("avg10s=33215", "avg10s=12000"), ("gate=source", "gate=soc")]) == full, "from 90 % on")
+    check(limit(buck + [("best=3600-10000/4950,3600-11000/4850,5000/3000,9000/3000", "best=-"), ("avg10s=33215", "avg10s=7100")]) == nil, "a USB port has no list")
+
+    // The battery helps: both give, and the offer is why
+    _ = limit(buck + nine + [("avg10s=33215", "avg10s=17400"), ("avg10s=18428", "avg10s=-5200")])
+    t.power.charging = false; t.read()
+    check(t.store.reading.supply == .helping && t.store.reading.split == "充电器 17 W + 电池 5 W = 平板用电和损耗 22 W" &&
+          t.store.reading.limitSentence == "充电器现在最多给 18 W。", "\(t.store.reading.split ?? "-") \(t.store.reading.limitSentence ?? "-")")
+    // Stopped at the limit or on battery nothing is said, and the tablet's own use has its plain name
+    t.charge(); t.power.charging = false; t.sample.battery.netMw = 0; t.read()
+    check(t.store.reading.supply == .resting && t.store.reading.split == nil && t.store.reading.limitSentence == nil, "resting")
+    t.charge(); t.power.online = false; t.power.charging = false; t.sample.battery = BatteryState(netMw: -6100, external: false); t.read()
+    check(t.store.reading.power.map(\.title) == ["整机用电", "电池放电"] && t.store.reading.limitSentence == nil, "on battery: \(t.store.reading.power)")
+    // A driver without these lines, and one that has no mean yet, leave the battery's own readings
+    let plain = BatteryState(netMw: 16384, inputMw: 31882, loadMw: 15498)
+    check(plain.averaged(MonitorParse.chargeState("health=0 health_source=default full_charge=1\n")).inputMw == 31882, "an older driver")
+    check(plain.averaged(MonitorParse.chargeState("input-power: now=1 mW avg10s=0 mW (0 readings) battery=1 mW avg10s=0 mW (0 readings)")).netMw == 16384, "no reading yet")
+
+    t.charge()
+    let s = Stage(PianoPanelView(store: t.store), nil)
+    check(s.node("panel.status").label.contains(lowered) && s.view.bounds.width == PianoPanelView.size.width, s.node("panel.status").label)
+    print("PASS charging: the numbers add up; the offer, 3 A, other chargers, warm, cold, nearly full, nothing; on battery")
+  }
+}
+
 // MARK: - Pictures
 
 struct Display { var name = "", size = CGSize(width: 1600, height: 1068), dark = false, solid = false }
@@ -1137,6 +1236,11 @@ struct Pictures {
       t.sample.skinMC = 45400; t.sample.clusters[1].limitMhz = 2400
       panel(t, "panel-hot-battery-refused-\(l)")
       panel(t, "panel-hot-dark-\(l)", dark)
+
+      t = Tablet()
+      t.charge(); t.power.timeToFullMin = 75; t.read()
+      panel(t, "panel-charger-\(l)"); panel(t, "panel-charger-dark-\(l)", dark)
+      section(t, .energy); window(t, "energy-charger-\(l)")
 
       t = Tablet()
       t.largest = true; t.store.refreshLocalControls()

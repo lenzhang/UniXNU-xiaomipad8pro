@@ -151,7 +151,7 @@ struct PianoEnergyPage: View {
                      note: PianoL10n.s(en: "On battery, after 15 seconds; not while sound plays or a download runs", zh: "用电池时，关屏 15 秒后睡眠；正在播放声音或下载时不睡"),
                      isOn: store.autoDeepSleepOn, enabled: store.powerSettingsAvailable) { _ in store.toggleAutoDeepSleep() }
     }
-    PianoGroup(header: PianoL10n.s(en: "Power", zh: "用电"), footer: r.supplyText) { lines(r.power) }
+    PianoGroup(header: PianoL10n.s(en: "Power", zh: "用电"), footer: [r.limitSentence, r.supplyText].compactMap { $0 }.joined(separator: "\n")) { lines(r.power) }
     PianoGroup(header: PianoL10n.s(en: "Speed and warmth", zh: "速度和温度")) { lines(r.speed) }
     PianoGroup(header: PianoL10n.s(en: "The last 5 minutes", zh: "最近 5 分钟")) {
       VStack(spacing: 14) {
@@ -184,6 +184,7 @@ struct PianoEnergyPage: View {
     let r = store.reading, info = model.host?.info
     var text = ["Device: Xiaomi Pad 8 Pro (piano)", "System: \(info?.macOSLabel ?? "-") · UniXNU \(info?.systemVersion ?? "-")", "Kernel: \(info?.kernelRelease ?? "-")",
                 "Battery: \(r.percent.map { "\($0)%" } ?? "-") · \(r.supplyText) · \(r.heatText)"]
+    if let sentence = r.limitSentence { text.append("Charge: \(sentence)") }
     text += (r.power + r.speed + r.battery).map { "\($0.title): \($0.value)" }
     let policy = model.monitor.sample.policy
     if !policy.isEmpty { text.append("Policy: \(policy)") }

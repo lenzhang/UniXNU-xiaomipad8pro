@@ -8,6 +8,7 @@
  *   sysctl machdep.piano_cpufreq_state  per-cluster MHz, skin_mC, charger_mw, soc_pct, batt_mC
  *   sysctl machdep.piano_gpu_state      GPU MHz/lvl/cap/why + deci-C temperatures
  *   sysctl machdep.piano_policy         human status text, shown as-is
+ *   sysctl machdep.piano_power_charge   on a charger: the input and the battery over 10 s, the pump, the charger's offers
  *   ioreg  AppleSmartBattery: BatteryData, ChargerData, AdapterDetails, PowerTelemetryData;
  *          its parent's PianoLastCharge
  */
@@ -134,6 +135,33 @@ struct BatteryState {
   var systemDetail: String { format(sysWatts, "%.1f W") }
 }
 
+/// What machdep.piano_power_charge says of a charge (package/PianoPower: PianoPower.cpp, ChargePumpStatus.h). Nothing here names a charger.
+struct ChargeState: Equatable {
+  struct Offer: Equatable { var minMv, maxMv, ma: Double }   // one entry of the charger's list
+  var inputMw: Double?          // the means of the last 10 s
+  var batteryMw: Double?
+  var pumpRuns = false          // the fast charging stage carries the current
+  var limit: String?            // what holds the pump back (by=), while it has the charger
+  var gate = ""                 // what keeps the pump from starting
+  var turnGate: String?         // ... and did when its turn came on this plug
+  var verified = false          // the charger passed Xiaomi's own check
+  var askMv: Double?, askMa: Double?, busMv: Double?
+  var cellMv: Double?           // the fuller pack's cells
+  var batteryC: Double?
+  var offers: [Offer] = []      // the charger's list now; empty without one
+  var bestOffers: [Offer] = []  // the strongest since it was plugged in
+}
+
+extension BatteryState {
+  /// Input and battery as their means over 10 s, and the tablet's own use as what is left: the three add up and do not jump.
+  func averaged(_ c: ChargeState) -> BatteryState {
+    guard inputMw != nil, let input = c.inputMw, let pack = c.batteryMw else { return self }
+    var b = self
+    (b.inputMw, b.netMw, b.loadMw) = (input, pack, max(0, input - pack))
+    return b
+  }
+}
+
 struct Sample {
   var at = Date()
   var clusters: [Cluster] = []
@@ -146,6 +174,7 @@ struct Sample {
   var qual607: Int = -1
   var keyboardLinkFailed = false
   var battery = BatteryState()
+  var charge = ChargeState()
   var policy = ""
 }
 
@@ -227,6 +256,49 @@ enum MonitorParse {
     }
     let ids = clusters.keys.sorted()
     return (ids.map { clusters[$0]! }, skinMC, chargerMw, socPct, battMC, battValid, powerState)
+  }
+
+  static func chargeState(_ s: String) -> ChargeState {
+    var c = ChargeState()
+    func number(_ text: some StringProtocol) -> Double? { Double(text.prefix { $0.isNumber || $0 == "-" }) }
+    func offers(_ text: Substring?) -> [ChargeState.Offer] {   // "3600-10000/3950,5000/3000", "-" without one
+      (text ?? "").split(separator: ",").compactMap { entry in
+        let halves = entry.split(separator: "/")
+        guard halves.count == 2, let ma = Double(halves[1]) else { return nil }
+        let volts = halves[0].split(separator: "-").compactMap { Double($0) }
+        guard let low = volts.first, let high = volts.last else { return nil }
+        return .init(minMv: low, maxMv: high, ma: ma)
+      }
+    }
+    for line in s.split(separator: "\n") {
+      let words = line.split(separator: " ")
+      func value(_ key: String, after start: Int = 0) -> Substring? {
+        words.dropFirst(start).first { $0.hasPrefix(key + "=") }?.dropFirst(key.count + 1)
+      }
+      if line.hasPrefix("input-power:"), let pack = words.firstIndex(where: { $0.hasPrefix("battery=") }) {
+        func mean(_ from: Int, _ to: Int) -> Double? {   // "avg10s=33215 mW (16 readings)"; no reading, no mean
+          guard let at = words[from..<to].firstIndex(where: { $0.hasPrefix("avg10s=") }), at + 2 < to,
+                let readings = Int(words[at + 2].dropFirst()), readings > 0 else { return nil }
+          return Double(words[at].dropFirst(7))
+        }
+        (c.inputMw, c.batteryMw) = (mean(0, pack), mean(pack, words.count))
+      } else if line.hasPrefix("pump state=") {
+        let state = value("state") ?? ""
+        c.pumpRuns = (state == "cc" || state == "cv") && value("by") != nil
+        c.limit = c.pumpRuns ? (state == "cv" ? "cv" : value("by").map(String.init)) : nil
+        c.gate = value("gate").map(String.init) ?? ""
+        c.turnGate = value("turn").map { String($0.prefix { $0 != "@" }) }
+        c.verified = value("auth") == "yes"
+        let ask = value("ask")?.split(separator: "/") ?? []
+        if ask.count == 2 { (c.askMv, c.askMa) = (number(ask[0]), number(ask[1])) }
+        c.busMv = value("bus").flatMap(number)
+        c.cellMv = value("cell").flatMap { $0.split(separator: "-").last }.flatMap(number)
+        c.batteryC = value("tbat").flatMap(number).map { $0 / 10 }
+      } else if line.hasPrefix("source-lists:"), let best = value("best"), best != "-" {
+        (c.offers, c.bestOffers) = (offers(value("now")), offers(best))
+      }
+    }
+    return c
   }
 
   static func gpuState(_ s: String) -> GpuState {
@@ -367,6 +439,10 @@ enum MonitorRead {
       s.keyboardLinkFailed = link?.takeRetainedValue() as? String == "failed"
     }
     s.battery = battery()
+    if s.battery.inputMw != nil, let txt = sysctlString("machdep.piano_power_charge") {
+      s.charge = MonitorParse.chargeState(txt)
+      s.battery = s.battery.averaged(s.charge)
+    }
     return s
   }
 }

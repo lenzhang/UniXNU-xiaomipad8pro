@@ -2300,3 +2300,57 @@ Original charger, HyperOS 3 keys, `sysctl -n machdep.piano_power_charge` once a 
 | 30-60 % | `state=cc`, `sessions=1`, no `turn=`, 50 W or more | `turn=`: that gate is the one to look at |
 | 91 % or more | `turn=soc@`, `rung=PPS 9 V`, `hv=2 pps=1`, `icl=` up to 2800 | `rung=PD 9 V` after 10 s at 9 V: the PPS request is not read back; `buck-contract` has the RDO |
 | from 91 % or more down to 90 %, plugged in | the pump starts by itself, at most one short pause at 5 V | repeated pauses: note `exits=` and `attempts` |
+
+### 38. Where the charger's power goes, in the log and on the screen (W-644, 2027-01-02)
+
+**Host-tested and compiled; not run on a tablet.** The case, measured on tablet 2 with the original charger at 50 %: 33.2 W came in (mean of 10 s), 18.4 W went into the battery, the tablet
+took the rest while an AI program ran. The charger had lowered its own offer from 4.95 A to 3.95 A. Nothing on the screen said so, and the kernel log reached back ten seconds.
+
+#### 38.1 The log
+
+A line is written when something that decides has changed: path, limits, votes, faults, the kind of contract. A measured value or a counter that moved writes nothing, and a fault that stays is
+one line. `machdep.piano_power_charge` has the present values of all of them.
+
+| Line | Before, in a steady charge | Now |
+|---|---|---|
+| `buck-fast`, `buck-contract`, `buck-safety` | each twice a second, forced by `fallback=6` and `error=6` | at a change; a PPS request counts without its voltage, which the pump moves by 20 mV steps |
+| `mca: write PPS request` | every 4 s, the same value | when its current or its answer changes, or its voltage by 0.5 V |
+| `cp session (running)` | every 10 s | another limit (`by=`), at most once a minute; else every 5 minutes |
+| `ps:` | every 1 % (half a minute at 10 A) | every 5 % |
+| the report (14 lines: `battery:`, `usb:`, `adsp:`, `diag:` ...) | every 30 s | for the first 5 minutes, then every 10 minutes |
+
+The report's work (gauges, watchdog, clock) keeps its 30 s. With `piano-power-period=S` in the boot line, or `machdep.piano_log_verbose=1`, each report is in the log as before.
+
+#### 38.2 A change of the offer
+
+One line for each change of the list on one plug (`ChargeOffer.h`), written when the pump's answer is known, after 15 s at most. From the bench:
+
+`charger-offer: 150s after the plug 3.6-10V/5A/50W,3.6-11V/5A/55W,5V/3A/15W,9V/3A/27W -> 3.6-10V/3.95A/39.5W,3.6-11V/3.9A/42.9W,5V/3A/15W,9V/3A/27W in_before=41580mW pump: ended (source-lost), back after 7.0s, asks 9220mV/3950mA`
+
+The time is that of the change, `in_before` the mean input of the 10 s before it. The last four stay in the state text, the newest first, with the second they happened in. `source-lists:` ends with
+`best=`, the strongest list since the plug (`-`: nothing plugged in, or no list). The list that an authentication adds is a change, too.
+
+#### 38.3 On the screen
+
+Piano Monitor's menu bar panel and its page for battery and speed show charger = battery + tablet and losses. The tablet's part is the difference of the two others as they are shown, so they add up. All are
+means of 10 s. Under them one sentence says what limits (`PianoReading.limit`, the only place):
+
+| State | Sentence |
+|---|---|
+| `by=source`, and the pump asks for all that is offered; without the pump, 85 % of the offer up to 9 V is drawn | at most N W now; if `best=` gave more, lowered by itself from M W, "usually because it is hot"; at 3 A: the charger or its cable |
+| `by=source` with less asked than offered and `auth=no`; `by=third` | no Xiaomi fast charging check, so not its full power |
+| `by=skin`, `by=pack-temp`, `by=row` from 48 °C or under 18 °C; gates `battery-temp`, `connector`, `die-temp` | warm, or cold |
+| `state=cv`; `by=row` with cells from 4470 mV; gates `soc`, `tail` | nearly full |
+| `by=row` otherwise, `by=pack` | nothing: that is what the battery takes |
+
+N and M are the offered current times the voltage at the tablet **now** (3.95 A x 8.37 V = 33 W), not the 39.5 or 42.9 W of the list: those need 10 or 11 V, which the pump does not use at this charge. The charger tells
+neither its temperature nor a reason, hence "usually".
+
+#### 38.4 To read on a tablet
+
+| Step | Expected |
+|---|---|
+| original charger, 30-60 %, screen on, 10 minutes after the start | `dmesg \| grep -c PianoPower` grows by no more than 2 in a minute without a change |
+| the same until the charger gets hot | one `charger-offer:` line in the log for each change, and the same in `sysctl -n machdep.piano_power_charge` |
+| panel and page meanwhile | the three numbers add up, match `avg10s=`, and the sentence has N near the input |
+| a charger with 3 A; a battery above 85 % | the 3 A sentence; "nearly full" |

@@ -32,7 +32,8 @@
 // read only. piano-power-chgfix=1 (level 1; default 0) restarts a charger that reads DISABLED with its enable command on: the
 // command pulsed (2 s), then AICL restarted (MISC +0x44); =2 also suspends the USB input for 1 s (USBIN +0x40); each step judged by
 // the next reading, six attempts a boot, every write read back and logged, no limit written.
-// Further boot arguments: piano-power-period=S (report interval, default 30), piano-power-gauge=0 (no gauge reads),
+// Further boot arguments: piano-power-period=S (report interval, 30; without the argument the log has the reports of the first 5
+// minutes and then one every 10 minutes), piano-power-gauge=0 (no gauge reads),
 // piano-power-write=0 (level 2 without the charger writes: the DSP runs on its own defaults), piano-power-hv=1 (level 2 also asks a PD
 // source with a fixed 9 V PDO for 9 V and then allows 1.6 A), piano-power-fw=DIR (the DSP's images as DIR/adsp.mbn and
 // DIR/adsp_dtb.mbn instead of modem_a). Every step logs "PianoPower: ...".
@@ -111,6 +112,7 @@ extern "C" {
 #include "SmcChargeLimit.h"
 #include "ChargeControls.h"     // who may set the charge limit and the test hold
 #include "ChargeLog.h"
+#include "ChargeOffer.h"
 #include "ChargeState.h"  // the effective charge state text (machdep.piano_power_charge; c17.3 governance)
 #include "WakeOnPlug.h"   // wake-on-plug (piano-power-wake-on-plug, machdep.piano_power_wake_on_plug; owner UX 2026-12-01)
 #include "ChargeContract.h"
@@ -132,6 +134,7 @@ namespace {
 
 struct Args {
   uint32_t level, period, gauge, write, hv, b4pd, unsuspend, ps, psFloor, psInject, board, ucsi, pdoMca;
+  bool periodGiven;                      // piano-power-period came from the boot line: every report goes to the log (reportNote)
   bool pdoCanon;                         // piano-power-pdo-canon=1: a firmware list out of source order by its fixed objects
   bool psGuard, psFields, psHealth;
   bool psAcSync, psAcDebounce;           // AcDebounce.h: the root domain's AC mirror, the online flag's drop debounce
@@ -183,6 +186,7 @@ bool gCpFirst = false;            // charge/mipps2: the pump starts from this 5 
 // list, so a detach or a non-PD source does not wipe them), the last PD RDO that did not decode, and the MiPPS result with its time.
 uint32_t gPdoLast[7][3] = {}, gPdoPrev[7][3] = {}, gPdoLastN = 0, gPdoPrevN = 0, gPdoLastOdd = 0, gPdoLastAttach = 0, gPdoLists = 0;
 uint64_t gPdoLastMs = 0;
+pianopower::ChargeOffers gOffers;   // the lists of this attachment, and the last changes (ChargeOffer.h)
 uint32_t gRdoUnmappedLast = 0, gRdoUnmappedClass = 0, gRdoUnmappedCount = 0;
 uint64_t gRdoUnmappedMs = 0;
 uint32_t gMippsRuns = 0, gMippsResultSeen = 0, gMippsLastError = 0, gMippsLastVerified = 0, gMippsLastAdapter = 0;
@@ -217,7 +221,9 @@ void readArgs()
 {
   gArgs.level = bootArg("piano-power", pianoboot::kDefaultPowerLevel);
   gArgs.ponHistory = bootArg("piano-pon-history", 0) == 1;
-  gArgs.period = bootArg("piano-power-period", 30);
+  gArgs.period = bootArg("piano-power-period", 0);
+  gArgs.periodGiven = gArgs.period != 0;
+  if (!gArgs.period) gArgs.period = 30;
   if (gArgs.period < 5) gArgs.period = 5;
   if (gArgs.period > 3600) gArgs.period = 3600;
   gArgs.gauge = bootArg("piano-power-gauge", 1);
@@ -343,6 +349,22 @@ void readArgs()
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
+  char line[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  IOLog("PianoPower: %s\n", line);
+}
+
+// The report's own lines (report()), fourteen every 30 s: all of them for the first 5 minutes, then every 10 minutes. A test that asks
+// for a period (piano-power-period) or for a verbose log has each one.
+bool gReportShown = true;
+uint64_t gReportShownMs = 0;
+void reportNote(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void reportNote(const char *fmt, ...)
+{
+  if (!gReportShown) return;
   char line[512];
   va_list ap;
   va_start(ap, fmt);
@@ -653,7 +675,7 @@ void critRegister()
 // the state, not the boot line).
 struct sysctl_oid gChargeOid;
 IOLock *gChargeLogLock;
-char gBuckText[2][4608], gPsText[512];
+char gBuckText[2][7168], gPsText[512];   // a line that finds no room here goes to the log every time
 char gMcaIdsText[128] = "not asked yet";   // mcaIdsText at the last link-up (logMcaEvents)
 uint32_t gMcaIdsLink;
 unsigned gBuckPublished;
@@ -740,6 +762,7 @@ struct CpSession {
   uint64_t stopAskedMs = 0;       // the driver was told to stop and has not proved it yet
   uint32_t stopProofMs = 0;       // how long the last proof took
   uint64_t reqMs = 0, nextMs = 0, packsMs = 0, boardMs = 0, powerLogMs = 0;
+  uint8_t limitLogged = 0;        // the limit that line named
   GaugeReading packs[2];
   uint64_t packOkMs[2] = {};    // each pack's last good reading
   piano_board_temps board{};    // PianoThermal's last round, read by the session's own clock (not the policy's snapshot)
@@ -919,6 +942,8 @@ class PianoPower : public IOService {
   void publishLastCharge();
   void publishCharge(uint64_t now, const piano_board_temps *board);
   void publishVotes(OSDictionary *d);
+  void followOffers(uint64_t now, int32_t inMw);
+  void sourceListsText(char *text, size_t size, uint64_t now) const;
 
   PianoAdspChannel *fChannel = nullptr;
   IOSimpleLock *fRingLock = nullptr;
@@ -1538,6 +1563,41 @@ __attribute__((noinline)) void PianoPower::heatLine(char *text, size_t size) con
   });
 }
 
+// The charger's offer in this pass (ChargeOffer.h): one log line for each change, once the pump's answer to it is known.
+__attribute__((noinline)) void PianoPower::followOffers(uint64_t now, int32_t inMw)
+{
+  pianopower::OfferPump pump;
+  if (gCpSess) {
+    const PianoCpState &s = gCpSess->st;
+    pump.running = s.state == PIANO_CPS_CC || s.state == PIANO_CPS_CV;
+    static_assert(PIANO_CPS_EXIT_REASONS == pianopower::ChargeOffers::kReasons, "ChargeOffer.h counts every reason");
+    pump.exits = s.exits;
+    pump.exitName = piano_cp_exit_name;
+    pump.gate = piano_cp_gate_name(s.gate);
+    pump.askMv = s.req_mv; pump.askMa = s.req_ma;
+  }
+  unsigned n = 0;
+  const int32_t mean = fInputMean.mean(now, n);
+  const bool attached = fLink.st.attached && fLink.st.generation == fMca.links;
+  gOffers.step(now, attached ? fLink.st.attach_ms : 0, fMca.pdo, piano_mca_has(&fMca, McaPdos) ? fMca.pdos : 0, n ? mean : inMw, pump,
+               [](const pianopower::ChargeOffers::Change &c) {
+    char text[460];
+    pianopower::ChargeOffers::text(c, text, sizeof text);
+    note("charger-offer: %s", text);
+  });
+}
+
+// The firmware's list now held, the one before it (what an authentication added), and the best one since the plug ("-": nothing plugged in).
+__attribute__((noinline)) void PianoPower::sourceListsText(char *text, size_t size, uint64_t now) const
+{
+  char last[7 * 18 + 1] = "", before[7 * 18 + 1] = "", best[7 * 18 + 1] = "";
+  pdosText(last, sizeof last, gPdoLast, gPdoLastN);
+  pdosText(before, sizeof before, gPdoPrev, gPdoPrevN);
+  pdosText(best, sizeof best, gOffers.best.pdo, gOffers.known() ? gOffers.best.n : 0);
+  snprintf(text, size, "source-lists: now=%s before=%s lists=%u age_ms=%u this_attach=%u best=%s", last, before, gPdoLists,
+           gPdoLastMs ? uint32_t(now - gPdoLastMs) : 0, gPdoLastAttach == gMippsAttachSeq, best);
+}
+
 void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
 {
   const PianoChargeState &s = fLink.st;
@@ -1774,6 +1834,7 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
   fLog.buck(s, p, x, c, fLink.cfg, fMca, fAlerts, fPack, board, now, fPackMs, fStatusSeq, fConfigRevision,
             fSafetyValid, fCpCtrl, fInhibitUntil > now, path, inMw, batMw, applied, fvMv, fvValid,
             pianolog::piano_log_verbose() || !gChargeLogLock, line);
+  followOffers(now, inMw);
   char text[kPumpText];
   powerText(text, sizeof text, now, inMw, batMw);
   line(false, "%s", text);
@@ -1805,12 +1866,12 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
         if (gMipps.step_ms[i]) used += size_t(snprintf(text + used, sizeof text - used, " %s=%u", piano_mipps_step_name(i), gMipps.step_ms[i]));
       line(false, "%s", text);
     }
-    // the firmware's list now held and the one before it: what an authentication added
-    char last[7 * 18 + 1] = "", before[7 * 18 + 1] = "";
-    pdosText(last, sizeof last, gPdoLast, gPdoLastN);
-    pdosText(before, sizeof before, gPdoPrev, gPdoPrevN);
-    line(false, "source-lists: now=%s before=%s lists=%u age_ms=%u this_attach=%u", last, before, gPdoLists,
-         gPdoLastMs ? uint32_t(now - gPdoLastMs) : 0, gPdoLastAttach == gMippsAttachSeq);
+    sourceListsText(text, sizeof text, now);
+    line(false, "%s", text);
+    for (unsigned i = 0; const auto *c = gOffers.last(i); ++i) {   // the newest first
+      pianopower::ChargeOffers::text(*c, text, sizeof text);
+      line(false, "charger-offer: [%llus] %s", c->atMs > fStartMs ? (c->atMs - fStartMs) / 1000 : 0, text);
+    }
   }
   if (gChargeLogLock) {
     IOLockLock(gChargeLogLock);
@@ -2979,12 +3040,15 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   if (reserved != (p.reserve != 0) || held != (p.owns_volt || p.handback || cp.stopPending()) ||
       (p.owns_volt && piano_cp_buck_changed(&before, &p.out)))
     fLink.requestDecision();
-  // one line per state change, and while the pump carries current one every 10 s: what the tablet itself keeps of a session
+  // One line per state change. While the pump carries current: another limit, at most once a minute, and every 5 minutes; the state
+  // text has the present values.
   const bool changed = S.st.state != was || (p.events & PIANO_CPS_EV_STUCK);
-  if (changed || ((S.st.state == PIANO_CPS_CC || S.st.state == PIANO_CPS_CV) && now - S.powerLogMs >= 10000)) {
+  if (changed || ((S.st.state == PIANO_CPS_CC || S.st.state == PIANO_CPS_CV) &&
+      now - S.powerLogMs >= (S.st.limit != S.limitLogged ? 60000u : 300000u))) {
     char text[kPumpText];
     pumpText(text, sizeof text);
     S.powerLogMs = now;
+    S.limitLogged = S.st.limit;
     note("cp session%s: %s -> %s%s%s, faults %#x, battery %d mW: %s", changed ? "" : " (running)", piano_cp_state_name(was),
          piano_cp_state_name(S.st.state), p.events & PIANO_CPS_EV_EXIT ? ", exit " : "",
          p.events & PIANO_CPS_EV_EXIT ? piano_cp_exit_name(p.exit_reason) : "", p.exit_faults, int(packUw / 1000), text);
@@ -3431,7 +3495,7 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
   v.timeRemaining = batteryReserve().remaining;
   char text[512];
   if (v.shown != GaugeShown::complete) {
-    fLog.ps.seen = false;
+    if (v.shown != gGaugeShown) fLog.ps.seen = false;
     char what[96];
     if (v.implausible) snprintf(what, sizeof what, "implausible pack reading (%d/%d mAh)", published.remainingMah, published.fullMah);
     else strlcpy(what, gaugeShownName(v.shown), sizeof what);
@@ -3645,7 +3709,7 @@ void PianoPower::reportComplex(uint64_t t)
   const CxSnapshot s = fCx.read(gIo, true, now);
   CxTransition x;
   if (fCxHave && cxDiff(fCxLast, s, x.diff, sizeof x.diff))
-    note("[%llus] chgr: changed since [%llus]: %s", t, fCxLast.ms > fStartMs ? (fCxLast.ms - fStartMs) / 1000 : 0, x.diff);
+    reportNote("[%llus] chgr: changed since [%llus]: %s", t, fCxLast.ms > fStartMs ? (fCxLast.ms - fStartMs) / 1000 : 0, x.diff);
   const bool moved = fWatch.see(s, &x);
   fCxLast = s;
   fCxHave = true;
@@ -3658,23 +3722,25 @@ void PianoPower::report()
 {
   const uint64_t t = (nowMs() - fStartMs) / 1000;
   char line[520];   // one line buffer for every section: the report's frame stays small
+  gReportShown = gArgs.periodGiven || t < 300 || pianolog::piano_log_verbose() || nowMs() - gReportShownMs >= 600000;
+  if (gReportShown) gReportShownMs = nowMs();
   sampleGauges(gArgs.psFields);
   fGaugeCadence.sampled(nowMs());   // the 5 s cadence counts from the report's own sample too
   if (fGauges) {
     const PackReading &b = fBattery;
     if (b.ok)
-      note("[%llus] battery: %d mV, %d mA (%s), %d %% (%d/%d mAh), %d.%d C, %u of 2 packs | A %d mV %d mA %d %% st %#x | B %d mV %d mA "
+      reportNote("[%llus] battery: %d mV, %d mA (%s), %d %% (%d/%d mAh), %d.%d C, %u of 2 packs | A %d mV %d mA %d %% st %#x | B %d mV %d mA "
            "%d %% st %#x",
            t, b.voltageMv, b.currentMa, b.charging ? "charging" : b.discharging ? "discharging" : "idle", b.socPct, b.remainingMah,
            b.fullMah, b.tempDeciC / 10, (b.tempDeciC < 0 ? -b.tempDeciC : b.tempDeciC) % 10, b.packs, fPack[0].voltageMv,
            fPack[0].currentMa, fPack[0].socPct, fPack[0].status, fPack[1].voltageMv, fPack[1].currentMa, fPack[1].socPct,
            fPack[1].status);
     else
-      note("[%llus] battery: no usable gauge sample (A: %s at %#x, B: %s at %#x)", t, i2cName(fPack[0].error),
+      reportNote("[%llus] battery: no usable gauge sample (A: %s at %#x, B: %s at %#x)", t, i2cName(fPack[0].error),
            fPack[0].failedCommand, i2cName(fPack[1].error), fPack[1].failedCommand);
     if (gArgs.psFields) {
       const GaugeReading &a = fPack[0], &packB = fPack[1];
-      note("[%llus] ps-fields: A ok=%u cycles=%d full/design=%d/%d status=%#x tte/ttf=%u/%u | "
+      reportNote("[%llus] ps-fields: A ok=%u cycles=%d full/design=%d/%d status=%#x tte/ttf=%u/%u | "
            "B ok=%u cycles=%d full/design=%d/%d status=%#x tte/ttf=%u/%u", t,
            unsigned(a.ok), a.cycles, a.fullMah, a.designMah, unsigned(a.status), unsigned(a.timeToEmpty), unsigned(a.timeToFull),
            unsigned(packB.ok), packB.cycles, packB.fullMah, packB.designMah, unsigned(packB.status), unsigned(packB.timeToEmpty), unsigned(packB.timeToFull));
@@ -3685,7 +3751,7 @@ void PianoPower::report()
   const IOService *resources = IOService::getResourceService();
   if (fArbiter.v7 && (fRtcProbed || (resources && resources->getProperty(kIOBSDKey)))) {
     readRtcLine(line, sizeof line);
-    note("[%llus] %s", t, line);
+    reportNote("[%llus] %s", t, line);
     if (!fRtcProbed)
       note("rtc: RTC_RW APID %d (owner EE %u) type %#x subtype %#x EN_CTL %#x; SDAM APID %d (owner EE %u), offset cell %s %u (%#x)",
            fRtc.rtc.apid, fRtc.rtc.owner, fRtc.type, fRtc.subtype, fRtc.enCtl, fRtc.sdam.apid, fRtc.sdam.owner,
@@ -3698,7 +3764,7 @@ void PianoPower::report()
   if (havePort) {
     p = readPort(gIo, fCharger);
     if (p.ok)
-      note("[%llus] usb: %s%s, Rp bits %#x (%u mA), mode %#x | typec %02x %02x %02x %02x %02x %02x rt %#x | usbin %02x %02x "
+      reportNote("[%llus] usb: %s%s, Rp bits %#x (%u mA), mode %#x | typec %02x %02x %02x %02x %02x %02x rt %#x | usbin %02x %02x "
            "%02x %02x %02x %02x %02x %02x rt %#x | dcdc %02x %02x %02x %02x %02x %02x %02x %02x rt %#x | chgr %02x %02x %02x %02x %02x "
            "%02x %02x %02x",
            t, !p.attached ? "nothing attached" : p.sourceSeen ? "a source is attached (charger present)" : p.sinkSeen ? "a device is attached (we source)" : "attached",
@@ -3708,11 +3774,11 @@ void PianoPower::report()
            p.dcdc[7], p.dcdcRt, p.charger[0], p.charger[1], p.charger[2], p.charger[3], p.charger[4], p.charger[5], p.charger[6],
            p.charger[7]);
     else
-      note("[%llus] usb: Type-C status not readable", t);
+      reportNote("[%llus] usb: Type-C status not readable", t);
   }
   if (fSpmi) {   // the SPMI lock every kext shares (PianoSpmi.h): this kext's transactions and waits, and every kext's
     pianospmi::format(line, sizeof line);
-    note("[%llus] %s", t, line);
+    reportNote("[%llus] %s", t, line);
   }
   if (fWdog.located) {
     WdogWrite clear, pet;
@@ -3720,7 +3786,7 @@ void PianoPower::report()
     wdogWriteLine("again", clear);
     wdogWriteLine("first", pet);
     wdogLine(line, sizeof line, t);
-    note("%s", line);
+    reportNote("%s", line);
     chgenStep(t, havePort && p.ok ? &p : nullptr, fChgenWhy, sizeof fChgenWhy);
   }
   if (fCx.located) reportComplex(t);
@@ -3736,32 +3802,32 @@ void PianoPower::report()
     piano_qrtr_port_counters(&open, &delivered, &refused);
     PianoAdspHealth h;
     piano_adsp_health(&h);
-    note("[%llus] adsp: stage %d (%s)%s, slave-kernel %d, %u fatal, %u doorbells, GLINK %u in %u out, channels %#x%s, qrtr %u (%u "
+    reportNote("[%llus] adsp: stage %d (%s)%s, slave-kernel %d, %u fatal, %u doorbells, GLINK %u in %u out, channels %#x%s, qrtr %u (%u "
          "asked, %u answered, %u services), link generation %u, quiet %#x, client ports %u (%u delivered, %u refused)%s%s",
          t, s.stage, piano_adsp_stage_name(s.stage), s.stage < 0 ? " FAILED" : "", s.slave, s.fatal, s.doorbells, s.glink_in, s.glink_out,
          s.channels_up, s.broken ? " BROKEN" : "", s.qrtr_stage, s.qrtr_requests, s.qrtr_answers, s.qrtr_services, h.link_generation,
          h.quiet, open, delivered, refused, s.text[0] ? ", " : "", s.text);
     mcaLine(line, sizeof line);
-    note("[%llus] %s", t, line);
+    reportNote("[%llus] %s", t, line);
     diagLine(line, sizeof line);
-    note("[%llus] %s", t, line);
+    reportNote("[%llus] %s", t, line);
     diagPortLine(line, sizeof line, false);
-    note("[%llus] %s", t, line);
+    reportNote("[%llus] %s", t, line);
     diagPortLine(line, sizeof line, true);
-    note("[%llus] %s", t, line);
+    reportNote("[%llus] %s", t, line);
     if (fPolicyOn) {
       policyLine(line, sizeof line);
-      note("[%llus] %s", t, line);
+      reportNote("[%llus] %s", t, line);
       inputLine(line, sizeof line);
-      note("[%llus] %s", t, line);
+      reportNote("[%llus] %s", t, line);
     }
     chargingLine(line, sizeof line);
-    note("[%llus] %s", t, line);
+    reportNote("[%llus] %s", t, line);
   } else {
     PianoAdspSurvey s;
-    if (!piano_adsp_survey(&s)) note("[%llus] adsp: slave-kernel %d (not started at level 1)", t, s.slave);
+    if (!piano_adsp_survey(&s)) reportNote("[%llus] adsp: slave-kernel %d (not started at level 1)", t, s.slave);
     chargingLine(line, sizeof line);
-    note("[%llus] %s", t, line);
+    reportNote("[%llus] %s", t, line);
   }
 }
 
@@ -4055,7 +4121,7 @@ void PianoPower::logFirmwareContract()
   const PianoChargeContract &c = fContract;
   if (fPdoContractLogs >= 32) return;
   // one line per change of validity or RDO (a renegotiation, a new source)
-  const uint32_t rdo = c.valid ? c.rdo : 0;
+  const uint32_t rdo = c.valid ? pianopower::rdoKind(c) : 0;
   if (rdo == fPdoContractLoggedRdo && c.valid == fPdoContractLoggedValid) return;
   fPdoContractLoggedRdo = rdo;
   fPdoContractLoggedValid = c.valid;
@@ -4390,9 +4456,10 @@ void PianoPower::serviceMca(uint64_t now)
     }
     if (piano_mca_request_over(r)) fRequestDue = 0;
     if (r == McaWritten && fPolicyOn) {
-      // each answer logged as it comes (several can arrive in one pass) and handed to the policy
-      note("mca: write %s (%#x) = %u: %s (%d)", piano_mca_property_name(fMca.last_property), fMca.last_property, fMca.last_value,
-           fMca.last_result == 0 ? "ok" : "refused by the firmware", fMca.last_result);
+      // each answer logged as it comes (several can arrive in one pass; ChargeLog::write) and handed to the policy
+      if (fLog.write(fMca, fLink.st.attach_ms) || pianolog::piano_log_verbose())
+        note("mca: write %s (%#x) = %u: %s (%d)", piano_mca_property_name(fMca.last_property), fMca.last_property, fMca.last_value,
+             fMca.last_result == 0 ? "ok" : "refused by the firmware", fMca.last_result);
       fMca.events &= ~uint32_t(McaEvWrite);
       const bool cp = cpAnswered(now);
       if (!cp) {

@@ -130,7 +130,7 @@ time zone. `PESetUTCTimeOfDay` stays the platform's no-op: a time set in macOS l
 | `piano-rtc=1` | absent: the kernel never touches the RTC | k27 0060: the calendar starts at count + offset when that is a date in [2026, 2100) and EN_CTL bit 7 is set |
 | `piano-rtc-offset=N` | absent: the SDAM cell 0x72 | the offset (UTC - count, mod 2^32), for the kernel and PianoPower's readout |
 | `piano-power=1` | 0 | PianoPower level 1, which logs the RTC lines |
-| `piano-power-period=S` | 30 | report (and RTC line) interval; 5 for the measurement |
+| `piano-power-period=S` | 30 | report (and RTC line) interval; 5 for the measurement. Without the argument the log has one report every 10 minutes after the first 5 |
 | `piano-rtc-store=0` | 1 | PianoPower writes the SDAM offset cell when the clock and count + cell differ by 2 s or more (§0b); 0: never |
 
 ## 7. Components

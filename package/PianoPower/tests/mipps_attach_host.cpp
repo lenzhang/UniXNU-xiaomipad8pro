@@ -650,6 +650,44 @@ void newListUnderThePump()
   CHECK(gSession.st.state == PIANO_CPS_CC && gSession.st.sessions == 1);
 }
 
+// W-644: with the pump carrying current for minutes the log says nothing, and a new offer of the charger is one line.
+void quietLog()
+{
+  gCase = "a steady charge in the log";
+#ifdef FOLLOW_OFFERS
+  gOffers = {};   // the other cases' plugs
+#endif
+  std::vector<std::string> notes;
+  PpsPlug b(true, true);
+  b.keeps = true; b.gives = 5.0; b.ohm = 0.25; b.cellMv = 4370;
+  b.chip.starved = [&] {return b.source / 1000.0 - b.amps() * b.ohm < 2 * b.cellMv / 1000.0;};
+  b.start();
+  b.live(90000);
+  CHECK(gSession.st.state == PIANO_CPS_CC);
+  gChargeLogLock = &gLock;                   // the state text holds the lines, so the log needs only the changes
+  b.live(1000);
+  gNotes = &notes;
+  b.live(60000);
+  std::printf("  %s: %zu lines in a minute\n", gCase.c_str(), notes.size());
+  for (size_t i = 0; i < notes.size() && i < 12; ++i) std::printf("    %.110s\n", notes[i].c_str());
+  CHECK(notes.empty());
+  notes.clear();
+  gFw.list = {{3600, 10000, 3950}, {3600, 11000, 3900}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+  b.source = 5000; gFw.rdo = 0x7301f434u; b.change = true;
+  b.live(30000);
+  gNotes = nullptr;
+  gChargeLogLock = nullptr;
+  unsigned offers = 0;
+  for (const auto &n : notes)
+    if (n.rfind("charger-offer: ", 0) == 0) {++offers; std::printf("  %s\n", n.c_str());}
+  CHECK(offers == 1);
+#ifdef FOLLOW_OFFERS
+  const auto *c = gOffers.last(0);
+  CHECK(c && !gOffers.last(1) && c->answer == ChargeOffers::Back && !std::strcmp(c->why, "source-lost") && c->now.pdo[0][2] == 3950);
+  CHECK(c && c->before.pdo[0][2] == 5000 && c->inMw > 30000 && c->askMa <= 3950 && gOffers.best.pdo[0][2] == 5000);
+#endif
+}
+
 void hyperOs4()
 {
   for (const bool pump : {false, true}) {
@@ -948,7 +986,7 @@ int main(int argc, char **argv)
 {
   testKeys();
   const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"idle", idle},
-                                                           {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"list", newListUnderThePump}, {"os4", hyperOs4}, {"settles", settles},
+                                                           {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"list", newListUnderThePump}, {"quiet", quietLog}, {"os4", hyperOs4}, {"settles", settles},
                                                            {"rules", settleRules}, {"table", table}, {"6a", sixAmps}};
   bool ran = false;
   for (const auto &c : cases) {
