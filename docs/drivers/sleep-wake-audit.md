@@ -259,6 +259,46 @@ ADSP services until they finish. A frozen AP thread does not stop autonomous DMA
 cannot justify removing shared rails. Timeout ACKs in Power, backlight, touch, input, keyboard, thermal and USB must remain
 visible in the outcome; do not collapse them into a single “sleep passed” result.
 
+## A night on battery
+
+W-649, 2027-01-02. What decides a night, compared with two sister projects: `yzddmr6/onepluspad-2pro-macos` at `58fbb28c` ("OnePlus") and
+`GuangYiDing/OPPO-Pad-Mini-macOS-Release` at `980da8b6` ("OPPO"; its pull requests by number). Read from the code unless a number says
+measured. The stock system's side is Android's, from its public kernel; no night of it was measured here.
+
+| | Ours | OnePlus | OPPO | Stock |
+| --- | --- | --- | --- | --- |
+| Who asks for the sleep | `piano-sleepd`, 15 s after the screen went dark on battery; the cover (PianoPolicy); powerd's idle timer | cover and power key in the kernel (`Sm8750Policy.cpp`); no idle rule of its own found, so powerd's timer | `opd-sleepd`, 10 s after the dark screen | the kernel, as soon as nobody holds a wake lock |
+| What holds it off | sound, `caffeinate`, Keep Awake, Internet Sharing, an update, USB device, monitor, charger; any other program ten minutes (`SleepHolders.h`, from OPPO #520) | any assertion, without an end | the same ten minutes (#520) | a wake lock; Doze takes them from apps |
+| Timed wakes | all four of IOPMrootDomain's wake keys (`PmSchedule.h`); Power Nap off on battery, so mDNS's upkeep every 2 h is what is left | the user's alarm key alone (`6472a90d`) | none: its own limit of 2 h; the alarm in #421 | alarms, and Doze's windows further and further apart |
+| Our own timed wake | the battery check, as late as the charge allows (`critAsleepPeriod`) | none | the 2 h limit | not looked at |
+| Watchdog asleep | fed every 10 s by the RTC's alarm without a wake of macOS (0206, 0239) | the same | fed by its own guard of 30 s, from the preparation until the parts are back (`Opd2515Sleep.cpp`) | stopped (`gunyah_wdt_suspend`) |
+| Touch chip, dark | the panel's supplies go off, and touch is the same chip (`DpuCold.h`) | follows the panel | sleeps since #371: 56 mA before, about 24 mA of it the touch chip (their measurement) | not looked at |
+| Current asleep | 0.32 % an hour with the wakes, about 28 mA (measured once, W-611) | "about 2 % a night" in its README, without a method | about 32 mA (#371, their measurement); no whole night | not measured |
+
+**Why not the alarm key alone, as OnePlus does.** powerd programs one wake, the earliest of all requests (read in 27.2's binary; a
+user's `pmset schedule wake` is among them). A kernel that drops the maintenance keys therefore also drops the user's alarm when a
+maintenance request lies before it: that one is programmed, refused, and the alarm with it, until something else wakes the tablet.
+powerd has its own word for fewer wakes: with Power Nap off on battery it no longer counts AppRefresh requests, which were nearly all
+of the 3.3 wakes an hour in the reports. `piano-pmset-defaults` seeds that once ([userland.md](../userland.md) §6).
+
+**What the users' reports show** (gaps in the recorder's samples, v1.3.5 to v1.3.11; whole percents, so short sleeps are coarse):
+
+- 107 of 166 sleeps in 24 boots ended by a timed wake, 2 by the keyboard, 2 by USB. None was given up. A dark wake took 6 to 11 s.
+- On battery nearly every long locked stretch was 94 to 99 % asleep, at 0 to 0.8 % an hour since v1.3.9, and up to 3.2 % before.
+- One stretch was awake for 0.29 h of 0.61 h and cost 4.9 % an hour. The reports do not say what held it, and none shows a whole night
+  awake. OPPO's #520 does: 100 to 38 % in 13.5 h for one program.
+
+**Checked and left as it is, because ours has it:** the empty USB-C port that wakes (OnePlus #1117): we ask for VBUS and a partner's Rp,
+not for the attached bit (`piano_supply_read`). The charger's hold when its service is gone (`a2d64448`): ours goes with `reachable`. CPU
+clocks for a busy GPU (OPPO #537): `GpuActiveFloor.h`. The shutdown at 3 %: [charging.md](charging.md).
+
+**Open:** the storage link rests only with `native-ufs-ahit=MS`, off by default (OPPO #554; awake only, a sleep puts it into Hibern8).
+The AWDL thread wakes every 2 ms while awake with awdl0 up (`needsFastWake`; OnePlus `750cc699`), and the Wi-Fi supplicant once a second
+(`82d31ab1`); neither runs asleep. A USB receiver left in keeps the tablet awake all night, here as in OPPO's. A program that plays
+silence counts as sound.
+
+**A night's figures** come from [piano-night](../../tooling/native/piano-night/README.md): started in the evening, read in the morning.
+
 ## Minimal batched read-only RAM observation checklist
 
 This is a plan for the next authorized RAM observation, **not commands executed by this audit**. Use one already-approved

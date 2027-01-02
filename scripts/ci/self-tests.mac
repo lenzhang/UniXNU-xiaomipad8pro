@@ -53,6 +53,7 @@ tooling/native/piano-keepawake/tests/run-keepawake-host.sh  # Apple's toolchain 
 tooling/native/piano-launch-probe/tests/run-tests.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-energy/tests/run-tests.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-energy/tests/test_energy.py  # Apple's toolchain (xcrun, arm64 Mach-O)
+tooling/native/piano-night/tests/test_night.py  # macOS's own awk, sort and sed, as on the tablet
 tooling/native/piano-ux-goals/tests/run-tests.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-ux-goals/tests/test_ux_goals.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-mic-check/run-tests.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
