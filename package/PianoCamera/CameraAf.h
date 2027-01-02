@@ -23,19 +23,36 @@ namespace af {
 
 constexpr uint32_t kDarkMean = 16;   // a centre mean luma below this is too dark to judge
 
+inline uint64_t squareRoot(uint64_t v)
+{
+  uint64_t root = 0;
+  for (uint64_t bit = 1ull << 31; bit; bit >>= 1)
+    if ((root + bit) * (root + bit) <= v) root += bit;
+  return root;
+}
+
 // Horizontal gradient energy of the centre third of the luma plane (every fourth row, every second column, two columns apart),
 // per squared mean luma, x 2^24. Differences of at most 2 codes are noise. 0 for a frame too small or too dark to judge.
+// Each difference is multiplied with the one two rows below, not with itself: an edge has both, the sensor's noise has not, and its
+// products cancel. Squared, the noise stayed in as a constant (98000 of 548000 on the tablet's recorded curve, flat however far the
+// lens was out); with a tenth of the light it hid a lost focus (W-635). What noise alone can leave of the sum, four standard
+// deviations, is the least answer: a bare wall in the dark has a steady value and starts no search.
 // `meanOut` (optional) receives the centre's mean luma (0 when nothing was measured).
 inline uint32_t sharpness(const uint8_t *y, uint32_t stride, uint32_t w, uint32_t h, uint32_t *meanOut = nullptr)
 {
   if (meanOut) *meanOut = 0;
   if (!y || w < 96 || h < 48 || stride < w) return 0;
-  uint64_t grad = 0, luma = 0, n = 0;
+  int64_t grad = 0;
+  uint64_t spread = 0, luma = 0, n = 0;
   for (uint32_t r = h / 3; r < 2 * h / 3; r += 4) {
-    const uint8_t *p = y + size_t(r) * stride;
+    const uint8_t *p = y + size_t(r) * stride, *q = p + size_t(stride) * 2;
     for (uint32_t x = w / 3; x < 2 * w / 3; x += 2) {
       const int d = int(p[x + 2]) - int(p[x]);
-      if (d > 2 || d < -2) grad += uint64_t(d * d);
+      if (d > 2 || d < -2) {
+        const int64_t both = d * (int(q[x + 2]) - int(q[x]));
+        grad += both;
+        spread += uint64_t(both * both);
+      }
       luma += p[x];
       ++n;
     }
@@ -43,7 +60,8 @@ inline uint32_t sharpness(const uint8_t *y, uint32_t stride, uint32_t w, uint32_
   const uint64_t mean = n ? luma / n : 0;
   if (meanOut) *meanOut = uint32_t(mean);
   if (mean < kDarkMean) return 0;
-  const uint64_t s = grad * 65536 / n * 256 / (mean * mean);
+  const uint64_t noise = 4 * squareRoot(spread), energy = grad > int64_t(noise) ? uint64_t(grad) : noise;
+  const uint64_t s = energy * 65536 / n * 256 / (mean * mean);
   return s > 0xffffffffu ? 0xffffffffu : uint32_t(s);
 }
 

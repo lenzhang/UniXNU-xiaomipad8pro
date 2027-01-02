@@ -514,9 +514,70 @@ static void testManual()
   assert(!strcmp(C::name(C::changed), "changed") && !strcmp(C::name(C::local), "local") && !strcmp(C::kindName(C::kindLocal), "local"));
 }
 
+// Pictures instead of numbers: edges that blur as the lens leaves `peak`, and a sensor's noise, both set to the tablet's recorded
+// curve (548000 in focus, 254000 at 38 codes from it, 98000 far out: noise of 6 codes on a mean of 110). A tenth of the light has
+// three times the noise at the same brightness.
+struct Picture {
+  enum { w = 640, h = 360 };
+  int peak;
+  double noise;
+  uint32_t state = 2463534242u;
+  std::vector<uint8_t> y = std::vector<uint8_t>(size_t(w) * h);
+  double random()   // about normal, mean 0, deviation 1
+  {
+    int sum = 0;
+    for (int i = 0; i < 4; ++i) {
+      state ^= state << 13, state ^= state >> 17, state ^= state << 5;
+      sum += int(state >> 22);
+    }
+    return (sum - 2046) / 591.0;
+  }
+  uint32_t sharp(int dac, double contrast = 126)
+  {
+    const double blur = std::min(60.0, 2 + std::abs(dac - peak) / 10.0);
+    for (unsigned r = h / 3; r < 2 * h / 3 + 4; ++r)
+      for (unsigned x = w / 3; x < 2 * w / 3 + 4; ++x) {
+        const double at = (x + r / 8) % 128, up = (at - 32) / blur, down = (at - 96) / blur;
+        const double edge = std::clamp(up + 0.5, 0.0, 1.0) - std::clamp(down + 0.5, 0.0, 1.0);
+        y[r * w + x] = uint8_t(std::clamp(47 + contrast * edge + noise * random(), 0.0, 255.0));
+      }
+    return sharpness(y.data(), w, w, h);
+  }
+};
+
+// The subject goes from 479 to 539: seen and found again, with the light of the recorded curve and with a tenth of it. A scene that
+// stays is left alone.
+static void testDimLight()
+{
+  for (double noise : {6.0, 19.0}) {
+    Picture p{479, noise};
+    Sim s(Lens{0, 1, 0, 0, 0});
+    for (unsigned n = 0; n < 60 && (n == 0 || s.c.state != C::locked); ++n) s.step(p.sharp(s.pos));
+    const int first = s.pos;
+    s.record();
+    for (unsigned n = 0; n < 300; ++n) s.step(p.sharp(s.pos));
+    const unsigned still = s.c.scans;
+    p.peak = 539;
+    for (unsigned n = 0; n < 200; ++n) s.step(p.sharp(s.pos));
+    std::printf("camera_af_host: noise %.0f: lock %d, %u search(es) while still, after the move to 539: %d\n", noise, first, still, s.pos);
+    assert(std::abs(first - 479) <= 20 && still == 1 && std::abs(s.pos - 539) <= 20);
+  }
+  // A bare wall: nothing but noise, up to what the darkest pictures have. One search, then the lens stays.
+  for (double noise : {6.0, 19.0, 45.0}) {
+    for (uint32_t seed : {1u, 2u, 3u}) {
+      Picture p{0, noise, seed * 7919};
+      Sim s(Lens{0, 1, 0, 0, 0});
+      for (unsigned n = 0; n < 400; ++n) s.step(p.sharp(s.pos, 0));
+      if (s.c.scans != 1) std::printf("  bare wall noise %.0f: %u searches\n", noise, s.c.scans);
+      assert(s.c.scans == 1 && s.c.flat);
+    }
+  }
+}
+
 int main()
 {
   testSharpness();
+  testDimLight();
   testFullSearch();
   testRecordedCurve();
   testNoSearchChanges();
