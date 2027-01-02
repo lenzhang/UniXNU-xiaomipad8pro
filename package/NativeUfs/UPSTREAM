@@ -45,3 +45,9 @@ that is sent), one call for the request and its answer, a slot from the pool wit
 W-650, 2027-01-02, GuangYiDing/OPPO-Pad-Mini-macOS-Release PR #554 (BSD-2-Clause-Patent, Copyright (c) 2026 OPPO Pad Mini (OPD2515)
 Native macOS Port contributors) -> RootRecover.h (kAhitDefaultMs, hostAhitBringUp, the stop rule): its measured choice of 100 ms, its stop
 after the first unanswered command, and no auto-hibernate without a working host reset. The rules only; no source is taken.
+
+W-671, 2027-01-03, the host reset in Linux's order (UfsCoreReset.h, new; RootRecover.h hostControllerEnable, hostPowerModeRestore, hostRecoverReset):
+Linux d9d5ae101a165f681bc870ee54938ac351a16634 (yzddmr6/linux-sm8750-piano; GPL-2.0, as the specification only), drivers/ufs/core/ufshcd.c,
+drivers/ufs/host/ufs-qcom.c, include/ufs/unipro.h, drivers/phy/qualcomm/phy-qcom-qmp-ufs.c, drivers/clk/qcom/gcc-sm8750.c,
+drivers/pinctrl/qcom/pinctrl-sm8750.c and the piano device tree: the order of the steps, register offsets, delays and the six power mode timeouts.
+No source is taken and no PHY value: those are read on the tablet, as its boot firmware left them.
