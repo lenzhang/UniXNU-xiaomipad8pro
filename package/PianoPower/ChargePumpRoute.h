@@ -22,6 +22,7 @@
 #define PUMP_ROUTE_STEADY_MS 60000u     /* Piano: a session that ran this long starts the quick tries over */
 #define PUMP_ROUTE_RAISE_MS 15000u      /* Supply::fixed9.riseMs: a contract not up by then is not coming; the slots run without it */
 #define PUMP_ROUTE_RESERVE_MS 15000u    /* PumpRoute::reserveMs: a retry from the list's 9 V waits this long for 5 V */
+#define PUMP_ROUTE_UNREAD_MS 10000u     /* Piano: a 9 V whose request is not read back by then (the policy's HV_FIXED_MORE_MS) will not be */
 #define PUMP_ROUTE_DELIVER_MA 300       /* PumpSession.h kPpsMinIbusMa: the pump measured this much on the bus */
 #define PUMP_ROUTE_RECHARGE_PCT 3       /* Piano: the stock recharge starts at 97 %, three points under full */
 
@@ -35,6 +36,7 @@ typedef struct {
     int32_t tail_soc;        /* the highest charge seen since */
     uint32_t source[3];      /* the APDO the last session ran on: its minimum, maximum and current */
     uint64_t next_ms, ended_ms, stable_ms, reserve_ms;
+    uint64_t unread_ms;      /* since when nothing but the unread 9 V keeps a first session from starting; 0: something else, or nothing */
 } PianoPumpRoute;
 
 /* Called on every pass on which the pump carries PUMP_ROUTE_DELIVER_MA or more, however short the session: the next slot is 30 s after the
@@ -103,6 +105,20 @@ static inline void pump_route_charge(PianoPumpRoute *r, int32_t soc_pct)
     if (!r->tail || soc_pct < 0) return;
     if (soc_pct > r->tail_soc) r->tail_soc = soc_pct;
     if (soc_pct <= r->tail_soc - PUMP_ROUTE_RECHARGE_PCT) r->tail = 0;
+}
+
+/* The buck took its 9 V while a gate of the pump was closed, and the request for it cannot be read: no session can start from there, and
+ * until 2027-01-02 only one that had failed brought the source back to 5 V. So the pump never ran on that attachment (W-633, GitHub #40).
+ * It counts as a source given to the fixed contract, with its first slot due now; the others follow as after a failure. */
+static inline void pump_route_unread(PianoPumpRoute *r, uint64_t now, int down)
+{
+    if (r->fell_back || r->tail || !down) {r->unread_ms = 0; return;}
+    if (!r->unread_ms) r->unread_ms = now;
+    if (now < r->unread_ms + PUMP_ROUTE_UNREAD_MS) return;
+    r->unread_ms = 0;
+    r->fell_back = r->stable_seen = 1;
+    r->ended_ms = now;
+    r->stable_ms = now - PUMP_ROUTE_FIRST_MS;
 }
 
 /* The slots run while the fixed contract is up, or once it had its time to come. ready: nothing but the source's voltage keeps a

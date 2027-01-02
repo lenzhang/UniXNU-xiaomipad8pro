@@ -735,6 +735,8 @@ struct CpSession {
   CpMcaObservation mca;
   CpMcaPpsAck ppsAck;
   bool proved = false;            // the last pass saw this attach's proof, passed or ordinary PD: gCpFirst answers for it
+  uint8_t turnGate = PIANO_CPS_GATE_OPEN;   // the gate that gave the source to the buck, on which attach, and how long the pump's turn had lasted
+  uint32_t turnSeq = 0, turnMs = 0;
   uint64_t stopAskedMs = 0;       // the driver was told to stop and has not proved it yet
   uint32_t stopProofMs = 0;       // how long the last proof took
   uint64_t reqMs = 0, nextMs = 0, packsMs = 0, boardMs = 0, powerLogMs = 0;
@@ -2699,6 +2701,7 @@ void PianoPower::pumpText(char *buf, size_t cap) const
   v.battWarmDc = S.sys.t_warm_dc; v.connDc = S.sys.t_conn_dc; v.skinDc = S.sys.t_skin_dc;
   v.buckMa = S.sys.buck_ibus_valid ? S.sys.buck_ibus_ma : 0;
   v.chgrState = piano_mca_has(&fMca, McaStatus) ? fMca.value[McaStatus] : -1;
+  if (S.turnSeq && S.turnSeq == S.attachSeq) {v.turnGate = piano_cp_gate_name(S.turnGate); v.turnMs = S.turnMs;}
   pumpStatusText(buf, cap, v, S.st, S.plan, S.sys, S.drv);
 }
 
@@ -2874,11 +2877,15 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   // The pump goes before the buck's 9 V (the Ubuntu port's order), from a mapped 5 V contract or the undecodable 5 V object the
   // firmware sits on after MiPPS.
   const bool waited = gCpFirst, proved = S.drv.mipps_verified || standard;
+  const int gate = piano_cp_start_gate(&y, &S.drv, &S.st);
   gCpFirst = (S.drv.mipps_verified || (standard && CpMcaObservation::offersPps(fMca, fContract))) && fLink.st.hv == PIANO_CHG_HV_OFF && now >= gMippsDoneMs &&
-             piano_cp_goes_first(piano_cp_start_gate(&y, &S.drv, &S.st), now - goesFirstFrom);
+             piano_cp_goes_first(gate, now - goesFirstFrom);
   // W-556: the pump does not take this 5 V: the buck's decision follows at once, not with the charger's next cycle 1.5 s later. Only on
   // this change, so a decision is not asked for again and again.
-  if (was == PIANO_CPS_IDLE && !gCpFirst && (waited || (proved && !S.proved))) fLink.requestDecision();
+  if (was == PIANO_CPS_IDLE && !gCpFirst && (waited || (proved && !S.proved))) {
+    fLink.requestDecision();
+    if (fLink.st.hv == PIANO_CHG_HV_OFF) {S.turnGate = uint8_t(gate); S.turnSeq = S.attachSeq; S.turnMs = uint32_t(now - goesFirstFrom);}
+  }
   S.proved = proved;
   const bool held = S.plan.owns_volt || S.plan.handback || cp.stopPending(), reserved = S.plan.reserve != 0;
   const piano_cp_out before = S.plan.out;

@@ -24,10 +24,12 @@ struct Adapter {
   uint32_t dipAt = 0;          // one low bus reading after this command, without a detach
   uint32_t version = 0x20;
   bool wrongKey = false, listsAfter = true;
+  std::vector<std::vector<uint32_t>> after = {{3600, 10000, 5000}, {3600, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};   // its list then
   uint32_t failWrite = 0, failRead = 0;   // this property is answered with an error
   uint32_t clearErrors = 0;    // 0x21002 = 0 fails this often
   uint32_t ignores9 = 0;       // the 9 V request is taken and nothing follows
   uint32_t idleFor = 0;        // the charger chip's state still reads 7 (idle) this long after the plug, as before it
+  uint32_t rdo9 = 0x230280a0u; // what UCSI says of the fixed 9 V request
   uint32_t latency = 120;      // ms from a command to its answer
   // what happened
   uint32_t verify = 0, verified = 0, pending = 0, state = 0, exchanges = 0, reset = 0, asked9 = 0;
@@ -171,7 +173,7 @@ struct Plug : Bench {
       if (gA.listAt && gNow >= gA.listAt) {
         gA.listAt = 0;
         gFw.type = PIANO_CHG_T_PPS; gFw.pdState = 2; gFw.rdo = 0x7301f441u; gFw.own = {};
-        gFw.list = {{3600, 10000, 5000}, {3600, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+        gFw.list = gA.after;
         change = true;
       }
       if (gFw.busUv > 8000000 && !nine) nine = gNow;
@@ -371,6 +373,7 @@ void idle()
 struct PpsPlug : Plug {
   enum Answer {Takes, Ignores, Refuses, Only9} words = Takes;   // 0x21017; Only9: what the pump asks is ignored
   bool gives5 = true;          // 0x21017 = 5 V is taken where 9 V is; else answered with an error
+  bool readsPps = true;        // UCSI names the PPS request in force; else its word stays the one before
   bool keeps = false;          // the firmware keeps a raised request alive by itself; else the source ends it 12 s after our last word
   static constexpr uint32_t kOwnRdo = 0x7301f43cu, kVreg = 4684;
   static constexpr double kPumpOhm = 0.12;
@@ -419,7 +422,7 @@ struct PpsPlug : Plug {
         if (gFw.list.empty()) {*error = 0x202; return true;}
         raises += source == 5000 && word > 5000;
         source = word; asked = ~0ull >> 1;                        // a fixed contract stands without more words
-        gFw.rdo = word == 9000 ? 0x230280a0u : 0x1304b12cu; change = true;
+        gFw.rdo = word == 9000 ? gA.rdo9 : 0x1304b12cu; change = true;
         return true;
       }
       if (property != PIANO_MCA_PPS) return answer(write, property, in, out, error);
@@ -429,7 +432,7 @@ struct PpsPlug : Plug {
       if (words == Refuses || (mv == 5000 && !gives5)) *error = 0x202;
       if (*error || words == Ignores || (words == Only9 && mv != 9000 && mv != 5000)) return true;
       const uint32_t rdo = 0x63000000u | mv / 20 << 9 | ma / 50;   // object 6, 5-11 V 3 A, is the first that holds it
-      if (rdo != gFw.rdo) {gFw.rdo = rdo; change = true;}
+      if (rdo != gFw.rdo && readsPps) {gFw.rdo = rdo; change = true;}
       raises += source == 5000 && mv > 5000;
       source = mv;
       return true;
@@ -873,6 +876,62 @@ void settleRules()
   }
 }
 
+// GitHub #40 (v1.3.10, HyperOS 4, the original charger; W-633): after the exchange its list is 5-11 V 6 A, 5 V 3 A, 9 V 3 A, and it stood at
+// 9 V, 14 W, for good: `pump state=idle gate=source adapter=PD PPS auth=yes rung=PD 9 V sessions=0`, `path=PD 9 V hv=2 pps=0`. A range above
+// 5000 mA was left out of the buck's PPS 9 V, so it took the fixed one at 1600 mA. And where the request for that cannot be read, the pump,
+// which a gate had kept closed when its turn came, had no way back from it. closed: how long the gate stays so after the exchange (here the
+// charge, 95 %; the report does not say which it was). fixedRead, ppsRead: UCSI's word for the two requests names them, or stays the old one.
+struct SixAmps {const char *name; uint32_t closed; bool fixedRead, ppsRead;};
+const SixAmps kSixAmps[] = {
+  {"nothing closed", 0, false, true},
+  {"95 % for good", ~0u, false, true},
+  {"95 % for good, the PPS request unread", ~0u, false, false},
+  {"closed for 20 s", 20000, true, true},
+  {"closed for 20 s, the fixed request unread", 20000, false, true},
+  {"closed for 5 s, both unread", 5000, false, false},
+};
+
+void sixAmps()
+{
+  for (const SixAmps &c : kSixAmps) {
+    gCase = std::string("6 A, ") + c.name;
+    PpsPlug b(true, true);
+    gA.os4 = gFw.os4 = true;
+    gA.after = {{5000, 11000, 6000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+    gA.latency = 10;                              // the report's exchange took 440 ms
+    if (!c.fixedRead) gA.rdo9 = 0x7301f441u;
+    b.readsPps = c.ppsRead;
+    gFw.readMs = gFw.writeMs = 1;
+    gFw.list = {{5000, 5000, 3000}, {9000, 9000, 3000}}; gFw.own = {}; gFw.pdState = 2; gFw.rdo = 0x1304b12cu;
+    b.keeps = true; b.gives = 6.0; b.ohm = 0.1;
+    b.start(); gFw.type = PIANO_CHG_T_PD;
+    uint64_t over = 0;
+    for (unsigned i = 0; i < 12000; ++i) {
+      if (!over && gMipps.verified && !gMippsActive) over = gNow;
+      const bool closed = over && c.closed && gNow - over < c.closed;
+      for (auto &g : b.p.fPack) {
+        if (g.socPct != (closed ? 95 : 50)) gSession.packsMs = 0;
+        g.socPct = closed ? 95 : 50;
+      }
+      if (i < 3000) b.go(10);
+      else b.live(100);
+    }
+    char text[kPumpText];
+    b.p.pumpText(text, sizeof text);
+    std::printf("  %s: %.0f mV x %.0f mA (pump %.0f), %.1f W\n    %s\n", gCase.c_str(), b.busMv(), (b.amps() + b.pumpAmps()) * 1000,
+                b.pumpAmps() * 1000, b.watts(), text);
+    CHECK(gA.verified == 1 && b.p.fMca.pdos == 3 && b.p.fMca.pdo[0][2] == 6000);
+    if (c.closed == ~0u) {
+      CHECK(b.source == 9000 && b.p.fLink.st.hv == PIANO_CHG_HV_ON && !gSession.st.sessions);
+      CHECK(!c.ppsRead || (b.p.fLink.st.hv_pps && b.icl() == 2800 && b.watts() > 22));
+      CHECK(c.ppsRead || b.icl() == 1600);        // refused, as far as we can see: the fixed 9 V, never less than before
+    } else {
+      CHECK(gSession.st.state == PIANO_CPS_CC && gSession.st.sessions == 1 && b.pumpAmps() > 2.5 && b.watts() > 30);
+    }
+    CHECK((std::strstr(text, " turn=soc@") != nullptr) == (c.closed != 0));   // what the report could not say
+  }
+}
+
 // Pure helpers.
 void table()
 {
@@ -890,7 +949,7 @@ int main(int argc, char **argv)
   testKeys();
   const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"idle", idle},
                                                            {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"list", newListUnderThePump}, {"os4", hyperOs4}, {"settles", settles},
-                                                           {"rules", settleRules}, {"table", table}};
+                                                           {"rules", settleRules}, {"table", table}, {"6a", sixAmps}};
   bool ran = false;
   for (const auto &c : cases) {
     if (argc > 1 && std::strcmp(argv[1], c.name)) continue;

@@ -48,6 +48,8 @@ struct PumpStatus {
   int battMa, cellMaxMv, cellMinMv, battWarmDc, connDc, skinDc;
   int buckMa;                      // the buck's own share of the bus while the pump runs
   int chgrState;                   // the charger chip's state (0x2001: 3 full-on, 4 taper, 5 ended; -1 not read)
+  const char *turnGate = nullptr;  // the gate that gave the source to the buck on this attach (W-633); null: none did
+  unsigned turnMs = 0;             // ... this long after the pump's turn had begun
 };
 
 // buf is always terminated; the text never exceeds cap - 1 characters.
@@ -85,6 +87,8 @@ inline void pumpStatusText(char *buf, size_t cap, const PumpStatus &v, const Pia
         s.route.delivered ? "(delivered)" : "");
   const uint64_t due = s.route.delivered || s.route.attempts ? s.route.next_ms : s.route.stable_seen ? s.route.stable_ms + PUMP_ROUTE_FIRST_MS : 0;
   if (s.route.fell_back && !pump_route_spent(&s.route) && due > y.now_ms) put(" next=%us", unsigned((due - y.now_ms + 999) / 1000));
+  // At the buck's 9 V `gate=source` may stand for a request nobody can read: this is what was closed at 5 V.
+  if (v.turnGate) put(" turn=%s@%ums", v.turnGate, v.turnMs);
 }
 
 }  // namespace pianopower

@@ -48,6 +48,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **On the official HyperOS 4 the original Xiaomi charger stops at about 21 W** up to v1.3.9: the installer did not recognise the table of keys
   in that HyperOS. Changed since v1.3.10 (`W-525`; it needs one update with the installer); checked with 17 official firmwares, not verified on
   a tablet yet.
+- **The original Xiaomi charger may stay at 9 V and about 14 W although it was verified**, up to v1.3.12. Plugging it in again below 90 % charge
+  may help. Changed since then (`W-633`, GitHub #40); not verified on a tablet yet.
 - **Some PD and PPS chargers charge at 5 V only (about 5 W)** up to v1.3.7, so the battery can fall while the tablet is in use. Most likely these tablets have a newer HyperOS 4 charger firmware (seen in 4.0.6), which numbers part of its values differently; macOS read the wrong ones. Plugging in again does not help. Since v1.3.8 macOS recognizes that firmware; the numbering is verified on both tablets (`W-525`).
 - **Some third-party PPS chargers need about 20 s before fast charging begins**, and may fall back to 5 V for some seconds, up to v1.3.7. Since v1.3.8 it should begin after about 5 s (`W-556`); not verified on a tablet yet.
 - **The tablet gets warm under long heavy load** (3D, large language models, some animated backgrounds such as Weather). It lowers its

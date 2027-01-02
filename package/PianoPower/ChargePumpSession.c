@@ -640,12 +640,13 @@ static void route_service(Ctx *x)
         const uint32_t source[3] = {y->apdo_min_mv, y->apdo_max_mv, y->apdo_ma};
         pump_route_source(r, source);
     }
-    if (!r->fell_back) return;
+    if (!r->fell_back && !y->raised_list) {r->unread_ms = 0; return;}
     PianoCpState copy = *x->s;
     Ctx probe = {y, x->drv, &copy, x->p, x->now};
     const uint8_t gate = input_gate(&probe);
     const int down = gate == PIANO_CPS_GATE_SOURCE && y->raised_list && y->pps_offered && !y->mca_blocked &&
                      cell_gate(&probe) == PIANO_CPS_GATE_OPEN;
+    pump_route_unread(r, x->now, down);
     pump_route_service(r, x->now, y->raised, gate == PIANO_CPS_GATE_OPEN || down);
 }
 

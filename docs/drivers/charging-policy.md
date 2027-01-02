@@ -2260,3 +2260,43 @@ One block a second from before the plug; the average is `avg10s`. Screen on, not
 | Anker PPS, 60-80 % | `want=7030mA`, `batt=` 6.7-7.0 A | |
 | PD without PPS | 9 V: `icl=` up to the object's current, at most 3000; unchanged | |
 | all | `guard=packs`, no `:` behind a pack; `die` below 75 °C; `errors=0` | a pack with `:stuck` or `:far-off`: note the whole line |
+
+### 37. A verified 6 A source that stayed at 9 V and 14 W (W-633, GitHub #40, 2027-01-02)
+
+**Host-tested only; not run on a tablet.** The report (v1.3.10, HyperOS 4 firmware, the original charger): exchange passed in 440 ms, list 5-11 V 6000 mA,
+5 V 3 A, 9 V 3 A; `pump state=idle gate=source adapter=PD PPS auth=yes rung=PD 9 V sessions=0`, `hv=2 pps=0`, 14 W.
+
+#### 37.1 14 W: the 6 A range was left out (reproduced on the host)
+
+`list_pps9_ma` (33.2, "A request no table names") took a PPS range for the buck's 9 V only up to 5000 mA. A verified charger lists 6000. What remained was
+the fixed 9 V, which the firmware cuts to 1600 mA (33.2): 8.84 V x 1.6 A = 14.1 W on the bench. The bound is gone. The request is still at most
+`pps_request_max` (3000 mA), the input at most 2800. The captured list of 2026-12-13 has 5000 mA in its ranges, so the case was not seen there.
+Stock has no such bound that we found: `strategy_buckchg_process_cap_change` (`mca_strategy_buckchg.ko` 0x4d08) reads the list anew for types 10-12 and looks for
+9 V (0x5ab4) by the voltages.
+
+#### 37.2 `gate=source`, no session: the pump's turn was over (reproduced; which gate closed it is not known)
+
+With this list and nothing else closed the pump starts on the bench. The report's line needs two things: a gate that was closed when the pump's turn came at 5 V
+(the buck then raises 9 V at once, `piano_cp_goes_first`), and a 9 V request that UCSI does not name afterwards. From the buck's 9 V the pump needs a decoded
+contract, so the gate reads `source` whatever else is closed: a nearly full battery shows it too. `route_service` took such a 9 V back to 5 V only after a session
+that had failed. None had begun here, so the pump had no way back until the next plug.
+
+Now (`pump_route_unread`): when nothing but the unread 9 V has kept a first session from starting for 10 s, the source counts as given to the fixed contract, and the
+slots of a failed session apply, the first at once, with their own limits. A session that starts is an ordinary one. With a closed gate nothing is lowered.
+
+#### 37.3 What the report could not say
+
+`turn=<gate>@<ms>ms` at the end of the `pump` line: the gate that gave the source to the buck on this attachment, and how long the pump's turn had lasted.
+Beside it `buck-contract` (the RDO) and `buck-pack` (the charge) decide the rest.
+
+Bench: `mipps_attach.sh . 6a`, six rows. The old `ChargePolicy.c` fails three of them; with the new one and the old route, one.
+
+#### 37.4 To read on a tablet
+
+Original charger, HyperOS 3 keys, `sysctl -n machdep.piano_power_charge` once a second from before the plug.
+
+| Charge | Expected | Not as expected |
+|---|---|---|
+| 30-60 % | `state=cc`, `sessions=1`, no `turn=`, 50 W or more | `turn=`: that gate is the one to look at |
+| 91 % or more | `turn=soc@`, `rung=PPS 9 V`, `hv=2 pps=1`, `icl=` up to 2800 | `rung=PD 9 V` after 10 s at 9 V: the PPS request is not read back; `buck-contract` has the RDO |
+| from 91 % or more down to 90 %, plugged in | the pump starts by itself, at most one short pause at 5 V | repeated pauses: note `exits=` and `attempts` |

@@ -1150,11 +1150,15 @@ static void statusLine() {
     pianopower::pumpStatusText(text, sizeof text, v, c.s, c.p, c.y, c.d);
     CHECK(std::strlen(text) < sizeof text - 1 && std::strstr(text, " by=") && std::strstr(text, "cell-low:99"));
   }
+  CHECK(!std::strstr(text, " turn="));
+  v.turnGate = piano_cp_gate_name(PIANO_CPS_GATE_BATTERY_TEMP); v.turnMs = 4294967295u;   // what gave the source to the buck (W-633)
   // every reason at its widest fits what PianoPower gives it, and a short buffer is cut, not overrun
   for (auto &n : b.s.exits) n = 65535;
   pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
   const std::string full = text;
   CHECK(full.size() < sizeof text - 1 && full.find("cell-low:65535") != std::string::npos);
+  CHECK(full.ends_with(" turn=battery-temp@4294967295ms"));
+  std::printf("  the pump line at its widest: %zu of %zu characters\n", full.size(), sizeof text - 1);
   for (size_t cap = 1; cap < full.size(); cap += 7) {
     std::vector<char> small(cap);
     pianopower::pumpStatusText(small.data(), cap, v, b.s, b.p, b.y, b.d);

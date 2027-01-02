@@ -1563,7 +1563,9 @@ static uint32_t list_fixed9_ma(const PianoChargeInput *in)
 
 /* A PPS source's own 9 V range in the firmware's list, for a list that is no table of wire objects (APDO first, as the Xiaomi
  * charger's after MiPPS: PIANO_CHG_IN_PDO_CANON keeps its fixed objects only, and before our first request nothing decodes at all). Its
- * fixed 9 V would give 1600 mA (0x21018). 0: nothing beyond that to ask, or it was refused on this attach. */
+ * fixed 9 V would give 1600 mA (0x21018). 0: nothing beyond that to ask, or it was refused on this attach. A verified Xiaomi charger
+ * lists 6000 mA (W-633, GitHub #40: such a range was left out here, which cost it 9 V at 1600 mA). The codec bounds the list, and no more
+ * than pps_request_max is asked of it. */
 static uint32_t list_pps9_ma(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s, uint64_t now)
 {
     uint32_t ma = 0;
@@ -1571,7 +1573,7 @@ static uint32_t list_pps9_ma(const PianoChargeConfig *c, const PianoChargeInput 
         in->type < PIANO_CHG_T_PPS || in->type > PIANO_CHG_T_PD_VERIFY) return 0;
     for (unsigned i = 0; (in->valid & PIANO_CHG_IN_PDOS) && i < in->pdos && i < 7; ++i)
         if (in->pdo[i][0] >= 3300 && in->pdo[i][0] < in->pdo[i][1] && in->pdo[i][0] <= HV_MV && in->pdo[i][1] >= HV_MV &&
-            in->pdo[i][1] <= 11000 && in->pdo[i][2] <= 5000) ma = umax(ma, in->pdo[i][2]);
+            in->pdo[i][1] <= 11000) ma = umax(ma, in->pdo[i][2]);
     ma = hv_cut(s, now, umin(ma, pps_request_max(c))) / 50 * 50;
     return ma > HV_PD_ROW_MA ? ma : 0;
 }
