@@ -1531,6 +1531,7 @@ static void erroredRetireCase(){
   Session *first=h.session();first->leased=first->native;   // dsta records it in the real path
   first->selectedCodec=cc("hvc1");first->config.depth=8;   // the stream the report has to name (W-641)
   first->config.s.codedWidth=2560;first->config.s.codedHeight=1440;first->config.s.profile=1;first->config.s.level=150;first->config.s.maxDpb=2;
+  first->firstNal=19;first->firstBytes=4096;
   const uint64_t retired=gVt.retired,created=gVt.created;
   h.launch();
   native.failPoll=1;   // one kErrHfi through the poll: the worker fails at stage 70 and runs its epilogue
@@ -1546,7 +1547,7 @@ static void erroredRetireCase(){
   assert(second&&!second->started&&!second->leased&&!second->native&&second->firstError==0);
   assert(gVt.retired==retired+1&&gVt.created==created+1);
   char text[4096];piano_video_vt_report(text,sizeof text);
-  assert(std::strstr(text,"\nlast-failed hvc1 coded 2560x1440 bits 8 profile 1 level 150 dpb 2 pictures 0\n"));
+  assert(std::strstr(text,"\nlast-failed hvc1 coded 2560x1440 bits 8 profile 1 level 150 dpb 2 pictures 0 first-nal 19 first-bytes 4096 inputs 0\n"));
   assert(std::strstr(text,"lease-recovered 0"));   // the lease decision belongs to the kernel close; the stub never recovers one
   h.requestType(cc("-dec"),170);assert(!h.client->live[0]);
 }
@@ -3698,6 +3699,7 @@ static void firstPictureRecoveryCase() {
     while(h.images<=i)h.pump();
   }
   assert(h.session()==s && native.opens==1 && native.submits==decoded && !h.errors);
+  assert(s->firstNal==19 && s->firstBytes>idr.size());   // the IDR with its parameter sets, not a refused or a later picture
   h.requestType(cc("dinv"),900);
   while(!h.dinvReplies)h.pump();
   h.workerThread.join();

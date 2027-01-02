@@ -114,8 +114,10 @@ struct VtStats {
   const char *rejection="none";
   uint32_t lastRejectedCodec=0, lastRejectedWidth=0, lastRejectedHeight=0, lastRejectedHevc=0;
   int lastRejectedPid=0;
-  // last-failed (W-641): the stream of the newest session that ended in an error, and the pictures it gave before that.
-  uint32_t failedCodec=0, failedWidth=0, failedHeight=0, failedBits=0, failedProfile=0, failedLevel=0, failedDpb=0, failedPictures=0;
+  // last-failed (W-641): the stream of the newest session that ended in an error, the pictures it gave before that, its first
+  // sample (NAL type of the picture, bytes as submitted) and the samples taken.
+  uint32_t failedCodec=0, failedWidth=0, failedHeight=0, failedBits=0, failedProfile=0, failedLevel=0, failedDpb=0, failedPictures=0,
+    failedNal=0, failedBytes=0, failedInputs=0;
 } gVt;
 constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
 struct DecodeStats {
@@ -253,6 +255,7 @@ struct Session {
   CopyReason copyReason=CopyReason::ExplicitCopy;
   unsigned copiesByReason[unsigned(CopyReason::Count)]={};
   unsigned directPictures=0, directCopies=0, directEmpty=0;
+  uint32_t firstNal=0, firstBytes=0;   // the first sample, for last-failed
   // Row 66 shared lease: a player can retire the aerials holder behind its deferred dsta;
   // an aerials decoder created behind a player is admitted without a worker until its first dfrm.
   contract::FormatReport admittedFormat;
@@ -421,6 +424,7 @@ void failure(Session *s, uint32_t stage, int error) {
       gVt.failedCodec = s->selectedCodec; gVt.failedWidth = f.s.codedWidth; gVt.failedHeight = f.s.codedHeight;
       gVt.failedBits = f.depth; gVt.failedProfile = f.s.profile; gVt.failedLevel = f.s.level; gVt.failedDpb = f.s.maxDpb;
       gVt.failedPictures = s->directPictures + s->directCopies;
+      gVt.failedNal = s->firstNal; gVt.failedBytes = s->firstBytes; gVt.failedInputs = uint32_t(s->frames.accepted);
     }
     IOLockUnlock(s->lock);
   }
@@ -2089,6 +2093,7 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
     *canvas={};
   }
   s->entry=entry;
+  if(first){s->firstNal=r.picture.nalType;s->firstBytes=normalized;}
   s->inputs[index]={static_cast<SamplePool::Lease &&>(storage),normalized};
   s->inputs[index].dropNoOutput=skip;
   using pianovideo::stream::Visibility;
@@ -2333,9 +2338,10 @@ void piano_video_vt_report(char *text,unsigned long size){
   if (v.failedCodec) {
     const unsigned long used=strlen(text);
     const uint32_t f=v.failedCodec;
-    if(used+1<size)snprintf(text+used,size-used,"last-failed %c%c%c%c coded %ux%u bits %u profile %u level %u dpb %u pictures %u\n",
+    if(used+1<size)snprintf(text+used,size-used,"last-failed %c%c%c%c coded %ux%u bits %u profile %u level %u dpb %u pictures %u "
+      "first-nal %u first-bytes %u inputs %u\n",
       char(f>>24),char((f>>16)&255),char((f>>8)&255),char(f&255),v.failedWidth,v.failedHeight,v.failedBits,v.failedProfile,
-      v.failedLevel,v.failedDpb,v.failedPictures);
+      v.failedLevel,v.failedDpb,v.failedPictures,v.failedNal,v.failedBytes,v.failedInputs);
   }
   DecodeStats *codecs[] = {&avcStats, &hevcStats, &vp9Stats};
   for (auto *stats : codecs) {
