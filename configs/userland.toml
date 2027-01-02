@@ -846,7 +846,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-osk"
-about = "the on-screen keyboard (docs/on-screen-keyboard.md; from the sister tablet port, tooling/native/piano-osk/NOTICE): without the cover's or an external keyboard PianoTouchKeyboard serves the desktop (as a palette input method raised by a finger or pen in a text field), the login window and the lock screen (in a SkyLight space above loginwindow), with landscape split thumb halves and Power+Volume-Down screenshots on the desktop; piano-osk decides when it is there, and keeps it off the unlock page for the PIN or the pattern"
+about = "the on-screen keyboard (docs/on-screen-keyboard.md; from the sister tablet port, tooling/native/piano-osk/NOTICE): without the cover's or an external keyboard PianoTouchKeyboard serves the desktop (as a palette input method raised by a finger or a tap of the pen in a text field), the login window and the lock screen (in a SkyLight space above loginwindow), with landscape split thumb halves and Power+Volume-Down screenshots on the desktop; piano-osk decides when it is there, and keeps it off the unlock page for the PIN or the pattern"
 default_on = true
 
 [[unit.file]]

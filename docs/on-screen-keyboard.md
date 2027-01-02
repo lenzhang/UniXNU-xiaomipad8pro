@@ -1,14 +1,15 @@
 # The on-screen keyboard
 
 Without the keyboard cover and without an external keyboard, `PianoTouchKeyboard` serves the desktop, the login window and the lock
-screen: on the desktop a finger or the pen in a text field raises it across the bottom of the screen (a mouse click alone does not);
+screen: on the desktop a finger or a tap of the pen in a text field raises it across the bottom of the screen (a mouse click or a stroke of the
+pen does not);
 at the login window and on the password lock screen it is always there, in a SkyLight space above `loginwindow`'s: at the top of the screen
 over Apple's pages, whose field is in the lower half, and at the bottom over our own password page. The code is `tooling/native/piano-osk`, taken from the sister tablet port (`NOTICE` there: repository, commits, what was changed).
 
 | Where | Keyboard |
 | --- | --- |
 | the cover attached, or a USB or Bluetooth keyboard | by its menu bar icon alone (`OSK_HARDWARE`) |
-| desktop, no physical keyboard | `PianoTouchKeyboard` (`OSK_AUTO`), in `/Library/Input Methods`, raised by a finger or the pen in a text field |
+| desktop, no physical keyboard | `PianoTouchKeyboard` (`OSK_AUTO`), in `/Library/Input Methods`, raised by a finger or a tap of the pen in a text field |
 | Apple's login window, lit password lock screen | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the top of the screen in a space above `loginwindow` |
 | the touch lock's page for the PIN or the pattern | none |
 | that page after "使用系统密码" | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the bottom of the screen: the page keeps its clock, the field and the way back to the PIN above it (W-489); while it is not there, the page's own keyboard |
@@ -35,7 +36,18 @@ taps an empty field, not when scrolling or selecting text) raises a lowered keyb
 raises or lowers it at any time. A program made with UIKit (Maps, Weather) is one text client for its whole window, with a field in the
 focus or not. Without one it tells no length, and the system gives an input method 0 for that, the length of an empty field; up to
 v1.3.9 the keyboard came up when such a program was opened, and again after every tap in it (`W-607`). Now such a window counts as a text
-only with text, a selection or a caret, and a finger in it looks again, as UIKit does not tell when one of its fields gets the focus. When unlocked on the desktop, pressing **Power + Volume Down** (`PianoInput`'s
+only with text, a selection or a caret, and a finger in it looks again, as UIKit does not tell when one of its fields gets the focus.
+
+**The pen** (`PenPolicy.h`, `W-620`) writes without the keyboard. Up to v1.3.10 each contact of it counted as a finger: the program in
+front was asked for its caret up to three times and sent two empty Apple events, and when a stroke on a canvas brought the focus to the
+program's text, or its drawing moved the caret, the keyboard came up. Now a contact is a stroke until the pen lifts, and then a tap if the
+touch driver did not see it wander 1.27 mm at any time (the end of a press that did has a click count of 0, `PenEvents.h`), if it was no
+longer than 0.4 s, and if no stroke ended in the second before it (the dot of an i). A stroke asks nobody and raises nothing; a tap does
+what a finger does, and the next contact ends its looks. What a tap compares the caret with is read when the pen comes near, when the focus
+comes and after each look. A stroke makes it unknown, as it may move the caret itself: the first tap after writing raises the keyboard if it
+goes to another field or an empty one, or if the pen was away from the glass in between. Nothing the pen does lowers the keyboard.
+
+When unlocked on the desktop, pressing **Power + Volume Down** (`PianoInput`'s
 `"piano-input-screenshots"`) types `⇧⌘3` through `PianoTouchKeyboard`'s HID device so the system's screenshot shortcut stays the user's
 to customize.
 

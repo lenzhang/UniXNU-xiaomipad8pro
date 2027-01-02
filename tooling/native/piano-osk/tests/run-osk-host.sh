@@ -155,7 +155,15 @@ fault 'a one-point move down lost to rounding' TouchKeyboard.m 'floor(at.origin.
 fault 'the hidden half laid out with the whole keyboard' TouchKeyboard.m 'if (halves) {
                 at.' 'if (true) {
                 at.'
-fault 'mouse click not recorded as pointer before focus entry' TouchKeyboard.m 'else if (!self->looks) osk_pressed(&self->rise, true);' ''
+fault 'mouse click not recorded as pointer before focus entry' TouchKeyboard.m 'else if (event.type == NSEventTypeLeftMouseDown && !self->looks) osk_pressed(&self->rise, true);' ''
+fault 'a stroke of the pen taken for a finger' TouchKeyboard.m '[self penTouched:event]' '[self touchedElsewhere]'
+fault 'a stroke that brings the focus raises the keyboard' TouchKeyboard.m 'osk_pen_down(&pen, event.timestamp);
+        osk_pressed(&rise, true);' 'osk_pen_down(&pen, event.timestamp);'
+fault 'a tap of the pen that brings the focus raises nothing' TouchKeyboard.m 'osk_tapped(&rise);' 'osk_pressed(&rise, false);'
+fault 'the caret that a drawing moved taken for a tap in the text' TouchKeyboard.m 'selectedKnown = NO;
+        return;' 'return;'
+fault 'a look from before the writing goes on in it' TouchKeyboard.m 'if (contact && contact != self->contacts) return;' ''
+fault 'a tap of the pen does not know where the caret was' TouchKeyboard.m 'if (near && !focus.away && rise.mode == OSK_AUTO && !rise.up) [self readSelection];' ''
 fault 'screenshot keys type shortcut while screen is locked' TouchKeyboard.m 'if (focus.away || screenIsLocked()) return;' ''
 fault 'the login window has the selection bar and the pill' TouchKeyboard.m 'getuid() >= kTouchFirstUserId' 'true'
 fault 'the selection bar over a lock screen it was started behind' TouchKeyboard.m 'if (screenIsLocked()) [touchAssist setSessionAway:YES];' ''

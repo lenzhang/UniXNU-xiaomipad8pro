@@ -103,6 +103,7 @@ static OSStatus hostRegisterInputSource(CFURLRef url) { (void)url; return noErr;
 static OSStatus hostEnableInputSourceWithOptions(TISInputSourceRef s, uint32_t opt) { (void)s; assert(opt == 2); return noErr; }
 static OSStatus hostSelectInputSource(TISInputSourceRef s) { (void)s; return noErr; }
 static void (^hostTouchMonitor)(void);
+static unsigned emptyEvents;  // what the front application was sent to make it look for its text
 static void (^hostMouseMonitor)(NSEvent *);
 static void (^hostScreenshotMonitor)(void);
 static void hostWatchScreenshotKeys(void (^block)(void)) { hostScreenshotMonitor = [block copy]; }
@@ -197,6 +198,7 @@ bool piano_island_host_shown;   // macOS's Dynamic Island
 @implementation NSAppleEventDescriptor (NoSend)
 - (NSAppleEventDescriptor *)noSendWithOptions:(NSAppleEventSendOptions)options timeout:(NSTimeInterval)timeout error:(NSError **)error {
     (void)options, (void)timeout;
+    ++emptyEvents;
     if (error) *error = nil;
     return nil;
 }
@@ -290,6 +292,7 @@ static unsigned placed, rightPlaced;
 @property NSInteger textLength;
 @property NSRect textAt;
 @property NSRange selection;
+@property unsigned asked;  // for its text, its caret or its selection
 @end
 @implementation FakeTextClient
 - (instancetype)init {
@@ -297,14 +300,15 @@ static unsigned placed, rightPlaced;
     _textAt = NSMakeRect(100, 600, 10, 20);
     return self;
 }
-- (NSInteger)length { return self.textLength; }
+- (NSInteger)length { ++_asked; return self.textLength; }
 - (NSArray<NSString *> *)validAttributesForMarkedText { return @[]; }
 - (NSDictionary *)attributesForCharacterIndex:(NSUInteger)index lineHeightRectangle:(NSRect *)lineRect {
     (void)index;
+    ++_asked;
     *lineRect = self.textAt;
     return @{};
 }
-- (NSRange)selectedRange { return self.selection; }
+- (NSRange)selectedRange { ++_asked; return self.selection; }
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange { (void)string, (void)replacementRange; }
 - (void)setMarkedText:(id)string selectionRange:(NSRange)selectionRange replacementRange:(NSRange)replacementRange {
     (void)string, (void)selectionRange, (void)replacementRange;
@@ -640,6 +644,118 @@ static void testWindowWithoutField(Keyboard *k) {
         pass(looked);
         assert(!k.isShown);
     }
+}
+
+// The pen as the driver posts it (PianoPenService): presses with a tablet point in them, whose end has no click once the press wandered.
+static NSTimeInterval penTime;
+static void penNear(BOOL near) {
+    CGEventRef e = CGEventCreate(NULL);
+    CGEventSetType(e, kCGEventTabletProximity);
+    CGEventSetIntegerValueField(e, kCGTabletProximityEventEnterProximity, near);
+    NSEvent *event = [NSEvent eventWithCGEvent:e];
+    CFRelease(e);
+    assert(event.type == NSEventTypeTabletProximity && event.enteringProximity == near);
+    hostMouseMonitor(event);
+}
+static void penPress(BOOL down, BOOL wandered) {
+    CGEventRef e = CGEventCreateMouseEvent(NULL, down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp, CGPointZero, kCGMouseButtonLeft);
+    CGEventSetIntegerValueField(e, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
+    CGEventSetIntegerValueField(e, kCGMouseEventClickState, !wandered);
+    CGEventSetTimestamp(e, (CGEventTimestamp)(penTime * NSEC_PER_SEC));
+    NSEvent *event = [NSEvent eventWithCGEvent:e];
+    CFRelease(e);
+    assert(event.subtype == NSEventSubtypeTabletPoint && event.clickCount == !wandered);
+    hostMouseMonitor(event);
+}
+
+// Writing in Notes with the focus in the note's text (W-620): nobody is asked and nothing rises. A tap is a finger's.
+static void testPenWrites(Keyboard *k) {
+    const NSTimeInterval looked = NSEvent.doubleClickInterval + 0.15;
+    void (^const down)(void) = ^{ if (k.isShown) [k toggle]; finishSlide(k); assert(!k.isShown && !onScreen); };
+    void (^const stroke)(NSTimeInterval) = ^(NSTimeInterval gap) {
+        penTime += gap, penPress(YES, NO), penTime += 0.2, penPress(NO, YES);
+    };
+    void (^const tap)(NSTimeInterval) = ^(NSTimeInterval gap) {
+        penTime += gap, penPress(YES, NO), penTime += 0.1, penPress(NO, NO);
+    };
+    penTime = NSProcessInfo.processInfo.systemUptime;
+    pass(looked);  // what earlier fingers left
+    sendMode(OSK_AUTO);
+    down();
+    FakeTextClient *note = [FakeTextClient new];
+    FakeController *controller = [FakeController of:note];
+    note.textLength = 40, note.selection = NSMakeRange(7, 0);
+    hostTouchMonitor();
+    [k enter:controller client:note];
+    pass(looked);
+    assert(k.isShown);
+    down();
+
+    penNear(YES);
+    note.asked = emptyEvents = 0;
+    for (int i = 0; i < 20; ++i) stroke(0.15);
+    note.selection = NSMakeRange(8, 0);  // the drawing that Notes put in the text
+    tap(0.3);                            // the dot of an i
+    stroke(0.2), tap(0.9);               // a tap right after writing
+    pass(looked);
+    assert(!note.asked && !emptyEvents && !k.isShown && !onScreen);
+    // A dot on the canvas after a pause: the caret stays where it is.
+    tap(2);
+    pass(looked);
+    assert(emptyEvents == 2 && !k.isShown);
+    // Off the glass and back, then the pen puts the caret somewhere.
+    stroke(2);
+    penNear(NO), penNear(YES);
+    tap(2);
+    note.selection = NSMakeRange(20, 0);
+    pass(looked);
+    assert(k.isShown && onScreen);
+    // Strokes leave a keyboard that is up where it is, also one the user opened by hand.
+    down();
+    [k toggle];
+    note.asked = emptyEvents = 0;
+    for (int i = 0; i < 5; ++i) stroke(0.15);
+    pass(looked);
+    assert(k.isShown && onScreen && !note.asked && !emptyEvents);
+    down();
+    // A tap, and writing that begins before anybody has looked.
+    penNear(YES);
+    tap(2);
+    note.selection = NSMakeRange(3, 0), note.asked = emptyEvents = 0;
+    stroke(0.1);
+    pass(looked);
+    assert(!k.isShown && !note.asked && !emptyEvents);
+
+    // A stroke that brings the focus to a text raises nothing; a tap that does, when the pen lifts.
+    [k leave:controller];
+    penTime += 2, penPress(YES, NO);
+    [k enter:controller client:note];
+    pass(0.05);
+    penTime += 0.2, penPress(NO, YES);
+    pass(looked);
+    assert(!k.isShown && !onScreen);
+    [k leave:controller];
+    penTime += 2, penPress(YES, NO);
+    [k enter:controller client:note];
+    pass(0.05);
+    assert(!k.isShown);
+    penTime += 0.1, penPress(NO, NO);
+    assert(k.isShown && onScreen);
+    pass(looked);
+    penNear(NO);
+    [k leave:controller];
+    down();
+    // After writing a finger is a finger at once.
+    stroke(2);
+    [k enter:controller client:note];
+    pass(0.05);
+    assert(!k.isShown);
+    hostTouchMonitor();
+    note.selection = NSMakeRange(11, 0);
+    pass(looked);
+    assert(k.isShown);
+    [k leave:controller];
+    down();
 }
 
 // Fingers on the glass as the system brings them: each to the window under it, in an event of its own. AppKit's own manager is asked
@@ -1296,6 +1412,7 @@ int main(void) {
         assert(!sent.count && !k.window.visible);
         testAway(k, abc);
         testWindowWithoutField(k);
+        testPenWrites(k);
         testModesFocusAndScreenshot(k, abc);
         testSplit(k, abc);
         testPlacedOnce(k);

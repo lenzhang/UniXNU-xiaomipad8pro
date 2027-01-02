@@ -4,6 +4,7 @@
 // userland/osk/tests/osk_policy.cpp (../NOTICE).
 // Origin: onepluspad-2pro-macos 5a77dded, userland/osk/tests/osk_policy.cpp (pen and typing descriptors).
 #include "../OskPolicy.h"
+#include "../PenPolicy.h"
 #include "../TouchFocus.h"
 #include "../TouchHands.h"
 #include <cassert>
@@ -150,6 +151,79 @@ static void testRise() {
     assert(k.up);
     osk_set_mode(&k, OSK_AUTO);
     assert(!k.up);
+}
+
+// The pen: what its contacts are, and what becomes of the keyboard. TEXT: the press brings the focus to one before the pen lifts.
+static void testPen() {
+    OskPen pen = {};
+    const auto contact = [&](double at, double length, bool wandered = false) {
+        osk_pen_down(&pen, at);
+        return osk_pen_up(&pen, at + length, wandered);
+    };
+    // Soon after the start of the system as well: no stroke has been.
+    assert(contact(0.1, 0.1));
+    assert(contact(0.4, 0.1));          // the second of a double tap
+    assert(!contact(10, 0.5, true));    // a stroke
+    assert(!contact(10.6, 0.05));       // the dot of its i
+    assert(!contact(11.2, 0.05));       // and a comma
+    assert(contact(11.6, 0.1));         // a second after the stroke: the two marks between were none
+    assert(!contact(20, 0.1, true));    // a quick one, which came back to where it began
+    assert(!contact(20.9, 0.1));        // a tap right after it
+    assert(contact(21.3, 0.1));
+    assert(!contact(30, 0.6));          // rested on the glass
+    assert(!contact(31, 0.1));
+    assert(contact(32, 0.3));
+    // Out of range with the end of the press lost; and an end whose press was in another session.
+    osk_pen_down(&pen, 40);
+    osk_pen_ranged(&pen);
+    assert(!osk_pen_up(&pen, 40.1, false));
+    assert(!osk_pen_up(&pen, 41, false));
+    assert(contact(42, 0.1));
+
+    OskRise k = {};
+    const auto stroke = [&] { osk_pressed(&k, true); };
+    osk_set_mode(&k, OSK_AUTO);
+    osk_pressed(&k, false);  // the finger that opened the program
+    // A stroke on a canvas brings the focus to the program's text, while it lasts and after it.
+    stroke(), osk_focused(&k, true);
+    assert(!k.up);
+    osk_focused(&k, false), osk_focused(&k, true);
+    assert(!k.up);
+    // A finger in the same text, as ever.
+    osk_pressed(&k, false), osk_looked(&k, false, true, false);
+    assert(k.up);
+    // The keyboard is up, by hand or by a finger: strokes leave it there.
+    stroke(), stroke();
+    assert(k.up);
+    k.up = false;
+    // A tap in another field, whose focus comes before the pen lifts, or after that.
+    osk_focused(&k, false), osk_pressed(&k, true), osk_focused(&k, true);
+    assert(!k.up);
+    osk_tapped(&k);
+    assert(k.up);
+    osk_focused(&k, false), osk_pressed(&k, true), osk_tapped(&k);
+    assert(!k.up);
+    osk_focused(&k, true);
+    assert(k.up);
+    // A tap in the text that has the focus already raises nothing by itself: the caret has to tell. The mouse's click before it is no part of it.
+    k.up = false;
+    osk_focused(&k, false), osk_pressed(&k, true), osk_focused(&k, true);
+    osk_pressed(&k, true), osk_tapped(&k);
+    assert(!k.up);
+    osk_looked(&k, false, true, false);
+    assert(k.up);
+    // Beside a real keyboard it does nothing. On the lock screen it brings back what was hidden, when it lifts.
+    osk_set_mode(&k, OSK_HARDWARE), k.up = false;
+    osk_focused(&k, false), osk_pressed(&k, true), osk_focused(&k, true), osk_tapped(&k);
+    assert(!k.up);
+    k.up = true;
+    stroke(), osk_focused(&k, false);
+    assert(k.up);
+    osk_set_mode(&k, OSK_ALWAYS), k.up = false;
+    osk_pressed(&k, true);
+    assert(!k.up);
+    osk_tapped(&k);
+    assert(k.up);
 }
 
 static void testFocus() {
@@ -346,6 +420,7 @@ int main() {
     testDeviceClassification();
     testRules();
     testRise();
+    testPen();
     testFocus();
     testPenFocus();
     std::puts("osk policy PASS");

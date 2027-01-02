@@ -16,6 +16,7 @@
 #include <notify.h>
 #include "IslandStrip.h"
 #include "OskPolicy.h"
+#include "PenPolicy.h"
 #import "ScreenshotKeys.h"
 #import "TouchAssistObjc.h"
 #import "TouchBoard.h"
@@ -139,7 +140,11 @@ static Keyboard *keyboard;
     TouchFocus focus;  // its client is the controller (resolves two-client save panels and session away state)
     __weak IMKInputController *activeController, *behindController;
     NSRect caret;      // where the client's text is, empty when it does not tell
-    unsigned looks;    // still to come after a finger
+    OskPen pen;
+    unsigned contacts;   // the pen's: the next one ends the looks after a tap
+    NSRange selected;    // the client's, for the pen's next tap to compare with: at a touch nobody knows yet whether it will be a stroke
+    BOOL selectedKnown;  // and no stroke has been there since
+    unsigned looks;      // still to come after a finger or a tap of the pen
 }
 
 - (instancetype)init {
@@ -214,9 +219,11 @@ static Keyboard *keyboard;
     [self sourceChanged];
     fingers = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
     // A pen comes as a mouse. A press while the focus is being looked at is what an application makes of the finger.
-    mice = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^(NSEvent *event) {
-        if (event.subtype == NSEventSubtypeTabletPoint) [self touchedElsewhere];
-        else if (!self->looks) osk_pressed(&self->rise, true);
+    const NSEventMask presses = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskTabletProximity;
+    mice = [NSEvent addGlobalMonitorForEventsMatchingMask:presses handler:^(NSEvent *event) {
+        if (event.type == NSEventTypeTabletProximity) [self penRanged:event.enteringProximity];
+        else if (event.subtype == NSEventSubtypeTabletPoint) [self penTouched:event];
+        else if (event.type == NSEventTypeLeftMouseDown && !self->looks) osk_pressed(&self->rise, true);
     }];
     if (desktop) watchScreenshotKeys(^{ [self takeScreenshot]; });
     // Register user/PianoMonitor mode tokens before OSK_MODE_FORMAT so stand-ins without name routing still bind OSK_MODE_FORMAT last.
@@ -718,11 +725,45 @@ static Keyboard *keyboard;
     if (rise.mode != OSK_AUTO) return;
     IMKInputController *controller = activeController;
     const BOOL asks = !rise.up && controller != nil;
-    const NSRange before = asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0);
+    [self lookFor:controller asks:asks from:asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0) known:YES contact:0];
+}
+
+// The pen comes near, before it writes.
+- (void)penRanged:(BOOL)near {
+    osk_pen_ranged(&pen);
+    if (near && !focus.away && rise.mode == OSK_AUTO && !rise.up) [self readSelection];
+}
+
+- (void)readSelection {
+    selected = activeController.client.selectedRange;
+    selectedKnown = activeController != nil;
+}
+
+- (void)penTouched:(NSEvent *)event {
+    if (focus.away) return;
+    if (event.type == NSEventTypeLeftMouseDown) {
+        osk_pen_down(&pen, event.timestamp);
+        osk_pressed(&rise, true);
+        ++contacts;
+        return;
+    }
+    if (!osk_pen_up(&pen, event.timestamp, !event.clickCount)) {
+        selectedKnown = NO;
+        return;
+    }
+    osk_tapped(&rise);
+    if (rise.up != shown) [self settleAfter:0];
+    if (rise.mode == OSK_AUTO)
+        [self lookFor:activeController asks:!rise.up && activeController != nil from:selected known:selectedKnown contact:contacts];
+}
+
+// CONTACT: the pen's, 0 for a finger.
+- (void)lookFor:(IMKInputController *)controller asks:(BOOL)asks from:(NSRange)before known:(BOOL)known contact:(unsigned)contact {
     for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)]) {
         ++looks;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             --self->looks;
+            if (contact && contact != self->contacts) return;
             const pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
             NSAppleEventDescriptor *nothing = [NSAppleEventDescriptor
                 appleEventWithEventClass:kASAppleScriptSuite eventID:kASLaunchEvent
@@ -739,7 +780,9 @@ static Keyboard *keyboard;
                 return;
             }
             const NSRange now = controller.client.selectedRange;
-            osk_looked(&self->rise, now.length != 0, !NSEqualRanges(now, before), !controller.client.length);
+            self->selected = now;
+            self->selectedKnown = YES;
+            osk_looked(&self->rise, now.length != 0, known && !NSEqualRanges(now, before), !controller.client.length);
             if (self->rise.up) [self settleAfter:0];
         });
     }
@@ -764,6 +807,7 @@ static bool takesText(id<IMKTextInput> client) {
         }
         self->activeController = controller;
         [self readCaret];
+        [self readSelection];
         osk_focused(&self->rise, self->focus.takesText);
         [self settleAfter:self->rise.up ? 0 : kNextField];
     });
@@ -778,6 +822,7 @@ static bool takesText(id<IMKTextInput> client) {
     if (!touch_leave(&focus, (__bridge const void *)controller)) return;
     activeController = focus.client ? behindController : nil;
     caret = NSZeroRect;
+    selectedKnown = NO;
     osk_focused(&rise, false);
     [self settleAfter:rise.up ? 0 : kNextField];
 }

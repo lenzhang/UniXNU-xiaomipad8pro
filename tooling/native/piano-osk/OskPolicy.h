@@ -266,12 +266,13 @@ static inline enum OskMode osk_mode(OskFacts now) {
     return now.lockNeedsInput && !now.pad ? OSK_ALWAYS : OSK_MANUAL;
 }
 
-// When PianoTouchKeyboard is up: a finger raises it, the focus only says where the text goes.
+// When PianoTouchKeyboard is up: a finger or a tap of the pen raises it, the focus only says where the text goes.
 typedef struct {
     enum OskMode mode;
     bool up;
     bool text;     // the focus is where text can go
-    bool pointer;  // the last press was a mouse's, not a finger's or the pen's
+    bool pointer;  // the last press was a mouse's, or the pen's, which is a stroke until it lifts
+    bool passed;   // that press brought the focus to a text, and the keyboard stayed down
 } OskRise;
 
 static inline void osk_set_mode(OskRise *k, enum OskMode mode) {
@@ -281,12 +282,21 @@ static inline void osk_set_mode(OskRise *k, enum OskMode mode) {
 
 static inline void osk_pressed(OskRise *k, bool pointer) {
     k->pointer = pointer;
+    k->passed = false;
     if (!pointer && k->mode == OSK_ALWAYS) k->up = true;
 }
 
 static inline void osk_focused(OskRise *k, bool text) {
     k->text = text;
     if (k->mode == OSK_AUTO) k->up = text && (k->up || !k->pointer);
+    k->passed = text && !k->up && k->pointer;
+}
+
+// The pen lifted, and it was a tap (PenPolicy.h): from now on as if a finger had come down where the pen did.
+static inline void osk_tapped(OskRise *k) {
+    const bool found = k->passed;
+    osk_pressed(k, false);
+    if (found && k->mode == OSK_AUTO) k->up = true;
 }
 
 // The focus is where it was before a finger came down: a tap in the text puts the caret somewhere or finds an empty field, a
