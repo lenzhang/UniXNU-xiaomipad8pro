@@ -133,6 +133,9 @@ def expand_swift(source, at, text, where):
         return [prefix + n for n in re.search(r'ForEach\(\[([\d, ]+)\][^\n]*\n[^\n]*\n\s*PianoChoiceRow\(id: "cust\.refresh', text)[1].split(', ')]
     if prefix == 'cust.place.bar.':
         return [prefix + name for name in switch_names()]
+    if prefix == 'settings.pen.':   # buttons(BUTTON, "name", ...), with a row for each action
+        actions = re.search(r'typedef enum \{([^}]*), kPenActionCount \} PenAction;', (TOOLS.parent / 'piano-pen/PenButtons.h').read_text())[1].split(',')
+        return [f'{prefix}{name}.{i}' for name in re.findall(r'\bbuttons\(\w+, "(\w+)"', text) for i in range(len(actions))]
     if prefix == 'panel.boot.':
         return [prefix + name for name in boot_names()]
     assert prefix in SWIFT_NAMES, f'{where}: say in SWIFT_NAMES what {source} becomes'

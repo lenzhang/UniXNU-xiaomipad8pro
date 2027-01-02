@@ -159,6 +159,7 @@ CONTROLS = [
     front('settings.allowScroll', 'settings.touch', 'com.apple.systempreferences', 'shown only while macOS has not allowed a scroll direction that is switched on'),
     opens('settings.pen.pair', 'settings.touch', 'settings.pen.cancel', 'settings.pen.cancel', 'a pen is connected'),
     leaves('settings.pen.cancel', 'settings.pen', 'settings.pen.cancel', 'a pen is connected'),
+    *[skip(f'settings.pen.{button}.{action}', 'shown only once a pen was paired; panel_ui_tests.swift presses them') for button in ('upper', 'third') for action in range(4)],
 
     # Display and flashlight
     toggle('tile.autoBrightness', 'settings.display', 'system.AutomaticBrightness'),
