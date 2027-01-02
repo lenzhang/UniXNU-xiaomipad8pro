@@ -367,7 +367,7 @@ class StageSystemTest(unittest.TestCase):
             **os.environ,
             'PATH': f'{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
             'PAD': str(self.root),
-            'PIANO_USERLAND_ROOT': str(mac),
+            'PIANO_USERLAND_ROOT': str(mac), 'PIANO_HEALTHY_AFTER': '0',
         }
 
         # 1) Low battery (<30% on Battery Power) is refused before staging or setting bootflag.
@@ -597,7 +597,7 @@ class StageSystemTest(unittest.TestCase):
         env = {
             **os.environ,
             'PATH': f'{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
-            'PIANO_USERLAND_ROOT': str(mac),
+            'PIANO_USERLAND_ROOT': str(mac), 'PIANO_HEALTHY_AFTER': '0',
             'PIANO_ESP_DEVICE': str(esp_img),
         }
         pen = mac / 'usr/local/bin/piano-pen'

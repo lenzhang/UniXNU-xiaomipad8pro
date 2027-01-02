@@ -22,3 +22,8 @@ onepluspad-2pro-macos cf0c5d30cfc475821f5fe62b98ddeb37952277e0
 tools/boot-switch/boot-switch.c, tests/boot/test_boot_switch.py -> boot-switch.c,
 tests/test_boot_switch.py. pkexec runs only next with an operating system.
 BSD-2-Clause-Patent, see firmware/bootmenu/guard/LICENSE.
+
+onepluspad-2pro-macos 6b7fe901 (image/org.erhai.boot-healthy.plist) ->
+org.unixnu.piano.boot-healthy.plist, ../update/piano-update.sh. The 30 seconds; an orderly
+restart before they are over is not counted here.
+BSD-2-Clause-Patent, see firmware/bootmenu/guard/LICENSE.

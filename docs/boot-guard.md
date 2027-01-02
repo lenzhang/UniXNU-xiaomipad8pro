@@ -371,6 +371,12 @@ start of its own still counted. `piano-update.sh` clears the count when the desk
 ordered before both looked like a failed start (tablet, 2026-12-31: restart at 53 s, fastboot). `PianoDwc3::systemWillShutdown` now
 clears the count for a restart and a power-off. A panic, a hang and a forced power-off do not pass there and stay counted.
 
+**The boot menu's count of failed starts (W-654).** The menu keeps its own count in `macos_nvram` (`PianoSession.h`, `boot_bin`): one for
+each start of macOS, and from two on it starts the version before. `org.unixnu.piano.boot-healthy` (`boot-switch clear-attempts`) clears it
+30 s after the login window or the desktop is there, the figure of onepluspad-2pro-macos `6b7fe901`. It was cleared at once before, so
+a version whose desktop ended the system a few seconds later started again each time and never fell back. `piano-update.sh` calls a
+version healthy after the same 30 s, and clears the menu's count for a restart that macOS is asked for before they are over.
+
 **The count cell.** One byte of the PMIC SDAM next to 0057's reason: `0x7100[0x4B]` (the pre-XNU anti-bootloop guard's count is
 0x4A, 0097's halt trace 0xA4..0xBF, the firmware's site and stage 0x70/0x71, the RTC offset 0x72..0x75). `0x00` clean,
 `0x50 | count` ours, anything else foreign and never written — the 0x4A discipline without its flag bits, so 0x54..0xff are

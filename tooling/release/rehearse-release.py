@@ -3152,6 +3152,7 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
                 'LAUNCHD': str(launchd_dir),
                 'PIANO_USERLAND_ROOT': str(mac_root),
                 'PIANO_USERLAND_NOCHOWN': '1',
+                'PIANO_HEALTHY_AFTER': '0',
                 'PIANO_PYTHON3': sys.executable,
             }
 

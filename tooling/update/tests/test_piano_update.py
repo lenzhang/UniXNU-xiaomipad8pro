@@ -102,7 +102,7 @@ class Round(unittest.TestCase):
         (d / 'install.sh').write_text(INSTALLER)
 
     def tool(self, *args, input='', **more):
-        env = {**os.environ, 'PATH': f"{self.root / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", 'PAD': str(self.root),
+        env = {**os.environ, 'PATH': f"{self.root / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", 'PAD': str(self.root), 'PIANO_HEALTHY_AFTER': '0',
                'PIANO_USERLAND_ROOT': str(self.mac), **more}
         done = subprocess.run(['sh', TOOL, *map(str, args)], input=input, env=env, capture_output=True, text=True)
         return done.returncode, done.stdout + done.stderr
@@ -306,6 +306,41 @@ class Round(unittest.TestCase):
         pen.unlink()                                                             # the unit is off
         self.assertEqual(self.tool('boot')[0], 0)
 
+    def boot_switch(self):
+        """The boot menu's own count: cleared by the login session's job 30 s after the desktop, or by piano-update for a restart it knows of."""
+        tool = self.mac / 'usr/local/bin/boot-switch'
+        tool.parent.mkdir(parents=True, exist_ok=True)
+        tool.write_text('#!/bin/sh\necho "$*" >> "$PAD/boot-switch"\n')
+        tool.chmod(0o755)
+        return lambda: (self.root / 'boot-switch').read_text().split('\n')[:-1] if (self.root / 'boot-switch').exists() else []
+
+    def test_a_version_counts_as_started_half_a_minute_after_its_desktop(self):
+        healthy, calls = self.home / 'healthy', self.boot_switch()
+        sleep = self.root / 'bin/sleep'
+        sleep.write_text(f'#!/bin/sh\necho "$1 $([ -e "{healthy}" ] && echo healthy)" >> "$PAD/waits"\n')
+        sleep.chmod(0o755)
+        healthy.unlink(missing_ok=True)
+        self.assertEqual(self.tool('boot', PIANO_HEALTHY_AFTER='')[0], 0)
+        self.assertIn('30 ', (self.root / 'waits').read_text().splitlines())
+        self.assertTrue(healthy.exists())
+        self.assertEqual(calls(), [])
+        job = plistlib.loads((HERE.parents[1] / 'switch/org.unixnu.piano.boot-healthy.plist').read_bytes())
+        self.assertEqual(job['ProgramArguments'], ['/bin/sh', '-c', 'sleep 30; exec /usr/local/bin/boot-switch clear-attempts'])
+
+    def test_a_restart_within_that_half_minute_is_no_failed_start(self):
+        calls = self.boot_switch()
+        env = {**os.environ, 'PATH': f"{self.root / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", 'PAD': str(self.root),
+               'PIANO_HEALTHY_AFTER': '20', 'PIANO_USERLAND_ROOT': str(self.mac)}
+        job = subprocess.Popen(['sh', TOOL, 'boot'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(job.kill)
+        for _ in range(200):
+            if (self.root / 'guard').read_text().strip() == '0': break
+            time.sleep(0.05)
+        time.sleep(0.3)
+        job.terminate()       # launchd, at a restart that macOS was asked for
+        self.assertEqual(job.wait(5), 0)
+        self.assertEqual(calls(), ['clear-attempts'])
+
     def test_the_storage_driver_hears_at_each_start_whether_hyperos_charges_a_tablet_that_is_off(self):
         esp, charge = self.mac / 'Volumes/ESP/EFI/UniXNU', self.root / 'charge'
         esp.mkdir(parents=True)
@@ -478,7 +513,7 @@ class Round(unittest.TestCase):
 
     def boot_job(self):
         """install.sh --boot, which PianoHelper runs at each start."""
-        env = {**os.environ, 'PATH': f"{self.root / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", 'PAD': str(self.root),
+        env = {**os.environ, 'PATH': f"{self.root / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", 'PAD': str(self.root), 'PIANO_HEALTHY_AFTER': '0',
                'PIANO_USERLAND_ROOT': str(self.mac), 'PIANO_USERLAND_NOCHOWN': '1'}
         return subprocess.run(['sh', self.piano / 'userland/install.sh', '--boot'], env=env, capture_output=True).returncode
 

@@ -645,6 +645,7 @@ change() {      # change VERSION STAGE [LIVE_OK]: make STAGE the installed userl
   esp_clean_cache
   sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
   log "the userland of $1 is in place: restarting"
+  starts_forgiven
   shutdown -r now
   return 2
 }
@@ -708,6 +709,10 @@ off_charge() {
   else log "charging while switched off: with HyperOS's charging picture"; fi
 }
 
+starts_forgiven() { # the boot menu starts the version before after two starts that did not count as started
+  [ ! -x "$R/usr/local/bin/boot-switch" ] || "$R/usr/local/bin/boot-switch" clear-attempts >/dev/null 2>&1
+}
+
 # The start before this one should have brought the new graphics driver (change). Where it was cut short, install.sh --boot completed the
 # work only now, under a desktop with the old driver, and the new one needs one more start. Once for each userland.
 driver_restart() {
@@ -717,6 +722,7 @@ driver_restart() {
   [ "$(cat "$STATE/driver-restarted" 2>/dev/null)" != "$have" ] || return 0
   echo "$have" > "$STATE/driver-restarted"
   log 'the new graphics driver was completed only after the desktop had started: restarting once more'
+  starts_forgiven
   shutdown -r now
 }
 
@@ -737,6 +743,12 @@ boot() {
   # (8ba1bacd, image/org.erhai.boot-healthy.plist). Until then a restart counts against this version (docs/boot-guard.md).
   until pgrep -f 'PianoHelper session' >/dev/null; do sleep 1; done
   sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
+  # A version whose desktop fails at once has failed too: it counts as started 30 s later (upstream's figure, 6b7fe901), here and in the
+  # boot menu's own count (org.unixnu.piano.boot-healthy.plist). A restart that macOS is asked for before that is no failure.
+  trap 'starts_forgiven; exit 0' TERM
+  sleep "${PIANO_HEALTHY_AFTER:-30}" &
+  wait $!
+  trap - TERM
   [ -d "$U" ] || shared || { post_update_housekeeping ""; exit 0; }
   if [ "$checked_early" = 0 ]; then
     reconcile_boot
