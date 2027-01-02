@@ -14,7 +14,7 @@ the UPSTREAM records of PianoDpu, PianoDp, NativeGopDisplay, PianoAudio and Pian
 | [`GopDpHead.h`](../../package/NativeGopDisplay/GopDpHead.h), NativeGopDisplay | the IOMobileFramebuffer of the display: modes of the EDID, vsync from INTF0, frames, cursor layer, sRGB with BT.709 colour |
 | [`DpSound.h`](../../package/PianoDp/DpSound.h), PianoAudio | the sound port. The device stays, silent, for as long as the display is announced |
 
-- **Modes.** Every EDID timing the trained link carries is offered, from 24 Hz up, at most 675 MHz of pixel clock (one pixel a clock).
+- **Modes.** Every EDID timing the trained link carries is offered, from 24 Hz up, at most 1350 MHz of pixel clock (675 MHz, two pixels a clock).
   The link is at most HBR2 (this board's limit): 4K60 in RGB8 needs four lanes (pins C/E).
 - **Order.** On: clock and bandwidth vote, output, video, engine. Off: sound, idle pattern, engine stop, pixel clock, shared votes, link.
   The sound's DMA has ended before its clock goes.
@@ -24,6 +24,12 @@ the UPSTREAM records of PianoDpu, PianoDp, NativeGopDisplay, PianoAudio and Pian
 - **Closed cover.** On the charger, macOS decides ([policy.md](../policy.md)): with an external display in use it goes on alone.
 - **AUX.** An access is tried 32 times, 500 us apart, whatever went wrong (Linux `drm_dp_dpcd_access`): the controller has one bit for a
   sink's no and its not yet. An EDID block starts over at its segment and offset.
+
+- **What a fault costs (`W-654`, host-tested).** An AUX answer lost while a rate is trained fails that rate, and the next one is tried
+  when the sink still acknowledges the end of the training pattern (Linux does the same). An EDID timing or data block that cannot be
+  read is left out alone. A block that arrives damaged while the link runs is not another display. 4K120 that a display reports only
+  with a long blanking (1360.8 MHz) goes out with CTA-861's 1188 MHz. A frame whose size or format the output can never take is offered
+  once (`pianoDpuFlipFinal`). From onepluspad-2pro-macos `da957aee`, `71ff7eb6`, `5b9d61b3`, `527347ec`.
 
 ### Mirroring (`W-580`, 2027-01-01; host-tested, not yet run on the tablet)
 

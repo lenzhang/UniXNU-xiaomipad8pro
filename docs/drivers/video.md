@@ -565,6 +565,12 @@ needs a picture still tracked after the call). Now the caller's own flag decides
 the window above. The rule by name stays as it was. Tests: `vt_cancel_host sync-caller`; on a Mac or the tablet
 `tooling/native/video-sync-call.m`, which a Mac passes with both wallpapers' movies. The tablet has not run it yet.
 
+**From the sister projects (W-654, host-tested).** Four repairs taken from onepluspad-2pro-macos. Messages VideoToolbox left in the
+queue are announced again, so a lost wake-up does not park a session (`d9c11147`). Session ids start over after 65535 (`0def6f37`).
+A raw buffer that comes back empty ends its own frame and not the session (`a71b10f5`, `emptyPictureTests` in
+`tests/stream_host.cpp`). The 20 ms sleep before each secure call is gone (`0a1932fe`): four to five calls per cold start of the core,
+so about 80 to 100 ms, calculated from the code.
+
 **Video in web pages (W-637).** What WebKit 7626 does with our decoder, read from its source (tag `WebKit-7626.1.17.10.8`), and where a
 picture can stand while the sound goes on. Report dc5bd713 (v1.3.11) had 86 decoders and 30,648 frames, no error and no lost answer; a
 refused frame was not counted then.
