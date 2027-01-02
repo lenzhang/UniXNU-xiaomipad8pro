@@ -25,7 +25,8 @@
 //   IOPMrootDomain    receivePowerNotification: kIOPMClamshellClosed / Opened (with piano-policy-lid=1), kIOPMEnableClamshell /
 //                     kIOPMDisableClamshell (closing sleeps or only locks), kIOPMSetACAdaptorConnected (the power source, so its
 //                     clamshell rules see it), kIOPMSleepNow (the power key); requestUserActive (display wake: cover open, power
-//                     key with the display off, gpio95, AMD motion with the display off and the cover detached)
+//                     key with the display off, gpio95, AMD motion with the display off and the cover detached,
+//                     and the input of a USB or Bluetooth keyboard, mouse or trackpad with the display off, ExternalInput.h)
 //   PianoThermal      callPlatformFunction("piano-thermal-profile", mode): 0 by source, 1 Low Power, 2 Balanced, 3 High Power
 //   PianoA830         callPlatformFunction("piano-gpu-ceiling", kHz, client): Low Power Mode's ceiling (607 MHz), 0 clears.
 //                     With slots use client 1 (the lowest slot wins: PianoThermal's passive ceiling stays in force by itself); without them the shared slot (param2 null), never written over
@@ -88,6 +89,7 @@
 #include <stdarg.h>
 #include "Policy.h"
 #include "PmSchedule.h"
+#include "ExternalInput.h"
 
 using namespace pianopolicy;
 
@@ -326,7 +328,7 @@ class PianoPolicy : public IOService {
   bool start(IOService *provider) override;
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                 void *param4) override;
-  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32 };   // what woke the thread (log)
+  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32, kInput = 64 };   // what woke the thread (log)
   void kick(uint32_t bits);
 
  private:
@@ -371,6 +373,11 @@ class PianoPolicy : public IOService {
   // Counters.
   uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fChanges = 0,
            fMotionWakes = 0;
+  // A keyboard, mouse or trackpad on USB or Bluetooth (ExternalInput.h): its input with the display off.
+  pianopolicy::ExternalGate fInputGate;
+  volatile uint32_t fInputSeen = 0;
+  uint32_t fInputTaken = 0, fInputWakes = 0;
+  static void externalInput(IOService *self);
   volatile uint32_t fDisplayRequests = 0, fDisplayFellBack = 0;   // the display-off power key's requests, and the ones that became a sleep
   Inputs fLast;
   bool fHaveLast = false;
@@ -506,6 +513,7 @@ bool PianoPolicy::start(IOService *provider)
     match->release();
   }
   if (IOPMrootDomain *root = getPMRootDomain()) root->registerInterest(gIOGeneralInterest, &PianoPolicy::rootInterest, this, nullptr);
+  if (!externalInputWatch(this, &fInputGate, &PianoPolicy::externalInput)) note("external input: no matching notification");
   registerService();
   kick(kService);   // the first turn, whatever is published yet
   thread_t t = nullptr;
@@ -516,6 +524,13 @@ bool PianoPolicy::start(IOService *provider)
   thread_deallocate(t);
   piano_policy_stage = 1;
   return true;
+}
+
+void PianoPolicy::externalInput(IOService *service)
+{
+  PianoPolicy *self = static_cast<PianoPolicy *>(service);
+  __atomic_add_fetch(&self->fInputSeen, 1u, __ATOMIC_ACQ_REL);
+  self->kick(kInput);
 }
 
 void PianoPolicy::kick(uint32_t bits)
@@ -913,7 +928,7 @@ void PianoPolicy::describe(const Inputs &in, const View &v)
            "level %u (%s); cover %s, %sattached; %s; display %s; Low Power Mode %u; High Power Mode %u (PianoThermal profiles <= %u); "
            "sleep %s, wake mask %#x; thermal %s; close: %s "
            "(%s); profile %s (%s); GPU ceiling %u MHz (written %u%s); keyboard wake %u, latch %u; sent: root %u, user-active %u, "
-           "profile %u, gpu %u; power keys %u, keyboard wakes %u, input changes %u; display messages %u (%s), tick %u ms; "
+           "profile %u, gpu %u; power keys %u, keyboard wakes %u, external input wakes %u of %u, input changes %u; display messages %u (%s), tick %u ms; "
            "choices: lid battery %s, power key %s (set by piano-power-settings|boot args); closing the cover would: on "
            "battery %s (%s), on power %s (%s); display-off requests %u (served %u, fell back %u)\n",
            gArgs.level, fConfig.act ? "acting" : "decisions only", lidName(in.lid), in.attached ? "" : "not ", powerName(in.power),
@@ -923,7 +938,7 @@ void PianoPolicy::describe(const Inputs &in, const View &v)
            fEngine.gpuOwnSlot() ? ", client 1" : fEngine.gpuHeld() ? ", PianoThermal holds the slot" : ", shared slot",
            v.keyboardWake ? 1u : 0u, v.keyboardLatch ? 1u : 0u, __atomic_load_n(&fRootSent, __ATOMIC_RELAXED),
            __atomic_load_n(&fUserActive, __ATOMIC_RELAXED), fProfileCalls, fGpuCalls, __atomic_load_n(&fKeys, __ATOMIC_RELAXED),
-           fKbdWakes, fInputChanges, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE),
+           fKbdWakes, fInputWakes, fInputTaken, fInputChanges, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE),
            in.displayEvents ? "events" : "polled", fEngine.tickMs(in),
            sleepChoiceName(lidSleepBattery(fConfig, in)),
            powerKeyDisplayOff(fConfig, in) ? "display off" : "sleep", closeName(vb.close), vb.closeWhy, closeName(vp.close),
@@ -1027,6 +1042,15 @@ void PianoPolicy::run()
       const bool wake = fEngine.keyboardRise(in, now, out, &why, uint32_t(status >> 32));
       if (wake) ++fKbdWakes;
       if (wake || logged(rises)) note("keyboard: gpio95 rising (%u): %s", rises, why);
+      perform(out, in, true);
+    }
+    fInputGate.dark(in.screen == Screen::off);
+    if (const uint32_t input = __atomic_load_n(&fInputSeen, __ATOMIC_ACQUIRE); input != fInputTaken) {
+      fInputTaken = input;
+      Actions out;
+      const char *why = "";
+      if (fEngine.externalInput(in, now, out, &why)) ++fInputWakes;
+      if (logged(input)) note("external input (%u): %s", input, why);
       perform(out, in, true);
     }
     const uint32_t seen = __atomic_load_n(&fRootClamshellSeen, __ATOMIC_ACQUIRE);

@@ -618,3 +618,23 @@ the relative key) and refuses one with a field out of range (then the controller
 record it). Property `piano-policy-sched-settings`: the settings the kernel took. Lines `scheduled wakes: the PM settings controller
 for ... is registered`, `scheduled wake N: KEY (...) -> KIND VALUE: armed | cleared | a time already past: nothing armed`. Host test:
 `tests/sched_host.cpp` (the calendar against the host's `timegm` over 1970..2399, every refusal).
+
+### 15. A keyboard, mouse or trackpad on USB or Bluetooth lights the display (W-639, 2027-01-02; host tests only)
+
+With the display off and the tablet awake (the first 15 s on battery, or for as long as an external USB device or a charger keeps it
+awake) a key of any keyboard already lights the display: WindowServer declares user activity for it (measured on the tablet with a USB
+HID keyboard on 2026-12-06: powerd's "Display is asleep on activity tickle. Lets turn it on"). A pointer that only moves does not
+(measured on 2026-12-09). Read in `IOHIDNXEventTranslatorSessionFilter` of 27.2, `displayStateFilter`: an event whose policy is to keep
+the display on, and not to light it, declares nothing while the display is off; that a pointer's movement is such an event is inferred.
+In the kernel nobody asks either: IOHIDFamily's own tickle per report is off for a device with an event service, and only our drivers
+call it themselves (`include/PianoHidActivity.h`).
+
+So PianoPolicy opens the `IOHIDEventService` of each device whose transport is USB or Bluetooth (`ExternalInput.cpp`; the service keeps a
+table of clients, so macOS's own stay as they are) and asks for the display with `requestUserActive`, as for the cover's keys. What
+counts is a press, a click, a turn of the wheel or a movement; not a release, and not a report without a movement. Rules
+(`Engine::externalInput`): the display is off and has been for the hold-off of gpio95 (1 s), so that the hand still on the mouse does not
+undo a sleep that was just asked for, and the cover is not closed. While the display is lit the callback returns after one load; with the
+display off the worker runs at most five times a second.
+
+Lines: `external input: NAME lights the display` once per device; `external input (N): display off: wake the display | why not`;
+`machdep.piano_policy` has `external input wakes N of M`. A tablet test: display off on a charger, move the mouse without a click.

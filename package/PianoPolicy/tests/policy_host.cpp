@@ -8,6 +8,7 @@
 // Governor.h to its CPU caps, and machdep.piano_sleep's parse and its read resolved (EPERM: the boot arguments; ENOENT: absent).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. policy_host.cpp -o /tmp/policy_host && /tmp/policy_host
 #include "Policy.h"
+#include "ExternalInput.h"
 #include "../../PianoA830/board/PianoGpuCeiling.h"
 #include "../../PianoThermal/Governor.h"   // PianoThermal's profile modes and caps: the end-to-end check of 5.2
 #include <cstdio>
@@ -377,6 +378,51 @@ static void motion()
   in.attached = false;
   Actions quietOut;
   CHECK(!q.motionWake(in, quietOut, &why) && quietOut.n == 0);
+}
+
+// A USB or Bluetooth keyboard, mouse or trackpad with the display off (ExternalInput.h; W-639).
+static void external()
+{
+  using namespace pianopolicy;
+  for (const char *t : {"USB", "Bluetooth", "Bluetooth Low Energy", "BluetoothLowEnergy"}) CHECK(externalTransport(t));
+  for (const char *t : {"SPI", "I2C", "SPMI", "US", ""}) CHECK(!externalTransport(t));
+  CHECK(!externalTransport(nullptr));
+
+  const auto input = [](uint32_t type, uint32_t index, int value) {
+    return externalUserInput(type, [=](uint32_t field) { return field == hidField(type, index) ? value : 0; });
+  };
+  CHECK(input(kHidPointer, 0, -1) && input(kHidPointer, 1, 3) && input(kHidPointer, 3, 1));
+  CHECK(!input(kHidPointer, 0, 0) && !input(kHidPointer, 2, 1));
+  CHECK(input(kHidScroll, 1, 1) && !input(kHidScroll, 1, 0));
+  CHECK(input(kHidButton, 0, 1) && !input(kHidButton, 0, 0));
+  CHECK(input(kHidKeyboard, 2, 1) && !input(kHidKeyboard, 2, 0) && !input(kHidKeyboard, 1, 4));
+  CHECK(!input(11, 0, 1));
+
+  ExternalGate g;
+  CHECK(!g.pass(1000));   // lit: not one turn
+  g.dark(true);
+  CHECK(g.pass(1000) && !g.pass(1001) && !g.pass(1000 + ExternalGate::kGapMs - 1) && g.pass(1000 + ExternalGate::kGapMs));
+  g.dark(false);
+  CHECK(!g.pass(9000));
+
+  Engine e(actLid());
+  Inputs in = base();
+  in.attached = false;
+  in.screen = Screen::on;
+  run(e, in, 0);
+  Actions lit, held, moved, again, shut, unknown;
+  const char *why = "";
+  CHECK(!e.externalInput(in, 50, lit, &why) && lit.n == 0);
+  in.screen = Screen::off;
+  ++in.displayChanges;
+  run(e, in, 100);
+  CHECK(!e.externalInput(in, 1099, held, &why) && held.n == 0);   // the hand still on the mouse
+  CHECK(e.externalInput(in, 1100, moved, &why) && str(moved) == "user");
+  CHECK(e.externalInput(in, 5000, again, &why) && str(again) == "user");   // not answered: asked again
+  in.lid = Lid::closed;
+  CHECK(!e.externalInput(in, 6000, shut, &why) && shut.n == 0);
+  in.lid = Lid::unknown;
+  CHECK(e.externalInput(in, 7000, unknown, &why) && str(unknown) == "user");
 }
 
 // NativeGopDisplay's messages (docs/policy.md 5.6): with them the display is an event and nothing ticks for the keyboard; without
@@ -1292,6 +1338,7 @@ int main()
   lidOff();
   keyboard();
   motion();
+  external();
   displayEventsTick();
   profile();
   lpmOnly();

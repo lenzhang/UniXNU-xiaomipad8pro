@@ -419,6 +419,18 @@ class Engine {
     return *why = "display off, cover open: wake the display", true;
   }
 
+  // A key, a click or a movement of a USB or Bluetooth device (ExternalInput.h). Not with the cover closed, and after the hold-off of
+  // gpio95, so that the hand that is still on the mouse does not undo a sleep that was just asked for.
+  bool externalInput(const Inputs &in, uint64_t nowMs, Actions &out, const char **why)
+  {
+    if (!c_.act) return *why = "piano-policy=1: decisions only", false;
+    if (in.screen != Screen::off) return *why = in.screen == Screen::on ? "the display is on" : "display state unknown", false;
+    if (in.lid == Lid::closed) return *why = "the cover is closed", false;
+    if (!keyboardHoldoffPassed(in, nowMs)) return *why = "within the hold-off after the display went off", false;
+    out.add(Kind::userActive, 0, "external input");
+    return *why = "display off: wake the display", true;
+  }
+
   // The ADSP's motion detector reported a moving state (PianoSensors' "piano-policy-motion-wake"; PianoSensors arms it only while
   // awake with its own display off and cover detached, and rate-limits its calls). The rules re-checked here, on this driver's own
   // reading of the inputs: the display off and no cover attached, else no wake.

@@ -28,6 +28,9 @@ public:
         IOHIDPowerType powerType,
         IOHIDPowerSubType powerSubType = 0,
         IOOptionBits options = 0);
+    // For PianoPolicy's ExternalInput.cpp.
+    IOHIDEventType getType();
+    int32_t getIntegerValue(uint32_t field, IOOptionBits options = 0);
 };
 
 #endif /* _IOKIT_HID_IOHIDEVENT_H */
