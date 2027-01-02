@@ -1053,6 +1053,52 @@ static void testScanAsks()
   scanReqInfo(r.rq, r.io, ask, r.scratch.data());
   CHECK(ask.nameCount == 0 && ask.scanType == 0xffffffffu);
 
+  // the channels: a count and 12 bytes each, at 0x44 and at 0x210; 6 GHz numbers start again at 1 and are not ours
+  auto channels = [&r](bool multiple, std::initializer_list<std::pair<uint32_t, uint32_t>> list, uint32_t length) {
+    std::memset(r.user.mem.data(), 0, 0x400);
+    const uint32_t at = multiple ? 0x210 : 0x44;
+    r.put32(at, uint32_t(list.size()));
+    uint32_t k = 0;
+    for (const auto &[channel, flags] : list) {
+      r.put32(at + 4 + k * 12, 1);
+      r.put32(at + 8 + k * 12, channel);
+      r.put32(at + 12 + k++ * 12, flags);
+    }
+    r.rq = {};
+    r.rq.type = multiple ? kScanReqMultiple : kScanReq;
+    r.rq.length = length;
+    r.rq.data = User::kBase;
+  };
+  for (bool multiple : {false, true}) {
+    const uint32_t whole = multiple ? 5352 : 5528, at = multiple ? 0x210 : 0x44;
+    channels(multiple, {{1, 0xa}, {13, 0xa}, {14, 0xa}, {36, 0x12}, {64, 0x12}, {100, 0x12}, {144, 0x12}, {149, 0x12}, {165, 0x12}, {5, 0x2002}}, whole);
+    scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+    CHECK(ask.channels == (scanChannelOfFreq(2412) | scanChannelOfFreq(2472) | scanChannelOfFreq(2484) | scanChannelOfFreq(5180) |
+                           scanChannelOfFreq(5320) | scanChannelOfFreq(5500) | scanChannelOfFreq(5720) | scanChannelOfFreq(5745) |
+                           scanChannelOfFreq(5825)));
+    channels(multiple, {{37, 0x2002}, {0, 0}, {0xffffffffu, 0x12}, {38, 0x12}}, whole);   // none of ours
+    scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+    CHECK(!ask.channels);
+    channels(multiple, {}, whole);                    // no list: every channel
+    scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+    CHECK(ask.channels == kScanEveryChannel);
+    channels(multiple, {{1, 0xa}, {6, 0xa}}, at + 4 + 23);   // the second does not fit: not believed
+    scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+    CHECK(ask.channels == kScanEveryChannel);
+    channels(multiple, {{1, 0xa}}, whole);
+    for (uint32_t count : {401u, 0x15555556u, 0xffffffffu}) {   // more than the list can have, and products that wrap
+      r.put32(at, count);
+      scanReqInfo(r.rq, r.io, ask, r.scratch.data());
+      CHECK(ask.channels == kScanEveryChannel);
+    }
+  }
+  {   // every channel of the radio's list has a bit of its own
+    ScanChannels seen = 0;
+    for (uint32_t f : kAssocChannels24) { CHECK(scanChannelOfFreq(f) && !(seen & scanChannelOfFreq(f))); seen |= scanChannelOfFreq(f); }
+    for (uint32_t f : kAssocChannels5) { CHECK(scanChannelOfFreq(f) && !(seen & scanChannelOfFreq(f))); seen |= scanChannelOfFreq(f); }
+    CHECK(!(seen & ~kScanEveryChannel) && !scanChannelOfFreq(5955) && !scanChannelOfFreq(5190) && !scanChannelOfFreq(0));
+  }
+
   // which names the radio probes for: those no access point of the list says (a hidden one says none)
   r.st.power = true;
   r.st.scan.bss[0] = network(1, "home", 5180, -48, true);

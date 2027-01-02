@@ -801,7 +801,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     uint64_t ticket = 0;
     if (scanType != kScanTypeCached)
       ticket = probes ? piano_wifi_assoc_request_scan_names(fScanEpoch, &fScanProbe.names[0][0], fScanProbe.nameLength, probes)
-                      : piano_wifi_assoc_request_scan(fScanEpoch);
+                      : piano_wifi_assoc_request_scan(fScanEpoch, fScanAsk.channels);
     endKind = scanEndKind(scanType, ticket, probes != 0);
     if (endKind != kScanEndHeld)
       scheduleScan = fScanCompletions.start(fScanEpoch, nowNs / 1000000 + scanEndWaitMs(endKind), ticket);

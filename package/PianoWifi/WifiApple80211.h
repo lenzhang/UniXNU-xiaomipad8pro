@@ -645,6 +645,11 @@ constexpr uint32_t kScanTypeCached = 3;
 // network); the scan type at 0x200 (calibration data as the upstream fork's 5b5d601 reads it).
 constexpr uint32_t kScanMultiCountAt = 8, kScanMultiEntriesAt = 0xc, kScanMultiEntryBytes = 40, kScanMultiTypeAt = 0x200;
 constexpr uint32_t kScanMultiEntriesMax = kScanNamesMax + 1;
+// The channels asked for (27.3 IO80211 __getScanData): a count, then 12 bytes each {version 1, channel, flags}, 400 at most. No
+// channel: all of them. airportd splits one ask of the menu into the 2.4 GHz channels and then the 5 GHz ones. Channel numbers of
+// the 6 GHz band start again at 1; its flag is APPLE80211_C_FLAG_6GHZ.
+constexpr uint32_t kScanReqChannelCountAt = 0x44, kScanMultiChannelCountAt = 0x210, kScanChannelBytes = 12, kScanChannelsMax = 400;
+constexpr uint32_t kScanChannelFlag6GHz = 0x2000;
 
 // ------------------------------------------------------------------------------------------------- our scan list, compact
 // One network of PianoWifi's scan list (the registry property piano-wifi-scan, published by level 6: PianoWifi.cpp publishScan).
@@ -1914,6 +1919,7 @@ struct ScanAsk {
   uint8_t nameLength[kScanNamesMax] = {};
   uint8_t names[kScanNamesMax][kSsidMax] = {};
   uint32_t scanType = 0xffffffffu;
+  ScanChannels channels = kScanEveryChannel;   // none in the request, or a request too short to say: every channel
 };
 static_assert(sizeof(ScanAsk::names) == kScanNamesMax * kSsidMax, "the names are packed as the radio's pool reads them");
 
@@ -1946,6 +1952,18 @@ inline void scanReqInfo(const Req &rq, const UserIo &io, ScanAsk &ask, uint8_t *
     }
   }
   if (rq.length >= typeAt + 4) ask.scanType = word(typeAt);
+
+  const uint32_t countAt = multiple ? kScanMultiChannelCountAt : kScanReqChannelCountAt, listAt = countAt + 4;
+  if (rq.length < listAt || io.copyIn(io.ctx, rq.data + countAt, scratch, 4)) return;
+  const uint32_t count = word(0), bytes = count * kScanChannelBytes;
+  static_assert(kScanChannelsMax * kScanChannelBytes <= kScratchBytes, "the channel list fits the scratch buffer");
+  if (!count || count > kScanChannelsMax || rq.length - listAt < bytes || io.copyIn(io.ctx, rq.data + listAt, scratch, bytes)) return;
+  ask.channels = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t channel = word(i * kScanChannelBytes + 4), flags = word(i * kScanChannelBytes + 8);
+    if (!channel || channel > 177 || flags & kScanChannelFlag6GHz) continue;
+    ask.channels |= scanChannelOfFreq(channel == 14 ? 2484 : channel < 14 ? 2407 + 5 * channel : 5000 + 5 * channel);
+  }
 }
 
 // Whether an access point of the list says the name (a network that hides its name says none). Only an entry SCAN_RESULT would

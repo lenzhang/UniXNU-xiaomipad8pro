@@ -2214,8 +2214,44 @@ static void testNamedRefresh()
   CHECK(r.settled == t5 && r.published != t5 && !r.activeNamed());
 }
 
+// An ask runs as parts (WifiScanRefresh.h startedPart, W-645): its ticket is settled by the part that completes the answer.
+static void testScanParts()
+{
+  const ScanChannels low = scanChannelOfFreq(2412) | scanChannelOfFreq(2437), high = scanChannelOfFreq(5180), radar = scanChannelOfFreq(5500);
+  WifiScanRefresh r;
+  const uint64_t t1 = r.request(1000, true, low | high | radar);
+  CHECK(t1 && r.due(1000, true, false) && r.parts(1000) == (low | high | radar));
+  CHECK(r.startedPart(low, high | radar, 0) && r.more());
+  CHECK(r.request(1100, true, high) == t1);   // on its way with the same answer
+  r.finished(1500, true);
+  CHECK(r.settled < t1 && r.published == t1 && r.due(1500, true, false) && r.parts(1500) == (high | radar));
+  CHECK(r.startedPart(high, 0, radar));
+  r.finished(3700, true);
+  CHECK(r.settled >= t1 && r.published > t1 && r.more());
+  CHECK(r.request(3800, true, low | high | radar) == 0);   // visited, or following by itself: the list answers
+  const uint64_t answered = r.settled;
+  CHECK(r.due(3800, true, false) && r.parts(3800) == radar && r.startedPart(radar, 0, 0));
+  CHECK(r.request(3900, true, radar) == 0);
+  r.finished(8700, true);
+  CHECK(r.published > answered && !r.more() && !r.due(20000, true, false));   // announced; and nothing follows
+
+  // The radio may not scan any more between two parts (a join, a leave): the rest is dropped, and who waits is told.
+  const uint64_t t2 = r.request(30000, true, low | high);
+  r.startedPart(low, high, 0);
+  r.finished(30500, true);
+  CHECK(r.settled < t2 && !r.due(30505, false, false) && r.settled >= t2 && !r.more() && !r.due(30510, true, false));
+
+  // An ask that waited for a running scan which a join then ended: nothing is left to visit for it, and it does not wait on.
+  CHECK(r.request(50000, true, low) && r.startedPart(low, 0, 0));
+  const uint64_t t3 = r.request(50100, true, high);
+  CHECK(t3);
+  r.finished(50200, false);
+  CHECK(!r.due(50205, true, false) && r.settled >= t3);
+}
+
 int main()
 {
+  testScanParts();
   {
     Sta station;
     const uint8_t ssid[] = {1};

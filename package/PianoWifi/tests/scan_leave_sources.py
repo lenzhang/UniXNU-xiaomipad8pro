@@ -5,8 +5,8 @@
 
     scan_leave_sources.py OUT_FILE [DIRECTORY]
 
-DIRECTORY holds PianoWifi.cpp and PianoWifi80211.h (default: this tree's). In a tree from before W-645 the function that settles a
-scan cut off is not there; it is left out, and the same scenarios show what that tree does.
+DIRECTORY holds PianoWifi.cpp and PianoWifi80211.h (default: this tree's). What a tree from before W-645 does not have yet is left
+out, and the same scenarios show what that tree does.
 """
 import sys
 from pathlib import Path
@@ -19,7 +19,8 @@ RADIO = (
     'bool scanPowerAvailable()',
     'void invalidateScanCache(IOService *owner, bool recover = false)',
     'WifiJoinRequest joinRequest()',
-    'extern "C" uint64_t piano_wifi_assoc_request_scan(uint64_t epoch)',
+    ('extern "C" uint64_t piano_wifi_assoc_request_scan(uint64_t epoch, uint64_t channels)',
+     'extern "C" uint64_t piano_wifi_assoc_request_scan(uint64_t epoch)'),
     'extern "C" void piano_wifi_assoc_scan_status(struct piano_wifi_scan_status *out)',
     'void settleFailedBgScan(uint64_t now)',
     ('void settleCutBgScan(uint64_t now, bool late, bool left = false)',),
@@ -42,7 +43,8 @@ def main():
         raise SystemExit(__doc__)
     tree = Path(sys.argv[2]) if len(sys.argv) == 3 else Path(__file__).resolve().parents[1]
     radio, front = ((tree / name).read_text() for name in ('PianoWifi.cpp', 'PianoWifi80211.h'))
-    parts = ['#define SCAN_LEAVE_HEARD 1\n' if 'scanHeardUntilNow(gLink.scan' in radio else '']
+    parts = ['#define SCAN_LEAVE_HEARD 1\n' if 'scanHeardUntilNow(gLink.scan' in radio else '',
+             '#define SCAN_PARTS 1\n' if 'WifiScanPart.h' in radio else '']
     for heads in RADIO:
         if isinstance(heads, str):
             parts.append(function(radio, heads))

@@ -122,6 +122,7 @@
 #include "WifiSmmuWindow.h"
 #include "WifiSta.h"
 #include "WifiNameScan.h"
+#include "WifiScanPart.h"
 #include "WifiAssocSnapshot.h"
 #include "WifiScanLog.h"
 #include "WifiScanRefresh.h"
@@ -5487,6 +5488,10 @@ WifiScanFlight gBgScanFlight;
 WifiScanRecovery gBgScanRecovery;
 WmiScanRequest gBgScanRequest;
 WmiScanCoverage gBgScanCoverage;
+// The running scan is a part of the one macOS asked for (WifiScanPart.h): its channels, 0 for a scan of everything; and whether the
+// slot was armed for a scan of everything when it began: that one is still to come.
+ScanChannels gBgScanPart;
+bool gBgScanPartArmed;
 // 2026-11-23 (20261123-wifi-rejoin/ANALYSIS.md, PianoWifiScanExpireV1): an idle background scan (no station) ends its round
 // with scanExpire; the access point of an association that ended by itself is its suspect, and until gBgScanQuickUntil the
 // idle scans come every kBgScanQuickS s, so that a network back on the air is in the list (and airportd's next scan) soon.
@@ -6265,12 +6270,12 @@ extern "C" uint64_t piano_wifi_assoc_scan_epoch(void)
   return status.epoch;
 }
 
-extern "C" uint64_t piano_wifi_assoc_request_scan(uint64_t epoch)
+extern "C" uint64_t piano_wifi_assoc_request_scan(uint64_t epoch, uint64_t channels)
 {
   if (!gScanLock || !epoch) return 0;
   IOLockLock(gScanLock);
   const bool usable = __atomic_load_n(&gRadioUsable, __ATOMIC_ACQUIRE) && scanPowerAvailable();
-  const uint64_t ticket = epoch == gScanRefresh.epoch ? gScanRefresh.request(nowMs(), usable) : 0;
+  const uint64_t ticket = epoch == gScanRefresh.epoch ? gScanRefresh.request(nowMs(), usable, channels) : 0;
   IOLockUnlock(gScanLock);
   if (ticket) workKick();
   return ticket;
@@ -6279,7 +6284,7 @@ extern "C" uint64_t piano_wifi_assoc_request_scan(uint64_t epoch)
 extern "C" uint64_t piano_wifi_assoc_request_scan_names(uint64_t epoch, const uint8_t *names, const uint8_t *lengths,
                                                         uint32_t count)
 {
-  if (!names || !lengths || !count) return piano_wifi_assoc_request_scan(epoch);
+  if (!names || !lengths || !count) return piano_wifi_assoc_request_scan(epoch, kScanEveryChannel);
   if (!gScanLock || !epoch) return 0;
   IOLockLock(gScanLock);
   const bool usable = __atomic_load_n(&gRadioUsable, __ATOMIC_ACQUIRE) && scanPowerAvailable();
@@ -8622,14 +8627,15 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
       nameScanTurn(owner, now, scan, safe, idle);
       return;
     }
-    gBgScan = kBgScanOver;
+    gBgScan = gBgScanPart && gBgScanPartArmed ? kBgScanArmed : kBgScanOver;
     // PianoWifiReg11dV1 mode 2 (REG11D-HOST.md): the round's end is the vote's cue — one change per scan round, whether
-    // the round completed or not (the list stands as the round left it).
-    if (gArgs.reg11d == kReg11dModeHost && gReg11d) gReg11d->roundComplete();
+    // the round completed or not (the list stands as the round left it). Parts of one scan are one round.
+    if (gArgs.reg11d == kReg11dModeHost && gReg11d && !gScanRefresh.more()) gReg11d->roundComplete();
     const bool completed = gBgScanFlight.succeeded();
     if (completed) gBgScanRecovery.reset();
     const bool heard = scan.roundFrames != 0;
     const bool swept = gBgScanCoverage.missing == 0;
+    if (gBgScanPart && completed && (heard || swept)) scanRoundOfPart(scan, gBgScanPart);
     const uint32_t expired = scanFinishRefresh(scan, completed, gBgSuspectSet ? gBgSuspect : nullptr,
                                                idle ? nullptr : gSta.bssid, swept, gArgs.sleepScans ? scanTimeNs() : 0);
     const bool foundCandidate = completed && idle && gArgs.apple80211 && scanFoundCandidate(gLink.scan, scan);
@@ -8638,7 +8644,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
     if (committed) {
       gLink.scan = scan;
       gBgScanResetList = false;
-      if (heard || swept) gBgSuspectSet = false;
+      if ((heard || swept) && !gBgScanPart) gBgSuspectSet = false;
     } else if (!gBgScanFlight.stopBy) {   // cancelBgScan settled the one it stopped
       settleCutBgScan(nowMs(), !completed);
     }
@@ -8652,6 +8658,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
   const bool periodic = (gBgScan == kBgScanArmed || (idle && gBgScanNext && now >= gBgScanNext)) && mayScan;
   IOLockLock(gScanLock);
   const bool due = gScanRefresh.due(now, safe, periodic);
+  const ScanChannels want = gScanRefresh.namedPending() ? 0 : gScanRefresh.parts(now);
   IOLockUnlock(gScanLock);
   if (!due) {
     gBgScanSendBy = 0;
@@ -8662,6 +8669,20 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
   request = gLink.request;
   gBgScanIdNow = kBgScanId + gBgScanCount % (kAssocScanPassBase - kBgScanId);
   wmiPrepareRefreshScan(request, gBgScanIdNow, gLink.options.vdevId, gArgs.scanWaitMs + 3000, gArgs.regSnap, !idle);
+  ScanPart part;
+  if (want) {   // what macOS asked for, before the timer's scan of everything
+    part = scanPlanPart(request, &gLink.chanList, gArgs.regSnap, want, idle ? 0 : gSta.choice.freq ? gSta.choice.freq : 5180);
+    if (!part.now) {
+      IOLockLock(gScanLock);
+      gScanRefresh.nothingToScan();
+      IOLockUnlock(gScanLock);
+      gBgScanSendBy = 0;
+      return;
+    }
+    request.scanId = gBgScanIdNow;
+    request.vdevId = gLink.options.vdevId;
+    if (request.maxScanTimeMs > gArgs.scanWaitMs + 3000) request.maxScanTimeMs = gArgs.scanWaitMs + 3000;
+  }
   if (!gBgScanSendBy) gBgScanSendBy = now + WifiScanRefresh::kWaitMs;
   WmiWriter w;
   const uint32_t n = request.channelCount ? wmiBuildStartScan(w, gL8Out, sizeof gL8Out, request) : 0;
@@ -8672,7 +8693,9 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
   const uint64_t sendAt = nowMs();
   const bool safeToSend = scanPowerAvailable() && gJoinRequest.permitsRefresh(gStaProfileGeneration, idle, sendAt) &&
                           (idle || gUserControl.allowed(gUserControl.read()));
-  const bool send = gScanRefresh.due(sendAt, safeToSend, periodic);
+  // An ask that came since the part was planned: the next turn plans both (the ask woke this thread).
+  const bool send = gScanRefresh.due(sendAt, safeToSend, periodic) &&
+                    (gScanRefresh.namedPending() || gScanRefresh.parts(sendAt) == want);
   // PianoWifiNamedScanV1: a pending scan for names is an active one whose probes carry them (WifiNameScan.h), its first leg
   // planned from the pool in place (the pool is taken only once the leg went out); none of its legs plannable: the passive one.
   if (!gScanRefresh.namedPending() && gScanNames.count) gScanNames.wipe();   // an expired ask's names do not stay
@@ -8691,8 +8714,9 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
     if (nameBytes) rc = sendAt < gBgScanSendBy ? linkSendWmi(gLink, gNameScanOut, nameBytes) : -1;
     else rc = n && sendAt < gBgScanSendBy ? linkSendWmi(gLink, gL8Out, n) : -1;
   }
-  const bool notify = rc && gScanRefresh.started();
   const bool namedPass = rc && nameBytes;
+  const bool partPass = rc && want && !namedPass;
+  const bool notify = rc && (partPass ? gScanRefresh.startedPart(part.now, part.later, part.owed) : gScanRefresh.started());
   if (namedPass) {
     nameScanBegin(gNameScan, gScanNames, nameKind, sendAt, gBgScan == kBgScanArmed);
     request.ssids = gNameScan.names;   // the pool's copy now
@@ -8727,7 +8751,9 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
          gNameScan.count, nameKind == 1 ? "5 GHz" : "2.4 GHz", request.channelCount, rc == 1 ? "submitted" : "NOT sent");
     return;
   }
-  gBgScan = rc == 1 ? kBgScanSent : kBgScanOver;
+  gBgScanPart = partPass ? part.now : 0;
+  gBgScanPartArmed = gBgScan == kBgScanArmed;
+  gBgScan = rc == 1 ? kBgScanSent : gBgScanPart && gBgScanPartArmed ? kBgScanArmed : kBgScanOver;
   if (rc == 1) {
     gBgScanFlight.begin(sendAt + request.maxScanTimeMs + 500);
     gScanLog.begin(sendAt);
@@ -8741,8 +8767,9 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
     settleFailedBgScan(nowMs());
   }
   gBgScanNext = sendAt + uint64_t(now < gBgScanQuickUntil ? kBgScanQuickS : kBgScanIdleS) * 1000;
-  note("PianoWifiScanRefreshV1 %s scan %u: %u channel(s), %s", notify ? "requested/recovery" : "periodic", gBgScanIdNow,
-       request.channelCount, rc == 1 ? "submitted" : "submission failed");
+  note("PianoWifiScanRefreshV1 %s scan %u: %u channel(s)%s, %s", notify ? "requested/recovery" : "periodic", gBgScanIdNow,
+       request.channelCount, !partPass ? "" : request.passive ? ", a part, passive" : ", a part, active",
+       rc == 1 ? "submitted" : "submission failed");
 }
 
 // Boot 10r: the join's HT/VHT choice logged once its device is started, and a change of machdep.piano_wifi_phy turned into a

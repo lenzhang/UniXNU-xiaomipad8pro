@@ -604,6 +604,10 @@ inline void wmiScanChannels(WmiScanRequest &request, bool with5GHz)
   for (uint32_t f : kScanChannels5) request.channels[request.channelCount++] = f;
 }
 
+// A scan beside an association: on a channel long enough for one beacon (the usual interval is 102.4 ms), then back with the access
+// point for two of them, for the link's own traffic.
+constexpr uint32_t kScanDwellBesideMs = 110, kScanRestBesideMs = 200;
+
 // Reuse the radio's full scan plan for a periodic or requested refresh.
 inline void wmiPrepareRefreshScan(WmiScanRequest &request, uint32_t id, uint32_t vdev, uint32_t limit, bool regulatory,
                                   bool associated)
@@ -617,8 +621,8 @@ inline void wmiPrepareRefreshScan(WmiScanRequest &request, uint32_t id, uint32_t
   request.extraIe = nullptr;
   request.extraIeLength = 0;
   if (associated) {
-    request.dwellPassiveMs = 110; // enough for a common 100 TU beacon interval
-    request.minRestMs = 200;     // give traffic multiple beacon intervals on the home channel
+    request.dwellPassiveMs = kScanDwellBesideMs;
+    request.minRestMs = kScanRestBesideMs;
   }
   if (request.maxScanTimeMs > limit) request.maxScanTimeMs = limit;
   if (!request.channelCount && !regulatory) wmiScanChannels(request, true);

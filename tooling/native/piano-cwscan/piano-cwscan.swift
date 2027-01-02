@@ -3,9 +3,11 @@
 // (docs/drivers/wifi-menu.md sections 5.8 and 6): the interface names, the power, the mode, and one scan's count and error. Never a
 // network's name or address: counts by band and security only, so its output can go into a log or a report.
 //   swiftc -O -target arm64-apple-macos14 tooling/native/piano-cwscan/piano-cwscan.swift -o out/piano-cwscan/piano-cwscan
-//   piano-cwscan [scan|leave] [SECONDS]   (without either: no scan is asked, only the state)
+//   piano-cwscan [scan|leave|first] [SECONDS]   (without either: no scan is asked, only the state)
 // "leave" does what a click on the joined network in the menu does (W-645; piano-wifi-rejoin.sh joins it again): a scan, the leave
 // 0.5 s into it, and 1.4 s later the scan a click on a saved network begins with. Two counts and two times.
+// "first" is the menu's first opening (W-645): one scan, and how many networks in airportd's own cache were heard since it began, a
+// line each time there are more, for 10 s. airportd fills that cache part by part; the menu reads it about a second later.
 // It ends itself after SECONDS (default 40; exit status 3 and a "gave up" line): on the M1 boot a CoreWLAN call without a usable
 // interface never returned and held the session's ssh.
 import CoreWLAN
@@ -53,6 +55,43 @@ if args.contains("leave") {
   let after = count(wifi)
   menu.wait()
   print("piano-cwscan: the scan after the leave: \(after)")
+  exit(0)
+}
+if args.contains("first") {
+  let cache = CWWiFiClient().interface()
+  // How long ago each network of airportd's cache was heard, in ms. CoreWLAN has it, but not in its public header; the cache alone
+  // says nothing, since it holds old networks too. No value: that entry is not counted.
+  func ages() -> [Int] {
+    (cache?.cachedScanResults() ?? []).compactMap { network in
+      guard network.responds(to: NSSelectorFromString("coreWiFiScanResult")),
+        let result = network.value(forKey: "coreWiFiScanResult") as? NSObject,
+        result.responds(to: NSSelectorFromString("age"))
+      else { return nil }
+      return (result.value(forKey: "age") as? NSNumber)?.intValue
+    }
+  }
+  print("piano-cwscan: before the scan: \(ages().count) network(s) in the cache")
+  let from = Date()
+  func since() -> Int { Int(Date().timeIntervalSince(from) * 1000) }
+  let asked = DispatchGroup()
+  DispatchQueue.global().async(group: asked) {
+    let found = (try? wifi.scanForNetworks(withSSID: nil))?.count
+    print("piano-cwscan: the scan ended after \(since()) ms: " + (found.map { "\($0) network(s)" } ?? "failed"))
+    fflush(stdout)
+  }
+  var most = 0
+  while since() < 10000 {
+    let began = since()
+    let heard = ages().filter { $0 < began }.count
+    if heard > most {
+      print("piano-cwscan: \(heard) network(s) heard after \(since()) ms")
+      fflush(stdout)
+      most = heard
+    }
+    Thread.sleep(forTimeInterval: 0.05)
+  }
+  asked.wait()
+  print("piano-cwscan: the most: \(most) network(s)")
   exit(0)
 }
 if args.contains("scan") {

@@ -148,7 +148,7 @@ stack check bounds the filter's own frames (928 bytes, limit 3 KiB).
 | RSSI 16, CHANNEL 4, SSID 1, BSSID 9, CURRENT_NETWORK 103, RATE 8 | get | `ENOENT`: not associated (M2) | 52 / 16 / 32 (the length back in `req_len`) / 6 / 2280 bytes |
 | COUNTRY_CODE 51 | get / set | Firmware-derived country or `XX` when unavailable. SET51 accepts the applied country. Applying a different country requires the [opt-in transaction](#country-code-application). | GET is a three-byte C string. SET is an eight-byte versioned record. |
 | SUPPORTED_CHANNELS 27, HW_SUPPORTED_CHANNELS 254 | get | the 22 channels this station scans (2.4 GHz 1-13, 5 GHz 36-48 and 149-165), 20 MHz, active | 4824 bytes: the count at 4, entries {1, channel, flags} from 8 |
-| SCAN_REQ 10, SCAN_REQ_MULTIPLE 86 | set | the scan list refreshed from PianoWifi's `piano-wifi-scan` (§5.5), the cursor to the first; the completion event 2 s later | 5528 / 5352 bytes; the SSID's length at 0x10 (logged as directed or not, never the name) |
+| SCAN_REQ 10, SCAN_REQ_MULTIPLE 86 | set | the scan list refreshed from PianoWifi's `piano-wifi-scan` (§5.5), the cursor to the first; the completion event 2 s later | 5528 / 5352 bytes; the SSID's length at 0x10 (logged as directed or not, never the name); the channels asked for at 0x44 / 0x210, a count and then 12 bytes each {1, channel, flags} (read since `W-645`, [below](#the-first-look-after-quiet-minutes-w-645-2027-01-02-host-tested-only)) |
 | SCAN_RESULT 11 | get | one network per call, then `EIO` (5) and the cursor back to the first | the 2280-byte record; we write its head (sheng's 24A446 fields, unchanged on 27.3) and the elements, never its tail from 0x88c (user space puts a request identifier there) |
 | SCANCACHE_CLEAR 90 | set | the snapshot emptied: SCAN_RESULT ends at once until the next scan | — |
 | ASSOCIATE_RESULT 21 | get | 0 (nothing asked) | `req_val` |
@@ -165,7 +165,8 @@ H2E from it before; the exchange never depended on the record. A torn RSNXE (the
 
 M1's scans are answered from **the list level 6 published at its scan**: the radio is not asked again, because the station may be
 joined and a scan would take it off channel. The list is re-read at every SCAN_REQ, so whatever PianoWifi publishes later is
-seen. A live scan on airportd's request is M1b (a boundary function into PianoWifi's ladder).
+seen. A live scan on airportd's request is M1b (a boundary function into PianoWifi's ladder); how it runs today is
+[below](#the-first-look-after-quiet-minutes-w-645-2027-01-02-host-tested-only).
 
 Events are kernel events of vendor Apple, class 6, subclass 1 (`kev_post_msg`, the private poster: the public `kev_msg_post`
 refuses Apple's vendor code), the first data vector the 16-byte BSD name, the second the payload; 27.3's reader requires exactly
@@ -786,13 +787,57 @@ too. What Apple's own driver does was not looked at.
 The same hole was open when the access point went away during a scan, and for a click on another network whose entry was older than 120 s;
 both are closed by the same lines. A wake is not affected (**source**): it starts with an empty list and its own scan.
 
-Not changed: beside an association a scan of every channel needs more than the 4.5 s its asker waits (**measured**: 4.50 s, the scan still
-running). The first look at the menu after some quiet minutes can therefore show only the joined network until the scan ends and the list is
-announced.
-
 Host test: [scan_leave_host.cpp](../../package/PianoWifi/tests/scan_leave_host.cpp) runs the driver's own scan slot through the log's sequence.
 Tablet row, over USB, beside `piano-cwscan`: `sudo bash piano-wifi-rejoin.sh 10 150`
 ([source](../../tooling/native/piano-wifi-rejoin.sh); 30 minutes, or about one without arguments).
+
+### The first look after quiet minutes (`W-645`, 2027-01-02, host-tested only)
+
+After five quiet minutes the menu showed only the joined network for some seconds. Where the time went:
+
+| | Finding |
+|---|---|
+| **Measured** (482 scans in older logs) | a scan of all 36 channels takes 7.75-8.0 s beside an association and 4.0-4.25 s without one. Both bands already run at once. The list was published only at the end, and the asker waits 4.5 s |
+| **Measured** (airportd's log) | one opening asks twice: 11 channels on 2.4 GHz (1, 6, 11 first), then the 5 GHz ones. Each answer goes into airportd's cache at once, and the menu reads that cache 1.0 s after the first |
+| **Binary** (27.3 IO80211 `__getScanData`) | a request names its channels (table above). We ignored them and scanned everything. It has no field for the age of an entry, so the driver cannot know which age the asker accepts; each record carries its age |
+| **Source** (ath12k, 7.4-rc2) | a probe request and 50 ms on a channel, 150 ms where a station may only listen; one scan per radio at once |
+| **Binary** (HyperOS `qca_cld3_peach_v2` and its settings file) | a probe request and 40 ms, 110 ms where it may only listen; 50-100 ms with the access point between two channels; an entry of its cache lives 30 s |
+
+So an ask is now run in parts (`WifiScanPart.h`), only for the channels it names:
+
+1. 2.4 GHz with a probe request, 40 ms each.
+2. The 5 GHz channels where a station may transmit, the same way.
+3. The radar channels, listening only, 110 ms each.
+
+The list is published and announced after each part, so nothing heard waits for the end. Beside an association the answer goes out before part
+3, which would take longer than the asker waits; part 3 follows once by itself. With the access point on 2.4 GHz, channels 1, 6 and 11 answer
+first and the other 2.4 GHz channels follow in the same way. The 8 s rest is kept per channel, so the 5 GHz request no longer gets the 2.4 GHz
+scan's rest. A part counts as a missed round only for networks on its own channels.
+
+On the host model (real slot, the firmware's times as measured), from the opening to our answer; the menu adds its 1.0 s:
+
+| | 2.4 GHz | 5 GHz | Radar channels |
+|---|---|---|---|
+| Before, joined | 4.5 s, only the joined network | 7.9 s | with it |
+| Joined on 5 GHz | 0.6 s | 2.9 s | within 9 s |
+| Joined on 2.4 GHz | 0.8 s | 3.2 s | within 9 s |
+| Not joined | 0.6 s | 3.6 s | with it |
+
+What stays:
+
+- **The link's own traffic**: 200 ms with the access point between two channels, as before, twice the reference's. The radio is never away longer
+  than before (110 ms), and for all 5 GHz channels 2.1 s instead of 2.8 s.
+- **Bluetooth sound**: the 2.4 GHz listening of an opening is 11 x 40 ms instead of 11 x 110 ms. That this is better for the sound is **inferred**.
+- **A wake and a join (`W-020`)**: a waiting join still stops a scan, drops the parts left and rests every channel for 8 s.
+- **120 s**: an older entry is still not handed over. HyperOS keeps 30 s, and a longer time would show networks that are gone.
+- **No new scans by themselves**: the timer's scan of everything every 120 s is unchanged. A failed part is not repeated.
+
+One case keeps its wait: an ask that arrives while the timer's own scan is on the air waits for that scan, up to about 4 s without an
+association.
+
+Tablet row, over USB, the menu closed: `sudo bash piano-wifi-rejoin.sh first 1 150` prints how many networks of
+airportd's cache were heard since the scan began, and when, and a ping to the router during the scan beside one without. Older entries of that
+cache are not counted. Counts and times only.
 
 ### Desktop power handoff
 

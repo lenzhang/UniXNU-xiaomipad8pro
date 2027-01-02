@@ -4,8 +4,26 @@
 
 namespace pianowifi {
 
+// A set of the channels a scan can visit, one bit each: 2.4 GHz channels 1-14, then 5 GHz 36-64, 100-144 and 149-177.
+using ScanChannels = uint64_t;
+constexpr uint32_t kScanChannelBits = 42;
+constexpr ScanChannels kScanEveryChannel = (ScanChannels(1) << kScanChannelBits) - 1;
+
+// The bit of a 20 MHz channel; 0: none of them (a 6 GHz channel, or no channel).
+constexpr ScanChannels scanChannelOfFreq(uint32_t freq)
+{
+  if (freq == 2484) return ScanChannels(1) << 13;
+  if (freq >= 2412 && freq <= 2472 && (freq - 2412) % 5 == 0) return ScanChannels(1) << (freq - 2412) / 5;
+  if (freq >= 5180 && freq <= 5320 && freq % 20 == 0) return ScanChannels(1) << (14 + (freq - 5180) / 20);
+  if (freq >= 5500 && freq <= 5720 && freq % 20 == 0) return ScanChannels(1) << (22 + (freq - 5500) / 20);
+  if (freq >= 5745 && freq <= 5885 && (freq - 5745) % 20 == 0) return ScanChannels(1) << (34 + (freq - 5745) / 20);
+  return 0;
+}
+
 // The radio's scan lock serializes these fields. Only the radio worker calls
 // due/started/finished and owns the firmware command and the scan list.
+// An ask names its channels. It runs as parts, one firmware scan each (WifiScanPart.h); the list is published after each part, and
+// the part that completes the answer settles the ticket. Channels a part left for later follow by themselves.
 struct WifiScanRefresh {
   static constexpr uint64_t kCooldownMs = 8000;
   static constexpr uint64_t kWaitMs = 4500;
@@ -17,18 +35,21 @@ struct WifiScanRefresh {
 
   uint64_t epoch = 1, settled = 0, published = 0;
 
-  uint64_t request(uint64_t now, bool usable) {
+  // 0: the list answers, every channel asked for was visited within the cooldown or is already on its way.
+  uint64_t request(uint64_t now, bool usable, ScanChannels want = kScanEveryChannel) {
     if (!usable) return 0;
-    if (active_) {
+    expire(now);
+    want = stale(want, now);
+    if (!want && !activeNamed_) return 0;
+    if (active_ && !(want & ~(channels_ | later_))) {
       notify_ = true;
       return active_;
     }
-    expire(now);
-    if (now < next_) return 0;
     if (!pending_) {
       pending_ = ++serial_;
       deadline_ = now + kWaitMs;
     }
+    pendingChannels_ |= want;
     return pending_;
   }
 
@@ -49,28 +70,55 @@ struct WifiScanRefresh {
 
   bool due(uint64_t now, bool safe, bool periodic) {
     expire(now);
-    return safe && !active_ && (now >= next_ || named_) && (recovery_ || pending_ || periodic);
+    if (!safe && !active_) drop();   // what was left for later does not wait for a join, a leave or the radio's return
+    if (!active_ && pending_ && !named_ && !(pendingChannels_ & ~fresh(now))) settlePending();   // visited meanwhile
+    return safe && !active_ && (named_ || parts(now) || ((recovery_ || periodic) && now >= next_));
   }
 
+  // The channels the next scan is for, when somebody asked for them or an earlier part left them; 0: a scan of everything (the
+  // timer's, a recovery's). Not read while a scan for names waits, which goes first.
+  ScanChannels parts(uint64_t now) const {
+    return later_ | owed_ | (pending_ ? pendingChannels_ & ~fresh(now) : 0);
+  }
+
+  // A scan of every channel went out (or one for names).
   bool started() {
     notify_ = recovery_ || pending_;
-    active_ = pending_ ? pending_ : ++serial_;
+    begin(kScanEveryChannel, 0, 0);
     activeNamed_ = named_;
-    pending_ = 0;
     named_ = false;
     recovery_ = false;
     return notify_;
   }
+
+  // A part went out: it visits `now`. `later` belongs to the same answer, `owed` follows after the answer.
+  bool startedPart(ScanChannels now, ScanChannels later, ScanChannels owed) {
+    notify_ = true;
+    answer_ = pending_ || later_;   // else only owed channels are left: nobody waits
+    begin(now, later, owed);
+    return notify_;
+  }
+
+  // None of the channels asked for is one of the radio's: the list is the answer.
+  void nothingToScan() {
+    drop();
+    if (pending_) settlePending();
+  }
+
+  // More parts follow the one that runs or just ended.
+  bool more() const { return later_ || owed_; }
 
   // The pending scan names networks (its names wait in the owner's pool); the running one is such a scan.
   bool namedPending() const { return named_; }
   bool activeNamed() const { return activeNamed_; }
 
   void finished(uint64_t now, bool committed, bool foundCandidate = false) {
-    next_ = now + kCooldownMs;
+    rest(now, committed && active_ ? channels_ : kScanEveryChannel);
+    if (!committed) later_ = owed_ = 0;   // a join waits, or the radio failed
     if (!active_) return;
     if (committed && (notify_ || foundCandidate)) published = active_;
-    settled = active_;
+    if (!later_) settled = active_;
+    unsettled_ = later_ ? active_ : 0;
     active_ = 0;
     activeNamed_ = false;
   }
@@ -81,12 +129,14 @@ struct WifiScanRefresh {
   // ticket; that scan's end, or its own wait, settles them. A scan for names gave its names up: it ends here.
   void cut(uint64_t now, bool again) {
     if (!active_) return;
-    if (again && notify_ && !activeNamed_ && !pending_) {
+    if (again && notify_ && answer_ && !activeNamed_ && !pending_) {
       pending_ = active_;
+      pendingChannels_ = channels_ | later_;
       deadline_ = now + kWaitMs;
     } else {
       settled = active_;
     }
+    later_ = owed_ = 0;
     active_ = 0;
     activeNamed_ = false;
   }
@@ -94,13 +144,14 @@ struct WifiScanRefresh {
   // Level 6 scanned on the new radio before handing it over to the station.
   void initialScan(uint64_t now, bool committed) {
     if (committed) published = ++serial_;
-    next_ = now + kCooldownMs;
+    rest(now, kScanEveryChannel);
   }
 
   void invalidate(bool recover = false) {
     ++epoch;
     settled = serial_;
-    published = active_ = pending_ = 0;
+    published = active_ = pending_ = unsettled_ = 0;
+    pendingChannels_ = later_ = owed_ = 0;
     named_ = activeNamed_ = false;
     recovery_ = recover;
   }
@@ -110,14 +161,48 @@ struct WifiScanRefresh {
 
  private:
   uint64_t serial_ = 0, active_ = 0, pending_ = 0, deadline_ = 0, next_ = 0;
-  bool recovery_ = false, notify_ = false, named_ = false, activeNamed_ = false;
+  uint64_t unsettled_ = 0;   // the last part's ticket, while the channels left for later belong to its answer
+  // the running scan's channels, the pending ask's, and those left for later: of the same answer, or owed after it
+  ScanChannels channels_ = 0, pendingChannels_ = 0, later_ = 0, owed_ = 0;
+  uint64_t rested_[kScanChannelBits] = {};   // each channel: when its cooldown ends
+  bool recovery_ = false, notify_ = false, named_ = false, activeNamed_ = false, answer_ = true;
 
+  void begin(ScanChannels now, ScanChannels later, ScanChannels owed) {
+    active_ = pending_ ? pending_ : ++serial_;
+    pending_ = unsettled_ = 0;
+    pendingChannels_ = 0;
+    if (now == kScanEveryChannel) answer_ = true;
+    channels_ = now;
+    later_ = later;
+    owed_ = owed;
+  }
+  void rest(uint64_t now, ScanChannels channels) {
+    next_ = now + kCooldownMs;
+    for (uint32_t i = 0; i < kScanChannelBits; ++i)
+      if (channels >> i & 1) rested_[i] = next_;
+  }
+  ScanChannels fresh(uint64_t now) const {
+    ScanChannels out = 0;
+    for (uint32_t i = 0; i < kScanChannelBits; ++i) out |= ScanChannels(now < rested_[i]) << i;
+    return out;
+  }
+  // What an ask still needs: not the channels just visited, nor those that follow an answer by themselves.
+  ScanChannels stale(ScanChannels want, uint64_t now) const {
+    return want & kScanEveryChannel & ~fresh(now) & ~owed_ & ~(active_ && !answer_ ? channels_ : 0);
+  }
+  void drop() {
+    if (unsettled_ > settled) settled = unsettled_;
+    unsettled_ = 0;
+    later_ = owed_ = 0;
+  }
   void expire(uint64_t now) {
-    if (pending_ && now >= deadline_) {
-      settled = pending_;
-      pending_ = 0;
-      named_ = false;
-    }
+    if (pending_ && now >= deadline_) settlePending();
+  }
+  void settlePending() {
+    settled = pending_;
+    pending_ = 0;
+    pendingChannels_ = 0;
+    named_ = false;
   }
 };
 
