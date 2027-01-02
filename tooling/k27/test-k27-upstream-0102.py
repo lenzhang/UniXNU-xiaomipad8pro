@@ -3,9 +3,8 @@
 """Test k27 0241 to 0247 (the faults of stock XNU that the sister projects repaired, W-654) with the kernel's own code.
 
 The functions the patches add or change are cut out of the patched tree and run on the host under ASan and UBSan:
-files whose compressed header could not be read (0243,
-decmpfs_looks.c), libdispatch's question who holds a queue (0245,
-workloop_question.c), the clusters of a CPU without SME (0247). The check of a program's signed pointer (0241) is compiled for
+files whose compressed header could not be read (0243, upstream-0102/decmpfs_looks.c), libdispatch's question who holds a
+queue (0245, workloop_question.c), the clusters of a CPU without SME (0247). The check of a program's signed pointer (0241) is compiled for
 arm64e and must hold no instruction that can trap. 0246 is read from the sources. Each has a control: the same test must fail
 with the line of before the patch. 0242 is in test-k27-user-pages.py.
 
