@@ -103,6 +103,6 @@ In [the start menu](switch-apple-ui.md), choose a detected system with the volum
 | macOS needs reinstalling | First recover the previous ESP and compatible userland. If fresh Data is necessary, export files first, confirm erasure and use only a qualified plan for this layout. Restore personal files after the system works. |
 | Return to Android | Prefer a one-time HyperOS boot. If the installed boot chain must be replaced, see [Android versus factory restore](FAQ.en.md#android). |
 
-When the installer stays on a page or touch does nothing in it, leave the tablet there with the computer connected and run `install.cmd` or `./install.sh` again: it saves a log without serial numbers ([how](FAQ.en.md#touch-does-nothing-in-the-installer)).
+When the installer stays on a page or touch does nothing in it, leave the tablet there with the computer connected and run `install.cmd` or `./install.sh` again: it saves a log without serial numbers ([how](FAQ.en.md#touch-does-nothing-in-the-installer)). Without a log a photo of the screen is enough: the version and the current step are at the bottom.
 
 If blocked, report the source revision, OS build, route, last successful stage, exact redacted error, guard and slot state and whether readback completed. Keep the original logs locally. Remove serials, addresses, account details, keys, calibration, private paths and network names. Never attach images, partition dumps or the kit. [Source and licence](upstream/NOTICE-full-guide-1227.md)

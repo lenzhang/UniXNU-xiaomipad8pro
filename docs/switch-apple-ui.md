@@ -15,6 +15,7 @@ The firmware picker presents detected boot targets and 选项 across a black scr
 | Input | The bottom line reads “方向键 / 音量键 选择 · 回车 / 电源键 确认”. Left, Up and Volume Up choose the previous item. Right, Down and Volume Down choose the next item. Enter, Space and Power confirm. The submenu offers 安装与修复 (Install or Repair), 关机, 重启 and 返回; an ESP made on a computer adds Fastboot. An action whose entry the ESP lacks is not shown. The hint there adds “Esc 返回”. Escape and Backspace return to the main picker from Options; on the main picker they only stop the countdown, like the first of every other key. L changes between Chinese, the menu's language at each start, and English. |
 | No input | After 15 seconds without a key or a touch the menu goes back to how it opened and counts down to the system that starts by itself (3 seconds, or the ESP's own timeout). With nothing to start it ends after 30 seconds: fastboot with a cable, otherwise off. |
 | Notices | One line under the countdown says why the menu is there: a system that failed twice, one that is not installed or did not start, or settings (`unixnu.toml`) that do not parse. After two failed starts of macOS with no previous version, the menu opens in Options with 安装与修复 selected. |
+| Versions | Small, for a photo of the screen: the macOS version below its name, the installer's below Install or Repair, and both (`v1.3.12 → v1.3.11`) below the notice that the previous version starts. Each is read from the folder of the entry that starts (`Payloads/v-1.3.12/`, `Installer/1.3.12-<8 digits>/`) and drawn from baked glyphs: digits, `v`, `.`, `-`, `r`, `c`, `→`. A path without one, or with another character, shows nothing |
 | Touch | One finger, lifted on the card it came down on after 50 to 750 ms. On the main page a tap starts that system at once or opens Options; in Options a tap runs the entry. A tap beside the cards, a drag or a second finger does nothing, and does not stop the countdown. On a confirmation opened from the picker (only an entry with a hand-written `confirm` text has one) the middle third of the screen confirms and the outer thirds change the choice or cancel. |
 
 ### Firmware interface
@@ -87,6 +88,7 @@ Local builds can still select a complete set of five matching filenames with `--
 | `uefi-v6-options-{zh,en}.png`, `…-portrait.png` | Options of a tablet the installer set up, in both languages and orientations |
 | `uefi-v6-options-all-en.png` | Options with every action of an ESP made on a computer |
 | `uefi-v6-failed-{zh,en}.png`, `uefi-v6-settings-en-portrait.png` | The menu with a notice: macOS did not start twice; settings that do not parse |
+| `uefi-v6-version-*.png` | The versions: start, Options, a failed start, the previous version |
 | `macos-startup-disk.png` | Startup Disk with HyperOS selected and next-restart mode active |
 
 ```sh
