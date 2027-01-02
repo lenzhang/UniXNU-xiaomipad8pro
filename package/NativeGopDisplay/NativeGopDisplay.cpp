@@ -10123,12 +10123,18 @@ uint32_t NativeGopDisplay::chosenTimingID() const
 
 IOReturn NativeGopDisplay::publishInitialMode()
 {
-    at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
-    at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
+    const auto width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
+    const bool resized = at<uint32_t>(this, kDisplayWidth) != width || at<uint32_t>(this, kDisplayHeight) != height;
+    at<uint32_t>(this, kDisplayWidth) = width;
+    at<uint32_t>(this, kDisplayHeight) = height;
     setProperty("DisplayWidth", fVideo.v_width, 32);
     setProperty("DisplayHeight", fVideo.v_height, 32);
     const bool modePublished = fDynamicRefresh ? setProperty(fModeIDKey, fModeIDs->getObject(0)) :
         setProperty("DPTimingModeId", chosenTimingID(), 32);
+    // WindowServer's pointer thread has an IOMobileFramebuffer client of its own. That client keeps the size it read first, and empties
+    // the rectangle of a layer outside it; a mode set clears the size of the other client alone, a power notification of each.
+    if (resized)
+        powerstate_notify(true, fDisplayOn);
     if (!modePublished && (fDpuModeHz || fPhysical))
         return kIOReturnNoResources;
     if (fDpuNightShift)

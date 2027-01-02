@@ -419,6 +419,24 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   void PMinit() {}
   void registerPowerDriver(void *, int, int) {}
   void hotPlug_notify(unsigned plugged) { connected = plugged; }
+  // WindowServer's pointer client (IOMobileFramebuffer's kern_GetDisplaySize): the size it read first stays until a power notification.
+  bool fDisplayOn = true;
+  uint32_t pointerWidth = 0, pointerHeight = 0;
+  unsigned powerNotices = 0;
+  void powerstate_notify(bool system, bool on)
+  {
+    assert(system && on == fDisplayOn);
+    pointerWidth = pointerHeight = 0;
+    ++powerNotices;
+  }
+  bool pointerSees(uint32_t width, uint32_t height)
+  {
+    if (!pointerWidth) {
+      pointerWidth = at<uint32_t>(this, kDisplayWidth);
+      pointerHeight = at<uint32_t>(this, kDisplayHeight);
+    }
+    return pointerWidth == width && pointerHeight == height;
+  }
   void stop_hardware_gated() {}
   IOReturn last_client_close();
   gopcompose::Pipeline fPipe;
@@ -1067,8 +1085,11 @@ void testDpModePublication()
   // The output flips single-plane BGRA at its own size and has a cursor plane: BT.709, sRGB, no scaling, two layers.
   assert(lastColorSpace == 1 && lastSRGB && lastMinScale == 1 && lastMaxScale == 1 && d.fMaxLayers == 2);
   assert(d.maxLayers == 1 && d.fullFrame == 1 && d.fullFrameBits == 32);   // no scaling and no placing: WindowServer sends the whole frame
-  assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && !d.dpModeCalls);
+  assert(d.pointerSees(1920, 1080));
+  const unsigned notices = d.powerNotices;
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && !d.dpModeCalls && d.powerNotices == notices);
   assert(d.set_digital_out_mode(100, uhd) == kIOReturnSuccess);
+  assert(d.pointerSees(3840, 2160) && d.powerNotices == notices + 1);   // else the pointer ends at 1920 x 1080 (W-658)
   assert(d.current() == uhd);   // its own mode, not the panel's
   assert(d.fDpMode.timingId == uhd && d.timing == uhd && d.width == 3840 && d.height == 2160 && d.fRefreshHz == 30);
   assert(d.dpGeneration() == 8 && d.dpFramesCleared == 1 && d.fVideo.v_rowBytes == 3840 * 4);

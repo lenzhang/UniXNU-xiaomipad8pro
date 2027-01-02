@@ -101,6 +101,20 @@ messages are vendor messages with Xiaomi's number, and the firmware puts each on
 vendor number first and sends nothing to a partner that is not Xiaomi's ([charging-policy.md](charging-policy.md), section 34.1). In the one report that
 we have, the monitor had entered DisplayPort mode all the same, so **this is a fault of ours and not shown to be the cause of its missing picture**.
 
+### The pointer above 1920 x 1080 (`W-658`, 2027-01-03; host-tested, not yet run on the tablet)
+
+On a 4K output the pointer's picture was right in the upper left quarter only. Read from macOS 27.3:
+
+- WindowServer moves the pointer on a thread of its own (`IOMFBServer::cursor_thread_body`), which opens its own IOMobileFramebuffer client.
+- `kern_SwapSetLayer` cuts the rectangle of every layer to the display's size and writes an all-zero one for a layer outside it. Our output
+  shows a desktop surface whole whatever its rectangle says, so only the pointer suffers.
+- `kern_GetDisplaySize` keeps the size per client once it was read. `SetDigitalOutMode` and `SetDisplayDevice` clear it, but WindowServer calls
+  them on its other client. The pointer's client is cleared by a power notification, which the pointer thread asks for with a callback that
+  does nothing else.
+
+So after 1080p the pointer ended at 1920 x 1080 in every larger mode. `publishInitialMode` now sends the family's power notification
+(`powerstate_notify`, the state unchanged) whenever it publishes another size. The sister project has the same report open (its issue #1066).
+
 ## Who owns the port (2026-12-27; host-tested, not yet run on the tablet)
 
 `PianoUsbHost` owns the USB-C port on one thread, and `PianoDp` gets its turn there: a pass function it registers with
