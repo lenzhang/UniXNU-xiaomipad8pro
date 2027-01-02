@@ -194,6 +194,8 @@ Host tests only; no tablet has run this yet.
   file. A window as an output argument of a call is refused. No selector gives the CPU a mapping of a window.
 - **The DSP can also read the rest of the window's first and last 2 MiB**, when the window does not start or end at a 2 MiB
   boundary of the import: it shares the import's tables. That is always memory of the same import.
+- **Addresses.** A buffer or a window is aligned to its own size, and to 16 MiB at most (v1.3.12; until then to its size without a limit, so
+  seven windows of 436 MiB left no room for a buffer of 157 MiB).
 - **Contiguous memory.** 2 MiB that are contiguous and aligned in memory become one level-2 block entry, without a table. The
   offsets count from the import's start, so this needs luck with ordinary file pages.
 - **The CPU's caches** are cleaned once, at the import. No call cleans or invalidates a window again. So nobody may change the

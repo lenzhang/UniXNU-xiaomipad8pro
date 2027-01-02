@@ -35,8 +35,10 @@ typedef struct {
 } PfIova;
 static inline uint32_t pf_iova_blocks(uint64_t bytes) {return (uint32_t)((bytes + PF_IOVA_BLOCK - 1) / PF_IOVA_BLOCK);}
 void pf_iova_init(PfIova *space);
-/* The address of a run of whole blocks, from the top down and aligned to its size as Linux's allocator does. Any run when no
- * aligned one is left: the table works in blocks, and the DSP maps page-aligned spans of the arena too. 0: no run is free. */
+#define PF_IOVA_ALIGN_BLOCKS 8u                /* 16 MiB */
+/* The address of a run of whole blocks, from the top down and aligned to its size as Linux's allocator does, but to no more than
+ * 16 MiB: seven read-only windows of 436 MiB, each at a multiple of 512 MiB, left 400 MiB free and no run of 157 (W-640). Any run
+ * when no aligned one is left: the table works in blocks, and the DSP maps page-aligned spans of the arena too. 0: no run is free. */
 uint64_t pf_iova_alloc(PfIova *space, uint64_t bytes);
 /* Only after the SMMU acknowledged that no translation of the run is left. */
 void pf_iova_free(PfIova *space, uint64_t base, uint64_t bytes);

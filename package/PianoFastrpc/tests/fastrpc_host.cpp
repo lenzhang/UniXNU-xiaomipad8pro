@@ -362,8 +362,8 @@ static void translation(void)
         CHECK_EQ(at(b.iova + b.bytes), 0);              // an overrun faults, it never reaches the neighbour
         CHECK_EQ(at(b.iova - 1), 0);
         uint64_t align = PF_IOVA_BLOCK;
-        while (align < b.bytes) align *= 2;
-        CHECK_EQ(b.iova % align, 0);                    // naturally aligned, as Linux's
+        while (align < b.bytes && align < 16ull << 20) align *= 2;
+        CHECK_EQ(b.iova % align, 0);                    // naturally aligned, as Linux's, up to 16 MiB
         CHECK_EQ(pf_dsp_addr(PF_BANK, b.iova) >> 32, PF_BANK);
         CHECK_EQ(pf_dsp_addr(PF_BANK, b.iova + b.bytes - 1) >> 32, PF_BANK);
     }
@@ -422,6 +422,14 @@ struct Space {
 static void address_range()
 {
     constexpr uint64_t mib = 1 << 20;
+    {   // DirectInfer's session: the arena, seven windows of its weights, and then a buffer of 157 MiB fits beside them, and another.
+        Space s;
+        CHECK(s.take(PF_POOL_BYTES));
+        for (int i = 0; i < 7; ++i) CHECK(s.take(436 * mib) % (16 * mib) == 0);
+        CHECK(s.take(157 * mib) && s.take(157 * mib) && s.ok);
+        Space small;                                             // up to 16 MiB a run is aligned to its own size, as before
+        for (const uint64_t m : {2, 4, 8, 16}) CHECK(small.take(m * mib) % (m * mib) == 0);
+    }
     {   // The arena and 64 MiB client buffers until none is left: the next one is refused, never placed on another device's pages.
         Space s;
         CHECK_EQ(s.take(PF_POOL_BYTES), 0xfe000000);
@@ -451,7 +459,7 @@ static void address_range()
         for (unsigned i = 0; i < PF_CLIENTS; ++i) CHECK(s.take(6 * mib));   // and every process's heap can still grow
         CHECK(s.ok);
     }
-    {   // One request: at most the whole range. Absolute alignment to the request's size, first fit at the top.
+    {   // One request: at most the whole range. Absolute alignment to the request's size, 16 MiB at most, first fit at the top.
         Space s;
         for (const uint64_t bytes : {uint64_t(0), uint64_t(PF_IOVA_BYTES + 1), uint64_t(UINT64_MAX)}) CHECK_EQ(s.take(bytes), 0);
         CHECK_EQ(s.take(1024 * mib), 0xc0000000);
@@ -459,13 +467,12 @@ static void address_range()
         CHECK_EQ(s.space.used, 0);
         const uint64_t top = s.take(2 * mib), large = s.take(700 * mib);
         CHECK_EQ(top, 0xffe00000);
-        CHECK_EQ(large, 0xc0000000);
+        CHECK_EQ(large, 0xd4000000);                    // 2 MiB and the rest of 16 MiB stay free above it
         const uint64_t odd = s.take(260 * mib);
-        CHECK_EQ(odd, 0xa0000000);
-        CHECK_EQ(odd % (512 * mib), 0);
+        CHECK_EQ(odd, 0xc3000000);
         CHECK(s.ok);
         Space full;
-        CHECK_EQ(full.take(3072 * mib), 0x40000000);    // 2048-block alignment has no place; the unaligned fallback fits
+        CHECK_EQ(full.take(3072 * mib), 0x40000000);    // the whole range but 512 MiB
     }
     Space s;                                            // random churn: refused exactly when no run is long enough
     uint32_t random = 1;

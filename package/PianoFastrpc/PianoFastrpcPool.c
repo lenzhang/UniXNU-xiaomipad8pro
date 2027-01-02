@@ -39,7 +39,7 @@ uint64_t pf_iova_alloc(PfIova *space, uint64_t bytes) {
     if (!bytes || bytes > PF_IOVA_BYTES) return 0;
     const uint32_t blocks = pf_iova_blocks(bytes);
     uint32_t align = 1;
-    while (align < blocks) align *= 2;
+    while (align < blocks && align < PF_IOVA_ALIGN_BLOCKS) align *= 2;
     const uint64_t base = iova_take(space, blocks, align);
     return base ? base : iova_take(space, blocks, 1);
 }
