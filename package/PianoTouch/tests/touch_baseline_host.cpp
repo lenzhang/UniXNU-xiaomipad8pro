@@ -14,8 +14,11 @@
 #include <memory>
 #include <random>
 #include <vector>
+#include "StoodOffGlass.h"
 #include "TouchMatrix.h"
+#include "TouchNative.h"
 #include "TouchTrack.h"
+#include "TouchTrackpad.h"
 
 using namespace pianotouch;
 
@@ -245,6 +248,152 @@ void testRecovery()
   g.rest(kRenewFaintFrames + 20, f);
   CHECK(!trackerLive(g.tr) && !g.m->pointCount && g.m->renewed == 1);
 }
+
+// The glass of W-656: the recorded nodes where they were, rows 32..39 over again where there is no recording, the rest of the high
+// place (rows 20..22) made up to its recorded peaks (two; up to 17 nodes), and all of it 75 lower, which makes the deepest node as deep as recorded.
+double stoodOff(int r, int c)
+{
+  constexpr int kTop[3][4] = {{90, 120, 130, 110}, {110, 200, 259, 130}, {110, 140, 180, 120}};
+  if (r >= 20 && r < 23 && c >= 28 && c < 32) return kTop[r - 20][c - 28] - 75;
+  const int i = r - kStoodOffRow, j = c - kStoodOffColumn;
+  if (i >= 0 && i < kStoodOffRows && j >= 0 && j < kStoodOffColumns && kStoodOff[i][j] != kUnseen) return kStoodOff[i][j] - 75;
+  return kStoodOff[9 + r % 8][c % 20] - 75;
+}
+
+// It is over a second after the last finger, whatever the fingers did before, and nobody's contact outlives it.
+void testStoodOff()
+{
+  Glass g(kRest);
+  g.feed({}, stoodOff);
+  std::printf("  the recorded glass: %d high, %d deep, %u contacts, place of %u nodes, before the medians %d high\n", g.m->maxDelta, g.m->low,
+              g.m->pointCount, g.m->points[0].area, g.m->high);
+  CHECK(g.m->maxDelta >= 228 && g.m->maxDelta <= 277 && g.m->low <= -147 && g.m->low >= -196 && g.m->points[0].area >= 12 && g.m->pointCount == 2);
+  unsigned n = 1;
+  while (!g.m->renewed && n < 4000) { g.feed({}, stoodOff); ++n; }
+  g.rest(20, stoodOff);
+  std::printf("  over after %u frames\n", n);
+  CHECK(n <= kRenewFaintFrames && g.m->renewed == 1 && g.m->maxDelta < 30 && !trackerLive(g.tr));
+  // And the same when the glass goes back: what was learned is now wrong the other way round.
+  g.rest(kRenewFaintFrames + 20, kRest);
+  CHECK(g.m->maxDelta < 30 && !trackerLive(g.tr));
+}
+
+// A finger that lifts on that glass is gone: its contact does not go on at a place that is 100 to 200 high elsewhere.
+void testNoJump()
+{
+  unsigned ended = 0, touches = 0;
+  int leap = 0;
+  for (double x = 4; x < 58; x += 5)
+    for (double y = 4; y < 38; y += 4) {
+      Glass g(kRest);
+      for (int i = 0; i < 26; ++i) {
+        const double peak = i < 20 ? 900 : 900 - 220 * (i - 19);
+        g.feed(peak > 0 ? std::vector<Finger>{{x + 0.15 * i, y, peak, 0.8}} : std::vector<Finger>{}, stoodOff);
+        for (const Track &k : g.tr.t)
+          if (k.maxPeak > 600) leap = std::max<int>(leap, k.leap);
+      }
+      ++touches;
+      unsigned left = 0;
+      for (const Track &k : g.tr.t) left += k.maxPeak > 600;
+      ended += !left;
+    }
+  std::printf("  %u fingers lift on it: %u contacts end with them, the longest step of one is %d px\n", touches, ended, leap);
+  CHECK(leap <= 400);
+  CHECK(ended * 100 >= touches * 90);
+  // The recorded end of one (positions moved as a whole): it fades, one frame has no point, then there is one 592 px away, 121 high.
+  struct Step {
+    int x, y, peak;
+  };
+  const Step steps[] = {{1254, 294, 1168}, {1272, 294, 983}, {1294, 299, 743}, {1310, 307, 306}, {1359, 348, 172}, {0, 0, 0},
+                        {1671, 852, 121}, {1768, 717, 121}, {1769, 717, 123}};
+  const auto play = [](const Step *step, unsigned count, Tracker &tr) {
+    trackerReset(tr, TrackConfig());
+    int longest = 0;
+    for (unsigned i = 0; i < count; ++i) {
+      MatrixPoint p{};
+      p.x = step[i].x;
+      p.y = step[i].y;
+      p.peak = step[i].peak;
+      p.load = 4 * p.peak;
+      p.area = p.blobPeaks = 1;
+      p.strong = p.peak >= 200;
+      trackerUpdate(tr, &p, step[i].peak ? 1 : 0, 1000 + 8 * i);
+      for (const Track &k : tr.t) longest = std::max<int>(longest, k.leap);
+    }
+    return longest;
+  };
+  Tracker tr;
+  const int longest = play(steps, 9, tr);
+  std::printf("  the recorded lift: the longest step is %d px\n", longest);
+  CHECK(longest < 100 && !trackerLive(tr) && tr.downs == 1);
+  // Another finger that lands 600 px away in the second frame after one has lifted is another one.
+  const Step two[] = {{1000, 900, 900}, {1000, 900, 900}, {1000, 900, 900}, {0, 0, 0}, {1600, 900, 900}, {1600, 900, 900}};
+  CHECK(play(two, 6, tr) < 100 && tr.downs == 2);
+  // And one that goes on faster than any other (300 px a frame) through two frames without a point is the same one.
+  const Step fast[] = {{400, 900, 900}, {700, 900, 900}, {1000, 900, 900}, {0, 0, 0}, {0, 0, 0}, {1900, 900, 900}, {2200, 900, 900}};
+  CHECK(play(fast, 7, tr) > 0 && tr.downs == 1);
+}
+
+// What it did to touch: a hand, then a finger that turned palm beside the place. Fingers after it are touches again, whether or not
+// there was a second without one.
+void testNotBlocked()
+{
+  Glass g(kRest);
+  NativeRouter native;
+  nativeReset(native, true);
+  auto pad = std::make_unique<VirtualTrackpad>();
+  TrackpadOut padOut;
+  NativeOut out;
+  const auto feed = [&](const std::vector<Finger> &fingers) {
+    g.feed(fingers, stoodOff);
+    nativeFrame(native, g.tr, 0, true, out);
+    pad->frame(g.tr, 0, g.ms, true, padOut);
+  };
+  for (int i = 0; i < 30; ++i) feed({{29, 21.5, 900, 3.5}});   // the hand
+  for (int i = 0; i < 10; ++i) feed({});                       // gone; the place stays, a palm's
+  CHECK(trackerLive(g.tr));
+  native.blocked = true;                                        // as after the finger that turned palm
+  for (int i = 0; i < 10; ++i) feed({});
+  for (int t = 0; t < 4; ++t) {
+    for (int i = 0; i < 12; ++i) feed({{10, 32, 900, 0.8}});
+    for (int i = 0; i < 40; ++i) feed({});
+  }
+  std::printf("  4 taps on it, a third of a second apart: %u touches, %u lifted\n", native.downs, native.ups);
+  CHECK(!g.m->renewed && native.downs == 4 && native.ups == 4 && !native.blocked && pad->idle());
+  // A hand that is there keeps every finger away until it has gone.
+  Glass h(kRest);
+  nativeReset(native, true);
+  native.blocked = true;
+  for (int i = 0; i < 200; ++i) { h.feed({{29, 21.5, 900, 3.5}, {10, 32, 900, 0.8}}, kRest); nativeFrame(native, h.tr, 0, true, out); }
+  CHECK(native.blocked && !native.downs);
+}
+
+// Real fingers, a minute of each: none is learned, on a good glass or on that one.
+void testMinute()
+{
+  for (const Field &field : {kRest, Field(stoodOff)})
+    for (const double peak : {600.0, 1100.0}) {
+      Glass g(kRest);
+      for (int i = 0; i < 7200; ++i) g.feed({{10, 32, peak, 0.8}}, field);
+      CHECK(!g.m->renewed && g.point() && g.tr.downs <= 4);
+      g.rest(kRenewFaintFrames + 20, field);
+      CHECK(!trackerLive(g.tr) && g.m->maxDelta < 30);
+    }
+  // A light one that rests, one that draws slowly (4 mm a second), a hand that rests.
+  Glass light(kRest), slow(kRest), slowOff(kRest), hand(kRest);
+  for (int i = 0; i < 7200; ++i) {
+    light.feed({{30, 20, 250, 0.8}}, kRest);
+    hand.feed({{30, 20, 900, 3.5}}, kRest);
+  }
+  for (int i = 0; i < 2400; ++i) {
+    slow.feed({{20 + i / 120.0, 20, 250, 0.8}}, kRest);
+    slowOff.feed({{5 + i / 120.0, 35, 320, 0.8}}, stoodOff);
+  }
+  CHECK(light.point() && !light.m->renewed && light.tr.downs == 1);
+  CHECK(slow.point() && !slow.m->renewed && slow.tr.downs == 1);
+  CHECK(slowOff.point() && !slowOff.m->renewed);
+  CHECK(hand.point() && !hand.m->renewed);
+}
 }  // namespace
 
 int main()
@@ -254,6 +403,10 @@ int main()
   testLift();
   testKeepsFingers();
   testRecovery();
+  testStoodOff();
+  testNoJump();
+  testNotBlocked();
+  testMinute();
   std::printf("touch_baseline_host: %u checks, %u failed\n", gChecks, gFailed);
   return gFailed ? 1 : 0;
 }

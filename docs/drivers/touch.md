@@ -626,7 +626,8 @@ the history before that change (`ee980b6e0`). The contact tracking below is unch
   goes with no weight, so the position has no steps. At the glass's edge only the nodes up to the edge's mirror image about the
   position count, at least two. §14.3 has the numbers, and what the 3 x 3 window of v1.3.7 did.
 - **Tracking** (`TouchTrack.h`): up to 8 contacts, IDs 1..255; each frame the pairs of a contact and a point within 400 px of where
-  the contact was heading (its last motion carried on: two fingers passing each other keep their IDs), nearest first. A new contact
+  the contact was heading (107 px for a point below the threshold, §14.5; its last motion carried on: two fingers passing each other keep
+  their IDs), nearest first. A new contact
   counts after 2 frames (or at once from a peak of 400); it ends after 3 frames without a point, or at the first one once it was
   last seen 40 ms ago (slow frames). A shorter dropout keeps it, its ID and its place. Its position trails the finger's
   by 2 px on each axis (a resting finger sends nothing), and a still finger is held (§14.3).
@@ -740,6 +741,64 @@ stock kernel module also has a charger state (not sent here, §10 item 6; that r
 For a report, in `machdep.piano_touch_state`: `off=HIGH/LOW` how far the glass is from its reference now, `renewed= renewed_for=
 renewed_frames_ago=` references taken anew, `signal=A/B/C` frames by the strongest contact's peak (below 300, below 600, more), `raised=` those
 of them with the glass raised past the contact's ring. `raised` well above 0 is step 2, `renewed` with `renewed_for` above 100 is step 1.
+
+#### 14.5 No touch at all: the glass off its reference for minutes (W-656)
+
+Tablet 1 (BOE, v1.3.12-rc8, 2027-01-03). Measured, out of the driver's log, `piano_touch_state` and `piano_touch_trace`:
+
+| Time | What |
+|---|---|
+| 00:14:19 to 00:14:21 | a hand on the glass (313 nodes), then the panel sleeps |
+| 00:14:26.3 | the panel is on again, the controller's firmware loaded and calibrated; our reference stays the one from before |
+| 00:14:29.9 | contacts 34 and 35 begin in one frame, in one place of up to 17 nodes, as palms. They end 269.9 s later, at the next panel sleep |
+| 00:14:35.8 | the keyboard cover says it is off: 6 s after the two began |
+| 00:14:42.5 | contact 40, a finger, turns palm: every touch is cancelled, "nothing until every contact is up". No report goes out after that |
+| until 00:14:58 | 25 more contacts (41 to 65), none of them sent; leaps of 500 to 924 px in one frame |
+| until 00:18:59 | the glass 228 to 277 above its reference after the line medians, 147 to 196 below it before them; `renewed=0`. On and off the cover, with the charger and without |
+| 00:25:12 | after a sleep, 32 new reference frames: `off=9/-17`, touch works |
+
+So not one contact that lived for ever but three palms, and the cover did not change the picture either way. What the trace shows of it is no
+hand: neighbouring nodes differ by 50 to 250 at random, and nothing of it moves (`tests/StoodOffGlass.h`).
+
+**Why the reference stayed** (§14.4): places at 200 or more count as a finger unless the reference holds a touch that is gone, and that asked
+for a node 200 below it. The deepest was 196.
+
+**Why the picture changed is open.** The pattern fits another calibration or another scan frequency of the controller. A frame without a
+contact came between the firmware and the two palms (else the reference had been learned anew after 120 frames), so the calibration at the wake
+alone does not explain it. `freq=NOW/REFERENCE` in the state line tells whether the scan frequency is another one than the reference's.
+
+What the references do:
+
+| | piano-thp | stock (`nt36532_touch.ko`, Android's log) | here |
+|---|---|---|---|
+| a touch begins / ends at | 300 / 220 | `THP_FIRST_THD`, `THP_UP_THD`; values not known | 200 / 120 |
+| reference after a controller start | always new: the first idle frame, else the median of 72 | always new, from the first frame (`TDDI fail detection reset base update`) | kept; new after 120 frames with something on the glass |
+| reference later | the ninth frame in a row with no node above 220 | `THP_BASE_TRACK_EN`, `THP_BASE_REFRESH_EN`; how is not known | the ninth, or after a second |
+| a contact's next point | the nearest, without a limit, from 220 on | not known | at most 400 px from where it was heading |
+| a palm | a peak of 500, or 44 nodes and more; no finger at all while it is there and 50 frames after | not known | 48 nodes or 3 peaks; no finger until every contact is up |
+| the keyboard cover | nothing | no command; its panel notifier only has a name for the keyboard | the panel dark while the cover is closed |
+
+Keeping the reference over a start was left as it is: it would not have helped here (see above), and a start gives about 12 frames (§13), so a
+finger that lands right after the wake would be learned, or its first tap lost.
+
+**Now**
+
+1. `renewReference`: an offset ends after a second, too. Every one of 120 frames must have a strongest place below 300 (piano-thp begins no touch below that),
+   a node 100 or more below the reference with an eighth of the glass near it (a finger raises nodes, it lowers none), and no node that changed by more than 50 (a
+   resting glass: 21 at most, recorded). A light finger has no low nodes, a firmer one is above 300: neither is ever taken, however long it rests. A light
+   one that draws changes its nodes. Only a light finger that rests on a glass that is already off ends after a second; it is a new touch as it moves or presses.
+2. The tracker: a point below the threshold continues a contact only within 107 px (two electrodes) of where it was heading, and a missed
+   frame no longer widens the 400 px. The recorded end of contact 65, a step of 592 px onto a place 121 high, now is its end.
+3. A palm below 300 no longer keeps other fingers away, in both modes. A hand that is there still does.
+
+Not covered: an offset of 300 and more without a node 200 below. Dark and lit again (the power key) learns the reference anew then.
+
+`tests/touch_baseline_host.cpp` has the recorded glass. Before: not over after 4000 frames, 0 of 4 taps are touches. Now: over after 120, 4 of 4. Fingers of 250, 600
+and 1100 that rest for a minute stay.
+
+For a report, in `machdep.piano_touch_state`: this fault is `off=` above 200 (or below -100) in two readings with nobody at the glass, with `live=N/P` (contacts
+now / the palms among them) not `0/0` or `blocked=1`; the first number of `signal=` and `frames=` grow together. "It jumps by itself" (W-646) can be the same glass:
+then `longest_step_px` is above 400 as well. `contacts=` counts all there ever were.
 
 ### 15. Attended test list (2026-11-11, the pointer gestures; historical)
 
@@ -937,7 +996,8 @@ fingers does not matter. Nothing else is published for the panel: no pointer, no
 - An eleventh contact: the tracker follows at most ten (`TouchTrack.h` `kMaxTracks` = `kScreenSlots` = 10). It is counted and never
   sent.
 - A palm (`TouchTrack.h`), lost frames, a system sleep, a display off and a closed cover's panel park (`powerEndsTouches`, §16):
-  every live touch is cancelled (tip with Untouch, then released). After a palm, nothing more is sent until every contact is up.
+  every live touch is cancelled (tip with Untouch, then released). After a palm, nothing more is sent until every contact is up, palms below
+  300 not counted (§14.5).
 - A frame that arrives while touch is not accepted (the system off, the display off, the panel parked) opens nothing
   (`nativeFrame`). An injected script's end lifts whatever it left down (`nativeSourceEnd`). The stale-interrupt re-doze is never
   sent under a touch.
@@ -992,7 +1052,7 @@ Root's words are `axes=panel|desktop` and `uuid=U` (§18.3).
 
 **For a problem report** (W-646): `sysctl machdep.piano_touch_state` (every user may read it) gives `panel=BOE|CSOT mode=touch|trackpad by="..."
 mode_s=` (who set the mode, how long ago) `switches= locked=`, the contacts (`contacts palms no_slot most_fingers cancels longest_step_px`) and the
-controller's frames (`frames bad inconsistent watchdog read_errors gaps stale`) and whether the glass rests at its reference (§14.4). Piano Monitor takes it, the lines `PianoTouch: mode: ...`, and the
+controller's frames (`frames bad inconsistent watchdog read_errors gaps stale`) and whether the glass rests at its reference (§14.4, §14.5). Piano Monitor takes it, the lines `PianoTouch: mode: ...`, and the
 line of each contact that lifts: `contact N up after T ms (F frames, peak up to P, area up to A nodes), D px from where it came down, S px at
 most in one frame` (13.5 px are a millimetre). Positions are in none of them: on the on-screen keyboard they would be what was typed.
 

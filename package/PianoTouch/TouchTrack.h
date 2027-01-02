@@ -3,7 +3,9 @@
 // touch screen (TouchNative.h). New code for piano (UniXNU-piano), integer only, no allocation, no I/O: tests/touch_host.cpp runs it on
 // synthetic frames. ShengNovatekTouch's and piano-thp's trackers (UPSTREAM) are not used; the rules here are:
 //   - matching: each frame, the pairs (contact, point) within gatePx of where the contact was heading (its last position plus its
-//     last per-frame motion, so two fingers that pass each other keep their IDs), nearest first, each contact and point once;
+//     last per-frame motion, so two fingers that pass each other keep their IDs), nearest first, each contact and point once; a
+//     missed frame does not widen the gate, and a point below the threshold is followed within faintGatePx only: it continues the
+//     contact it lies at, never one elsewhere (W-656: a finger that lifted went on 592 px away, on a place of the glass 121 high);
 //   - hysteresis: only a point at the threshold (strong) starts a contact, which counts after `confirm` frames in a row (or at once
 //     when its first peak reaches fastPeak: the first report one frame sooner); a contact it already follows continues on a weaker
 //     point (TouchMatrix.h lowPercent), and ends after `hold` frames in a row without one (a dropout shorter than that keeps it, ID
@@ -35,6 +37,7 @@ struct TrackConfig {
   uint32_t liftMs = 40;          // or one frame without it once it was last seen this long ago (slow frames: the lift seen at once)
   int32_t fastPeak = 400;        // a first frame this strong counts at once (0: always `confirm` frames)
   int32_t gatePx = 400;          // the farthest a contact is followed from one frame to the next
+  int32_t faintGatePx = 107;     // the same on a point below the threshold: two electrodes (53.3 px each)
   int32_t jitterPx = 2;          // its position changes only past this, and by what is past it
   uint32_t stillMs = 250;        // a finger that stayed within stillPx this long is still (0: never)
   int32_t stillPx = 3;           // 0.22 mm in 250 ms: slower than any stroke
@@ -113,6 +116,10 @@ inline void trackerReset(Tracker &tr, const TrackConfig &cfg)
   tr.cfg = cfg;
   tr.nextId = 1;
 }
+
+// A palm fainter than a touch: what is left of a hand, or a place where the glass stands off its reference. Nobody's touch, and it keeps
+// no other finger away (TouchNative.h, TouchTrackpad.h).
+inline bool faintPalm(const Track &k) { return k.palm && k.peak < kTouchPeak; }
 
 // Contacts in use (pending or active), active ones, and the active ones that are not palms.
 inline unsigned trackerLive(const Tracker &tr)
@@ -298,10 +305,11 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
     k.matched = false;
     if (k.state == TrackState::free) continue;
     const int32_t steps = int32_t(k.missed) + 1;
-    const int64_t px = k.rawX + int64_t(k.vx) * steps, py = k.rawY + int64_t(k.vy) * steps, gate = int64_t(tr.cfg.gatePx) * steps;
+    const int64_t px = k.rawX + int64_t(k.vx) * steps, py = k.rawY + int64_t(k.vy) * steps;
     for (unsigned j = 0; j < n; ++j) {
       if (k.state == TrackState::pending && !pts[j].strong) continue;
       const int64_t dx = pts[j].x - px, dy = pts[j].y - py, d2 = dx * dx + dy * dy;
+      const int64_t gate = pts[j].strong ? tr.cfg.gatePx : tr.cfg.faintGatePx;
       if (d2 > gate * gate) continue;
       const uint32_t near = d2 < UINT32_MAX ? uint32_t(d2) : UINT32_MAX;
       unsigned at = np++;

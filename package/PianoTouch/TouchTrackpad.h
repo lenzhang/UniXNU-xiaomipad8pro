@@ -300,6 +300,9 @@ class VirtualTrackpad {
     unsigned activeNonPalm = 0;
     for (const Track &t : tr.t) {
       if (t.state != TrackState::active) continue;
+      bool sent = false;
+      for (unsigned i = 0; i < count_; ++i) sent = sent || trackIds_[i] == t.id;
+      if (faintPalm(t) && !sent) continue;
       ++activeTotal;
       if (t.palm) palmOnGlass = true;
       else if (activeNonPalm < kMaxTracks) active[activeNonPalm++] = &t;

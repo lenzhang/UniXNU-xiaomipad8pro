@@ -9,6 +9,9 @@
 //   position), after which the slot is empty (contact 0, no bits) and free from the next frame on. Nothing is sent at rest.
 // - A palm never takes a slot; a followed finger that turns palm (TouchTrack.h makes palms sticky) cancels every touch: one report with
 //   tip and Untouch on each touching slot (IOHIDEventDriver's cancel), then one releasing them; then nothing until every contact is up.
+//   A palm fainter than a touch (kTouchPeak) does not count there: what is left of a hand, or a place where the glass stands off its
+//   reference (W-656: three such, 4.5 minutes, no touch in all that time). piano-thp's palm blocks every finger too, but what calls it
+//   one is a peak of 500, or 44 nodes, and it is over 50 frames after that was last seen.
 // - nativeCancel (frames lost, a stalled contact, the display off, a system sleep): the same cancel and release for whatever is touching.
 // - nativeFrame routes a frame only while touch is accepted; a frame arriving when it is not (the system off, the display off, the
 //   panel parked) cancels whatever is live and opens nothing. nativeSourceEnd (the end of an injected script) lifts every contact.
@@ -34,6 +37,7 @@ struct NativeContact {
   bool palm;
   int32_t x, y;        // the rotated desktop
   int32_t px, py;      // the panel
+  bool faint = false;  // a palm fainter than a touch (TouchTrack.h faintPalm)
 };
 
 enum class NativeSlotState : uint8_t { free, touching, lifting };
@@ -159,7 +163,9 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
   for (NativeSlotRec &k : r.slot)
     if (k.state == NativeSlotState::lifting) k = NativeSlotRec{};
   if (r.blocked) {
-    if (n == 0) r.blocked = false;
+    bool held = false;
+    for (unsigned i = 0; i < n; ++i) held = held || !c[i].faint;
+    r.blocked = held;
     return;
   }
   // A followed finger that turned palm: every touch is cancelled, then nothing until every contact is up.
@@ -256,7 +262,7 @@ inline void nativeTrackFrame(NativeRouter &r, const Tracker &tr, uint32_t rotati
   for (const Track &t : tr.t) {
     if (t.state != TrackState::active) continue;
     const PatPoint p = pat_rotate(rotation, t.x, t.y, kPanelW, kPanelH);
-    c[n++] = NativeContact{t.id, t.palm, p.x, p.y, t.x, t.y};
+    c[n++] = NativeContact{t.id, t.palm, p.x, p.y, t.x, t.y, faintPalm(t)};
   }
   const PatPoint desktop = pat_rotate(rotation, 0, 0, kPanelW, kPanelH);
   nativeUpdate(r, c, n, desktop.width, desktop.height, kPanelW, kPanelH, o);

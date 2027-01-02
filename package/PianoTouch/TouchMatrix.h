@@ -42,6 +42,8 @@ constexpr uint32_t kQuietFrames = 4;   // matrixSettle: the fewest frames a type
 constexpr uint32_t kRenewFrames = 9;   // piano-thp's updateReference: kBaseRefreshDelay 8 frames without a finger, the next is the reference
 constexpr uint32_t kRenewFaintFrames = 120;   // while what is there could be a faint finger: a second of frames
 constexpr uint32_t kFaintNodes = 30;         // and that is no more than this many nodes at blobLevel (a thumb at the threshold: fewer)
+constexpr int32_t kTouchPeak = 300;     // piano-thp's kDownThreshold: nothing fainter begins a touch there
+constexpr int32_t kStillDelta = 50;     // a node within this of where it was has not changed: a resting glass stays within 21 (recorded, W-656)
 constexpr uint32_t kRaisedNodes = 4;   // so many nodes past a contact's ring still above kCoordinateReduce: not a finger's edge
 constexpr uint32_t kMaxBlobs = 254;   // blob labels 1..254; 255 collects every blob past them (counted as one, large)
 constexpr int32_t kPanelW = 3200, kPanelH = 2136;
@@ -161,7 +163,7 @@ struct Matrix {
   int32_t refType = -1;
   uint32_t probeCount = 0, probeTypes[256] = {}, refCount = 0, rows = 0, cols = 0, nodes = 0;
   bool haveReference = false;
-  int16_t samples[kRefFrames][kMaxNodes];
+  int16_t samples[kRefFrames][kMaxNodes];   // once there is a reference, samples[0]: the glass freeFrames counts from
   int32_t reference[kMaxNodes], delta[kMaxNodes];
   int32_t maxDelta = 0, peaks = 0;
   bool touching = false;
@@ -173,7 +175,9 @@ struct Matrix {
   // For a problem report (machdep.piano_touch_state), no places: frames whose strongest contact peaks below 1.5, below 3 and from 3
   // thresholds on, and those of them beside whose contact the glass stays raised past the ring (contactNodes): a rise no finger makes.
   uint32_t signal[3] = {}, raised = 0, beyond = 0;
-  int32_t low = 0, renewedFor = 0; // the frame's deepest node against the reference; what the last one stood off by (the largest)
+  // The frame's highest and deepest node against the reference, before the line medians; what the last one stood off by (the largest).
+  int32_t high = 0, low = 0, renewedFor = 0;
+  uint8_t frequency = 0, refFrequency = 0;   // the packet's scan frequency index (+54): this frame's, the reference's
   uint32_t frames = 0, badChecksum = 0, skipped = 0, otherType = 0;
   uint16_t lastFrameNo = 0;
   // Every contact of the last decoded frame (strongest first), and its blobs.
@@ -256,6 +260,7 @@ inline void formReference(Matrix &m)
     m.reference[n] = column[m.refCount / 2];
   }
   m.haveReference = true;
+  m.refFrequency = m.frequency;
 }
 inline void toPanel(const Matrix &m, const Point &p, int32_t *x, int32_t *y)
 {
@@ -331,19 +336,39 @@ inline NodeBox contactNodes(Matrix &m, uint32_t nc, uint32_t k, uint8_t number)
 // whole frame as the reference once 8 frames in a row had no finger (updateReference); so does this. No finger: nothing at the
 // threshold; or nothing at it before the line medians while the reference holds a touch that is gone: nodes that far below it, and
 // others where they were (all of them lower is the whole glass's offset, which the medians take). piano-thp drops a contact below its
-// threshold; one here goes on down to lowLevel, so what could be a faint finger has a second. raw: the frame's values; high: its
-// largest before the medians; near: how many nodes are within half the threshold of the reference. The blobs are the frame before's.
-inline void renewReference(Matrix &m, const uint8_t *raw, int32_t high, uint32_t near)
+// threshold; one here goes on down to lowLevel, so what could be a faint finger has a second, in which nothing on the glass may change.
+// The same second ends an offset: places past the threshold, but none as strong as a touch (kTouchPeak), while others are as far below
+// the reference as a blob is above it. A finger raises its nodes and lowers none, so a light one that rests is never taken. Without
+// this rule such places were contacts for as long as the glass stood so: 4.5 minutes, 228 to 277 high, 147 to 196 deep (W-656).
+// raw: the frame's values; near: how many nodes are within half the threshold of the reference. The blobs are the frame before's.
+inline bool glassStill(Matrix &m)
 {
-  const int32_t t = m.cfg.threshold;
-  const bool gone = high < t && m.low <= -t && near >= m.nodes / 8;
-  if (m.maxDelta < blobLevel(m.cfg) || (m.maxDelta >= t && !gone)) {
+  bool still = m.freeFrames != 0;
+  for (uint32_t n = 0; n < m.nodes && still; ++n) {
+    const int32_t d = m.delta[n] - m.samples[0][n];
+    still = d >= -kStillDelta && d <= kStillDelta;
+  }
+  if (!still)
+    for (uint32_t n = 0; n < m.nodes; ++n) {
+      const int32_t v = m.delta[n];
+      m.samples[0][n] = int16_t(v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : v);
+    }
+  return still;
+}
+inline void renewReference(Matrix &m, const uint8_t *raw, uint32_t near)
+{
+  const int32_t t = m.cfg.threshold, level = blobLevel(m.cfg);
+  const bool others = near >= m.nodes / 8, gone = m.high < t && m.low <= -t && others;
+  const bool offset = m.maxDelta < kTouchPeak && m.low <= -level && others;
+  if (m.maxDelta < level || (m.maxDelta >= t && !gone && !offset)) {
     m.freeFrames = 0;
     return;
   }
-  const bool faint = m.maxDelta >= lowLevel(m.cfg) && m.blobNodes <= kFaintNodes;
-  if (++m.freeFrames < (faint && !gone ? kRenewFaintFrames : kRenewFrames)) return;
+  const bool faint = !gone && (m.maxDelta >= t || (m.maxDelta >= lowLevel(m.cfg) && m.blobNodes <= kFaintNodes));
+  if (!glassStill(m) && faint) m.freeFrames = 0;
+  if (++m.freeFrames < (faint ? kRenewFaintFrames : kRenewFrames)) return;
   for (uint32_t n = 0; n < m.nodes; ++n) m.reference[n] = int16_t(le16(raw + n * 2));
+  m.refFrequency = m.frequency;
   m.freeFrames = 0;
   ++m.renewed;
   m.renewedFrame = m.decoded;
@@ -370,6 +395,7 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
     return Feed::learning;
   }
   if (int32_t(type) != m.refType) { ++m.otherType; return Feed::otherType; }
+  m.frequency = p[54];
   if (!m.haveReference) {
     if (!m.refCount) {
       m.rows = rows;
@@ -383,12 +409,12 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
     return Feed::learning;
   }
   if (rows != m.rows || cols != m.cols) { ++m.skipped; return Feed::skipped; }
-  int32_t high = INT32_MIN;
   uint32_t near = 0;   // nodes where the reference has them
+  m.high = INT32_MIN;
   m.low = INT32_MAX;
   for (uint32_t n = 0; n < nodes; ++n) {
     const int32_t v = m.delta[n] = int16_t(le16(p + 64 + n * 2)) - m.reference[n];
-    if (v > high) high = v;
+    if (v > m.high) m.high = v;
     if (v < m.low) m.low = v;
     near += v > -m.cfg.threshold / 2 && v < m.cfg.threshold / 2;
   }
@@ -411,7 +437,7 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
   if (m.maxDelta < m.cfg.threshold / 2)
     for (uint32_t n = 0; n < nodes; ++n) m.reference[n] += (int16_t(le16(p + 64 + n * 2)) - m.reference[n]) / 8;
   ++m.decoded;
-  renewReference(m, p + 64, high, near);
+  renewReference(m, p + 64, near);
   const int32_t R = int32_t(rows), C = int32_t(cols);
   auto at = [&](int32_t r, int32_t c) { return m.delta[r * C + c]; };
   auto inside = [&](int32_t r, int32_t c) { return r >= 0 && c >= 0 && r < R && c < C; };
