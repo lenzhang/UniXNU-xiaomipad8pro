@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 22:30:00 +0800
+Subject: [PATCH] k27 0239: a sleep soon after a wake keeps its watchdog fed
+
+SPDX-License-Identifier: APSL-2.0
+
+A wake is watched for 240 s, and the thread call that ends the watch also
+cleared this file's own note of whether the watchdog is on. When it ran between
+the next sleep's entry and its freeze, that sleep set no alarm for the feeds.
+With piano-boot-guard or piano-reset-after the watchdog was still on, and reset
+the tablet 32 s later.
+
+There is no note of it any more: the watchdog's owner is asked. A sleep ends the
+watch over the last wake before it takes its own hold, which the same thread
+call would have let go of.
+
+From yzddmr6/onepluspad-2pro-macos 294ca6c09c57392d4fc59c5fa42a5a144adf0a59
+(the same change to its sm8750_pm.c, APSL-2.0). tooling/k27/test-piano-suspend.py,
+scenario wake-watch.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/arm64/piano_pm.c | 29 ++++++++++++++---------------
+ 1 file changed, 14 insertions(+), 15 deletions(-)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 77eab04..7e9e150 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2220,7 +2220,6 @@ static uint64_t piano_sleep_last_ms, piano_sleep_total_ms, piano_sleep_last_poll
+ static uint64_t piano_sleep_reasons[12];
+ static uint64_t piano_slept_abs;                  /* for the calendar at wake */
+ static bool piano_slept_pending;
+-static bool piano_wdt_on;
+ static uint64_t piano_wdt_until;
+ static thread_call_t piano_wdt_call, piano_test_call;
+ static void (*piano_sleep_request)(void);
+@@ -2735,7 +2734,7 @@ piano_rtc_alarm_next(void)
+ 	if (piano_rtc_read_count(piano_rtc_read, NULL, &now_s) != 0) {
+ 		return false;
+ 	}
+-	uint32_t t = piano_s2idle_rtc_target(now_s, piano_rtc_final_s, piano_wdt_on, PIANO_RTC_FEED_S);
++	uint32_t t = piano_s2idle_rtc_target(now_s, piano_rtc_final_s, piano_watchdog_enabled(), PIANO_RTC_FEED_S);
+ 	for (int i = 0; i < 3; i++) {
+ 		if (!piano_rtc_alarm_at(t) || piano_rtc_read_count(piano_rtc_read, NULL, &now_s) != 0) {
+ 			return false;
+@@ -2818,7 +2817,7 @@ piano_pdc_arm_s2idle(const struct piano_pm_wake *b)
+ 	 */
+ 	uint32_t now_s = 0;
+ 	piano_rtc_final_s = 0;
+-	if ((piano_sleep_cur_max_s != 0 || piano_wdt_on) && piano_rtc_read_count(piano_rtc_read, NULL, &now_s) == 0) {
++	if ((piano_sleep_cur_max_s != 0 || piano_watchdog_enabled()) && piano_rtc_read_count(piano_rtc_read, NULL, &now_s) == 0) {
+ 		piano_rtc_final_s = piano_sleep_cur_max_s != 0 ? now_s + piano_sleep_cur_max_s : 0;
+ 		if (piano_spmi_wake_arm(&piano_wake_rtc, PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, 0) && !piano_rtc_alarm_next()) {
+ 			piano_rtc_alarm_off();
+@@ -2875,7 +2874,7 @@ piano_wake_latched(const struct piano_pm_wake *b)
+ 	       ((b->src & PIANO_SRC_VOLUME_DOWN) == 0u || (keys & PIANO_PON_RESIN) != 0u) &&
+ 	       ((b->src & PIANO_SRC_LID) == 0u || piano_wake_hall.armed) &&
+ 	       ((b->src & PIANO_SRC_KEYBOARD) == 0u || piano_wake_kbd.armed) &&
+-	       (piano_wake_rtc.armed || (piano_sleep_cur_max_s == 0 && !piano_wdt_on));
++	       (piano_wake_rtc.armed || (piano_sleep_cur_max_s == 0 && !piano_watchdog_enabled()));
+ }
+ 
+ /* One look at the sources' levels and latches, interrupts masked (only the armed ones are read): a PIANO_WAKE_* reason, or 0. */
+@@ -2896,14 +2895,17 @@ piano_wake_poll(struct piano_pm_wake *b, bool supply, uint64_t frq, uint64_t *no
+ 
+ /* ---- the Gunyah watchdog across the suspend: a holder of k27 0063's owner (machine_routines.c piano_watchdog_*) ---- */
+ 
+-/* At the entry: this path's hold (unless piano-sleep-wdt=0); the watchdog is on for the suspend when anyone holds it. */
++/*
++ * At the entry: this path's hold (unless piano-sleep-wdt=0); the watchdog is on for the suspend when anyone holds it. The watch over the
++ * last wake ends first (k27 0239): its tick would let go of the hold taken here.
++ */
+ static void
+ piano_wdt_arm(void)
+ {
++	(void)thread_call_cancel_wait(piano_wdt_call);
+ 	if (piano_sleep_wdt) {
+ 		(void)piano_watchdog_hold(PIANO_WDT_SLEEP);
+ 	}
+-	piano_wdt_on = piano_watchdog_enabled();
+ }
+ 
+ /* Any context (the loop pings with interrupts masked); a no-op while nobody holds it. */
+@@ -2924,18 +2926,15 @@ piano_wdt_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ 		thread_call_enter_delayed(piano_wdt_call, deadline);
+ 		return;
+ 	}
+-	if (piano_wdt_on) {
+-		piano_watchdog_release(PIANO_WDT_SLEEP);
+-		piano_wdt_on = false;
+-		printf("piano-sleep: the wake went through: %s\n", piano_watchdog_enabled() ?
+-		    "the Gunyah watchdog stays on (held by piano-reset-after or piano-boot-guard)" : "the Gunyah watchdog is off again");
+-	}
++	piano_watchdog_release(PIANO_WDT_SLEEP);
++	printf("piano-sleep: the wake went through: %s\n", piano_watchdog_enabled() ?
++	    "the Gunyah watchdog stays on (held by piano-reset-after or piano-boot-guard)" : "the Gunyah watchdog is off again");
+ }
+ 
+ static void
+ piano_wdt_window(void)
+ {
+-	if (!piano_wdt_on) {
++	if (!piano_watchdog_enabled()) {
+ 		return;
+ 	}
+ 	clock_interval_to_deadline(240, NSEC_PER_SEC, &piano_wdt_until);   /* past IOPMrootDomain's 180 s wake watchdog panic */
+@@ -3604,7 +3603,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 				uint32_t now_s = 0;
+ 				piano_rtc_alarm_off();
+ 				if (piano_rtc_read_count(piano_rtc_read, NULL, &now_s) == 0 &&
+-				    !piano_s2idle_rtc_is_feed(now_s, piano_rtc_final_s, piano_wdt_on)) {
++				    !piano_s2idle_rtc_is_feed(now_s, piano_rtc_final_s, piano_watchdog_enabled())) {
+ 					reason = piano_wake_poll(b, supply, frq, &now);   /* a source that fired with it names the wake */
+ 					reason = reason != 0 ? reason : PIANO_WAKE_TIMER;
+ 					break;
+@@ -4590,7 +4589,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	    base.cover_closed ? " cover-open" : " cover-open(once-closed)",
+ 	    base.src & PIANO_SRC_KEYBOARD ? " keyboard" : "", base.src & PIANO_SRC_USB ? " usb" : "",
+ 	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_bt_asleep ? " bluetooth" : "", piano_sleep_cur_max_s ? " timer" : "", piano_sleep_poll_ms,
+-	    piano_wdt_on ? "armed (32 s bite)" : "off");
++	    piano_watchdog_enabled() ? "armed (32 s bite)" : "off");
+ 	if (next_s != 0) {   /* k27 0082 */
+ 		printf("piano-sleep: automatic wake after %u s (machdep.piano_sleep_max_next, once: cleared; piano-sleep-max %u s)\n",
+ 		    piano_sleep_cur_max_s, piano_sleep_max_s);
+-- 
+2.50.1
+

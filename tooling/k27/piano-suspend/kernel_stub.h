@@ -143,6 +143,7 @@ typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
 #define THREAD_CALL_OPTIONS_ONCE         1
 thread_call_t thread_call_allocate_with_options(thread_call_func_t fn, void *p, int pri, int options);
 int thread_call_enter_delayed(thread_call_t c, uint64_t deadline);
+boolean_t thread_call_cancel_wait(thread_call_t c);
 
 typedef struct { int dummy; } simple_lock_data_t;
 #define SIMPLE_LOCK_DECLARE(n, v) simple_lock_data_t n = { v }

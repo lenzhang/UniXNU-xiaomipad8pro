@@ -796,3 +796,10 @@ kernel's own code and controls: `tooling/k27/test-k27-fault-cost.py`. Row for th
   `hs_uart_wakeup` does. A dark wake; input of a keyboard or a mouse makes it a full one. PianoBluetooth asks by
   `callPlatformFunction("piano-sleep-bluetooth")`: under a kernel without it the driver cuts the controller's power as before. Host test:
   `tooling/k27/test-piano-suspend.py`. Not run on a tablet yet.
+
+### A sleep soon after a wake (0239)
+
+- [0239](0239-k27-a-sleep-soon-after-a-wake-keeps-its-watchdog-fed.patch): a sleep that begins just as the watch over the last wake ends
+  (240 s after it) had no alarm for the watchdog's feeds. Where `piano-boot-guard` or `piano-reset-after` keeps the watchdog on, the
+  tablet was reset 32 s later. The watchdog's owner is asked now, and the watch ends before the sleep takes its own hold. From
+  yzddmr6/onepluspad-2pro-macos `294ca6c0`. Host test: `tooling/k27/test-piano-suspend.py`, scenario `wake-watch`. Not run on a tablet yet.

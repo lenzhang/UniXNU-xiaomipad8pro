@@ -117,7 +117,9 @@ struct event { uint64_t at; void (*fn)(uint64_t arg); uint64_t arg; };
 static struct event events[64];
 static unsigned nevents;
 static uint64_t suspend_began, wdt_pinged, wdt_longest;
-static bool wdt_held, suspended;
+enum { WDT_GUARD = 2, WDT_SLEEP = 4 };           /* piano_guard_policy.h's holders */
+static uint32_t wdt_held;                       /* WDT_* */
+static bool suspended;
 static uint64_t collapsed_ticks, ss3_ticks;
 static bool collapsed;
 
@@ -1356,21 +1358,39 @@ thread_call_enter_delayed(thread_call_t c, uint64_t deadline)
 	return 0;
 }
 
+boolean_t
+thread_call_cancel_wait(thread_call_t c)
+{
+	const boolean_t pending = timed[c - calls].call != NULL;
+	check(interrupts, "a thread call is waited for with interrupts on");
+	timed[c - calls].call = NULL;
+	return pending;
+}
+
+static void
+e_thread_calls(uint64_t arg)
+{
+	(void)arg;
+	for (unsigned i = 0; i < ncalls; i++) {
+		if (timed[i].call != NULL && mach_absolute_time() >= timed[i].at) {
+			thread_call_t c = timed[i].call;
+			timed[i].call = NULL;
+			c->fn(NULL, NULL);
+		}
+	}
+}
+
 /* The awake system for a while: its thread calls run when they are due. */
 static void
 awake(uint64_t ticks)
 {
 	for (const uint64_t until = now + ticks; now < until;) {
 		go_to(now + MS(10));
-		for (unsigned i = 0; i < ncalls; i++) {
-			if (timed[i].call != NULL && mach_absolute_time() >= timed[i].at) {
-				thread_call_t c = timed[i].call;
-				timed[i].call = NULL;
-				c->fn(NULL, NULL);
-			}
-		}
+		e_thread_calls(0);
 	}
 }
+
+static bool tick_after_hold;            /* the next hold of the watchdog is followed by a thread call's turn */
 
 static uintptr_t
 map(uint64_t pa, size_t size, int prot)
@@ -1486,11 +1506,21 @@ void piano_hb_idle_exit(cpu_data_t *c);
 void piano_hb_idle_exit(cpu_data_t *c) { (void)c; }
 
 bool piano_watchdog_hold(uint32_t who);
-bool piano_watchdog_hold(uint32_t who) { (void)who; wdt_held = true; wdt_pinged = now; return true; }
+bool
+piano_watchdog_hold(uint32_t who)
+{
+	wdt_held |= who;
+	wdt_pinged = now;
+	if (tick_after_hold) {          /* the watch over the last wake ends just now */
+		tick_after_hold = false;
+		at(now + US(10), e_thread_calls, 0);
+	}
+	return true;
+}
 void piano_watchdog_release(uint32_t who);
-void piano_watchdog_release(uint32_t who) { (void)who; wdt_held = false; }
+void piano_watchdog_release(uint32_t who) { wdt_held &= ~who; }
 bool piano_watchdog_enabled(void);
-bool piano_watchdog_enabled(void) { return wdt_held; }
+bool piano_watchdog_enabled(void) { return wdt_held != 0; }
 void piano_watchdog_ping(void);
 void
 piano_watchdog_ping(void)
@@ -2964,6 +2994,30 @@ s_long_timer(void)
 	check(piano_sleep_max_next_set(3601) != 0, "an hour at most");
 }
 
+/*
+ * k27 0239: a sleep that begins as the watch over the last wake ends (240 s). Its thread call runs between the sleep's hold of the
+ * watchdog and the freeze. The guard of the boot holds the watchdog too, so it stays on, and has to be fed.
+ */
+static void
+s_wake_watch(void)
+{
+	patience = 700;
+	eight();
+	boot();
+	votes();
+	(void)piano_watchdog_hold(WDT_GUARD);
+	sleep_for(20);
+	check(wdt_held == (WDT_GUARD | WDT_SLEEP), "the wake is watched");
+	awake(SEC(235));
+	go_to(now + SEC(6));                            /* the last tick is due, and has not had its turn */
+	tick_after_hold = true;
+	sleep_for(600);
+	check(wdt_longest <= SEC(12), "the watchdog was fed every 10 s");
+	check(wdt_held == (WDT_GUARD | WDT_SLEEP), "the next wake is watched as well");
+	awake(SEC(251));
+	check(wdt_held == WDT_GUARD, "and the watch ends after 240 s");
+}
+
 /* k27 0230: what of ours stays voted, in one line of machdep.piano_rpmh_tcs. */
 static void
 s_own_side(void)
@@ -3078,7 +3132,7 @@ static const struct { const char *name; void (*fn)(void); } scenarios_0228[] = {
 	{ "secure-call-begins", s_secure_call_begins }, { "secure-call-asleep", s_secure_call_asleep },
 	{ "busy-cpu", s_busy_cpu }, { "busy-cpu-always", s_busy_cpu_always },
 	{ "first-again", s_first_again }, { "no-record", s_no_record }, { "lost-sleep", s_lost_sleep }, { "shallow", s_shallow }, { "alarm-late", s_alarm_late },
-	{ "long-timer", s_long_timer }, { "own-side", s_own_side }, { "display", s_display },
+	{ "long-timer", s_long_timer }, { "wake-watch", s_wake_watch }, { "own-side", s_own_side }, { "display", s_display },
 	{ "display-unread", s_display_unread }, { "devices", s_devices }, { "awake-wfi", s_awake_wfi },
 	{ "bluetooth", s_bluetooth }, { "bluetooth-off", s_bluetooth_off }, { "bluetooth-key", s_bluetooth_key },
 };

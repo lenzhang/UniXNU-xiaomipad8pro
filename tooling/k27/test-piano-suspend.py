@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""k27 0205-0209, 0228-0230 and 0238 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
+"""k27 0205-0209, 0228-0230, 0238 and 0239 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
 piano_s2idle_enter() (tooling/k27/piano-suspend/suspend_host.c has the model and the scenarios).
 
   1. every scenario passes on the whole series (0228: cpu0-5 use CPU_SUSPEND in a system sleep, so every source wakes and CX goes
@@ -53,6 +53,7 @@ REGRESSIONS_0228 = {        # and what the one before 0228 does wrong
     'display': 'machdep.piano_sleep does not say "display!',
     'devices': 'machdep.piano_sleep does not say " ufs!',
     'bluetooth': 'the kernel takes the controller\'s line',      # 0238
+    'wake-watch': 'the next wake is watched as well',         # 0239
 }
 
 MUTANTS = [         # what is taken out, file, the text, its replacement, the scenario that must fail
@@ -101,6 +102,7 @@ MUTANTS = [         # what is taken out, file, the text, its replacement, the sc
      'bluetooth-off'),
     ('its edge taken for another\'s', PM, '\t\t\treason = reason != 0 ? reason : PIANO_WAKE_BLUETOOTH;\n\t\t\tbreak;', '\t\t\tif (reason != 0) {\n\t\t\t\tbreak;\n\t\t\t}',
      'bluetooth'),
+    ('the last wake\'s watch not ended by the next sleep (0239)', PM, '\t(void)thread_call_cancel_wait(piano_wdt_call);\n', '', 'wake-watch'),
     ('the keyboard\'s edge judged by the pin alone', PM, 'reason = PIANO_WAKE_KEYBOARD;', 'continue;', 'keyboard'),
     ('the keyboard kept under a closed cover', PM, 'if ((b->src & PIANO_SRC_KEYBOARD) != 0u) {\n\t\t\t\treason', 'if (true) {\n\t\t\t\treason',
      'keyboard-closed'),
