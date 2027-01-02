@@ -115,6 +115,26 @@ class Upstream(unittest.TestCase):
         self.assertNotIn('pmap_set_cache_attributes_internal(', whole)
         self.assertIn('if (pmap_wimg_needs_sync(wimg_bits_prev, wimg_bits_new)) {', self.function(PMAP, 'pmap_sync_wimg'))
 
+    def test_a_programs_signed_pointer(self):
+        clang = os.environ.get('CLANG') or shutil.which('clang')
+        if not clang:
+            self.skipTest('needs clang')
+        header = self.source(HEADER)
+        text = ('#include <stdint.h>\n#include <ptrauth.h>\n#define BCM2837 1\n#define OS_ALWAYS_INLINE __attribute__((always_inline))\n'
+                '#define __probable(x) __builtin_expect(!!(x), 1)\nvoid *ml_poison_ptr(void *ptr, ptrauth_key key);\n'
+                '#if __ARM_ARCH_8_6__ || ' + between(header, 'APPLEVIRTUALPLATFORM || defined(BCM2837)\n/*', '/**\n * Authenticates a signed') +
+                between(header, 'static inline OS_ALWAYS_INLINE void *\nml_auth_ptr_unchecked(', '#endif') +
+                'void *check(void *p, uint64_t d) { return ml_auth_ptr_unchecked(p, ptrauth_key_asia, d); }\n'
+                'void *check_data(void *p, uint64_t d) { return ml_auth_ptr_unchecked(p, ptrauth_key_asdb, d); }\n')
+
+        def traps(text):
+            out = subprocess.run([clang, '--target=arm64e-apple-ios26.0', '-march=armv8.5a', '-ffreestanding', '-O2', '-xc', '-S', '-o', '-',
+                                  '-'], input=text, check=True, capture_output=True, text=True).stdout
+            self.assertRegex(out, r'\bpacia\b|\bautia\b')
+            return bool(re.search(r'^\s+aut(ia|ib|da|db)\b', out, re.M))
+        self.assertFalse(traps(text))
+        self.assertTrue(traps(once(text, 'APPLEVIRTUALPLATFORM || defined(BCM2837)\n/*', 'APPLEVIRTUALPLATFORM\n/*')))
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

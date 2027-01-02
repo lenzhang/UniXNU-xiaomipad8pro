@@ -811,3 +811,4 @@ here too. Host test with the kernel's own code and controls: `tooling/k27/test-k
 
 - [0240](0240-k27-the-cache-is-written-back-when-many-pages-stop-being-cacheable.patch): pages that stop being cacheable have their cache lines written back also when they come as a UPL or a list. Before, old lines could
   be written over newer data. Hazard: DMA and data; 64 pages between one pair of barriers, no switch. OnePlus `9245ff50`, `a07175ce`.
+- [0241](0241-k27-a-programs-signed-pointer-is-checked-without-a-trap.patch): a wrong signed pointer of a program ends that program. On a CPU with FPAC it stopped the whole tablet. OnePlus `8f4911fb`.

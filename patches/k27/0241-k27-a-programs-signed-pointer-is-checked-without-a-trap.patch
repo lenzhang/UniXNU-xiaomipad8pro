@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 23:55:00 +0800
+Subject: [PATCH] k27 0241: a program's signed pointer is checked without a trap
+
+SPDX-License-Identifier: APSL-2.0
+
+ml_auth_ptr_unchecked() is for pointers that a program hands over: a wrong one
+gives a poisoned pointer and ends that program. Without FPAC `aut` does that.
+The Oryon cores have FPAC, where `aut` traps in the kernel, and the kernel is
+built for a core without it: a program with one wrong signed pointer stopped
+the whole tablet. The way for cores with FPAC (strip, sign again, compare) is
+taken here as on ARMv8.6.
+
+From yzddmr6/onepluspad-2pro-macos 8f4911fbf1dc81de8ded04777ffabff7de4f35bb
+(APSL-2.0, 2026 yzddmr6 and contributors).
+tooling/k27/test-k27-upstream-0102.py,
+test_a_programs_signed_pointer.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/arm/machine_routines.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
+index d35ec3c..14ae3a9 100644
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -1353,7 +1353,7 @@ void ml_thread_set_jop_pid(thread_t thread, task_t task);
+ void *
+ ml_poison_ptr(void *ptr, ptrauth_key key);
+ 
+-#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM
++#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(BCM2837)
+ /*
+  * ptrauth_sign_unauthenticated() reimplemented using asm volatile, forcing the
+  * compiler to assume this operation has side-effects and cannot be reordered
+@@ -1385,7 +1385,7 @@ ml_poison_ptr(void *ptr, ptrauth_key key);
+ #else
+ #define _ml_auth_ptr_unchecked(_ptr, _suffix, _modifier) \
+ 	asm volatile ("aut" #_suffix " %[ptr], %[modifier]" : [ptr] "+r"(_ptr) : [modifier] "r"(_modifier));
+-#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM */
++#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(BCM2837) */
+ 
+ /**
+  * Authenticates a signed pointer without trapping on failure.
+-- 
+2.50.1
+
