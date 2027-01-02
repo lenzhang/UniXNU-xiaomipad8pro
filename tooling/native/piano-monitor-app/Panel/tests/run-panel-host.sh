@@ -50,17 +50,18 @@ nice -n 19 "$work/scroll"
 # The app without its main file, once for each of the two tests, side by side. A picture made without the window server loses what is below
 # glass: the keys of the lock screen are flat in the test of the views.
 for f in PianoPatternGridView PianoPinPadView; do sed 's/\.glassEffect(/.flatGlass(/' "$monitor/../piano-unlock/Plugin/$f.swift" > "$work/$f.swift"; done
-compile() {   # OUT TEST DIRECTORY-OF-THE-KEYS [OPTION]
-  nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos26.0 -enable-bare-slash-regex -import-objc-header PianoPanel.h ${4:-} \
+sed 's/\.glassEffect(/.flatGlass(/' PianoControlCenterStore.swift > "$work/PianoControlCenterStore.swift"
+compile() {   # OUT TEST DIRECTORY-OF-THE-KEYS DIRECTORY-OF-THE-STORE [OPTION]
+  nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos26.0 -enable-bare-slash-regex -import-objc-header PianoPanel.h ${5:-} \
     "$monitor/"{MonitorCore,LoginItems}.swift \
-    {PanelBoot,PianoServices,TabletUpdate,PianoReading,PianoControlCenterCore,PianoControlCenterStore,PianoPanelView,PianoSettingsParts,PianoPen,PianoSettingsPages,PianoSettingsWindow}.swift \
+    {PanelBoot,PianoServices,TabletUpdate,PianoReading,PianoControlCenterCore,PianoPanelView,PianoSettingsParts,PianoPen,PianoSettingsPages,PianoSettingsWindow}.swift "$4/PianoControlCenterStore.swift" \
     "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift \
     "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoPictureLog,PianoCommunity,PianoFeedbackClient,PianoFeedbackView}.swift "$app.objects/PianoFeedbackEndpoint.swift" \
     "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift "$monitor/../piano-unlock/Plugin/PianoLockScreenPolicyCore.swift" "$3/"{PianoPatternGridView,PianoPinPadView}.swift \
     "$monitor/../piano-torch/TorchCommands.swift" "tests/$2" "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${objects[@]}" "${frameworks[@]}" -o "$1"
 }
-compile "$work/panel_ui" panel_ui_tests.swift "$work" -parse-as-library & ui=$!
-compile "$work/actions" actions.swift "$monitor/../piano-unlock/Plugin"
+compile "$work/panel_ui" panel_ui_tests.swift "$work" "$work" -parse-as-library & ui=$!
+compile "$work/actions" actions.swift "$monitor/../piano-unlock/Plugin" .
 wait "$ui"
 nice -n 19 "$work/actions"
 nice -n 19 "$work/panel_ui"

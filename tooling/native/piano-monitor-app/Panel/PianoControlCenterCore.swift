@@ -57,10 +57,12 @@ public enum PianoTouchMode: Int, CaseIterable, Identifiable, Sendable {
     }
   }
 
-  public var subtitle: String {
+  /// Said on the screen when the glass changes to this mode (W-646): a user who did not mean to has to learn what happened and the way back.
+  public var hint: (title: String, subtitle: String) {
     switch self {
-    case .direct: return PianoL10n.s(en: "Tap like a tablet · 4F switch", zh: "原生多点直触 · 四指切换")
-    case .trackpad: return PianoL10n.s(en: "Precision cursor & gestures", zh: "精准指针与多指手势")
+    case .direct: return (PianoL10n.s(en: "Touch Screen Mode", zh: "触屏模式"), PianoL10n.s(en: "A finger taps what it touches", zh: "手指直接点按"))
+    case .trackpad: return (PianoL10n.s(en: "Trackpad Mode", zh: "触控板模式"),
+                            PianoL10n.s(en: "A finger moves the pointer. Double-tap with four fingers to leave", zh: "手指移动指针，四指连点两下退出"))
     }
   }
 

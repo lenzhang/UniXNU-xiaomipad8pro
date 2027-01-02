@@ -1107,15 +1107,27 @@ static void testVirtualTrackpadSwitch()
   CHECK(r.t.setTouchMode(kTouchModeTrackpad, "sysctl") == ENODEV && r.t.touchMode() == kTouchModeDirect && !r.t.fTouchModeSwitches);
   r.t.fMt = &r.t.mt;
 
-  // 4-finger double-tap on bare glass switches Direct Touch (0) -> Virtual Trackpad (1).
-  const std::vector<Peak> four = {{18, 12}, {18, 22}, {18, 34}, {18, 46}};
-  for (int i = 0; i < 6; ++i) r.fingers(four);
+  // A 4-finger double-tap leaves trackpad mode and never leads into it (W-646): on the touch screen it is four fingers' two taps.
+  const auto doubleTap = [&r] {
+    const std::vector<Peak> four = {{18, 12}, {18, 22}, {18, 34}, {18, 46}};
+    for (int tap = 0; tap < 2; ++tap) {
+      for (int i = 0; i < 6; ++i) r.fingers(four);
+      for (int i = 0; i < 6; ++i) r.fingers({});
+    }
+  };
+  for (int times = 0; times < 3; ++times) doubleTap();
+  CHECK(r.t.touchMode() == kTouchModeDirect && !r.t.fTouchModeSwitches && r.t.fNative.downs == 24);
+  CHECK(r.t.setTouchMode(kTouchModeTrackpad, "sysctl") == 0);
+  CHECK(r.t.touchMode() == kTouchModeTrackpad && r.t.properties[kTouchModeProperty] == kTouchModeTrackpad && !strcmp(r.t.fTouchModeBy, "sysctl"));
   for (int i = 0; i < 6; ++i) r.fingers({});
-  for (int i = 0; i < 6; ++i) r.fingers(four);
-  for (int i = 0; i < 6; ++i) r.fingers({});
-  CHECK(r.t.touchMode() == kTouchModeTrackpad && r.t.fTouchModeSwitches == 1);
+  doubleTap();
+  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTouchModeSwitches == 2);
   CHECK(r.t.fTouchModeMs && !strcmp(r.t.fTouchModeBy, "4-finger double-tap"));
-  CHECK(r.t.properties[kTouchModeProperty] == kTouchModeTrackpad);
+  CHECK(r.t.properties[kTouchModeProperty] == kTouchModeDirect);
+  doubleTap();
+  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTouchModeSwitches == 2);
+  CHECK(r.t.setTouchMode(kTouchModeTrackpad, "sysctl") == 0);
+  for (int i = 0; i < 50; ++i) r.fingers({});
   CHECK(nativeIdle(r.t.fNative) && nativeBalanced(r.t.fNative) && r.t.fTrackpad.idle());
 
   // A tap (W-444): nothing for macOS while it lasts, the GPU asked at its landing, then the click's two reports (pressed, up).

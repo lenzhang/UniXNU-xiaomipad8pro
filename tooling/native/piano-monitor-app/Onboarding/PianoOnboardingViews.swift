@@ -6,7 +6,7 @@
 // (piano, SM8750):
 //   1. Welcome "hello / 你好"
 //   2. The lock screen's pattern or PIN, set here (W-536)
-//   3. Touch & Virtual Trackpad 4-finger switch
+//   3. Touch & Virtual Trackpad
 //   4. Floating / Split / Docked Keyboard & Spacebar cursor
 //   5. 120/144Hz ProMotion & Battery 80% / Screen-Off Auto-Sleep
 //   6. Dual-Boot & One-Click Wireless OTA
@@ -372,9 +372,7 @@ struct PianoOnboardingRootView: View {
         }
       }
     case .touch:
-      PianoTouchStepView(store: store) { mode in
-        showFeedback(title: mode.title, sub: mode.subtitle, symbol: mode.symbolName)
-      }
+      PianoTouchStepView(store: store)   // what the glass does now is said by the store's capsule
     case .keyboard:
       PianoKeyboardStepView(store: store) { title, sub in
         showFeedback(title: title, sub: sub, symbol: "keyboard")
@@ -742,11 +740,10 @@ private struct PianoUnlockStepView: View {
   }
 }
 
-// MARK: - Screen 3: Touch & Virtual Trackpad 4-Finger Switch
+// MARK: - Screen 3: Touch & Virtual Trackpad
 
 private struct PianoTouchStepView: View {
   @ObservedObject var store: PianoControlCenterStore
-  let onModeFeedback: (PianoTouchMode) -> Void
 
   @Namespace private var modeNS
   @State private var ripples: [PianoTouchRipple] = []
@@ -763,8 +760,8 @@ private struct PianoTouchStepView: View {
         Text(PianoL10n.s(en: "Direct Touch & Virtual Trackpad", zh: "直触屏幕，亦是触控板"))
           .font(.system(size: 25, weight: .bold, design: .rounded))
           .pianoStaggered(0)
-        Text(PianoL10n.s(en: "Four-finger double-tap anywhere to switch between iPad-like touch and precision cursor",
-                         zh: "四指双击屏幕任意位置，在平板直触与精准虚拟触控板间自由切换"))
+        Text(PianoL10n.s(en: "Switch on trackpad mode here or in the Piano Monitor panel. Double-tap with four fingers to leave it",
+                         zh: "在这里或 Piano Monitor 的面板里打开触控板模式；四指连点两下屏幕就能退出"))
           .font(.system(size: 13.5))
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
@@ -808,7 +805,7 @@ private struct PianoTouchStepView: View {
                ? PianoL10n.s(en: "Virtual Trackpad · Precision Pointer & Multi-Finger Gestures", zh: "虚拟触控板 · 单指移指针 · 双指滚动与缩放")
                : PianoL10n.s(en: "Direct Touch Mode · Native Multi-Touch Like iPad", zh: "直触模式 · 原生多点触控即点即达"))
             .font(.system(size: 15, weight: .semibold))
-          Text(PianoL10n.s(en: "Tap the canvas or try a four-finger switch below", zh: "轻点画布体验水波反馈，或点击下方胶囊实时切换"))
+          Text(PianoL10n.s(en: "Tap the canvas, or switch with the buttons below", zh: "轻点画布体验水波反馈，或点击下方胶囊实时切换"))
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
         }
@@ -849,7 +846,7 @@ private struct PianoTouchStepView: View {
           let active = store.touchMode == m
           Button {
             store.selectTouchMode(m)
-            celebrate(m)
+            celebrate()
           } label: {
             Label(m.title, systemImage: m.symbolName)
               .font(.system(size: 13, weight: .semibold))
@@ -880,16 +877,15 @@ private struct PianoTouchStepView: View {
     }
     .onChange(of: store.touchModeSeq) { _, seq in
       guard seq != initialSeq else { return }
-      celebrate(store.touchMode)
+      celebrate()
     }
   }
 
-  private func celebrate(_ mode: PianoTouchMode) {
+  private func celebrate() {
     withAnimation(PianoOnboardingTheme.bouncySpring) {
       hasSwitched = true
       shockwaveCount += 1
     }
-    onModeFeedback(mode)
   }
 }
 

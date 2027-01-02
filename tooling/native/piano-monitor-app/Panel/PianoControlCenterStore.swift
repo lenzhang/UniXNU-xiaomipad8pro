@@ -36,7 +36,7 @@ struct PianoHUDContent: Equatable {
   let subtitle: String
 }
 
-private struct PianoGlassHUDView: View {
+struct PianoGlassHUDView: View {
   let content: PianoHUDContent
 
   var body: some View {
@@ -64,7 +64,9 @@ private struct PianoGlassHUDView: View {
     }
     .padding(.leading, 12)
     .padding(.trailing, 18)
-    .frame(width: 308, height: 62)
+    .frame(minWidth: 308)
+    .frame(height: 62)
+    .fixedSize()
     .pianoLiquidGlassCapsule(tint: Color.black.opacity(0.28))
     .padding(8)
     .environment(\.colorScheme, .dark)
@@ -91,7 +93,7 @@ final class PianoGlassHUDController {
     p.appearance = NSAppearance(named: .darkAqua)
     p.hasShadow = false
     p.ignoresMouseEvents = true
-    p.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
+    p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)) + 1)   // the on-screen keyboard has that one
     p.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
 
     let initContent = PianoHUDContent(
@@ -109,12 +111,13 @@ final class PianoGlassHUDController {
     self.hosting = h
   }
 
-  func show(_ content: PianoHUDContent) {
+  /// The capsule with CONTENT in its place, as wide as its words. Not on the screen yet.
+  func prepare(_ content: PianoHUDContent) -> NSPanel? {
     ensurePanel()
-    guard let panel, let hosting else { return }
-    hideTimer?.invalidate()
-    hideTimer = nil
-    hosting.rootView = PianoGlassHUDView(content: content)
+    guard let panel, let hosting else { return nil }
+    let view = PianoGlassHUDView(content: content)
+    hosting.rootView = view
+    panel.setContentSize(NSHostingView(rootView: view).fittingSize)   // the panel's own view has no sizing of its own: it says 0
 
     let targetID = UInt32(PianoProMotionBridge.resolveBuiltinDisplayID())
     let scr = NSScreen.screens.first(where: {
@@ -125,6 +128,13 @@ final class PianoGlassHUDController {
       let vf = scr.visibleFrame
       panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(vf.minY + 36)))
     }
+    return panel
+  }
+
+  func show(_ content: PianoHUDContent, seconds: TimeInterval = 1.5) {
+    hideTimer?.invalidate()
+    hideTimer = nil
+    guard let panel = prepare(content) else { return }
     panel.alphaValue = 0
     panel.orderFrontRegardless()
     NSAnimationContext.runAnimationGroup { ctx in
@@ -132,7 +142,7 @@ final class PianoGlassHUDController {
       ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
       panel.animator().alphaValue = 1.0
     }
-    hideTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+    hideTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
       Task { @MainActor [weak self] in
         guard let self, let panel = self.panel else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -312,12 +322,7 @@ final class PianoControlCenterStore: ObservableObject {
     ) { [weak self] _ in   // the word in it can be our own wish: ask what is in force
       MainActor.assumeIsolated {
         guard let self else { return }
-        let next = self.readTouchMode()
-        if self.touchMode != next {
-          self.touchMode = next
-          self.touchModeSeq &+= 1
-          self.onStateMutated?()
-        }
+        self.readTouchModeAgain()
       }
     }
     distributedObservers = [oskObs, touchObs]
@@ -326,11 +331,8 @@ final class PianoControlCenterStore: ObservableObject {
   private func handleExternalNotification(_ name: String) {
     switch name {
     case PianoTouchModeBridge.notifyName:
-      let next = readTouchMode()
-      if next != touchMode {
-        touchMode = next
-        touchModeSeq &+= 1
-      }
+      readTouchModeAgain()
+      return
     case PianoOskModeBridge.notifyName:
       oskMode = readOskMode()
     case PianoAutoRotateBridge.notifyName:
@@ -407,13 +409,23 @@ final class PianoControlCenterStore: ObservableObject {
     }
   }
 
-  private func takeTouchMode(_ wanted: PianoTouchMode) -> Bool {
+  /// Something may have changed the glass's mode: the driver says so after the four-finger double tap and after every write of its sysctl.
+  @discardableResult func readTouchModeAgain() -> PianoTouchMode {
     let now = readTouchMode()
-    if now != touchMode {
-      touchMode = now
-      touchModeSeq &+= 1
-      onStateMutated?()
-    }
+    guard now != touchMode else { return now }
+    touchMode = now
+    touchModeSeq &+= 1
+    onStateMutated?()
+    tell(PianoHUDContent(icon: now.symbolName, title: now.hint.title, subtitle: now.hint.subtitle), seconds: 2)
+    return now
+  }
+
+  private func tell(_ content: PianoHUDContent, seconds: TimeInterval = 1.5) {
+    if let say { say(content) } else { hud.show(content, seconds: seconds) }
+  }
+
+  private func takeTouchMode(_ wanted: PianoTouchMode) -> Bool {
+    let now = readTouchModeAgain()
     sayWayBack = now == wanted && now == .trackpad
     return now == wanted
   }
@@ -565,7 +577,6 @@ final class PianoControlCenterStore: ObservableObject {
     updateAnswer = answer
     guard updateAsked, let spoken = answer.spoken else { return }
     updateAsked = false
-    let content = PianoHUDContent(icon: answer.symbolName, title: spoken.title, subtitle: spoken.subtitle)
-    if let say { say(content) } else { hud.show(content) }
+    tell(PianoHUDContent(icon: answer.symbolName, title: spoken.title, subtitle: spoken.subtitle))
   }
 }

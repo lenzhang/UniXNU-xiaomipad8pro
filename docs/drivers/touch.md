@@ -203,7 +203,10 @@ rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge u
 
 **Virtual trackpad** (2026-12-30, host-tested, not run on a tablet; `package/PianoTouch/TouchTrackpad.h`). `machdep.piano_touch_mode`
 (any user may write it): 0 direct touch, the state at every boot; 1 the whole glass is a multitouch trackpad, a second HID device beside
-the cover's (location `PTM`, the cover's is `PKM`). A 4-finger double-tap on the glass switches too. A switch ends every touch, and
+the cover's (location `PTM`, the cover's is `PKM`). Trackpad mode starts on purpose only, by Piano Monitor or the sysctl. It ends the same
+ways, by a 4-finger double-tap on the glass, or at a restart. Until v1.3.11 the double-tap led into it too, and users who got there without
+knowing took it for a broken touch screen (W-615, W-646). Piano Monitor shows each change for two seconds; the driver's
+`kIOMessageServicePropertyChange` tells it, nothing is polled. A switch ends every touch, and
 fingers already down count for nothing until the glass is clear. Without the device (`trackpad: not there` in the log) a write of 1 is
 refused with `ENODEV`. The tap's limits are for a hand, not for four fingers in one frame:
 
@@ -215,7 +218,7 @@ refused with `ENODEV`. The tap's limits are for a hand, not for four fingers in 
 | the four fingers' mean displacement | 90 px (6.7 mm) | a swipe moves all four one way |
 | two fingers against each other | 170 px (12.6 mm) | a pinch, spread or rotation, whose mean is zero |
 
-Repeated 4-finger chords played that fast in a music app look the same and switch too.
+In trackpad mode, 4-finger chords played that fast in a music app look the same and leave it.
 
 **Its taps click** (W-444, 2026-12-31, host-tested, not run on a tablet). Glass cannot be pressed, and macOS's "Tap to click" cannot be
 had for this device alone: MultitouchHID reads a device's `TrackpadUserPreferences`, then its `MultitouchPreferences`, and the user's

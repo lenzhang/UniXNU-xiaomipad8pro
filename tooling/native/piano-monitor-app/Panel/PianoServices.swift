@@ -26,6 +26,8 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   private var torchNews: IONotificationPortRef?
   private var torchInterest: io_object_t = 0
   private var torchCheck: Task<Void, Never>?
+  private var touchNews: IONotificationPortRef?
+  private var touchInterest: io_object_t = 0
   private var powerSettingsToken: Int32 = -1
   private var panelOpen = false
   private let hosting: PianoPanelController
@@ -62,6 +64,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     settings = PianoSettingsWindow(model: PianoSettingsModel(store: store, monitor: monitor, community: community))
     super.init()
     wire()
+    watchTouchMode()
     var token: Int32 = -1
     let status = notify_register_dispatch(PS_NOTIFY_CHANGED, &token, DispatchQueue.main) { [weak self] _ in
       MainActor.assumeIsolated {
@@ -102,6 +105,22 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     page.openFeedback = { [weak self] in self?.presentFeedback() }
   }
 
+  /// PianoTouch says when the glass becomes a trackpad or a touch screen again, whoever did it. What it is now, at the start, is no change.
+  private func watchTouchMode() {
+    store.touchMode = store.readTouchMode()
+    let touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoTouch"))
+    guard touch != 0 else { return }
+    defer { IOObjectRelease(touch) }
+    guard let news = IONotificationPortCreate(kIOMainPortDefault) else { return }
+    touchNews = news
+    IONotificationPortSetDispatchQueue(news, .main)
+    IOServiceAddInterestNotification(news, touch, kIOGeneralInterest, { context, _, _, _ in
+      guard let context else { return }
+      let services = Unmanaged<PianoServices>.fromOpaque(context).takeUnretainedValue()
+      MainActor.assumeIsolated { _ = services.store.readTouchModeAgain() }
+    }, Unmanaged.passUnretained(self).toOpaque(), &touchInterest)
+  }
+
   private func setIsland(_ on: Bool) {
     guard !store.islandBusy else { return }
     store.islandBusy = true
@@ -129,6 +148,8 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     if powerSettingsToken != -1 { notify_cancel(powerSettingsToken) }
     if torchInterest != 0 { IOObjectRelease(torchInterest) }
     if let torchNews { IONotificationPortDestroy(torchNews) }
+    if touchInterest != 0 { IOObjectRelease(touchInterest) }
+    if let touchNews { IONotificationPortDestroy(touchNews) }
   }
 
   func barText(withClock clock: Bool, gpu: Bool, skin: Bool) -> String { barLabel(clock, gpu, skin).text }

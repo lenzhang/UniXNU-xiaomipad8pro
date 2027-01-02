@@ -439,7 +439,7 @@ IOReturn PianoTouchScreen::newReportDescriptor(IOMemoryDescriptor **descriptor) 
 // ------------------------------------------------------------------------------------------- the virtual multitouch trackpad
 // MtHid.h's Apple Multitouch Trackpad family 0x81 (0x05AC / 0x0281, LocationID 'PTM' = 0x50544d00), published at boot so
 // System Settings -> Trackpad unlocks all 11 multi-finger gestures even with no cover attached, and driven whenever
-// machdep.piano_touch_mode == 1 (or toggled live via a 4-finger double-tap on the bare glass).
+// machdep.piano_touch_mode == 1 (a 4-finger double-tap on the bare glass leaves that mode).
 class PianoTouchMT : public IOHIDDevice {
   OSDeclareDefaultStructors(PianoTouchMT)
 
@@ -1803,10 +1803,9 @@ void PianoTouch::touches(uint64_t now)
   } else if (fScreenInputBusy && fScreenReplacing) {
     fNative.blocked = true;   // the fingers on the glass while the screen is replaced: none of them once it is back
   }
-  if (touchAccepting() && fFourTap.step(fTracker, now)) {
-    const uint32_t nextMode = __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE) == kTouchModeDirect ? kTouchModeTrackpad : kTouchModeDirect;
-    notifyMode = switchTouchModeLocked(nextMode, "4-finger double-tap");
-  }
+  // The quick way out of trackpad mode. None leads into it: that is for Piano Monitor or the sysctl, on purpose (W-646).
+  if (touchMode() == kTouchModeTrackpad && touchAccepting() && fFourTap.step(fTracker, now))
+    notifyMode = switchTouchModeLocked(kTouchModeDirect, "4-finger double-tap");
   IOLockUnlock(fScreenLock);
   if (notifyMode) publishTouchMode();
 }
@@ -1875,7 +1874,7 @@ bool PianoTouch::publishTrackpad()
   fMtDelivery.reset();
   fMtClock.reset();
   IOLockUnlock(fScreenLock);
-  note("trackpad: virtual multitouch trackpad published: vendor %#x product %#x location %#x, %u-byte descriptor, surface %u x %u (0.01 mm); mode=%u (direct touch default, 4-finger double-tap or %s toggles)",
+  note("trackpad: virtual multitouch trackpad published: vendor %#x product %#x location %#x, %u-byte descriptor, surface %u x %u (0.01 mm); mode=%u (direct touch default; %s switches, a 4-finger double-tap leaves)",
        kMtVendorId, kMtProductId, kMtTouchLocationId, kMtDescriptor.length, kMtTouchSurface.width, kMtTouchSurface.height,
        touchMode(), kTouchModeSysctl);
   return true;

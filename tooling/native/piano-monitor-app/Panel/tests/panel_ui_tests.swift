@@ -76,6 +76,7 @@ final class Tablet {
   var lock: [String: Any] = ["authdbEnabled": false, "pinEnabled": false, "patternEnabled": false]
   var native = false
   var pen = PianoPenState(), penActions = [kPenActionNone, kPenActionNone]
+  var said: [PianoHUDContent] = []   // what the capsule at the bottom of the screen says
   var groupAsked = 0   // questions of the services' own window about the users' group
   let store = PianoControlCenterStore(registerNotifications: false)
   let monitor: MonitorModel
@@ -119,6 +120,7 @@ final class Tablet {
     page.pen.tool = URL(fileURLWithPath: "/nonexistent/piano-pen-pair")
     services.host = host
     page.readPack = { $0 == .metal ? PianoPackInfo(installed: true, detail: "v1.3.4 · ABI 6") : PianoPackInfo(detail: PianoL10n.s(en: "Not installed", zh: "未安装")) }
+    store.say = { [unowned self] in said.append($0) }
     store.readTouchMode = { [unowned self] in touch }
     store.writeTouchMode = { [unowned self] in if touchAnswers { touch = $0 } }
     store.readOskMode = { [unowned self] in osk }
@@ -385,6 +387,49 @@ struct PanelUITests {
     charging()
   }
 
+  /// W-646: the glass became a trackpad and nothing said so. One capsule for each change, whoever made it, and it is in nobody's way.
+  @MainActor static func hint() {
+    let t = Tablet(), store = t.store
+    defer { PianoL10n.overrideIsChinese = true }
+    let words = [true: ["触控板模式|手指移动指针，四指连点两下退出", "触屏模式|手指直接点按"],
+                 false: ["Trackpad Mode|A finger moves the pointer. Double-tap with four fingers to leave", "Touch Screen Mode|A finger taps what it touches"]]
+    for chinese in [true, false] {
+      PianoL10n.overrideIsChinese = chinese
+      t.said = []
+      func heard() -> [String] { t.said.map { $0.title + "|" + $0.subtitle } }
+      store.readTouchModeAgain()
+      check(heard().isEmpty, "no change, no hint: \(heard())")
+      store.selectTouchMode(.trackpad)   // the tile: the driver's own word on it comes as well
+      store.readTouchModeAgain()
+      check(heard() == [words[chinese]![0]], "the tile: \(heard())")
+      t.touch = .direct                  // the four-finger double tap: the driver's word alone
+      store.readTouchModeAgain()
+      store.readTouchModeAgain()
+      check(heard() == words[chinese]! && store.touchMode == .direct, "the double tap: \(heard())")
+      t.touchAnswers = false
+      store.selectTouchMode(.trackpad)
+      check(heard().count == 2, "a wish that is not answered is no change")
+      t.touchAnswers = true
+      for mode in PianoTouchMode.allCases {
+        let bar = PianoGlassHUDController().prepare(PianoHUDContent(icon: mode.symbolName, title: mode.hint.title, subtitle: mode.hint.subtitle))!
+        let needs = NSAttributedString(string: mode.hint.subtitle, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]).size().width
+        check(bar.frame.width >= max(324, needs + 100) && bar.frame.width < 600 && bar.frame.height == 78, "as wide as its words: \(bar.frame.size) for \(needs)")
+        check(bar.ignoresMouseEvents && !bar.canBecomeKey && !bar.canBecomeMain && bar.styleMask.contains(.nonactivatingPanel) && !bar.isVisible, "touches go through, no focus")
+        check(bar.level.rawValue > Int(CGWindowLevelForKey(.assistiveTechHighWindow)) && bar.collectionBehavior.isSuperset(of: [.canJoinAllSpaces, .fullScreenAuxiliary]),
+              "above the on-screen keyboard and full-screen apps")
+      }
+    }
+    // A Monitor that starts in trackpad mode takes it as it is.
+    let later = PianoControlCenterStore(registerNotifications: false)
+    var said = 0
+    later.say = { _ in said += 1 }
+    later.readTouchMode = { .trackpad }
+    let services = PianoServices(monitor: t.monitor, store: later)
+    later.readTouchModeAgain()
+    check(later.touchMode == .trackpad && said == 0, "the mode at the start is no change")
+    withExtendedLifetime(services) {}
+  }
+
   @MainActor static func panel() {
     let t = Tablet(), store = t.store
     var opened: [PianoSettingsSection?] = [], groups: [String?] = []
@@ -396,7 +441,7 @@ struct PanelUITests {
     // Trackpad mode: off is grey; on says how to come back, and only until the panel opens again
     check(!s.node("tile.touchMode").on && s.node("tile.touchMode").label.contains("手指直接点"), s.node("tile.touchMode").label)
     s.press("tile.touchMode")
-    check(t.touch == .trackpad && s.node("tile.touchMode").on && s.node("tile.touchMode").label.contains("四指双击屏幕可以切换回来"), s.node("tile.touchMode").label)
+    check(t.touch == .trackpad && s.node("tile.touchMode").on && s.node("tile.touchMode").label.contains("四指连点两下屏幕可以退出"), s.node("tile.touchMode").label)
     store.panelOpens()
     s.settle()
     check(s.node("tile.touchMode").label.contains("手指移动指针"), "after the next opening: " + s.node("tile.touchMode").label)
@@ -406,6 +451,7 @@ struct PanelUITests {
     s.settle(0.25)
     check(!s.node("tile.touchMode").on && s.node("tile.touchMode").label.contains("触屏没有回应"), "refused: " + s.node("tile.touchMode").label)
     t.touchAnswers = true
+    hint()
 
     // Keyboard and refresh rate: a page of rows, chosen and back; the header stays
     s.press("tile.keyboard")
@@ -1185,6 +1231,29 @@ struct Pictures {
     Stage(view, d.size, dark: d.dark).picture(folder.appendingPathComponent("\(name).png"))
     print("  \(name)")
   }
+  /// The capsule where it stands, over the wallpaper. Its glass is the window server's; here the blurred wallpaper under its tint.
+  func hint(_ mode: PianoTouchMode, _ name: String, _ d: Display = Display()) {
+    let capsule = PianoGlassHUDView(content: PianoHUDContent(icon: mode.symbolName, title: mode.hint.title, subtitle: mode.hint.subtitle))
+    let size = NSHostingView(rootView: capsule).fittingSize, x = (d.size.width - size.width) / 2, y = d.size.height - 36 - size.height
+    let view = screen(d, capsule
+      .background { wall(d).blur(radius: 12, opaque: true).offset(x: -x, y: -y).frame(width: size.width, height: size.height, alignment: .topLeading).clipped()
+        .overlay(.black.opacity(0.28)).clipShape(Capsule().inset(by: 8)) }
+      .offset(x: x, y: y))
+    Stage(view, d.size, dark: d.dark).picture(folder.appendingPathComponent("\(name).png"))
+    print("  \(name)")
+  }
+
+  func hints(_ l: String) {
+    for mode in PianoTouchMode.allCases {
+      hint(mode, "hint-\(mode.rawString)-\(l)")
+      hint(mode, "hint-\(mode.rawString)-800x534-\(l)", Display(size: CGSize(width: 800, height: 534)))
+    }
+    hint(.trackpad, "hint-trackpad-1068x1600-\(l)", Display(size: CGSize(width: 1068, height: 1600)))
+    guide("guide-touch-\(l)", PianoL10n.s(en: "Double-tap with four fingers to leave it", zh: "四指连点两下屏幕就能退出")) { $0.go(.touch) }
+    let t = Tablet()
+    section(t, .touch); window(t, "touch-\(l)")
+  }
+
   func guides(_ l: String) {
     func t(_ en: String, _ zh: String) -> String { PianoL10n.s(en: en, zh: zh) }
     let sizes = ["": CGSize(width: 1600, height: 1068), "-upright": CGSize(width: 1068, height: 1600)]
@@ -1215,6 +1284,8 @@ struct Pictures {
   }
 
   func all(_ l: String) {
+    hints(l)
+    if ProcessInfo.processInfo.environment["ONLY_HINT"] != nil { return }
     guides(l)
     if ProcessInfo.processInfo.environment["ONLY_GUIDE"] != nil { return }
     let none: [String: Any] = ["authdbEnabled": false, "pinEnabled": false, "patternEnabled": false, "faceEnrolled": false]
