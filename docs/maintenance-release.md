@@ -155,7 +155,7 @@ checkout of its own, sends nothing, and writes `DIST` only after the release gat
   with `tooling/installer/build-environment` and Docker.
 - **The kernel** is the finished archive or a finished `daily-kernel.sh` build. The command stops when its patches are not the commit's.
 - **A test build needs its own version.** A tablet that misses a file of its set fetches the published one of the same version, without
-  an error. So a published version stays with its commit, and an `-rcN` build names an address that does not exist.
+  an error. So a published version stays with its commit, and a test build gets an `-rcN` of its own, which is in its address too.
 - **Public only:** no driver is built with a charger key. The command looks in every archive, and in the archives in them, for the charger
   keys and the digest of the key file, for files of `private/`, and for the names of the Mac, its user and its volumes. It stops at each,
   published before or not. Only the owner lets a file out, by its digest in `accepted` of `[release]`.

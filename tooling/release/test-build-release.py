@@ -77,26 +77,30 @@ class Versions(unittest.TestCase):
     def release(self, rev, version=None, out='out'):
         from argparse import Namespace
         made = build.Release(Namespace(site=self.site, rev=rev, version=version, out=self.tmp / out))
-        return made.version, made.address
+        return made.version
 
     def test_a_published_version_stays_with_its_commit(self):
-        self.assertEqual(self.release(self.first), ('1.3.9', None))
+        self.assertEqual(self.release(self.first), '1.3.9')
         later = self.commit('1.3.9')
         with self.assertRaisesRegex(build.Red, 'is published'):
             self.release(later)
-        self.assertEqual(self.release(later, '1.3.10-rc1'), ('1.3.10-rc1', build.TEST_BASE))
+        self.assertEqual(self.release(later, '1.3.10-rc1'), '1.3.10-rc1')
 
     def test_a_release_has_its_own_version_only(self):
         new = self.commit('1.3.10')
-        self.assertEqual(self.release(new), ('1.3.10', None))
+        self.assertEqual(self.release(new), '1.3.10')
         with self.assertRaisesRegex(build.Red, 'a test build is'):
             self.release(new, '1.3.11')
         self.git('tag', 'v1.3.10')
+        for version in (None, '1.3.10'):
+            with self.assertRaisesRegex(build.Red, 'published already'):
+                self.release(new, version)
+        self.git('tag', 'v1.3.11-rc1')
         with self.assertRaisesRegex(build.Red, 'published already'):
-            self.release(new)
+            self.release(new, '1.3.11-rc1')
 
-    def test_a_test_version_in_the_tree_has_a_test_address(self):
-        self.assertEqual(self.release(self.commit('1.3.10-rc2')), ('1.3.10-rc2', build.TEST_BASE))
+    def test_a_test_version_may_be_in_the_tree(self):
+        self.assertEqual(self.release(self.commit('1.3.10-rc2')), '1.3.10-rc2')
 
     def test_the_folder_has_to_be_new(self):
         (self.tmp / 'full').mkdir()

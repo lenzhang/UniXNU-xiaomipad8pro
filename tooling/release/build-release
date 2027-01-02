@@ -4,7 +4,7 @@
 """The complete public release set of a commit, in one command on the Mac (docs/maintenance-release.md, "On one Mac").
 
     build-release --rev REV --out DIR                         the release: the version is REV's own VERSION
-    build-release --rev REV --out DIR --version 1.3.10-rc1    a test build, with a version and an address of its own
+    build-release --rev REV --out DIR --version 1.3.10-rc1    a test build, with a version, and so an address, of its own
 
 DIR gets installer.img, install.sh, install.cmd, the four piano-prebuilt archives, prebuilt-manifest.json, PREBUILT-SHA256SUMS, the
 DirectMetal archive and manifest, the three host bundles with HOST-BUNDLES-SHA256SUMS, and SHA256SUMS. It appears only when every check
@@ -63,7 +63,6 @@ PATH = f'{LLVM}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
 XCODE = '/Applications/Xcode.app/Contents/Developer'
 TEST_VERSION = re.compile(r'\d+\.\d+\.\d+-(?:rc|dp)\d+')
 RELEASE_VERSION = re.compile(r'\d+\.\d+\.\d+')
-TEST_BASE = 'https://test-build.invalid'   # RFC 2606: never resolves, so a tablet cannot take a published file for one of this build
 # Published releases since v1.0.0 are packed like this; prebuilt.pack() and build-environment take the slowest level for a few per cent less.
 ZSTD, XZ = ('-3', '--threads=4'), ('-1', '-T0', '--check=crc32')
 # These drivers' builders read the objects of others: first the ones all take from, then the two that take. The rest stand alone.
@@ -262,7 +261,7 @@ class Release:
             raise Red(f'{self.out} is not empty')
         self.base = self.set['base']
         self.base_manifest = json.loads((self.base / 'prebuilt-manifest.json').read_text())
-        self.version, self.address = self.choose_version(args.version)
+        self.version = self.choose_version(args.version)
         self.work = self.set['work'] / f'{self.version}-{self.commit[:9]}'
         self.cache = self.set['work'] / 'cache'
         self.src, self.stage, self.dist, self.logs = (self.work / name for name in ('src', 'stage', 'dist', 'logs'))
@@ -272,23 +271,16 @@ class Release:
                         UNIXNU_RESEARCH=str(self.set['research']), PIANO_TEST_NO_REAL_DEVICE='1', JOBS=str(self.site.jobs))
 
     def choose_version(self, asked):
-        """(version, address of its files or None for GitHub's). A version that is out belongs to one commit: a tablet that misses a file
-        takes the published one of that number instead, without an error (assembly.py archives())."""
+        """The version. Its files' address has it too (prebuilt.DEFAULT_RELEASE_BASE/vVERSION), and a published one belongs to one commit: a
+        tablet that misses a file takes the published one of that number instead, without an error (assembly.py archives())."""
         own = git(self.site.repo, 'show', f'{self.commit}:VERSION')
-        if asked and asked != own:
-            if not TEST_VERSION.fullmatch(asked):
-                raise Red(f'--version {asked}: a test build is N.N.N-rcN; a release has the version of its commit, {own}')
-            return asked, TEST_BASE
-        if TEST_VERSION.fullmatch(own):
-            return own, TEST_BASE
-        if not RELEASE_VERSION.fullmatch(own):
-            raise Red(f'VERSION of {self.commit[:9]} is {own!r}')
-        if own == self.base_manifest['version']:
-            if self.commit != self.base_manifest['commit']:
-                raise Red(f'v{own} is published, from {self.base_manifest["commit"][:9]}: raise VERSION, or give --version N.N.N-rcN')
-        elif git(self.site.repo, 'tag', '--list', f'v{own}'):
-            raise Red(f'v{own} is published already: raise VERSION, or give --version N.N.N-rcN')
-        return own, None
+        version = asked or own
+        if not TEST_VERSION.fullmatch(version) and (version != own or not RELEASE_VERSION.fullmatch(own)):
+            raise Red(f'{version}: a test build is N.N.N-rcN; a release has the version of its commit, {own}')
+        same = (version, self.commit) == (self.base_manifest['version'], self.base_manifest['commit'])
+        if not same and (version == self.base_manifest['version'] or git(self.site.repo, 'tag', '--list', f'v{version}')):
+            raise Red(f'v{version} is published already: raise VERSION, or give --version N.N.N-rcN')
+        return version
 
     def run(self, command, name, env=None, cwd=None):
         """COMMAND with its output in the log NAME."""
@@ -540,7 +532,7 @@ class Release:
             if target not in members:
                 raise Red(f'the base\'s installer.img has no {target}')
             files[target] = members[target][0], (self.src / 'tooling/installer' / source).read_bytes()
-        address = f'{self.address or self.prebuilt.DEFAULT_RELEASE_BASE}/v{self.version}'
+        address = f'{self.prebuilt.DEFAULT_RELEASE_BASE}/v{self.version}'
         macos = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, "tooling/installer"); import macos_release; print(macos_release.release())'],
                                cwd=self.src, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
         about = json.loads(members['etc/piano-installer.json'][1]) | dict(version=self.version, url=f'{address}/installer.img')
@@ -574,7 +566,9 @@ class Release:
         log('the release gate passes')
 
     def rehearse(self):
-        seconds = self.run([sys.executable, 'tooling/release/rehearse-release.py', '--dist', self.dist, '--prev-dist', self.base, '--kc', self.kc,
+        # The base made again has no set before it: two sets of one version would be one address in the rehearsal.
+        before = [] if self.version == self.base_manifest['version'] else ['--prev-dist', self.base]
+        seconds = self.run([sys.executable, 'tooling/release/rehearse-release.py', '--dist', self.dist, *before, '--kc', self.kc,
                             '--bundles', self.dist], 'rehearsal')
         log(f'the rehearsal passes in {seconds:.0f} s')
 
