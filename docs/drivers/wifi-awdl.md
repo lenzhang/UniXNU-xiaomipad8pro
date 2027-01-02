@@ -48,6 +48,16 @@ With AWDL off, `dpPoll` is compiled without any of this.
 
 Bluetooth's scan on 2.4 GHz is narrowed while AWDL is on channel 6 (`piano_wcn_wifi_ch6_coex`, [wifi-bt-coex.md](wifi-bt-coex.md)).
 
+## When nobody is near
+
+macOS keeps `awdl0` up while AirDrop, Handoff or Sidecar listens. Until 2027-01-02 the radio thread then ran every 2 ms, 500 times a
+second, heard or not. Now it takes 2 ms steps only while it has something to do that no interrupt announces (`needsFastWake`): the
+device going up or down, a frame or a command waiting, a full queue, a configuration or block-ack change, or a peer heard, whose data
+comes over a ring without an interrupt. Otherwise it sleeps until the next retry, slot timeout or sync frame (`nextWakeMs`, one of
+`turnSleep`'s dues), or until the copy engine's interrupt or a call from the family wakes it. In the host model ten seconds with nobody near
+take 304 turns for 304 sync frames, none late, instead of 5000. From onepluspad-2pro-macos `750cc699`. Once a peer was heard the
+2 ms steps stay until AWDL stops, as there.
+
 ## Ending
 
 Disable, the radio off, the end of level 7 and sleep take the device down in order: selection back, peers, stop, delete, each step

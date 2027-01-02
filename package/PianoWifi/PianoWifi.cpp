@@ -9254,9 +9254,9 @@ uint64_t turnMark()
 
 // A machine between two steps of its own that no interrupt and no kick announces: the join and its teardown, a command of theirs
 // that waits for the transport, a block-ack or SA Query answer, a country on its way, a scan being started or stopped, receive
-// buffers that wait for ring room, pages that wait for the SMMU. And AWDL while it is on: its frames come over a ring that has no
-// interrupt (WifiHtt.h kHttErrDst), and its windows follow the clock. The station's own only count while there is one: what an ended
-// join left behind is nobody's until the next begins.
+// buffers that wait for ring room, pages that wait for the SMMU. And AWDL while it goes up or down, has work, or has heard a peer,
+// whose data comes over a ring that has no interrupt (WifiHtt.h kHttErrDst); its own times are turnSleep's. The station's own only
+// count while there is one: what an ended join left behind is nobody's until the next begins.
 __attribute__((noinline)) bool turnMoves(uint64_t now, bool stopping)
 {
   const bool station = gSta.step != kStaIdle && !staFinished(gSta);
@@ -9279,12 +9279,16 @@ __attribute__((noinline)) void turnSleep(uint32_t seen, uint64_t mark, uint64_t 
   const uint64_t now = nowMs();
   const bool scanning = gBgScan == kBgScanSent;
   const uint64_t eapPoll = gL8.early.size || (gL8.live && managedStation() && !gL8.privateLinkSent) ? now + 20 : 0;
-  const uint64_t dues[] = {until, eapPoll, gL8.disconnectGraceUntil, gL8.live ? gL8.nextPointers : 0, gL8.linkUpTold ? gL8.nextLinkStats : 0,
+  const uint64_t awdlDue = gL8.on && gAwdlBridge ? gAwdlBridge->nextWakeMs(now) : 0;
+  const uint64_t dues[] = {until, eapPoll, awdlDue, gL8.disconnectGraceUntil, gL8.live ? gL8.nextPointers : 0, gL8.linkUpTold ? gL8.nextLinkStats : 0,
                            gKeys.inFlight ? gKeys.inFlightAt + 2001 : 0, gConnMonitor.dueAt(), gBgScanNext,
                            scanning ? gBgScanFlight.deadline : 0, scanning ? gBgScanFlight.stopBy : 0,
                            staFinished(gSta) ? 0 : gSta.deadline};
-  const uint32_t ms = sleepUntilDue(turnMoves(now, stopping) ? kSleepStepMs : kSleepMaxMs, turnAt, now, dues, sizeof dues / sizeof dues[0]);
-  if (ms) workSleep(seen, ms, gSta.step, [] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp)); });
+  // An AWDL frame that is due and did not go this turn waits for the transport.
+  const bool moves = (awdlDue && awdlDue <= turnAt) || turnMoves(now, stopping);
+  const uint32_t ms = sleepUntilDue(moves ? kSleepStepMs : kSleepMaxMs, turnAt, now, dues, sizeof dues / sizeof dues[0]);
+  const bool awdlData = gAwdlBridge && gAwdlBridge->rxFilterDirty();
+  if (ms) workSleep(seen, ms, gSta.step, [awdlData] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp, awdlData)); });
 }
 
 // The rejoin's back-off: the transport and the data path kept running (their turns) until it ends, a stop is asked for, the

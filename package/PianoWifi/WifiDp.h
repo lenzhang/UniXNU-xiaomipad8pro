@@ -1719,12 +1719,13 @@ inline bool errDstPending(const Dp &dp)
 
 // Whether a ring that raises an interrupt has something the next dpPoll takes: the sleep's look before and after it
 // (WifiIrq.h), after ath12k's ath12k_pci_ext_grp_napi_poll. The reorder unit's status ring is not here: it has no MSI
-// (kDpBlockReoSetup), nobody waits for its entries, and an entry in it is no lost interrupt.
-inline bool dpTrafficPending(const Dp &dp)
+// (kDpBlockReoSetup), nobody waits for its entries, and an entry in it is no lost interrupt. Nor has AWDL's ring one: without
+// its filter open (`awdlData` false) it holds errors only, which the next turn takes.
+inline bool dpTrafficPending(const Dp &dp, bool awdlData = true)
 {
   using namespace dpdetail;
   return dp.programmed && (pending(dp.reo) || pending(dp.txComp) || pending(dp.rel3) ||
-                           reoExcPending(dp) || errDstPending(dp));
+                           reoExcPending(dp) || (awdlData && errDstPending(dp)));
 }
 
 // Whether something waits for room the chip makes, or for the SMMU, without an interrupt: an exception for the link return ring,

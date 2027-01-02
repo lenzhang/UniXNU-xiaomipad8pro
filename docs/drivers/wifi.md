@@ -2860,7 +2860,7 @@ polled mode and no switch; `piano-wifi-msi`, `piano-wifi-msix` and `piano-wifi-p
   interrupt and nothing is slept over.
 - **How long it sleeps.** Up to 1 s; until the next due time of the connection monitor, the scan refresh and the other timed work;
   2 ms steps only while something moves without an interrupt of its own (`turnMoves`: a scan or join in progress, frames waiting
-  for room). A port message, a queued frame, a sysctl write, a country change, an AWDL request
+  for room, AWDL at work: [wifi-awdl.md](wifi-awdl.md)). A port message, a queued frame, a sysctl write, a country change, an AWDL request
   (`PianoWifiAwdlGlue.h`), dark mode and system sleep and wake kick the thread.
 - **The bring-up and the teardown sleep the same way.** Level 5's waits (a channel's start, the router's hello, the firmware's
   service, each answer) and the soft off's mode OFF sleep until the chip has written an event (`eventSleep`, `mhiEventPending`) or

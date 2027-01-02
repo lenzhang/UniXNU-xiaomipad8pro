@@ -327,7 +327,9 @@ bool awdlNeedsFastWake()
   if (gAwdlInbox && gAwdlTxLock) {
     IOLockLock(gAwdlTxLock);
     const bool pending = gAwdlInbox->configPending || gAwdlInbox->tmplPending || gAwdlInbox->mifPending ||
-                         gAwdlInbox->peerCount > 0 || gAwdlInbox->actionCount > 0 || gAwdlInbox->dataCount > 0;
+                         (gAwdlInbox->peerCount > 0 && gAwdlBridge->peerCmdCount < kAwdlPeerCmdQueueCap) ||
+                         (gAwdlInbox->actionCount > 0 && gAwdlBridge->actionCount < kAwdlActionQueueCap) ||
+                         (gAwdlInbox->dataCount > 0 && gAwdlBridge->dataCount < kAwdlDataQueueCap);
     IOLockUnlock(gAwdlTxLock);
     if (pending) return true;
   }
