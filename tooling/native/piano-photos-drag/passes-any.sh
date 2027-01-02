@@ -22,7 +22,10 @@ server_pid=$(pid_of WindowServer); app_pid=
 [ -n "$server_pid" ] || { echo "no WindowServer" >&2; exit 1; }
 
 # The switch is a file in the temporary directory of the process, and the capture appears beside it. A sandboxed app has its own.
-places="$(sudo -u _windowserver getconf DARWIN_USER_TEMP_DIR)|WindowServer"
+# WindowServer gives itself a folder of its own below the one getconf names; which one the driver sees depends on when it asked.
+server_tmp=$(sudo -u _windowserver getconf DARWIN_USER_TEMP_DIR)
+places="$server_tmp|WindowServer
+${server_tmp%/}/WindowServer|WindowServer"
 names=WindowServer
 if [ -n "$app" ]; then
   app_pid=$(pid_of "$app")

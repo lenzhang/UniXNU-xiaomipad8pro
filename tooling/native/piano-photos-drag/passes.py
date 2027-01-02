@@ -53,7 +53,8 @@ def read(text, process):
         elif words[0] == 'fsv' and 'private_bytes' in k:
             spills[words[1]] = int(k['private_bytes'])      # written before the first pass that uses it
         elif words[0] == 'other' and {'begin', 'kind', 'chunk_us'} <= k.keys():
-            work.append({'process': process, 'kind': k['kind'], 'begin': int(k['begin']), 'us': float(k['chunk_us'])})
+            kind = 'pass without counters' if k['kind'] == 'pass' else k['kind']
+            work.append({'process': process, 'kind': kind, 'begin': int(k['begin']), 'us': float(k['chunk_us'])})
         elif words[0] == 'frame' and work and (not frames or frames[-1] is not work[-1]):
             frames.append(work[-1])     # two frame lines without work between them are one picture
         elif words[0] == 'end':
