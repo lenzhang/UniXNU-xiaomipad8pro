@@ -63,6 +63,7 @@
 #include "../common/PianoIrq.h"
 #include "BtBringup.h"
 #include "BtAudioWatch.h"
+#include "BtLinkWatch.h"
 #include "BtIdleWait.h"
 #include "Address.h"
 #include "qbt_transport.h"
@@ -1056,6 +1057,7 @@ class PianoBluetooth : public IOService {
   void resumeController();
   void resetTransportStream();
   void audioLink();
+  void linksLine();
   void forgetHost();
   bool stopController(PowerOff reason);
   int flushRx();
@@ -1085,8 +1087,9 @@ class PianoBluetooth : public IOService {
   uint32_t fScanRefusals = 0;
   uint64_t fRxOverruns = 0, fHardwareErrors = 0, fVendorCrashes = 0, fFramingLosses = 0;
   // The LE link's events (bt-lemask1): connections (LE [Enhanced] Connection Complete), Data Length Change, PHY Update Complete,
-  // Disconnection Complete; the first few are logged with status/handle/reason only (never an address).
-  uint64_t fLeConnections = 0, fLeLengthChanges = 0, fLePhyUpdates = 0, fDisconnections = 0, fLinkEventsLogged = 0;
+  // Connection Update Complete, Disconnection Complete; the first 32 of each are logged with status/handle/reason or the link's timing
+  // only (never an address).
+  uint64_t fLeConnections = 0, fLeLengthChanges = 0, fLePhyUpdates = 0, fLeUpdates = 0, fDisconnections = 0;
   bool fFirstTx = false, fFirstRx = false;
   // The system sleep (BtSleep.h). fReady: the daemon's stream runs; read without fLock, so that a sleep never waits for a climb.
   bool fReady = false;
@@ -1126,6 +1129,8 @@ class PianoBluetooth : public IOService {
   H4AudioStats fAudio;         // bt-audio1: ACL/SCO carriage, credits, the synchronous set-up
   BtAudioWatch fWatch;         // W-638: where a headset's sound got lost (machdep.piano_bt_audio_link)
   uint32_t fPriorityWords = 0;
+  BtLinkWatch fLinks;          // W-660: how often each LE link may talk, and what changed it (machdep.piano_bt_links)
+  uint32_t fUnknownSeen = 0;
   uint64_t fAudioChanges = 0, fAudioLoggedAt = 0, fAudioLoggedTraffic = ~0ull, fAudioEventLines = 0;
   // piano-bt-wbs=1 (the wideband lane's detection; no byte changes): the mSBC/CVSD links the controller confirmed and the
   // H2-framed 60-byte SCO rx packets it shipped, for the piano-bt-h4-wbs property.
@@ -1379,6 +1384,19 @@ void PianoBluetooth::resetTransportStream()
   fWatch.stop(nowUs() / 1000);
   fPriorityWords = gStock.linkPriority().words;
   audioLink();
+  fLinks.reset();
+  fUnknownSeen = gStock.unknown().count;
+  linksLine();
+}
+
+// The line of BtLinkWatch.h for machdep.piano_bt_links: at once for a change, each second while reports come.
+void PianoBluetooth::linksLine()
+{
+  if (!fTransport || !fLinks.publish(nowUs() / 1000)) return;
+  static_assert(BtLinkWatch::kLine == QBT_LINKS_LINE);
+  static char line[BtLinkWatch::kLine];   // the worker's stack is small; fLock is held
+  fLinks.format(line, sizeof line);
+  qbt_transport_set_links(line);
 }
 
 // The counters of BtAudioWatch.h for machdep.piano_bt_audio_link: at once for news, each second while a stream runs.
@@ -1414,34 +1432,36 @@ void PianoBluetooth::linkEvent(const uint8_t *ev, size_t bytes)
 {
   const char *what = nullptr;
   unsigned status = 255, handle = 0xffff, extra = 0;
-  if (bytes >= 6 && ev[0] == 0x3e && (ev[2] == 0x01 || ev[2] == 0x0a || ev[2] == 0x29)) {
-    ++fLeConnections;
-    what = "LE connection complete";
-    status = ev[3];
-    handle = le16(ev + 4) & 0xfffu;
-    extra = bytes >= 7 ? ev[6] : 255;   // role
-  } else if (bytes >= 13 && ev[0] == 0x3e && ev[2] == 0x07) {
-    ++fLeLengthChanges;
+  uint64_t count = 0;   // of this kind: none uses up the lines of another
+  if (LeTimingEvent e; leTimingEvent(ev, bytes, e)) {
+    count = e.connected ? ++fLeConnections : ++fLeUpdates;
+    if (count <= 32)
+      note("bt-lemask1: LE connection %s status=%02x handle=%03x interval=%u (1.25 ms) latency=%u timeout=%u (10 ms)",
+           e.connected ? "complete" : "update", e.status, e.handle, e.timing.interval, e.timing.latency, e.timing.timeout);
+    return;
+  }
+  if (bytes >= 13 && ev[0] == 0x3e && ev[2] == 0x07) {
+    count = ++fLeLengthChanges;
     what = "LE data length change";
     status = 0;
     handle = le16(ev + 3) & 0xfffu;
     extra = le16(ev + 5);   // max TX octets
   } else if (bytes >= 8 && ev[0] == 0x3e && ev[2] == 0x0c) {
-    ++fLePhyUpdates;
+    count = ++fLePhyUpdates;
     what = "LE PHY update complete";
     status = ev[3];
     handle = le16(ev + 4) & 0xfffu;
     extra = ev[6];   // TX PHY
   } else if (bytes >= 6 && ev[0] == 0x05) {
-    ++fDisconnections;
+    count = ++fDisconnections;
     what = "disconnection complete";
     status = ev[2];
     handle = le16(ev + 3) & 0xfffu;
     extra = ev[5];   // reason
   }
-  if (what && ++fLinkEventsLogged <= 32)
+  if (what && count <= 32)
     note("bt-lemask1: %s status=%02x handle=%03x %s=%u", what, status, handle,
-         ev[0] == 0x05 ? "reason" : ev[2] == 0x07 ? "tx-octets" : ev[2] == 0x0c ? "tx-phy" : "role", extra);
+         ev[0] == 0x05 ? "reason" : ev[2] == 0x07 ? "tx-octets" : "tx-phy", extra);
 }
 
 // bt-radio1: the receiver's health in properties at every stats turn, and in one console line when the report count changed and
@@ -1571,6 +1591,7 @@ int PianoBluetooth::flushRx()
         fWatch.onController(type, packet, bytes, nowUs() / 1000,
                             {fLeScanClamp.scanning(), gStock.advertising(),
                              __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0, gStock.leLinks()});
+        fLinks.onController(type, packet, bytes, nowUs() / 1000);
         if (qbt_bt_wbs == 1) wbsObserve(type, packet, bytes);
         CommandComplete cc;
         if (type == kH4Event && parseCommandComplete(packet, bytes, cc)) {
@@ -1730,6 +1751,7 @@ int PianoBluetooth::pump()
       ++fTxPackets;
       fAudio.onHost(type, packet, bytes);
       fWatch.onHost(type, packet, bytes, nowUs() / 1000);
+      fLinks.onHost(type, packet, bytes, nowUs() / 1000);
       if (type == kH4Command && bytes >= 2) hostCommand(gParkHost, le16(packet), nowUs());
       if (qbt_bt_trace_enabled && fTxPackets <= 24 && type == kH4Command && bytes >= 3)
         note("bt-reset-phase: HCI TX queued opcode=%04x bytes=%zu", le16(packet), bytes);
@@ -1747,9 +1769,17 @@ int PianoBluetooth::pump()
   if (const StockH4::LinkPriority &word = gStock.linkPriority(); word.words != fPriorityWords) {
     fPriorityWords = word.words;
     fWatch.priority(word.handle, word.high, nowUs() / 1000);
+    fLinks.priority(word.handle, word.high, nowUs() / 1000);
+  }
+  if (const StockH4::Unknown &u = gStock.unknown(); u.count != fUnknownSeen) {
+    fUnknownSeen = u.count;
+    if (fLinks.refusedCommand(u.opcode, u.first, u.second))
+      note("bt-vendor1: macOS sent the vendor command %04x (sub %02x %02x), which this controller does not have: refused, said once",
+           u.opcode, u.first, u.second);
   }
   fWatch.held(qbt_transport_tx_pending() && !gStock.wireWork(fLeScanClamp, true), nowUs() / 1000);
   audioLink();
+  linksLine();
   if (nowUs() >= fNextStats) {
     fNextStats = nowUs() + 5000000;
     fPublishedTraffic = traffic();
@@ -1758,6 +1788,7 @@ int PianoBluetooth::pump()
     setProperty("piano-bt-h4-completions", fCompletions, 64);
     setProperty("piano-bt-h4-le-reports", fLeReports, 64);
     setProperty("piano-bt-h4-le-connections", fLeConnections, 64);
+    setProperty("piano-bt-h4-le-updates", fLeUpdates, 64);
     setProperty("piano-bt-h4-le-length-changes", fLeLengthChanges, 64);
     setProperty("piano-bt-h4-le-phy-updates", fLePhyUpdates, 64);
     setProperty("piano-bt-h4-disconnections", fDisconnections, 64);

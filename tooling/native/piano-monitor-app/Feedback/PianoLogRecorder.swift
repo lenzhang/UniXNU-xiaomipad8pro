@@ -177,7 +177,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     "piano_video_vt_state", "piano_video_direct_state", "piano_video_timing", "piano_video_vt_timing",
     "piano_data_io",
     "piano_wifi_ends", "piano_wifi_conn_monitor", "piano_wifi_sae_state", "piano_wifi_aspm_state", "piano_wifi_reg_11d_state", "piano_wifi_scans",
-    "piano_bt_poll_state", "piano_bt_audio_link", "piano_bt_firmware",
+    "piano_bt_poll_state", "piano_bt_audio_link", "piano_bt_links", "piano_bt_firmware",
     "piano_audio_play", "piano_audio_owner_stats", "piano_audio_amps", "piano_audio_spk_state", "piano_audio_mic_route_state", "piano_power_crit_state",
     "piano_power_charge", "piano_keyboard_auth",
     "piano_touch_state", "piano_touch_pen", "piano_camera_af_state", "piano_camera_rate",

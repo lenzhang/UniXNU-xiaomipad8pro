@@ -293,6 +293,64 @@ part switched off, is the proof that would justify a change.
 
 **Not verified:** the lines on a tablet, and any effect one of these radios has on the sound.
 
+### The pen's reports come slower during a voice call (W-660, GitHub #60, 2027-01-03)
+
+**State: the cause is open. Nothing about the link is changed. The driver now tells each LE link's timing and what changed it, so that one
+report decides between the two explanations. Host tests only.**
+
+What a user measured on v1.3.11, in a lesson of two hours with a Bluetooth headset and a Focus Pen M80p:
+
+- In good times two reports came every 15 ms, about 130 a second. In slow ones 4 to 7 came together and the next 110 to 180 ms later: 28 to 55
+  a second. So most reports did not come late but not at all (inferred: the pen keeps only a few).
+- All three long slow times lay within a headset's voice link, and those three were set up while the pen was idle. Two links set up while the
+  pen reported were good. Five cases prove nothing, and one slow moment after the lesson had no voice link.
+- Once it became good again when the voice stopped, without a new connection of the pen.
+
+| Explanation | For it | Against it |
+| --- | --- | --- |
+| The pen's timing became slower and stayed so: a longer interval, or events the pen may leave out | once slow without voice | macOS's own rule for LE input devices chooses 7.5, 11.25 or 15 ms and never more (`switchLEHIDsConnectionInterval` in 27.2's `bluetoothd`); the pen itself may still ask for more |
+| The voice link takes the pen's turns | slow only with voice, in all three long cases; good as soon as it ended. Both repeat at a fixed rhythm (voice each 7.5 ms, the pen each 15 ms), so whether they meet would be settled once, at the set-up, which fits "all slow or all good" (inferred) | the moment without voice |
+
+What the references do, as a guide to a repair:
+
+- **Apple's low latency command is for sound, not for the pen** (disassembly). `bluetoothd` sends `LOW_LATENCY_PRIO_CONN` in the same branch as the
+  priority of an audio link. LE links have commands of their own, by their names (`WRITE_HI_PRIO_LE_CONN`, `SET_UNIFIED_PRIORITY`). Whether it sends one for
+  the pen is not known; the list of refused commands says so.
+- **There is nothing to translate them to.** Neither HyperOS's Bluetooth library nor Linux's `btqca.c` and `hci_qca.c` send this chip a priority for an
+  LE link. HyperOS asks for the fast interval only while it updates the pen's firmware. So the answer stays Unknown HCI Command.
+- **The voice link is asked for as Linux does**: packet types `0380` and retransmission effort `02` are T2 of `esco_param_msbc`
+  (`net/bluetooth/hci_conn.c`).
+- NativeFocusPenPro (another tablet, a Focus Pen Pro) counts a link as slow above 30 ms or with a latency above 0, and asks macOS for a low latency then, through a private
+  interface. That is the repair to try if the timing turns out to be the cause.
+
+`machdep.piano_bt_links`, in each problem report; no address, no name:
+
+```
+now-ms=7450123 le=1 voice=1 changes=5 | 040 15.00/0/3000@7100345 rx=48211 | refused: fdd0.02.01 fc57
+  | 7100340 040 new 30.00/4/5000 | 7100345 040 now 15.00/0/3000 | 7320111 042 voice 12+4 | 7320500 040 mac asks 11.25-15.00/0/3000
+```
+
+| Part | Meaning |
+| --- | --- |
+| `040 15.00/0/3000@7100345 rx=48211` | an open LE link: its number (`040`), the interval in ms, how many events the peer may leave out, the timeout in ms, since when (uptime in ms), and the packets that came. The pen's is the one whose `rx=` grows while it writes |
+| `refused:` | the daemon's vendor commands this chip does not have, each once: the opcode, for `fdd0` with its two sub-opcodes. Never a parameter |
+| `new`, `now` | the timing at the connection, and after a change |
+| `mac asks`, `peer asks` | who wanted another one: shortest and longest interval, latency, timeout. `kept, status NN`: the change failed |
+| `voice 12+4`, `voice off NN` | a headset's voice link: one turn every 12 slots of 0.625 ms, and 4 more for repeats; its end and the reason |
+| `priority up`, `priority down` | the daemon's word for that link's priority: with the pen's number, macOS protects the pen |
+| `gone NN` | the link ended, and why |
+
+The last 16 changes are kept, oldest first. **How to decide** with a report from a slow time:
+
+- Interval times (latency + 1) near the pause between two batches: the timing is the cause, and the line names who asked for it.
+- 15 ms or less with latency 0, and `voice=1`: the voice link takes the turns.
+- 15 ms or less with a latency above 0: the pen may be leaving out events. Compare with a good time; if both have the same latency, it is not that.
+
+The kernel log has the same timing with each connection and change (`bt-lemask1: LE connection update …`). Each kind of event has its own
+32 lines since this version; before, the data length changes used up all of them.
+
+**Not verified:** the line on a tablet.
+
 ## Fix-image gate
 
 **HOLD under OWNER-1037.** The transport changes are host-only evidence. On the installed `v13.1y12u` Bluetooth stack,
@@ -1099,7 +1157,7 @@ WCN7860). There is no switch.
 | `piano-bt-h4-le-masks`, `-le-masks-patched` | LE Set Event Mask commands seen, and those that changed |
 | `piano-bt-h4-le-mask-from`, `-le-mask-to` | the last one as the host sent it and as the controller got it |
 | `piano-bt-h4-le-ready-synth` | link-ready events the controller did not send (two for a passive link) |
-| `piano-bt-h4-le-connections`, `-le-length-changes`, `-le-phy-updates`, `-disconnections` | events of the controller itself; the first 32 are logged with status, handle and reason, never an address |
+| `piano-bt-h4-le-connections`, `-le-updates`, `-le-length-changes`, `-le-phy-updates`, `-disconnections` | events of the controller itself; the first 32 of each are logged with status, handle and reason or the timing, never an address |
 | `piano-bt-h4-le-pb-fixed` | LE data whose start flag was the BR/EDR one |
 | `piano-bt-h4-vendor-commands`, `-adv-rand-replayed` | vendor commands of the host answered or translated, and advertising addresses set again |
 

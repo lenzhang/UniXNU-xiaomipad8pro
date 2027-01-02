@@ -35,6 +35,9 @@ void qbt_transport_set_poll_state(const char *line);
 /* Where a headset's sound got lost (BtAudioWatch.h): read-only machdep.piano_bt_audio_link. */
 #define QBT_AUDIO_LINK_LINE 800   /* BtAudioWatch::kLine */
 void qbt_transport_set_audio_link(const char *line);
+/* The LE links' intervals and what changed them (BtLinkWatch.h): read-only machdep.piano_bt_links. */
+#define QBT_LINKS_LINE 1800   /* BtLinkWatch::kLine */
+void qbt_transport_set_links(const char *line);
 /* The last park of the controller (BtSleep.h formatPark): machdep.piano_bt_park_test. Root writes 1 there: the worker takes the request
  * and parks and resumes the controller once without a system sleep. 2: it cuts the power, as after a sleep without an answer. */
 #define QBT_PARK_LINE 320

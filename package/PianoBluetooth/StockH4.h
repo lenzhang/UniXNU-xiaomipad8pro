@@ -67,6 +67,13 @@ class StockH4 {
     bool high;
   };
   const LinkPriority &linkPriority() const { return linkPriority_; }
+  // The last vendor command that got Unknown HCI Command: its opcode, with SRS the two sub-opcodes, never a parameter.
+  struct Unknown {
+    uint32_t count;
+    uint16_t opcode;
+    uint8_t first, second;
+  };
+  const Unknown &unknown() const { return unknown_; }
   // An advertisement is on air, ours or the host's own.
   bool advertising() const { return madvOnAir_ || madvHostAdv_; }
   // Time for the multi-advertising rotation: the worker's monotonic milliseconds.
@@ -869,7 +876,10 @@ class StockH4 {
     case kWriteErroneous: answer(op, credits, off, 1); break;
     default:
       if (srs && a == 1 && b == 0x17) answer(op, credits, config, sizeof config);
-      else local_ = completion(reply_, op, 1, credits, true, a, b);   // Unknown HCI Command
+      else {
+        local_ = completion(reply_, op, 1, credits, true, a, b);   // Unknown HCI Command
+        unknown_ = {unknown_.count + 1, op, srs ? a : uint8_t(0), srs ? b : uint8_t(0)};
+      }
     }
     drop();
     return false;
@@ -988,6 +998,7 @@ class StockH4 {
   unsigned leLinks_ = 0;
   Stats stats_ = {};
   LinkPriority linkPriority_ = {};
+  Unknown unknown_ = {};
   bool wideVoice_ = false;
   enum Codec : uint8_t { Unasked, NoMsbc, Msbc } codec_ = Unasked;
   struct Wide {

@@ -90,6 +90,9 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **Bluetooth headphones may crackle for a moment while a video plays** (GitHub #64). In the one report we have, the chip gave up a few sound
   packets that it could not get across in time; why is not known yet. The version after v1.3.12 counts this: right after a crackle, send a problem
   report (`W-638`).
+- **A pen's line changes its width more slowly during a call with a Bluetooth headset** (GitHub #60). Strokes still begin and end where the pen
+  touches. Connecting the pen anew can help for a while. Why is not known yet; the version after v1.3.12 records the pen's link, so send a problem report while it is
+  slow (`W-660`).
 - **Microphone during a Bluetooth call, and left and right in Bluetooth headphones**, were wrong in November and were not measured
   again. Tell us what you hear.
 - **Wi-Fi without a password, or with a login page, drops about every 11 seconds** up to v1.3.9. Changed since v1.3.10 (`W-603`); not verified

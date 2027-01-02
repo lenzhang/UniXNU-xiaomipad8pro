@@ -6,6 +6,7 @@
 #include <cstdio>
 #include "StockH4.h"
 #include "BtAudioWatch.h"
+#include "BtLinkWatch.h"
 #include "BtTtySession.h"
 #include <algorithm>
 #include <cstdlib>
@@ -1133,6 +1134,118 @@ static void audioWatch()
   CHECK(text(full, 2 * late).size() + 1 < BtAudioWatch::kLine);
 }
 
+// W-660 (GitHub #60): what the LE links' timing is, what changed it, and which vendor commands the daemon did not get.
+static void linkWatch()
+{
+  const auto text = [](const BtLinkWatch &w) {
+    char line[BtLinkWatch::kLine];
+    const size_t n = w.format(line, sizeof line);
+    CHECK(n == std::strlen(line));
+    return std::string(line);
+  };
+  const auto event = [](BtLinkWatch &w, uint64_t now, Bytes e) {
+    e.insert(e.begin() + 1, uint8_t(e.size() - 1));
+    w.onController(kH4Event, e.data(), e.size(), now);
+  };
+  // Peer address and resolvable addresses, invented: none may show.
+  const Bytes address{0xa1,0xb2,0xc3,0xd4,0xe5,0xf6};
+  const auto connected = [&](uint8_t sub, uint8_t handle, uint16_t interval, uint8_t status = 0) {
+    Bytes e{0x3e, sub, status, handle, 0, 0, 1};
+    for (int i = sub == 1 ? 1 : 3; i; --i) e.insert(e.end(), address.begin(), address.end());
+    const Bytes rest{uint8_t(interval), uint8_t(interval >> 8), 4, 0, 0xf4, 1, 0};
+    e.insert(e.end(), rest.begin(), rest.end());
+    if (sub == 0x29) e.insert(e.end(), {0, 0, 0});
+    return e;
+  };
+  const auto update = [](uint8_t handle, uint16_t interval, uint8_t latency, uint8_t status = 0) {
+    return Bytes{0x3e, 3, status, handle, 0, uint8_t(interval), uint8_t(interval >> 8), latency, 0, 0xc8, 0};
+  };
+  const auto report = [](BtLinkWatch &w, uint64_t now, uint8_t handle, uint8_t flags = 0x20) {
+    const uint8_t p[] = {handle, flags, 7, 0, 3, 0, 4, 0, 0x1b, 9, 0};
+    w.onController(kH4Acl, p, sizeof p, now);
+  };
+
+  BtLinkWatch w;
+  CHECK(!w.publish(1) && text(w) == "le=0 voice=0 changes=0 | refused: none");
+  // The three forms of a connection, each with its numbers in its own place.
+  for (const uint8_t sub : {uint8_t(1), uint8_t(0x0a), uint8_t(0x29)}) {
+    BtLinkWatch one;
+    event(one, 50, connected(sub, 0x40, 12));
+    CHECK(text(one) == "le=1 voice=0 changes=1 | 040 15.00/4/5000@50 rx=0 | refused: none | 50 040 new 15.00/4/5000");
+  }
+  event(w, 1000, connected(0x0a, 0x40, 9));
+  CHECK(w.publish(1000) && !w.publish(5000));
+  event(w, 1001, connected(0x0a, 0x41, 24, 0x3e));   // failed: no link
+  CHECK(!w.publish(5000));
+  // Reports count, not the rest of one, and not another link's: a line a second while they come.
+  report(w, 1100, 0x40);
+  report(w, 1100, 0x40, 0x10);
+  report(w, 1100, 0x0b);
+  CHECK(w.publish(5001) && !w.publish(7000));
+  report(w, 7000, 0x40);
+  CHECK(w.publish(7000));
+  report(w, 7500, 0x40);
+  CHECK(!w.publish(7999) && w.publish(8000));
+  CHECK(text(w) == "le=1 voice=0 changes=1 | 040 11.25/4/5000@1000 rx=3 | refused: none | 1000 040 new 11.25/4/5000");
+  // A headset's voice link, then everyone who may ask for another interval, a change, and one that the pen did not take.
+  event(w, 9000, {0x2c, 0, 0x42, 0, 1,2,3,4,5,6, 2, 12, 4, 60, 0, 60, 0, 3});
+  const Bytes ask = command(0x2013, {0x40,0, 24,0, 40,0, 0,0, 0x2c,1, 0,0, 0,0});
+  w.onHost(kH4Command, ask.data() + 1, ask.size() - 1, 9100);
+  event(w, 9200, update(0x40, 40, 0));
+  event(w, 9300, {0x3e, 6, 0x40, 0, 6, 0, 12, 0, 0, 0, 0x2c, 1});
+  const uint8_t l2cap[] = {0x40, 0x20, 16, 0, 12, 0, 5, 0, 0x12, 7, 8, 0, 9, 0, 9, 0, 4, 0, 0x90, 1};
+  w.onController(kH4Acl, l2cap, sizeof l2cap, 9400);
+  event(w, 9500, update(0x40, 9, 4, 0x1a));
+  event(w, 9600, {5, 0, 0x42, 0, 0x13});
+  CHECK(text(w) == "le=1 voice=0 changes=8 | 040 50.00/0/2000@9200 rx=4 | refused: none | 1000 040 new 11.25/4/5000 | "
+                   "9000 042 voice 12+4 | 9100 040 mac asks 30.00-50.00/0/3000 | 9200 040 now 50.00/0/2000 | "
+                   "9300 040 peer asks 7.50-15.00/0/3000 | 9400 040 peer asks 11.25-11.25/4/4000 | 9500 040 kept, status 1a | "
+                   "9600 042 voice off 13");
+  // The priority: of which link, once for each time it changes.
+  w.priority(0x40, true, 9700);
+  w.priority(0x40, true, 9701);
+  w.priority(0x40, false, 9702);
+  CHECK(text(w).ends_with(" | 9700 040 priority up | 9702 040 priority down"));
+  event(w, 9800, {5, 0, 0x40, 0, 8});
+  CHECK(text(w).starts_with("le=0 voice=0 changes=11 | refused: none | ") && text(w).ends_with(" | 9800 040 gone 08"));
+  // A reset of the controller leaves no link; what was seen stays.
+  event(w, 9900, connected(1, 0x40, 6));
+  CHECK(text(w).starts_with("le=1 "));
+  event(w, 9901, {0x0e, 1, 3, 0x0c, 0});
+  CHECK(text(w).starts_with("le=0 voice=0 changes=12 | refused: none | "));
+  // Cut short anywhere, nothing is read past the end and nothing counts.
+  BtLinkWatch cut;
+  for (const Bytes &whole : {connected(1, 0x40, 12), connected(0x0a, 0x40, 12), update(0x40, 12, 0), Bytes{0x3e, 6, 0x40, 0, 6, 0, 12, 0, 0, 0, 0x2c, 1}})
+    for (size_t n = 2; n < whole.size() - (whole[0] == 0x3e && whole[1] != 3 && whole[1] != 6); ++n)
+      event(cut, 1, Bytes(whole.begin(), whole.begin() + long(n)));
+  CHECK(text(cut) == "le=0 voice=0 changes=0 | refused: none");
+
+  // The daemon's vendor commands through the endpoint: the answer is what it was, each is told once, and never a parameter.
+  Port p;
+  const auto refused = [&](uint16_t op, const Bytes &args) {
+    const uint32_t before = p.endpoint.unknown().count;
+    CHECK(p.send(command(op, args)).empty());
+    p.reply();
+    const StockH4::Unknown &u = p.endpoint.unknown();
+    return u.count != before && w.refusedCommand(u.opcode, u.first, u.second);
+  };
+  CHECK(refused(0xfdd0, {2,1,0x40,0,1,0,1,1}) && p.host == answer(0xfdd0, 1, 1, {2,1}));
+  CHECK(!refused(0xfdd0, {2,1,0x41,0,1,0,1,0}) && refused(0xfdd0, {2,3,0x40,0}) && refused(0xfd59, {0xa1,0xb2,0xc3}));
+  CHECK(!refused(0xfd59, {0xd4,0xe5,0xf6}));
+  CHECK(!refused(0xfc79, {}));   // one that is answered
+  CHECK(text(w).find(" | refused: fdd0.02.01 fdd0.02.03 fd59 | ") != std::string::npos);
+  // The longest line: every place full, and the newest change is still there.
+  for (uint8_t h = 0; h < 12; ++h) event(w, 1ull << 40, connected(1, uint8_t(0xe0 + h), 3200));
+  for (int i = 0; i < 1000; ++i) report(w, 1ull << 40, 0xe0);
+  for (unsigned i = 0; i < 60; ++i) w.refusedCommand(0xfdd0, uint8_t(i), 0xff);
+  const Bytes longest = command(0x2013, {0xff,0x0f, 0x80,0x0c, 0x80,0x0c, 0xf3,1, 0x80,0x0c, 0,0, 0,0});
+  for (uint64_t i = 0; i < 20; ++i) w.onHost(kH4Command, longest.data() + 1, longest.size() - 1, (1ull << 40) + i);
+  const std::string full = text(w);
+  CHECK(full.size() < BtLinkWatch::kLine - 1 && full.ends_with("| 1099511627795 fff mac asks 4000.00-4000.00/499/32000"));
+  CHECK(full.starts_with("le=8 ") && full.find(" ... |") != std::string::npos);
+  std::printf("linkWatch: the longest line is %zu of %zu bytes\n", full.size(), BtLinkWatch::kLine);
+}
+
 int main()
 {
   toggles();
@@ -1149,5 +1262,6 @@ int main()
   madv();
   workerSleep();
   audioWatch();
-  std::puts("stock_h4_host: 14 groups passed");
+  linkWatch();
+  std::puts("stock_h4_host: 15 groups passed");
 }

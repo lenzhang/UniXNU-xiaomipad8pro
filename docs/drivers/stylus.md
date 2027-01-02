@@ -97,10 +97,11 @@ branch for the model of the pen. So it is here now, and a stroke ends at the las
 - **Not seen yet**: this byte from a real Focus Pen M80p on our driver. That it means the same there is what stock's code says; `marks=` shows it.
 - **Not taken**: stock also learns the signal of a very light contact and draws such a stroke although the byte still says hover (`stylus_hover_report_pressure_en`).
 - **The rate of the force.** A user measured about 110 forces a second in good times and 60 to 65 in bad ones, until the pen was connected anew (#60).
-  The pen sends at most one report at each event of its radio link, and 15 ms between events makes 66.7 a second; that the link changed to 15 ms is
-  likely and not proven. HyperOS asks for the fast interval only while it updates the pen's firmware. macOS opens the link with 7.5 to 15 ms or 10 to
+  A later lesson had two reports every 15 ms in good times, and batches of 4 to 7 with 110 to 180 ms between them while a headset's voice
+  link was open. So 15 ms alone is not slow. Whether the link's timing changes or the voice takes its turns is open:
+  `machdep.piano_bt_links` tells ([bluetooth.md](bluetooth.md#the-pens-reports-come-slower-during-a-voice-call-w-660-github-60-2027-01-03), `W-660`). HyperOS asks for the fast interval only while it updates the pen's firmware. macOS opens the link with 7.5 to 15 ms or 10 to
   30 ms, and may change it later (both read from macOS 27.2's `bluetoothd`). We ask for nothing: a slow link now costs changes of width and no stroke, and
-  `force_steps=` says which interval it was.
+  `force_steps=` says how the reports came.
 
 `sysctl machdep.piano_touch_pen` is the driver's word on the pen:
 

@@ -727,6 +727,26 @@ static int bt_audio_link_sysctl SYSCTL_HANDLER_ARGS
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
+/* How often each LE link may talk and what changed it (qbt_transport_set_links), read-only. now-ms: the clock of its times. */
+static char bt_links_line[QBT_LINKS_LINE];
+void qbt_transport_set_links(const char *line)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    strlcpy(bt_links_line, line ? line : "", sizeof bt_links_line);
+    lck_mtx_unlock(&bt_tty_lock);
+}
+static int bt_links_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp,arg1,arg2)
+    char line[sizeof bt_links_line + 32];
+    if (req->newptr) return EPERM;
+    int n = snprintf(line, sizeof line, "now-ms=%llu ", (unsigned long long)qbt_bt_uptime_ms());
+    lck_mtx_lock(&bt_tty_lock);
+    strlcpy(line + n, bt_links_line[0] ? bt_links_line : "le=0 voice=0", sizeof line - (size_t)n);
+    lck_mtx_unlock(&bt_tty_lock);
+    return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
 /* The last park of the controller. Root writes 1: one more, without a system sleep. 2: the power is cut instead, as after a sleep without
  * an answer. Only with a running controller and an open file, so
  * that no request waits for a later one. */
@@ -792,7 +812,7 @@ static int bt_nvm_sysctl SYSCTL_HANDLER_ARGS
  * non-permanent, versioned OIDs at run time and unregister them on stop. */
 SYSCTL_DECL(_machdep);
 static struct sysctl_oid bt_boot_oid,bt_firmware_oid,bt_power_on_oid,bt_uptime_oid,bt_baseline_oid;
-static struct sysctl_oid bt_nvm_bid_oid,bt_nvm_oid,bt_scotypes_oid,bt_wbs_oid,bt_poll_backoff_oid,bt_poll_state_oid,bt_audio_link_oid,bt_park_test_oid;
+static struct sysctl_oid bt_nvm_bid_oid,bt_nvm_oid,bt_scotypes_oid,bt_wbs_oid,bt_poll_backoff_oid,bt_poll_state_oid,bt_audio_link_oid,bt_links_oid,bt_park_test_oid;
 static bool bt_sysctls_registered;
 static void bt_tty_register_oid(struct sysctl_oid *oid,const char *name,unsigned type,
                                sysctl_handler_t handler,const char *format,const char *description)
@@ -817,6 +837,7 @@ void qbt_transport_unregister_sysctls(void)
     if(!bt_sysctls_registered)return;
     /* Unregistration waits for active handlers; do not hold bt_tty_lock. */
     sysctl_unregister_oid(&bt_park_test_oid);
+    sysctl_unregister_oid(&bt_links_oid);
     sysctl_unregister_oid(&bt_audio_link_oid);
     sysctl_unregister_oid(&bt_poll_state_oid);
     sysctl_unregister_oid(&bt_poll_backoff_oid);
@@ -867,6 +888,8 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
                         "BT worker poll counters: max, current interval, wake-ups/s, backoff and reset transitions, kicks, links");
     bt_tty_register_oid(&bt_audio_link_oid, "piano_bt_audio_link", CTLTYPE_STRING, bt_audio_link_sysctl, "A",
                         "A headset's stream: packets lost in the air and the longest gaps on the way there, in ms (no address)");
+    bt_tty_register_oid(&bt_links_oid, "piano_bt_links", CTLTYPE_STRING, bt_links_sysctl, "A",
+                        "The LE links: interval, latency and timeout in ms, the last changes, the vendor commands refused (no address)");
     bt_tty_register_oid(&bt_park_test_oid, "piano_bt_park_test", CTLTYPE_STRING|CTLFLAG_WR, bt_park_test_sysctl, "A",
                         "The controller's last sleep; root writes 1 to park and resume it without a system sleep, 2 to cut its power");
     if(qbt_bt_trace_enabled)

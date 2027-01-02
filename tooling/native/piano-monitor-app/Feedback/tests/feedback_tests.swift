@@ -68,6 +68,8 @@ let kPenHid = "hid: vid=0x0022 pid=0x5081 kind=\"Focus Pen Pro (P81c)\" driver_t
   "018506150026ff00750895148102c005010906a10185020507194b296e154b256e750895018100c00957a101850515002600407510950409578106150025ff7508950609578106c0"
 /// Its line on the charger. The address is never in it, only whether one was read.
 let kPenDock = "2026-12-31T20:00:01.000+0800 [1] dock: driver=1 phase=stopped docked=1 attached=0 address=none stop=bus error=-6 chip_answer_ms=none supply_errors=0 bus_errors=4"
+/// The driver's word on the Bluetooth links (package/PianoBluetooth/BtLinkWatch.h, W-660): made up.
+let kBtLinks = "now-ms=7450123 le=1 voice=1 changes=5 | 040 15.00/0/3000@7100345 rx=48211 | refused: fdd0.02.01 fdd0.02.03 fc57 | 7100340 040 new 30.00/4/5000 | 7100345 040 now 15.00/0/3000 | 7320111 042 voice 12+4 | 7320500 040 mac asks 11.25-15.00/0/3000 | 7320650 040 kept, status 1a"
 let kPenState = "connected=1 model=3 scan=3 allowed=1 service=1 scan_failed=0 r0=0 r1=0 r2=4 r5=812 force_refused=0 force_hardest=16383 force_gap_ms=71 penframes=640 kind=\"Focus Pen Pro (P81c)\""
 
 @main
@@ -287,6 +289,7 @@ struct FeedbackTests {
     let start = await withCheckedContinuation { (done: CheckedContinuation<Date, Never>) in recorder.startRepro { done.resume(returning: $0) } }
     tablet["machdep.piano_gpu_recovery"] = "recoveries 2 replays 0"
     tablet["machdep.piano_touch_pen"] = kPenState
+    tablet["machdep.piano_bt_links"] = kBtLinks
     for (file, proc) in [("PianoTouchKeyboard-01.ips", "PianoTouchKeyboard"), ("renamed.ips", "SCIM")] {
       try makeIps(proc: proc, type: "EXC_CRASH", signal: "SIGABRT", image: proc, symbol: "privateInput")
         .write(to: sources.reports[0].appendingPathComponent(file), atomically: true, encoding: .utf8)
@@ -341,6 +344,7 @@ struct FeedbackTests {
     check(files["pen-pair.txt"]!.hasPrefix(kPenHid + "\n" + kPenDock + "\n2026-12-31T20:00:00.000+0800 [1] end: result=no-pen"), "the connected pen's identity and report map, whole, then its pairings: \(files["pen-pair.txt"]!)")
     check(files["gpu-pipelines.txt"] == kPipelines + "\n", "the render pipelines WindowServer could not compile")
     check(files["sysctls.txt"]!.contains(kPenState), "what the pen sent and the panel saw")
+    check(files["sysctls.txt"]!.contains(kBtLinks), "how often the pen's link may talk, whole")
     check(files["sysctls.txt"]!.contains(kCoverAuthState), "the cover's authentication state is in the bundle, whole")
     check(PianoLogRecorder.logPredicate.contains("/Input Methods/"), "exclude third-party input method processes")
     // W-510: the display drivers' lines, without the two lines per frame that would fill a recording's log.
