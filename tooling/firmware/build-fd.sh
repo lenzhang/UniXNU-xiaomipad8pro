@@ -13,7 +13,10 @@
 #   PIANO_PRIVATE_FD_DIR=/absolute/path           Override the default out/fd/private-picker location.
 #   PIANO_SPLASH_LOGO=/absolute/path/logo.png     Another start picture than firmware/start-picture/avatar.png.
 #   PIANO_EFI_MAP_AUDIT_FD=1             Include the opt-in EFI map recorder for RAM qualification.
+# The same sources at the same place give the same bytes. The compiler writes the paths of the checkouts into the FD, so a release's is built
+# below a folder that names neither a user nor a drive (docs/maintenance-release.md).
 set -euo pipefail
+export PYTHONHASHSEED=0   # EDK II writes PcdDxe's flags in the order of a Python set
 D=$(cd "$(dirname "$0")/../.." && pwd)
 R=${UNIXNU_RESEARCH:-$D/unixnu-research}
 M=$R/Mu-Silicium-piano

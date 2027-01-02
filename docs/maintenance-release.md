@@ -119,6 +119,10 @@ tooling/release/pack-maint-release.py --dist DIST \
   --live out/userland/live --inputs WORK/inputs --work WORK/installer
 ```
 
+The FD has the paths of its checkouts in it (`__FILE__`, the names of the `.pdb` files). For a release, put this repository's files and the
+checkouts below a folder that names neither a user nor a drive, such as `/private/tmp/piano-fd`, and build there; `build-release` stops at an
+`uefi.own.bin` that names them. The same sources at the same place give the same bytes.
+
 [pack-maint-release.py](../tooling/release/pack-maint-release.py) takes the steps `products`, `setup`, `installer` and `check` by name, for
 parts made on different computers. `installer` needs Docker, about 14 GB of memory and the network; it took under two minutes with its
 inputs in place. `DIST` must be outside the repository, which holds no built files. Kexts and kernel must come from the same build.
