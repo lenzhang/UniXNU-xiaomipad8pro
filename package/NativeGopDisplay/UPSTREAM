@@ -98,3 +98,9 @@ BSD-2-Clause-Patent, drivers/common/include/SurfacePixels.h (commits e6e7ef40, d
 that both the Metal driver and the display evaluate, the two structures and the UBWC 5.0 sizes. Changed for Piano: only a
 desktop's one-plane '&BGA' frame at offset 0 is compressed (the panel's size and, since 2027-01-01, the scaled modes' where the tiles fit
 in the surface), everything else keeps IOSurface's rows. PianoDpu and Direct include it here.
+
+dd60138e6fbde25e825d571fc9ac025e94c5ed41 drivers/soc/display/NativeGopDisplay/GopCompose.h, tests/gop_host.cpp (2026-12-31, yzddmr6/
+onepluspad-2pro-macos, BSD-2-Clause-Patent) -> GopCompose.h (the formats of a full-screen layer, convertPixels, plainFormat) and
+tests/gop_host.cpp (testPixels). Not taken: the DPU and 2D-engine programs for the 10-bit formats. The idea of b308b130d51a52f3412a
+(a frame on a part of the panel) is done on the CPU path here: GopLayerRoles.h placementOf, GopScale.h Stretch, new code.
+SPDX-License-Identifier: BSD-2-Clause-Patent

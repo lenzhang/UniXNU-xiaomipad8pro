@@ -179,6 +179,45 @@ static void pointerDuringComposition(Pointer &pointer)
         }
 }
 
+// An application's full-screen frame of another shape than the panel: all of it on its part of the panel, black around it.
+static void lookPlaced(const NativeGopDisplay &d, const char *what, gopcompose::Placement p, Tip tip)
+{
+    for (int32_t y : {0, int32_t(p.y) - 1, int32_t(p.y), p.y + p.h / 3, p.y + p.h - 1, p.y + p.h, kHeight - 1})
+        for (int32_t x : {0, int32_t(p.x) - 1, int32_t(p.x), p.x + p.w / 3, p.x + p.w - 1, p.x + p.w, kWidth - 1}) {
+            if (x < 0 || y < 0 || x >= kWidth || y >= kHeight || (std::abs(x - tip.x) < 70 && std::abs(y - tip.y) < 70)) continue;
+            const bool inside = x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h;
+            const uint32_t shown = d.screen(x, y), wanted = inside ? ramp(uint32_t(x - p.x), uint32_t(y - p.y), p.w, p.h) & 0xffffffu : 0;
+            CHECK(near(shown, wanted), "%s at (%d, %d): %06x, not %06x", what, x, y, shown, wanted);
+        }
+    if (tip.x >= 0) CHECK(d.screen(tip.x, tip.y) == 0xffffffu, "%s: no pointer", what);
+}
+static void placedFrames(Pointer &pointer)
+{
+    const struct { uint32_t width, height; gopcompose::Placement at; } frames[] = {
+        {1600, 1200, {176, 0, 2848, 2136}}, {1920, 1080, {0, 168, 3200, 1800}}, {1280, 720, {960, 708, 1280, 720}},
+        {3840, 2160, {0, 168, 3200, 1800}}};
+    for (const auto &f : frames)
+        for (bool stretchedBefore : {false, true}) {
+            Desktop frame(f.width, f.height), desktop(stretchedBefore ? 2400 : 2560, stretchedBefore ? 1602 : 1708);
+            std::memset(splash.data(), 0x55, splash.size());
+            NativeGopDisplay d;
+            d.fGpuPresenterActive = true;   // the GPU's copy is one to one
+            if (stretchedBefore) run(d, job(desktop, nullptr, {}));
+            const auto placed = [&](Tip tip, bool cursorOnly) {
+                auto j = job(frame, &pointer, tip, cursorOnly);
+                j.scaledWidth = j.scaledHeight = 0;
+                j.placed = f.at;
+                return j;
+            };
+            run(d, placed({1500, 1000}, false));
+            lookPlaced(d, "a frame on a part of the panel", f.at, {1500, 1000});
+            run(d, placed({1700, 900}, true));
+            lookPlaced(d, "its pointer moved", f.at, {1700, 900});
+            run(d, job(desktop, nullptr, {}));
+            look(d, "the desktop after it", desktop, {});
+        }
+}
+
 int main()
 {
     faulted("a whole frame", 7, 7, {}, nullptr, true, true, 1);
@@ -190,6 +229,7 @@ int main()
 
     Pointer pointer;
     pointerDuringComposition(pointer);
+    placedFrames(pointer);
     // An off-centre crop stretches independently of the backing resolution.
     for (bool hardware : {true, false}) {
         Desktop desktop(2400, 1602);

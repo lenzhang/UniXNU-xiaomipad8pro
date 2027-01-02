@@ -4,7 +4,7 @@
 // A desktop of another size than the panel, stretched to it by the CPU: what the copy path draws when the DPU's scaler does not take
 // that size (GopDirectScanout.h scaledBase). The integer bilinear rows are yzddmr6/onepluspad-2pro-macos 8ba1bacd308c,
 // drivers/soc/display/NativeGopDisplay/GopScale.h (LICENSE.GopScale, NOTICE, UPSTREAM). Changed here: the whole source to the whole
-// panel only, and one workspace per band worker.
+// panel or one part of it, and one workspace per band worker.
 #pragma once
 #include "GopCompose.h"
 
@@ -94,19 +94,26 @@ class Stretch {
  public:
   static size_t bytes(uint32_t sourceWidth, uint32_t width) { return size_t(sourceWidth) * 16 + size_t(width) * sizeof(Axis); }
 
-  void init(uint8_t *workspace, const RowSource &source, uint32_t width, uint32_t height)
+  void init(uint8_t *workspace, const RowSource &source, uint32_t width, uint32_t height, gopcompose::Placement placement = {})
   {
+    place = placement.empty() ? gopcompose::Placement{0, 0, uint16_t(width), uint16_t(height)} : placement;
     raw = workspace;
     row[0] = reinterpret_cast<uint32_t *>(workspace + size_t(source.width) * 8);
     row[1] = row[0] + source.width;
     xmap = reinterpret_cast<Axis *>(row[1] + source.width);
-    panelHeight = height;
-    for (uint32_t x = 0; x < width; ++x) xmap[x] = axis(x, width, source.width);
+    for (uint32_t x = 0; x < place.w; ++x) xmap[x] = axis(x, place.w, source.width);
   }
-  // Panel row y, [x0, x1), opaque.
+  // Panel row y, [x0, x1), opaque: black outside the frame's place.
   void draw(uint32_t *out, uint32_t y, uint32_t x0, uint32_t x1, const RowSource &source, const Tables &tables)
   {
-    const Axis v = axis(y, panelHeight, source.height);
+    const uint32_t from = uint32_t(gopcompose::max64(x0, place.x)), to = uint32_t(gopcompose::min64(x1, int64_t(place.x) + place.w));
+    if (y < place.y || y - place.y >= place.h || from >= to) {
+      for (uint32_t x = x0; x < x1; ++x) out[x] = gopcompose::kBlack;
+      return;
+    }
+    for (uint32_t x = x0; x < from; ++x) out[x] = gopcompose::kBlack;
+    for (uint32_t x = to; x < x1; ++x) out[x] = gopcompose::kBlack;
+    const Axis v = axis(y - place.y, place.h, source.height);
     if (held[0] != v.lo && held[1] == v.lo) {
       uint32_t *const p = row[0];
       row[0] = row[1];
@@ -117,8 +124,8 @@ class Stretch {
     load(0, v.lo, source, tables);
     if (v.hi != v.lo) load(1, v.hi, source, tables);
     const uint32_t *const a = row[0], *const b = v.hi != v.lo ? row[1] : row[0];
-    for (uint32_t x = x0; x < x1; ++x) {
-      const Axis h = xmap[x];
+    for (uint32_t x = from; x < to; ++x) {
+      const Axis h = xmap[x - place.x];
       out[x] = lerp(lerp(a[h.lo], a[h.hi], h.weight), lerp(b[h.lo], b[h.hi], h.weight), v.weight);
     }
   }
@@ -134,7 +141,8 @@ class Stretch {
   uint8_t *raw = nullptr;
   uint32_t *row[2] = {};
   Axis *xmap = nullptr;
-  uint32_t held[2] = {UINT32_MAX, UINT32_MAX}, panelHeight = 0;
+  uint32_t held[2] = {UINT32_MAX, UINT32_MAX};
+  gopcompose::Placement place;
 };
 
 }  // namespace gopscale

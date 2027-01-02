@@ -742,6 +742,16 @@ a window the same picture stays in the desktop. What decides, read from QuartzCo
 every such layer is refused (reason 0x22), RGB and NV12, and WindowServer draws it into the desktop on the GPU. A layer that has the
 screen to itself can be handed over in both cases.
 
+**What such a full-screen layer may be (`W-654`, pending tablet verification).** `detachable_layer_impl` takes the format from a list
+of its own ('BGRA', 'l10r', 'w30r', 'w40a', 'RGhA', 'L565') and has no property by which a display could refuse one (read by
+yzddmr6/onepluspad-2pro-macos dd60138e). All of them and their one-plane compressed spellings with plain rows are desktops here
+(`GopCompose.h` `baseFormat`, `plainFormat`); the DPU and its scaler are still given 8-bit BGRA only, so the CPU composes the others. A
+layer in slot 0 whose destination is a part of the panel (an application whose frames have another shape) is `SlotKind::placed`: it is
+the picture while no slot has a desktop, its destination goes along as `Placement`, and the CPU stretches it there with black around
+(`GopScale.h` `Stretch`). Both were `SlotKind::other` before, which is a black screen. Not covered: a cropped source, a destination past
+the panel's edges, the external display (the 2D engine draws its frames and reads 8-bit BGRA), and the DPU drawing such a frame itself,
+as OnePlus' b308b130 does; a game in such a mode costs one CPU copy a frame.
+
 The pointer does not need the bit: each pointer path in QuartzCore that reads it asks `dedicated_cursor_plane` first (read from the
 binary, **not yet seen on a tablet with 1**). Before GPLite was published, 1 did cost the pointer its layer (r4/r5 `plane_swaps=0`).
 

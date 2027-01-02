@@ -147,7 +147,7 @@ static void testPixels()
   static Tables t;
   t.init();
   CHECK(t.xr10[384] == 0 && t.xr10[383] == 0 && t.xr10[894] == 255 && t.xr10[1023] == 255 && t.xr10[639] == 127);
-  // the three base formats
+  // the base formats
   uint32_t bgra[4] = {0x80112233, 0xffaabbcc, 0, 0xff000000}, out[4];
   convertSpan(kFormatBGRA, bgra, out, 4, t);
   CHECK(!memcmp(out, bgra, sizeof(out)));
@@ -162,8 +162,35 @@ static void testPixels()
   convertSpan(kFormatRGhA, rgha, out, 2, t);
   CHECK(out[0] == (0xff000000u | 255u << 16 | uint32_t(t.half[0x3800 >> 2]) << 8 | 0));
   CHECK(out[1] == (0xff000000u | uint32_t(t.half[0x2e66 >> 2]) << 16 | 255u << 8 | 0));
-  CHECK(baseFormat(kFormatBGRA) && baseFormat(kFormatRGhA) && baseFormat(kFormatB3A8) && !baseFormat('420v'));
-  CHECK(bytesPerPixel(kFormatRGhA) == 8 && bytesPerPixel(kFormatBGRA) == 4 && bytesPerPixel(kFormatB3A8) == 4);
+  // Every one: the primaries, white and black, whatever the alpha, as a whole row over a cursor's, converted where it was read.
+  const uint32_t want[5] = {0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff, 0xff000000};
+  const auto shows = [&](uint32_t format, const auto &pixels) {
+    uint32_t line[6] = {1, 1, 1, 1, 1, 1};
+    alignas(8) uint8_t scratch[6 * 8];
+    const RowSource base{reinterpret_cast<const uint8_t *>(&pixels), sizeof pixels, 5, 1, format};
+    CHECK(baseFormat(format) && bytesPerPixel(format) == sizeof pixels[0]);
+    const uint32_t count = readBaseSpan(line, scratch, 0, 0, 6, &base);
+    convertBaseSpan(line, scratch, 0, 6, count, &base, t);
+    CHECK(count == 5 && !memcmp(line, want, sizeof want) && line[5] == kBlack);
+  };
+  constexpr uint32_t top = 1023, lo = 384, hi = 894;
+  const uint32_t l10r[5] = {top << 20, top << 10, top, 0xffffffff, 3u << 30};
+  const uint32_t w30r[5] = {hi << 20 | lo << 10 | lo, lo << 20 | hi << 10 | lo, lo << 20 | lo << 10 | hi, 0xffffffff, 0};
+  const auto words = [](uint64_t b, uint64_t g, uint64_t r) {return 1023ull << 54 | r << 38 | g << 22 | b << 6;};
+  const uint64_t w40a[5] = {words(lo, lo, hi), words(lo, hi, lo), words(hi, lo, lo), words(hi, top, hi), words(0, lo, lo)};
+  const uint64_t halves4[5] = {0x3c00, 0x3c00ull << 16, 0x3c00ull << 32, 0x3c003c003c00, 0};
+  const uint16_t l565[5] = {31 << 11, 63 << 5, 31, 0xffff, 0};
+  shows(kFormatBGRA, want);
+  shows(kFormatB3A8, w30r);
+  shows(kFormatL10R, l10r);
+  shows(kFormatW30R, w30r);
+  shows(kFormatW40A, w40a);
+  shows(kFormatRGhA, halves4);
+  shows(kFormatL565, l565);
+  uint32_t grey = 512u << 20 | 512u << 10 | 512u;
+  convertSpan(kFormatL10R, &grey, &grey, 1, t);
+  CHECK(grey == 0xff808080);
+  CHECK(!baseFormat('420v'));
 }
 
 // --------------------------------------------------------------------------------------------------------------------- overlay

@@ -95,6 +95,56 @@ static void testSwap()
   std::puts("GopLayerRoles video: the swap keeps the desktop on layer 0, the video on its pass-through slot, the cursor on 1");
 }
 
+// An application's full-screen frame on a part of the panel: the desktop while it is alone, behind any desktop otherwise.
+static void testPlaced()
+{
+  const Rect all{0, 0, 1600, 1200}, middle{176, 0, 2848, 2136};
+  for (uint32_t format : {kFormatBGRA, kFormatBGRALossless, kFormatL10R, kFormatW30R, kFormatW40A, kFormatL565, kFormatRGhA, uint32_t('&w4a')})
+    CHECK((placementOf(format, 1600, 1200, all, middle, kW, kH) == Placement{176, 0, 2848, 2136}));
+  CHECK(placementOf(kFormat420v, 1600, 1200, all, middle, kW, kH).empty());
+  CHECK(placementOf(kFormatBGRA, 1600, 1200, {0, 0, 1600, 1199}, middle, kW, kH).empty());   // a crop
+  CHECK(placementOf(kFormatBGRA, 1600, 1200, {1, 0, 1599, 1200}, middle, kW, kH).empty());
+  CHECK(placementOf(kFormatBGRA, 1600, 1200, all, {400, 0, 2848, 2136}, kW, kH).empty());    // past the panel's edge
+  CHECK(placementOf(kFormatBGRA, 1600, 1200, all, {-1, 0, 2848, 2136}, kW, kH).empty());
+  CHECK(placementOf(kFormatBGRA, 1600, 1200, all, none, kW, kH).empty());
+
+  const int frame = 0, frame2 = 0, desktop = 0, desktop2 = 0;
+  const Placement at{176, 0, 2848, 2136};
+  LayerRoles roles;
+  Pipeline pipe;
+  LayerChange change;
+  SwapLayers in;
+  const auto swap = [&](uint32_t mask, const void *zero, SlotKind kind0, const void *one, Placement placed = {}) {
+    in = {};
+    in.mask = mask;
+    in.surface[0] = zero;
+    in.surface[1] = one;
+    in.placed = placed;
+    const SlotKind kinds[kLayers] = {zero ? kind0 : SlotKind::none, one ? SlotKind::base : SlotKind::none};
+    return pipe.swapJob(roles.resolve(in, kinds, &pipe.layers), false, 0, true, &change);
+  };
+  swap(1, &desktop, SlotKind::base, nullptr);
+  Job job = swap(1, &frame, SlotKind::placed, nullptr, at);
+  CHECK(job.kind == Job::kFull && job.frameAll && job.base == &frame && job.placed == at && !job.scaledWidth);
+  job = swap(0, nullptr, SlotKind::none, nullptr);
+  CHECK(pipe.layers.surface[0] == &frame && pipe.layers.placed == at);
+  job = swap(1, &frame2, SlotKind::placed, nullptr, at);
+  CHECK(job.base == &frame2 && job.placed == at);
+  Job refresh;
+  CHECK(pipe.forcedRefreshJob(&refresh) && refresh.placed == at);
+  // A desktop on the slot beside it takes its place, and nothing of its geometry stays.
+  job = swap(2, nullptr, SlotKind::none, &desktop2);
+  CHECK(job.base == &desktop2 && job.placed.empty() && roles.baseSlot == 1);
+  job = swap(1, &frame, SlotKind::placed, nullptr, at);
+  CHECK(pipe.layers.surface[0] == &desktop2 && pipe.layers.placed.empty());
+  // Back in one swap: the desktop's slot is cleared and the frame is part of it.
+  job = swap(3, &frame, SlotKind::placed, nullptr, at);
+  CHECK(job.base == &frame && job.placed == at && roles.baseSlot == 0);
+  job = swap(1, &desktop, SlotKind::base, nullptr);
+  CHECK(job.base == &desktop && job.placed.empty());
+  std::puts("GopLayerRoles: a full-screen frame on a part of the panel is the desktop while no other is there");
+}
+
 static void testJobs()
 {
   // The colour log moved to SwapState, leaving space for the cursor snapshots.
@@ -165,6 +215,7 @@ static void testJobs()
 
 int main()
 {
+  testPlaced();
   testJobs();
   testKinds();
   testCapability();

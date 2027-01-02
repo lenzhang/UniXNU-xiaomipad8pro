@@ -319,9 +319,9 @@ constexpr void placeLossless(Surface &s, uint32_t compressionType, uint64_t surf
 constexpr Layout packedRgbLayout(Layout layout, const Surface &s)
 {
   if (s.ubwc.compressed()) return Layout::compressed;
-  if (layout == Layout::compressed && s.fourcc == gopcompose::kFormatBGRALossless && s.planes == 1 &&
-      s.bytesPerElement == 4 && s.width &&
-      gopcompose::surfaceRowsFit(s.allocation, s.offset, s.rowBytes, uint64_t(s.width) * 4, s.height))
+  if (layout == Layout::compressed && gopcompose::plainFormat(s.fourcc) != s.fourcc && s.planes == 1 &&
+      s.bytesPerElement == gopcompose::bytesPerPixel(gopcompose::plainFormat(s.fourcc)) && s.width &&
+      gopcompose::surfaceRowsFit(s.allocation, s.offset, s.rowBytes, uint64_t(s.width) * s.bytesPerElement, s.height))
     return Layout::linear;
   return layout;
 }

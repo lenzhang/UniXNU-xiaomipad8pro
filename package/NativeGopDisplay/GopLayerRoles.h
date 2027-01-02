@@ -16,13 +16,13 @@
 
 namespace gopcompose {
 
-enum class SlotKind : uint8_t { none = 0, base = 1, cursor = 2, other = 3, video = 4 };
+enum class SlotKind : uint8_t { none = 0, base = 1, cursor = 2, other = 3, video = 4, placed = 5 };
 
 // A panel-sized RGB surface takes the desktop role in any slot. BGRA
 // glyphs can also arrive in another slot at the hardware cursor size.
 inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_t height, uint64_t panelWidth, uint64_t panelHeight)
 {
-  const bool rgb = baseFormat(format) || format == kFormatBGRALossless;
+  const bool rgb = baseFormat(plainFormat(format));
   if (rgb && width == panelWidth && height == panelHeight) return SlotKind::base;
   if (format == kFormatBGRA && width && height &&
       ((width <= kPianoDpuCursorMaxDim && height <= kPianoDpuCursorMaxDim) || (slot == 1 && width <= 16384 && height <= 16384)))
@@ -48,12 +48,25 @@ inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_
   // Keep cursor-sized BGRA surfaces in their role even with stale rectangles.
   if (yuv && slot == 0 && coversPanel(destination, panelWidth, panelHeight) &&
       (width > kPianoDpuCursorMaxDim || height > kPianoDpuCursorMaxDim) &&
-      (baseFormat(format) || format == kFormatBGRALossless))
+      baseFormat(plainFormat(format)))
     return SlotKind::base;
   if (yuv && kind == SlotKind::other && (format == kFormat420v || format == kFormat420f) &&
       slot >= kFirstPassThroughSlot && !destination.empty())
     return SlotKind::video;
   return kind;
+}
+
+// Where slot 0's layer goes when it is an application's full-screen frame of another shape than the panel: all of its pixels on a part
+// of the panel, black around it. WindowServer hands such a frame on as it is, with no desktop beside it. Empty: not such a frame.
+inline Placement placementOf(uint32_t format, uint64_t width, uint64_t height, const Rect &source, const Rect &destination,
+                             uint64_t panelWidth, uint64_t panelHeight)
+{
+  const Rect &d = destination;
+  if (!baseFormat(plainFormat(format)) || source.x || source.y || source.empty() || uint64_t(source.w) != width ||
+      uint64_t(source.h) != height || d.empty() || d.x < 0 || d.y < 0 || d.right() > int64_t(panelWidth) ||
+      d.bottom() > int64_t(panelHeight) || panelWidth > UINT16_MAX || panelHeight > UINT16_MAX)
+    return {};
+  return {uint16_t(d.x), uint16_t(d.y), uint16_t(d.w), uint16_t(d.h)};
 }
 
 // Packed formats have no compositor. The two-plane path is available at registration.
@@ -151,6 +164,8 @@ struct LayerRoles {
     else
       for (unsigned i = 0; i < kLayers && pick == kNoSlot; ++i)
         if (role(i) == SlotKind::base) pick = i;
+    // A frame on a part of the panel is shown while no slot has a desktop, from the swap that brings it.
+    if (pick == kNoSlot && role(0) == SlotKind::placed && ((in.mask & 1) || !baseSlot)) pick = 0;
     if (pick != kNoSlot) {
       const bool moved = pick != baseSlot;
       const void *surface = nullptr;
@@ -165,6 +180,7 @@ struct LayerRoles {
           out.dirty = in.dirty;
           out.scaledWidth = in.scaledWidth;
           out.scaledHeight = in.scaledHeight;
+          out.placed = in.placed;
         }   // else: a promoted/pending frame has no slot-0 damage or scaler geometry: compose it whole
       }
       baseSlot = uint8_t(pick);

@@ -695,8 +695,8 @@ private:
     static int shotDecode(void *, OSObject *, OSObject *, const PianoDpuCompressed &);
     static int shotRead(void *, const OSObject *, IOMemoryMap *, uint64_t, uint32_t);
     int shotCheckLocked(uint64_t epoch) const;
-    gopcompose::Tables *fTables;   // the 'RGhA' and 'b3a8' conversions, made with the row buffers
-    uint8_t *fRow;            // one source row ('RGhA': 8 bytes a pixel)
+    gopcompose::Tables *fTables;   // of the conversions, made with the row buffers
+    uint8_t *fRow;            // one source row (at most 8 bytes a pixel)
     uint32_t *fLine;          // one composed row, written to the scanout at once (it is write-combined)
     uint32_t *fOverlayRow;    // the cursor's part of a row
     uint64_t fRowBytes;
@@ -4936,6 +4936,14 @@ void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
                 const uint32_t format = ioSurfacePixelFormat(surface);
                 kinds[i] = gopcompose::slotKind(i, format, ioSurfaceWidth(surface), ioSurfaceHeight(surface), fVideo.v_width,
                                                 fVideo.v_height, !fExternal, layers.destination[i]);
+                if (!i && !fExternal && !fPhysical && kinds[0] == gopcompose::SlotKind::other) {
+                    Rect source;
+                    memcpy(&source, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerSourceRect, sizeof source);
+                    layers.placed = gopcompose::placementOf(format, ioSurfaceWidth(surface), ioSurfaceHeight(surface), source,
+                                                            layers.destination[0], fVideo.v_width, fVideo.v_height);
+                    if (!layers.placed.empty())
+                        kinds[0] = gopcompose::SlotKind::placed;
+                }
             }
         }
     bool cursorSwap = layers.surface[1] != nullptr;
@@ -4947,12 +4955,16 @@ void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
     if (!fScaleWatching && fFlipMode && fCursorMode && cursorSwap && cursorPlaneEnabled())
         watchPresentation(); // receive DMA4 handoff and retirement notifications
     fSequence.next(swapID);
-    if ((layers.mask & 1) && layers.surface[0] && (!roleMapped || kinds[0] == gopcompose::SlotKind::base)) {   // a new desktop frame
+    if ((layers.mask & 1) && layers.surface[0] &&
+        (!roleMapped || kinds[0] == gopcompose::SlotKind::base || kinds[0] == gopcompose::SlotKind::placed)) {   // a new desktop frame
         uint32_t dirty[4];
         memcpy(dirty, reinterpret_cast<const uint8_t *>(swap) + kSwapDirtyRegion, sizeof(dirty));
         [&]() __attribute__((noinline)) {
             const bool valid = at<uint8_t>(swap, kSwapDirtyValid) & 1;
             layers.dirty = gopcompose::dirtyRegion(valid, dirty, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+            // Its region is in its own pixels, and the frame after it has another place.
+            if (!layers.placed.empty() || !fPipe.layers.placed.empty())
+                layers.dirty.known = false;
             fPeriodFrames++;
             if (layers.dirty.known) {
                 fDirtyFrames++;
@@ -4961,7 +4973,7 @@ void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
             // Another size, format or row length than the frame before (a display mode change): its region is about another picture.
             IOSurface *frame = static_cast<IOSurface *>(const_cast<void *>(layers.surface[0]));
             const uint32_t format = ioSurfacePixelFormat(frame), planes = ioSurfacePlaneCount(frame);
-            const bool plane0 = planes && (gopcompose::baseFormat(format) || format == gopcompose::kFormatBGRALossless);
+            const bool plane0 = planes && gopcompose::baseFormat(gopcompose::plainFormat(format));
             const gopcompose::FrameLayout shape{ioSurfaceWidth(frame), ioSurfaceHeight(frame),
                 plane0 ? ioSurfacePlaneBytesPerRow(frame, 0) : ioSurfaceBytesPerRow(frame),
                 plane0 ? ioSurfacePlaneOffset(frame, 0) : ioSurfaceBaseOffset(frame), format, planes};
@@ -4975,7 +4987,7 @@ void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
             }
             fLastShape = shape;
             fLastFrameMemory = memory;
-            if (!fExternal && !fPhysical && (shape.width != pianodpu::kPanelWidth || shape.height != pianodpu::kPanelHeight)) {
+            if (!fExternal && !fPhysical && layers.placed.empty() && (shape.width != pianodpu::kPanelWidth || shape.height != pianodpu::kPanelHeight)) {
                 gopdirect::Rect src, dst;
                 const auto *bytes = reinterpret_cast<const uint8_t *>(swap);
                 memcpy(&src, bytes + kSwapLayerSourceRect, sizeof src);
@@ -6996,8 +7008,8 @@ bool NativeGopDisplay::drawJob(const Job &job, bool covered, bool *flipped, bool
     if (fScaledPixels) {
         // Replace the packed pixels before presenting the inherited geometry.
         plan = gopcompose::fullCopyPlan(whole);
-    } else if (job.scaledWidth) {
-        // The scaler did not take this desktop: stretched to the panel by the copy, all of it (its damage is in its own pixels).
+    } else if (job.scaledWidth || (!job.placed.empty() && job.kind == Job::kFull)) {
+        // The scaler did not take this desktop, or the frame has a part of the panel: stretched to the panel by the copy, all of it (its damage is in its own pixels).
         const bool bootBack = job.flip || fPanel.flipped;
         plan = gopcompose::fullCopyPlan(whole);
         plan.bootBack = bootBack;
@@ -7040,7 +7052,7 @@ bool NativeGopDisplay::finishDraw(const Job &job, bool *flipped, bool *shown, IO
         if (!job.refresh && job.kind == Job::kFull && __atomic_load_n(&fGpuPresenterActive, __ATOMIC_ACQUIRE)) {
             [&]() __attribute__((noinline)) {
                 const bool thumb = fThumbPeriod && (!fThumbNext || jobStart >= fThumbNext);
-                const bool wholeFrame = plan.full && !fScaledPixels && !job.scaledWidth && !thumb && frameCovered &&
+                const bool wholeFrame = plan.full && !fScaledPixels && !job.scaledWidth && job.placed.empty() && !thumb && frameCovered &&
                                         (onPanel.empty() || ensureBuffers());
                 copy = gopgpu::present(fScanoutMap, wholeFrame && base ? gpuCopySource(base) : gopgpu::Frame{});
             }();
@@ -8616,7 +8628,7 @@ bool NativeGopDisplay::coverBootSwap(const Job &job, IOSurface *base, bool cover
         return false;
     };
     if (job.video || job.gpuRepair || job.overlay || fCursorPlaneShown || !base || fScaledPixels ||
-        job.scaledWidth || job.scaledHeight ||
+        job.scaledWidth || job.scaledHeight || !job.placed.empty() ||
         __atomic_load_n(&fSwapTimeline->bootCoverInterrupted, __ATOMIC_ACQUIRE))
         return finish();
     if (job.refresh && !cover.coveredUs)
@@ -9019,7 +9031,7 @@ static PackedRows __attribute__((noinline)) readPackedRows(IOSurface *surface, I
 }
 
 // A surface opened for one job: mapped (kept for the next jobs), prepared, its rows checked against its memory. base: layer 0 ('BGRA',
-// 'RGhA', or 'b3a8''s colour plane), else layer 1 ('BGRA'). Linear '&BGA' reads as 'BGRA' on either layer.
+// and the formats a full-screen frame may have: GopCompose.h baseFormat), else layer 1 ('BGRA'). Linear '&BGA' reads as 'BGRA' on either.
 bool NativeGopDisplay::openSource(IOSurface *surface, gopcompose::RowSource *source, Mapped *mapped, bool base)
 {
     const uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface);
@@ -9034,9 +9046,10 @@ bool NativeGopDisplay::openSource(IOSurface *surface, gopcompose::RowSource *sou
                   ioSurfacePlaneBytesPerElement(surface, plane));
         fSurfaceFormat = format;
     }
-    // '&BGA' (gopcompose::kFormatBGRALossless) is read as BGRA from its one plane, for a frame and for the cursor.
-    const bool lossless = format == gopcompose::kFormatBGRALossless;
-    const uint32_t readFormat = lossless ? gopcompose::kFormatBGRA : format;
+    // '&BGA' (gopcompose::kFormatBGRALossless) is read as BGRA from its one plane, for a frame and for the cursor; a frame's other
+    // compressed spellings as what they stand for, where the plane holds plain rows.
+    const uint32_t readFormat = base || format == gopcompose::kFormatBGRALossless ? gopcompose::plainFormat(format) : format;
+    const bool lossless = readFormat != format;
     const uint64_t pixelBytes = gopcompose::bytesPerPixel(readFormat);
     bool usable = lossless || (base ? gopcompose::baseFormat(format) : format == gopcompose::kFormatBGRA);
     const uint32_t planes = ioSurfacePlaneCount(surface);
@@ -9170,7 +9183,7 @@ void NativeGopDisplay::composeBands(BandWorker &worker)
     auto *overlayScratch = workspace ? reinterpret_cast<uint32_t *>(workspace + 3 * lineBytes) : fOverlayRow;
     gopscale::Stretch stretch;
     if (work.stretched)
-        stretch.init(workspace + 4 * lineBytes, *work.base, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+        stretch.init(workspace + 4 * lineBytes, *work.base, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height), work.job.placed);
     worker.aborted = !work.schedule.copyWorker(worker.index, [&](const Rect &rect) {
         uint64_t mark = mach_absolute_time();
         const int32_t right = static_cast<int32_t>(rect.right());
@@ -9267,7 +9280,8 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     if (scaled && (!haveBase || baseRows.width != scaled->size.width || baseRows.height != scaled->size.height))
         return false;
     // The panel's own size is composed, and the desktop is of another.
-    const bool stretched = !scaled && haveBase && job.scaledWidth == baseRows.width && job.scaledHeight == baseRows.height;
+    const bool stretched = !scaled && haveBase &&
+                           (!job.placed.empty() || (job.scaledWidth == baseRows.width && job.scaledHeight == baseRows.height));
     const bool staged = job.video || (complete && (fDirectEnabled || (!scaled && !recovering)));
     if (staged && !scaled && !fDirectShadowPixels) {
         fDirectShadowPixels = static_cast<uint8_t *>(IOMallocData(fVideo.v_rowBytes * fVideo.v_height));
