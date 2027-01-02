@@ -476,6 +476,7 @@ struct GoodixOpCtx {
     __unsafe_unretained id client;
     int initialRemaining;
     bool isEnroll;
+    unsigned touches, pieces, unusable;   // of an enrolment, for the log
 };
 
 static bool opIsOver(void *ctx)
@@ -533,6 +534,9 @@ static void opProgressCallback(enum piano_goodix_progress event, unsigned int re
 {
     auto *c = static_cast<GoodixOpCtx *>(ctx);
     id client = c->client;
+    c->touches += event == PIANO_GOODIX_FINGER_DOWN;
+    c->pieces += event == PIANO_GOODIX_ENROLL_PROGRESS;
+    c->unusable += event == PIANO_GOODIX_RETRY;
     if (opShouldCancel(ctx))
         return;
 
@@ -1120,8 +1124,9 @@ static int imp_enroll(id self, SEL _cmd, int type, uint32_t uid, NSDictionary *o
                 if (rc == -EEXIST && !piano_goodix_delete(uid, slot))
                     rc = piano_goodix_enroll(uid, slot, &gopts);
             }
-            if (rc)
-                bklog("enrolment failed: %d", rc);
+            // Also when it was cancelled: a user who gave up after many touches, or after none, is what a report has to tell (W-661).
+            bklog("enrolment ended: result %d, %u touches, %u pieces taken, %u unusable%s", rc, ctx.touches, ctx.pieces, ctx.unusable,
+                  opIsOver(&ctx) ? ", cancelled" : "");
 
             if (opIsOver(&ctx) && rc != 0)
                 return;

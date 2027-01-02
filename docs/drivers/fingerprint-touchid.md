@@ -89,7 +89,23 @@ Fingers enrolled in HyperOS are not used, and those enrolled here are not seen t
 
 `/private/var/db/piano-goodix` (root only): `gfpia`'s encrypted files, the list of fingers (name, date, UUID), the mark `enrolled`.
 `log show --predicate 'subsystem == "com.unixnu.piano-touchid"'` has what went wrong, without accounts, names, UUIDs, handles or tokens.
-The boot task writes as `piano-touchid`.
+The boot task writes as `piano-touchid`. Every enrolment ends with one line, also a cancelled one:
+`enrolment ended: result 0, 29 touches, 29 pieces taken, 0 unusable`.
+
+A problem report from Piano Monitor has these service lines of its time (the last five minutes, or the recording), and `touchid.txt`, which is
+`/usr/local/libexec/piano-touchid state` (no root, changes nothing):
+
+    switched_off=0 driver=1 files=ok service=ours memory-held=No sensor-powered=No rpmb-reads=0
+
+| | Means |
+| --- | --- |
+| `files=none` | the installer found no usable files in this tablet's HyperOS, or the tablet was not installed or updated by v1.3.9 or later |
+| `files=ok service=apple` | `--check` refused this macOS or driver (the boot task's line), or the service handed back (its own line) |
+| `service=ours` and a line with `0 touches` | the sensor never felt the finger |
+| `service=ours`, touches, `0 pieces` | felt, but no usable picture |
+
+The first report of an enrolment that does not work (W-661, v1.3.11) had none of this. In it, macOS opened its enrolment sheet twice; whether
+that needs our service was not proven. `machdep.piano_keyboard_auth` in `sysctls.txt` is the keyboard cover's authentication, not this.
 
 ## 7. To be checked on a tablet
 

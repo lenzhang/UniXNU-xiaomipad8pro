@@ -40,7 +40,7 @@ esac
 '''
 IOREG = r'''#!/bin/sh
 case "$*" in
-  "-rd1 -c PianoFingerprint") [ -z "${DRIVER:-}" ] || echo "+-o PianoFingerprint  <class PianoFingerprint>" ;;
+  "-rd1 -c PianoFingerprint") [ -z "${DRIVER:-}" ] || printf '+-o PianoFingerprint  <class PianoFingerprint>\n  {\n    "memory-held" = No\n    "IOClass" = "PianoFingerprint"\n    "sensor-powered" = Yes\n    "rpmb-reads" = 3\n  }\n' ;;
   "-r -c IOMedia -d 1 -w0 -l") printf '+-o userdata@20  <class IOMedia>\n  "BSD Name" = "disk0s20"\n+-o ESP@1  <class IOMedia>\n'
                                printf '  "Content" = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"\n  "BSD Name" = "disk0s1"\n' ;;
   *) exit 1 ;;
@@ -175,6 +175,25 @@ class BootTask(unittest.TestCase):
         self.assertEqual(self.run_script('back')[0], 0)
         self.assertEqual((self.jobs(), self.changes()), ([APPLE], []))
         self.assertEqual(self.run_script('else')[0], 64)
+
+    def test_the_state_for_a_problem_report(self):
+        def state(**extra):
+            jobs = self.jobs()
+            code, out = self.run_script('state', **extra)
+            self.assertEqual((code, self.jobs(), self.changes()), (0, jobs, []), out)
+            self.assertNotIn('fat ', self.calls)
+            self.assertNotIn('daemon', self.calls)   # root's driver would refuse it
+            return out.strip()
+        self.assertEqual(state(driver=''), 'switched_off=0 driver=0 files=none service=apple')
+        self.esp()
+        self.run_script()
+        properties = ' memory-held=No sensor-powered=Yes rpmb-reads=3'
+        self.assertEqual(state(), 'switched_off=0 driver=1 files=ok service=ours' + properties)
+        (self.firmware / NAMES[1]).write_bytes(b'damaged')
+        self.run_script('off')
+        self.assertEqual(state(), 'switched_off=1 driver=1 files=damaged service=apple' + properties)
+        (self.state / 'jobs' / APPLE).unlink()
+        self.assertIn(' service=none ', state())
 
     def test_unit_task_and_job(self):
         unit, = [u for u in tomllib.loads((REPO / 'configs/userland.toml').read_text())['unit'] if u['name'] == 'piano-touchid']

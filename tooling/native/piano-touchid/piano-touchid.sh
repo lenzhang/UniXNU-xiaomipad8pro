@@ -8,6 +8,7 @@
 #            and nothing else is different. No failure to PianoHelper, which would try again and take Apple's service away each time.
 #   back     Apple's service again, until the next start
 #   off, on  the same for every start, and back. Enrolled fingers stay.
+#   state    one line for the problem report: what boot found and who answers. Needs no root, changes nothing, writes no log line.
 # The service itself runs when macOS asks it something, or here when a finger is enrolled. Lines go to the system log.
 # Host tests (test_boot_task.py): the programs come from PATH; $PIANO_TOUCHID_ROOT is before every path.
 set -u
@@ -93,10 +94,22 @@ boot() {
   say 'Touch ID is there'
 }
 
+state() {
+  driver=$(ioreg -rd1 -c PianoFingerprint 2> /dev/null)
+  files=none
+  [ ! -e "$firmware" ] || files=damaged
+  [ ! -f "$firmware/SHA256SUMS" ] || ! (cd "$firmware" && shasum -a 256 -c SHA256SUMS) > /dev/null 2>&1 || files=ok
+  service=none
+  if loaded "$ours"; then service=ours; elif loaded "$apple"; then service=apple; fi
+  echo "switched_off=$([ -e "$off" ] && echo 1 || echo 0) driver=$(echo "$driver" | grep -c '^+-o') files=$files service=$service" \
+    "$(echo "$driver" | sed -nE 's/^.*"(sensor-powered|memory-held|rpmb-reads|rpmb-writes-refused)" = /\1=/p' | tr '\n' ' ')"
+}
+
 case "${1:-}" in
   boot) boot ;;
   back) back ;;
   off) mkdir -p "${off%/*}" && : > "$off" && back ;;
   on) rm -f "$off" && boot ;;
-  *) echo 'usage: piano-touchid boot | back | off | on' >&2; exit 64 ;;
+  state) state ;;
+  *) echo 'usage: piano-touchid boot | back | off | on | state' >&2; exit 64 ;;
 esac
