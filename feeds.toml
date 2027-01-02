@@ -6,10 +6,10 @@ commit = "feaa135df4763e3c19a155402e6b17b124a12e13"
 
 [[pack]]
 name = "directmetal"
-version = "1.3.6"
-archive_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.3.6/directmetal-1.3.6-arm64e.tar.gz"
-manifest_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.3.6/directmetal.manifest.json"
-pack_sha256 = "31e03eb82abf879f9990dfc60271aca63711500ed88941abae6e84430bdbfc6f"
-manifest_sha256 = "99106d4df12d911a99d013b06761f2c839f518955ab2dbd358755d57ee4a7e3b"
+version = "1.3.7"
+archive_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.3.7/directmetal-1.3.7-arm64e.tar.gz"
+manifest_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.3.7/directmetal.manifest.json"
+pack_sha256 = "8979def5e8b532e2be21244bc8f0c68adc19ba7e19aae5c09caea97f2de29bb3"
+manifest_sha256 = "c53935188a8a4611462f18613a3eb10882dbeb54739c8a7dbe56e50718fd9dea"
 abi_key = "a830_user_client"
 abi_version = 6

@@ -61,7 +61,7 @@ whole old driver. The pack stays until the next full update.
 
 ## No desktop after a pack
 
-`v1.3.1` and older do not check. A DirectMetal of another version than the one the system came with (1.3.0 on `v1.2.x`, 1.3.6 on `v1.3.1`) takes the desktop away at the next restart. A full
+`v1.3.1` and older do not check. A DirectMetal of another version than the one the system came with (1.3.0 on `v1.2.x`, 1.3.7 on `v1.3.1`) takes the desktop away at the next restart. A full
 update to a newer version repairs it and keeps your data, without the desktop too: use the maintenance installer (boot menu) or a
 computer ([README](../README.en.md)). Over SSH, this puts the own driver back:
 
