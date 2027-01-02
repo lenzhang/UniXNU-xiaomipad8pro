@@ -33,5 +33,9 @@ Project-Silicium/Mu-Silicium 44f6c98f76d7e9c0b8458461ce9d5b8b0985f1fc ("Call SCM
 Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/PlatformBootManager.c -> PianoScmExit.h (the idea and the call;
     written anew: only for the start of macOS, and taken back when that start is refused)
 
+package/PianoA830/adreno830/platform/sm8750/Sm8750AossQmp.{c,h} (MIT, see ../../package/PianoA830/UPSTREAM)
+    copied beside DarwinBoot by ../../tooling/unixnu.sh, unchanged, for PianoDdrHold.h, which is our own. Its message is known from
+    Linux drivers/soc/qcom/qcom_aoss.c and from the handler in the tablet's aop.mbn (facts only).
+
 The local DarwinBoot portions come from firmware/patches/darwinboot/0006 and
 0009 at 63b5e6caed337eafe5394806cdf3e8f7bcd269dd. See ../LICENSE.

@@ -50,6 +50,8 @@ PY
   cp "$D"/firmware/bootmenu/guard/{PianoInventory,PianoSession,BootHandoff,stage0_handoff,boot_guard}.h "$db.new/DarwinBootPkg/Driver/"
   # One copy of the format and security filter serves DarwinBoot and NativeUfs.
   cp "$D"/package/include/PianoNvram{,Disk}.h "$D"/firmware/nvram/PianoNvram{Boot,Efi}.h "$db.new/DarwinBootPkg/Driver/"
+  # The GPU driver's mailbox of the always-on processor, for PianoDdrHold.h.
+  cp "$D"/package/PianoA830/adreno830/platform/sm8750/Sm8750AossQmp.{c,h} "$db.new/DarwinBootPkg/Driver/"
   if [ -d "$db" ] && diff -r -q "$db" "$db.new" > /dev/null; then rm -rf "$db.new"; else rm -rf "$db"; mv "$db.new" "$db"; fi
   extra+=(--local-module "DarwinBoot=$db")
 fi

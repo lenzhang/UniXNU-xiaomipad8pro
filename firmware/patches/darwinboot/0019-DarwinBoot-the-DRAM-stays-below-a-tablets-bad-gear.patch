@@ -1,0 +1,30 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -664,6 +664,7 @@ STATIC VOID ExtraRamPause (VOID)
+ 
+ #include "InheritedDma.h"
+ #include "AdspState.h"
++#include "PianoDdrHold.h"
+ 
+ STATIC_ASSERT (MEMORY_ADT_WHY_BYTES == 4 * EXTRA_WHY_WORDS, "piano-inherited-dma-why is EXTRA_WHY_WORDS u32");
+ 
+@@ -1082,6 +1083,7 @@ Boot (
+       CommandLine[Index] = (CHAR8)Request->BootArgs[Index];
+     }
+   }
++  PianoDdrHold (CommandLine);   // first of all: what is read into memory from here on is macOS
+   Root = NULL;
+   Image = NULL;
+   Tree = NULL;
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -21,6 +21,9 @@
+   PianoMemoryFdt.h
+   PianoBoard.h
+   PianoScmExit.h
++  PianoDdrHold.h
++  Sm8750AossQmp.c
++  Sm8750AossQmp.h
+ 
+ [Packages]
+   MdePkg/MdePkg.dec

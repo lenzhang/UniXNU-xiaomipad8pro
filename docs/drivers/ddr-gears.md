@@ -37,7 +37,8 @@ The top gear of the firmware (`xbl_config`) is 4761.6 MHz, the same as Android's
   run counts as one with wrong data. That happens once for each such end, so the third one at the latest is at 2092 MHz. There it stays at that gear,
   says that the memory cannot run any slower and has to be repaired if it stops again, and waits for the user, who may still go on. Killed for
   want of memory (137) says nothing about the DDR.
-* **macOS** keeps away from it since W-540, see below. Host-tested only.
+* **macOS** keeps its own votes away from it since W-540, and the always-on processor leaves the faster gears out for everybody since W-613, see
+  below. Host-tested only.
 
 The LLCC is set up as in Android: all 32 rows of `sun_data` in Xiaomi's `llcc-qcom.ko` and of Linux's `sm8750_data` are the same. Linux has no
 driver for its ECC errors (`CONFIG_EDAC_QCOM` is off); the installer's log has the counters after each test.
@@ -96,8 +97,38 @@ otherwise add up to the gear that is left out. SH0 and ACV stay as they were. Th
 has one line, `PianoThermal: DDR gears left out: ...`, when a word is on the line. `piano-dpu-clkread=1` ([dpu-clkread.md](dpu-clkread.md)) reads
 the MC0 word that was really sent.
 
-**What we cannot influence**: the time before the first vote of our drivers (XBL, the boot menu, the early kernel), and the votes of the other
-processors, which have words of their own: the modem, the ADSP, the CDSP's and the SoCCP's firmware. The always-on processor takes the largest.
-None of them is known to ask for the top gear while macOS runs; only its own counters (`ddr_stats`) could tell, and macOS does not read them.
+These are limits on our own words only. Two things they do not reach: the other processors, which have words of their own (the modem, the ADSP's,
+the CDSP's and the SoCCP's firmware), of which the always-on processor takes the largest; and the time before our first vote.
+
+## The limit of the always-on processor itself (W-613)
+
+GitHub issue #58: at 3187 MHz that tablet reads 1286 wrong lines in 12 rounds of 20 GiB, at 2092 MHz none in 680 GiB (issue #56, held with the
+Linux message below). Its macOS started with `piano-ddr-max=2092` and ended twice, after 32 and 35 s, in two functions that follow pointers in
+page tables and in the list of free pages.
+
+**Before our first vote** the DRAM runs at the gear that the boot firmware voted for. XBL starts it at 2092 MHz (`ddr_boot_freq` in `xbl_config`
+of OS3.0.303); a later stage asks for more, as the maintenance Linux ran at 3187 MHz on that tablet without asking for it. So the kernel, the
+trust caches, the page tables and the record of each page of memory were written at the gear that loses writes, and our drivers voted for less
+only after that, within the first 2 s of the kernel. That this is what ended macOS there is likely, not proved.
+
+**What the always-on processor takes** (the handler in `aop.mbn` of OS3.0.303, `{class: ddr, res: R, val: MHZ}`):
+
+| `R` | What it does |
+| --- | --- |
+| `capped` | switches every gear above MHZ off in its own table, **whoever votes**; below it the DRAM goes up and down as before |
+| `fixed` | the same, and MHZ is the lowest gear too: what Linux's `ddr_frequency_mhz` sends. The DRAM never goes slower, which costs battery |
+| `floor` | only the lowest gear |
+
+MHZ means the slowest gear that is not below it. Each message takes back the one before, `val: 0` takes the limit back altogether, and nothing else
+in that firmware does: it holds through a sleep, until the SoC is reset. That a limit beats a higher vote was measured on the tablet of #58 with
+`fixed`, under Linux's standing vote for 3187 MHz; `capped` goes through the same lines of the firmware, but no tablet has run it yet.
+
+**DarwinBoot** sends `capped` with the number of `piano-ddr-max` as soon as it knows the line, before it opens the kernel's file
+([PianoDdrHold.h](../../firmware/memory/PianoDdrHold.h), [0019](../../firmware/patches/darwinboot/0019-DarwinBoot-the-DRAM-stays-below-a-tablets-bad-gear.patch)).
+Without that word it maps, reads and sends nothing. No start fails for it: when nobody answers, `DARWINBOOT: DDR limited to ...` in the
+firmware's log has the error, and macOS starts as before. What ran before it, XBL, UEFI and the boot menu, was still loaded at the faster gear.
+
+The drivers' own limit stays: `piano-ddr-skip` takes out one gear in the middle, which the always-on processor has no message for, and the same few
+lines keep our votes right when the message was not taken.
 
 Not proved: that this tablet carries the mark, or that a lower gear cures it. The log of its next run says both.

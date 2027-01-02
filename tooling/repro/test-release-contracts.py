@@ -291,16 +291,18 @@ class ManifestContracts(unittest.TestCase):
 class FirmwareWrapper(unittest.TestCase):
     def test_reads_darwinboot_pin_without_a_real_checkout(self):
         commit = pin_reader.read_pins(LOCK)['DarwinBoot']['commit']
-        nvram_headers = (
+        copied = (
             'package/include/PianoNvram.h',
             'package/include/PianoNvramDisk.h',
             'firmware/nvram/PianoNvramBoot.h',
             'firmware/nvram/PianoNvramEfi.h',
+            'package/PianoA830/adreno830/platform/sm8750/Sm8750AossQmp.c',
+            'package/PianoA830/adreno830/platform/sm8750/Sm8750AossQmp.h',
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             device = root / "device's recipe"
-            for name in ('tooling/unixnu.sh', 'scripts/repo_manifest.py', LOCK.name, *nvram_headers):
+            for name in ('tooling/unixnu.sh', 'scripts/repo_manifest.py', LOCK.name, *copied):
                 write(device / name, (ROOT / name).read_bytes())
             for folder in ('firmware/memory', 'firmware/bootmenu/guard'):
                 for item in (ROOT / folder).iterdir():
@@ -324,9 +326,9 @@ class FirmwareWrapper(unittest.TestCase):
             staged = device / 'out/deps/DarwinBoot'
             self.assertIn(f'DarwinBoot={staged}', result.stdout.splitlines())
             self.assertEqual((staged / 'example.txt').read_bytes(), b'synthetic source')
-            for header in nvram_headers:
-                self.assertEqual((staged / 'DarwinBootPkg/Driver' / Path(header).name).read_bytes(),
-                                 (ROOT / header).read_bytes())
+            for name in copied:
+                self.assertEqual((staged / 'DarwinBootPkg/Driver' / Path(name).name).read_bytes(),
+                                 (ROOT / name).read_bytes())
             self.assertFalse((staged / '.git').exists())
 
 
