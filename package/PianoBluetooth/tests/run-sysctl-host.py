@@ -25,7 +25,7 @@ handlers = ('bt_tty_count', 'qbt_transport_request_on', 'bt_tty_ack_start', 'bt_
             'bt_park_test_sysctl')
 with tempfile.TemporaryDirectory(prefix='bt-sysctl-host-') as tmp:
     out = Path(tmp)
-    (out / 'tty.inc').write_text('\n'.join(re.findall(r'^static (?:char bt_park_line|bool bt_park_due).*$', tty, re.M)) + '\n\n' +
+    (out / 'tty.inc').write_text('\n'.join(re.findall(r'^static (?:char bt_park_line|unsigned bt_park_due).*$', tty, re.M)) + '\n\n' +
                                 '\n\n'.join(function(tty, name) for name in handlers) + '\n')
     binary = out / 'sysctl_host'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',

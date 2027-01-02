@@ -45,8 +45,9 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
   controller that stays awake, as on a tablet on 2027-01-02, is held by flow control instead and wakes nothing.
   `machdep.piano_bt_park_test` has the last park's line; root writes 1 there for one without a system sleep. For a controller that is not running or does not
   answer after the sleep, and at the daemon's POSIX H4 close, the teardown is BT_EN low,
-  UART stopped, Bluetooth's clock and rail ownership dropped; Wi-Fi keeps its own. A sleep that cut the power retires the daemon's
-  file, and bluetoothd starts anew. `machdep.piano_bt_poll_state` counts both (`holds=`, `retired=`); the property
+  UART stopped, Bluetooth's clock and rail ownership dropped; Wi-Fi keeps its own. A sleep that cut the power, or a fault, retires the daemon's
+  file; bluetoothd does not leave by itself, so after 2 s `QbtTty.c` ends it and launchd starts it anew. `machdep.piano_bt_poll_state` counts
+  them (`holds=`, `retired=`, `ended=`); the property
   `piano-bt-sleep` has the wakes and the last reason. A user-disabled controller stays off until the next startup request.
 
 Design, hardware facts, the shared-power helper and the change PianoWifi makes to use it, the macOS-side verdict, the ladder, the

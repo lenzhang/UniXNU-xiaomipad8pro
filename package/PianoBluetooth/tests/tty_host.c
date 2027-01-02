@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* run-tty-host.py: the read and ioctl calls of the stock receive loop against a FIFO that a sleep, a fault or a flush empties. */
+/* run-tty-host.py: the stock receive loop's calls against a FIFO that a sleep, a fault or a flush empties, and the end of a retired file's
+ * owner. */
 #include "BtTtySession.h"
 #include "BtUartRing.h"
+#include "qbt_transport.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,7 +27,11 @@ typedef int64_t user_ssize_t;
 #define PZERO 22
 #define PCATCH 0x100
 #endif
-struct proc;
+struct proc {
+    int pid;
+    uint64_t unique;
+};
+typedef struct proc *proc_t;
 struct bt_termios64 {
     uint64_t iflag, oflag, cflag, lflag;
     uint8_t cc[20];
@@ -53,10 +60,12 @@ typedef char *caddr_t;
 #define FWRITE 0x00000002
 #endif
 static user_ssize_t uio_resid(struct uio *uio) { return (user_ssize_t)uio->left; }
-static int uiomove(const char *from, int n, struct uio *uio)
+static bool writes;
+static int uiomove(const char *kernel, int n, struct uio *uio)
 {
     assert((size_t)n <= uio->left);
-    memcpy(uio->to, from, (size_t)n);
+    if (writes) memcpy((char *)(uintptr_t)kernel, uio->to, (size_t)n);
+    else memcpy(uio->to, kernel, (size_t)n);
     uio->to += n;
     uio->left -= (size_t)n;
     return 0;
@@ -65,14 +74,56 @@ static bool bt_tty_lock;
 static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
 static struct {
-    bool rsel_used, wsel_used, tx_busy;
+    bool rsel_used, wsel_used, tx_busy, writer, power_busy;
     int rsel, wsel;
     struct bt_termios64 termios;
     uint32_t speed, rx_head, rx_len, tx_head, tx_len;
     uint8_t rx[BT_TTY_FIFO], tx[BT_TTY_FIFO];
     BtTtySession session;
     uint64_t rx_dropped;
+    unsigned hold_writes, hold_sleeps, hold_writes_total, hold_expires, retired_sleeps, ended;
+    uint64_t hold_since_ms, hold_deadline_ms, owner_unique, leave_by_ms;
+    int owner_pid;
+    char firmware[64];
 } bt_tty;
+static struct qbt_transport_ops bt_ops;
+static uint64_t now_ms;
+uint64_t qbt_bt_uptime_ms(void) { return now_ms; }
+bool qbt_bt_trace_enabled;
+static void bt_tty_termios_default(void) {}
+static bool bt_tty_make_node(void) { return true; }
+static void bt_tty_ack_start(int error) { (void)error; }
+static int bt_tty_power_on(void) { return ENETDOWN; }
+static void selrecord(struct proc *p, int *sel, void *wql) { (void)p; (void)sel; (void)wql; }
+
+/* One process table entry, and the kernel's timer. */
+static struct proc *alive;
+static unsigned references, kills;
+static int proc_pid(proc_t p) { return p->pid; }
+static uint64_t proc_uniqueid(proc_t p) { return p->unique; }
+static proc_t proc_find(int pid)
+{
+    assert(!bt_tty_lock);
+    if (!alive || alive->pid != pid) return NULL;
+    ++references;
+    return alive;
+}
+static void proc_rele(proc_t p) { assert(p == alive && references--); }
+static void proc_signal(int pid, int signal)
+{
+    assert(!bt_tty_lock && references && alive->pid == pid && signal == SIGKILL);
+    ++kills;
+}
+static void (*timer)(void *);
+static uint64_t timer_ms;
+static void bsd_untimeout(void (*f)(void *), void *context) { (void)context; assert(!timer || timer == f); timer = NULL; }
+static void bsd_timeout(void (*f)(void *), void *context, struct timespec *after)
+{
+    (void)context;
+    assert(!timer && !after->tv_nsec);
+    timer = f;
+    timer_ms = now_ms + (uint64_t)after->tv_sec * 1000;
+}
 static void selwakeup(int *sel) { (void)sel; }
 static void bt_kick(void) {}
 static void bt_tty_count(unsigned index) { (void)index; }
@@ -149,6 +200,159 @@ static int closed(void)
     result();
     return 0;
 }
+static void pass(uint64_t ms)
+{
+    for (const uint64_t end = now_ms + ms; now_ms < end; ++now_ms)
+        if (timer && now_ms >= timer_ms) {
+            void (*f)(void *) = timer;
+            timer = NULL;
+            f(NULL);
+        }
+}
+static int put(const void *data, size_t size, int flags)
+{
+    struct uio uio = {(uint8_t *)(uintptr_t)data, size};
+    writes = true;
+    const int error = bt_tty_write(0, &uio, flags);
+    writes = false;
+    return error;
+}
+static struct proc daemon_ = {165, 1000}, next = {900, 2000}, other = {165, 3000};
+static void opened(struct proc *p)
+{
+    alive = p;
+    assert(!bt_tty_open(0, 0, 0, p) && bt_tty.session.attached);
+}
+static void began(void)
+{
+    memset(&bt_tty, 0, sizeof bt_tty);
+    sleeps = kills = 0;
+    timer = NULL;
+    asleep = NULL;
+    opened(&daemon_);
+}
+/* What bluetoothd sees of a retired file, as often as it asks. Its receive thread ends at the first failed read, its writes go on. */
+static void useless(void)
+{
+    size_t n;
+    for (unsigned i = 0; i < 3; ++i)
+        assert(bt_tty_select(0, FREAD, NULL, &daemon_) && bt_tty_select(0, FWRITE, NULL, &daemon_) && get(1, 0, &n) == ESTALE &&
+               put(complete, sizeof complete, 0) == EIO);
+}
+/* Ended once, and the next one's file works. */
+static void ends(void)
+{
+    assert(bt_tty_session_overstays(&bt_tty.session) && !kills);
+    useless();
+    pass(BT_TTY_LEAVE_MS);
+    assert(!kills);
+    pass(1);
+    assert(kills == 1 && bt_tty.ended == 1 && !references);
+    pass(60000);
+    bt_tty_end_owner(NULL);   /* a second timer that was already running */
+    assert(kills == 1);
+    if (bt_tty.session.boot) {   /* the next open starts the controller (bt_tty_power_on) */
+        bt_tty_close(0, 0, 0, &daemon_);
+        bt_tty.session.boot = 0;
+    } else {
+        bt_tty_close(0, 0, 0, &daemon_);
+    }
+    opened(&next);
+    size_t n;
+    assert(!put(complete, sizeof complete, 0) && bt_tty.tx_len == sizeof complete);
+    data();
+    assert(!get(sizeof got, 0, &n) && n == sizeof complete);
+    pass(60000);
+    assert(kills == 1 && !timer);
+}
+static void cut(void)
+{
+    qbt_transport_suspend(true, 0);
+    size_t n;
+    /* The radio is off: a writer hears it at once, a reader waits for the end of the climb. */
+    assert(put(complete, sizeof complete, 0) == EIO && !bt_tty_select(0, FREAD, NULL, &daemon_) && get(1, IO_NDELAY, &n) == EAGAIN);
+    pass(3600000);
+    assert(!kills);
+}
+static void wake(int error)
+{
+    assert(bt_tty_session_resume(&bt_tty.session) && qbt_transport_boot_result(error, "", 0));
+}
+static void faulted(void)
+{
+    assert(qbt_transport_fault(EIO, 0));
+    pass(5000);   /* a slow teardown */
+    assert(!kills);
+    qbt_transport_fault_finished();
+}
+static void retired(void)
+{
+    /* Measured on a tablet on 2027-01-02: a sleep that cut the power, and bluetoothd kept its file. Also with a climb that failed. */
+    for (unsigned i = 0; i < 2; ++i) {
+        began();
+        cut();
+        wake(i ? EIO : 0);
+        ends();
+    }
+    /* A fault while the tablet is awake. */
+    began();
+    faulted();
+    ends();
+    /* Parked over a sleep, and no answer after it. */
+    began();
+    assert(qbt_transport_park() && bt_tty_session_resume(&bt_tty.session));
+    faulted();
+    ends();
+    /* The same after the writes' 30 s were over, with both results. */
+    for (unsigned i = 0; i < 2; ++i) {
+        began();
+        assert(qbt_transport_park() && bt_tty_session_resume(&bt_tty.session));
+        bt_tty.hold_deadline_ms = now_ms;
+        assert(put(complete, sizeof complete, 0) == EIO && bt_tty.hold_expires == 1);
+        if (i) faulted();
+        else assert(qbt_transport_boot_result(0, "", 0));
+        ends();
+    }
+    /* Asleep again before it was ended: nothing in the sleep, and once after it. */
+    began();
+    cut();
+    wake(0);
+    pass(BT_TTY_LEAVE_MS / 2);
+    void (*running)(void *) = timer;   /* too late to be cancelled */
+    cut();
+    wake(0);
+    running(NULL);
+    pass(1);
+    qbt_transport_suspend(true, 0);   /* and once more, for a moment */
+    wake(0);
+    ends();
+
+    /* Nobody is ended: it left by itself; another process has its pid; a sleep that kept the file; a shutdown. */
+    began();
+    faulted();
+    pass(BT_TTY_LEAVE_MS / 2);
+    bt_tty_close(0, 0, 0, &daemon_);
+    bt_tty.session.boot = 0;
+    opened(&next);
+    pass(60000);
+    assert(!kills);
+    began();
+    faulted();
+    alive = &other;
+    pass(60000);
+    assert(!kills && !bt_tty.ended && !references);
+    alive = NULL;
+    began();
+    assert(qbt_transport_park());
+    wake(0);
+    assert(!timer);
+    pass(60000);
+    assert(!kills && !timer);
+    began();
+    qbt_transport_suspend(false, 0);
+    pass(60000);
+    assert(!kills && !timer);
+}
 static int interrupted(void) { return EINTR; }
 static int timed_out(void) { return EWOULDBLOCK; }
 
@@ -211,5 +415,6 @@ int main(void)
     assert(bt_tty_session_park(&bt_tty.session));
     asleep = timed_out;
     assert(!bt_tty_ioctl(0, BT_TIOCDRAIN, NULL, 0, NULL) && sleeps == 1 && !bt_tty_lock);
-    puts("PASS Bluetooth tty: waiting reads, sleep, faults, flushes at every position, drain");
+    retired();
+    puts("PASS Bluetooth tty: waiting reads, sleep, faults, flushes at every position, drain, the end of a retired file's owner");
 }

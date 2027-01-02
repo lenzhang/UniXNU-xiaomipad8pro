@@ -47,7 +47,9 @@ static inline int bt_tty_session_status(const BtTtySession *s, uint64_t generati
 }
 
 /* Stop the old receive loop until wake setup or fault teardown finishes.
- * ESTALE signals that a new HCI session is required. */
+ * ESTALE says that a new HCI session is required. bluetoothd does not act on
+ * it: any failed read only ends its receive thread, and a failed write is
+ * tried again without end. So its process is ended (bt_tty_session_overstays). */
 static inline int bt_tty_session_read_status(const BtTtySession *s, uint64_t generation, bool has_data)
 {
     if (s->open && s->generation == generation) {
@@ -61,6 +63,13 @@ static inline int bt_tty_session_read_status(const BtTtySession *s, uint64_t gen
 static inline bool bt_tty_session_read_ready(const BtTtySession *s, bool has_data)
 {
     return bt_tty_session_read_status(s, s->generation, has_data) != EAGAIN;
+}
+
+/* The file is retired, its controller's climb or teardown is over, and it is
+ * still open: its owner has to go, or Bluetooth stays dead. */
+static inline bool bt_tty_session_overstays(const BtTtySession *s)
+{
+    return s->open && s->wake == kBtTtyWakeFinished;
 }
 
 static inline int bt_tty_session_attach(BtTtySession *s)
@@ -159,11 +168,11 @@ static inline bool bt_tty_session_off(BtTtySession *s, int error, BtTtyPower pow
 
 static inline bool bt_tty_session_fault(BtTtySession *s, int error)
 {
-    /* The reader parks until the teardown is done, at every fault: the daemon
-     * then reopens, and launchd paces one that restarts. */
-    const bool attached = s->attached;
+    /* The reader parks until the teardown is done, at every fault: its owner
+     * is ended then, and launchd paces the new one. */
+    const bool retired = s->attached || s->wake != kBtTtyWakeNone;   /* a hold that expired, too */
     if (!bt_tty_session_off(s, error, kBtTtyRunning)) return false;
-    if (attached) s->wake = kBtTtyWakePending;
+    if (retired) s->wake = kBtTtyWakePending;
     return true;
 }
 

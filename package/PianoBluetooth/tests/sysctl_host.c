@@ -87,17 +87,18 @@ static void check_park(const BtTtySession *on, const BtTtySession *refused, unsi
     }
     bt_tty.session = *on;
     assert(!strcmp(park_read(), "none yet"));
-    assert(park_write("2", 2) == EINVAL && park_write("10", 3) == EINVAL && park_write("10", 2) == EINVAL && park_write("", 0) == EINVAL);
+    assert(park_write("3", 2) == EINVAL && park_write("0", 2) == EINVAL && park_write("10", 3) == EINVAL && park_write("10", 2) == EINVAL && park_write("", 0) == EINVAL);
     superuser = false;
     assert(park_write("1", 2) == EPERM);
     superuser = true;
     assert(!kicks && !qbt_transport_take_park_test());
     for (size_t len = 1; len <= 2; ++len) {   /* with and without the string's end */
         assert(!park_write("1", len) && !strcmp(park_read(), "running") && park_write("1", len) == EBUSY && kicks == len);
-        assert(qbt_transport_take_park_test() && !qbt_transport_take_park_test());
+        assert(qbt_transport_take_park_test() == 1 && !qbt_transport_take_park_test());
         qbt_transport_set_park("n=1 test");
         assert(!strcmp(park_read(), "n=1 test"));
     }
+    assert(!park_write("2", 2) && qbt_transport_take_park_test() == 2 && !qbt_transport_take_park_test());
     assert(!bt_tty_lock);
 }
 

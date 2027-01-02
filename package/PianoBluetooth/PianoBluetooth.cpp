@@ -1050,7 +1050,7 @@ class PianoBluetooth : public IOService {
   const char *restStream(int &error);
   const char *sleepInBand(int &error);
   int resumeScan();
-  void parkTest();
+  void parkTest(bool cut);
   void reportPark(bool test, ParkWay way, const char *result, uint64_t t0, uint32_t backMs);
   bool parkController();
   void resumeController();
@@ -2135,9 +2135,11 @@ void PianoBluetooth::run()
       IOLockLock(fLock);
       continue;
     }
-    if (fTransport && !fBootError && gB.up && qbt_transport_attached() && qbt_transport_take_park_test()) {
-      parkTest();
-      continue;
+    if (fTransport && !fBootError && gB.up && qbt_transport_attached()) {
+      if (const unsigned test = qbt_transport_take_park_test()) {
+        parkTest(test == 2);
+        continue;
+      }
     }
     const uint64_t io0 = gB.port.rxBytes + gB.port.txBytes;
     const bool attached = fTransport && qbt_transport_attached();
@@ -2255,8 +2257,15 @@ void PianoBluetooth::reportPark(bool test, ParkWay way, const char *result, uint
 }
 
 // machdep.piano_bt_park_test=1: down and up again without a system sleep. The wake limit does not count it.
-void PianoBluetooth::parkTest()
+// 2, CUT: what a resume without an answer does. The file retires, its owner is ended, and the next one's open starts the controller.
+void PianoBluetooth::parkTest(bool cut)
 {
+  if (cut) {
+    gB.port.park = {};
+    reportPark(true, ParkWay::cut, "cut by the test", nowUs(), 0);
+    transportFault(kBtNoWake);
+    return;
+  }
   const uint64_t t0 = nowUs();
   int error = 0;
   uint32_t backMs = 0;

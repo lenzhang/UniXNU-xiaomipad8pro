@@ -135,7 +135,7 @@ inline int btHold(Bringup &b, const Hw &hw, size_t rawBytes)
 }
 
 // The UART up again at the operating speed, its registers written anew (nothing is taken to have survived the sleep), the pins last.
-// Then the controller may send, and when it was told that the host sleeps, WAKE_IND until it answers. After an error the power is cut.
+// Then the controller may send, and WAKE_IND until it answers. After an error the power is cut.
 inline int btResume(Bringup &b, const Hw &hw, Options o)
 {
   Port &p = b.port;
@@ -146,7 +146,9 @@ inline int btResume(Bringup &b, const Hw &hw, Options o)
   if (const int error = uartUp(b, hw, o, true)) return error;   // it has cut the power
   p.chipAsleep = false;
   if (p.rawHave <= p.rawCap) detail::seWr(p, kUartManualRfr, 0, "RFR by the engine");
-  if (p.hostAsleep) {
+  // The controller answers WAKE_IND awake, too. Without an answer bluetoothd would go on with a dead one. Not inside a packet of ours,
+  // and not with a stream so full that the answer may find no room.
+  if (p.hostAsleep || (b.setup.inBand == 1 && atBoundary(p.txAt) && p.rawHave < p.rawCap / 2)) {
     if (const int error = portWake(p)) {
       safeOff(b, hw, o);
       return error;

@@ -376,6 +376,17 @@ static void heldFaults()
     t.off();
     t.climb();
   }
+  for (const int ibs : {1, 0}) {   // No SLEEP_IND went, as its stream was not at rest: it is asked all the same, where it can be.
+    Tablet t(false, ibs);
+    t.b.chip.neverSleeps = true;
+    CHECK(t.hold() == kBtOk && !gB.port.hostAsleep);
+    t.b.chip.mute = true;
+    CHECK(t.resume() == (ibs ? kBtNoWake : kBtOk) && gB.up == !ibs && t.b.powered == !ibs);
+    if (ibs) {
+      t.off();
+      t.climb();
+    }
+  }
   {   // The UART does not come back.
     Tablet t;
     held(t);

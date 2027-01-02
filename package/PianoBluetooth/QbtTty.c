@@ -15,6 +15,7 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/select.h>
+#include <sys/signalvar.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -25,6 +26,7 @@
 #include "BtTtySession.h"
 
 extern kern_return_t thread_terminate(thread_t);
+extern uint64_t proc_uniqueid(proc_t);   /* the kernel's (bsd/kern/kern_proc.c), not in the KPI headers */
 #define BT_TTY_NAME "cu.BLTH"
 #define BT_LOG(fmt, ...) do { \
     if(qbt_bt_trace_enabled)printf(fmt " [uptime_ms=%llu]\n", ##__VA_ARGS__, qbt_bt_uptime_ms()); \
@@ -85,6 +87,10 @@ static struct {
     unsigned hold_writes,hold_sleeps,hold_writes_total,hold_expires;
     uint64_t hold_since_ms,hold_deadline_ms;
     unsigned retired_sleeps;  /* sleeps that cut the power under an open file */
+    /* Who opened the file, and when it has to have let go of a retired one (0: no such file). */
+    int owner_pid;
+    uint64_t owner_unique,leave_by_ms;
+    unsigned ended;
     char firmware[64];
     uint64_t rx_dropped;
 } bt_tty={.major=-1,.session={.boot=-1},.speed=115200};
@@ -116,6 +122,43 @@ static void bt_tty_wake_writers(void)
 {
     wakeup(&bt_tty.tx_len);
     if(bt_tty.wsel_used){bt_tty.wsel_used=false;selwakeup(&bt_tty.wsel);}
+}
+
+/* A retired file's owner gets this long from the end of the climb or teardown. bluetoothd never leaves by itself (27.3 on the tablet:
+ * 55 minutes; 27.2.1 disassembled), so this is only for one that is on its way out: a write of its that takes 1 s is its own limit,
+ * after which it aborts, and this is twice that. launchd starts a process that ran for 10 s or longer again at once. */
+#define BT_TTY_LEAVE_MS 2000u
+static void bt_tty_end_owner(void *context __unused)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    const bool due=bt_tty.leave_by_ms && qbt_bt_uptime_ms()>=bt_tty.leave_by_ms && bt_tty_session_overstays(&bt_tty.session);
+    const int pid=bt_tty.owner_pid;
+    const uint64_t unique=bt_tty.owner_unique;
+    if(due)bt_tty.leave_by_ms=0;   /* once for each retirement */
+    lck_mtx_unlock(&bt_tty_lock);
+    if(!due)return;
+    /* The pid may be another process's by now. The reference keeps it from being given away before the signal. */
+    proc_t p=proc_find(pid);
+    const bool same=p && proc_uniqueid(p)==unique;
+    if(same) {
+        lck_mtx_lock(&bt_tty_lock);
+        ++bt_tty.ended;
+        lck_mtx_unlock(&bt_tty_lock);
+        proc_signal(pid,SIGKILL);
+    }
+    if(p)proc_rele(p);
+    BT_LOG("[bluetooth tty] pid=%d kept the retired file for %u ms: %s",pid,BT_TTY_LEAVE_MS,
+           same?"ended, launchd starts it again":"it is gone, another process has the file");
+}
+/* Called with the lock held, when a climb or a teardown ends. */
+static void bt_tty_expect_leave(void)
+{
+    bsd_untimeout(bt_tty_end_owner,NULL);
+    bt_tty.leave_by_ms=0;
+    if(!bt_tty_session_overstays(&bt_tty.session))return;
+    struct timespec limit={BT_TTY_LEAVE_MS/1000,0};
+    bt_tty.leave_by_ms=qbt_bt_uptime_ms()+BT_TTY_LEAVE_MS;
+    bsd_timeout(bt_tty_end_owner,NULL,&limit);
 }
 
 /* UART owner side. receive returns the bytes taken: all of them while nobody has the device open (discarded), else what
@@ -237,6 +280,8 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
         return EBUSY;
     }
     bt_tty.session.open=true;
+    bt_tty.owner_pid=proc_pid(p);
+    bt_tty.owner_unique=proc_uniqueid(p);
     bt_tty.tx_busy=false;
     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
     bt_tty_termios_default();
@@ -648,17 +693,17 @@ static int bt_poll_state_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)
     char copy[sizeof bt_poll_line];
-    unsigned holds,held,expires,retired;
+    unsigned holds,held,expires,retired,ended;
     lck_mtx_lock(&bt_tty_lock);
     strlcpy(copy, bt_poll_line, sizeof copy);
     holds=bt_tty.hold_sleeps;held=bt_tty.hold_writes_total;expires=bt_tty.hold_expires;
-    retired=bt_tty.retired_sleeps;
+    retired=bt_tty.retired_sleeps;ended=bt_tty.ended;
     lck_mtx_unlock(&bt_tty_lock);
     if (req->newptr) return EPERM;
     /* The worker's poll counters, plus this front end's sleep-hold counters. */
     char line[sizeof copy + 160];
-    snprintf(line,sizeof line,"%s%sholds=%u held-writes=%u hold-expires=%u retired=%u",
-             copy,copy[0]?" ":"",holds,held,expires,retired);
+    snprintf(line,sizeof line,"%s%sholds=%u held-writes=%u hold-expires=%u retired=%u ended=%u",
+             copy,copy[0]?" ":"",holds,held,expires,retired,ended);
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -682,21 +727,22 @@ static int bt_audio_link_sysctl SYSCTL_HANDLER_ARGS
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
-/* The last park of the controller. Root writes 1: one more, without a system sleep. Only with a running controller and an open file, so
+/* The last park of the controller. Root writes 1: one more, without a system sleep. 2: the power is cut instead, as after a sleep without
+ * an answer. Only with a running controller and an open file, so
  * that no request waits for a later one. */
 static char bt_park_line[QBT_PARK_LINE];
-static bool bt_park_due;
+static unsigned bt_park_due;
 void qbt_transport_set_park(const char *line)
 {
     lck_mtx_lock(&bt_tty_lock);
     strlcpy(bt_park_line, line ? line : "", sizeof bt_park_line);
     lck_mtx_unlock(&bt_tty_lock);
 }
-bool qbt_transport_take_park_test(void)
+unsigned qbt_transport_take_park_test(void)
 {
     lck_mtx_lock(&bt_tty_lock);
-    const bool due = bt_park_due;
-    bt_park_due = false;
+    const unsigned due = bt_park_due;
+    bt_park_due = 0;
     lck_mtx_unlock(&bt_tty_lock);
     return due;
 }
@@ -713,11 +759,11 @@ static int bt_park_test_sysctl SYSCTL_HANDLER_ARGS
     if (!req->newlen || req->newlen > sizeof asked) return EINVAL;
     error = SYSCTL_IN(req, asked, req->newlen);
     if (error) return error;
-    if (asked[0] != '1' || asked[1]) return EINVAL;
+    if ((asked[0] != '1' && asked[0] != '2') || asked[1]) return EINVAL;
     lck_mtx_lock(&bt_tty_lock);
     if (bt_tty.session.boot || !bt_tty.session.attached || bt_tty.session.held) error = ENXIO;
     else if (bt_park_due) error = EBUSY;
-    else bt_park_due = true;
+    else bt_park_due = (unsigned)(asked[0] - '0');
     lck_mtx_unlock(&bt_tty_lock);
     if (!error) bt_kick();
     return error;
@@ -822,7 +868,7 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
     bt_tty_register_oid(&bt_audio_link_oid, "piano_bt_audio_link", CTLTYPE_STRING, bt_audio_link_sysctl, "A",
                         "A headset's stream: packets lost in the air and the longest gaps on the way there, in ms (no address)");
     bt_tty_register_oid(&bt_park_test_oid, "piano_bt_park_test", CTLTYPE_STRING|CTLFLAG_WR, bt_park_test_sysctl, "A",
-                        "The controller's last in-band sleep; root writes 1 to park and resume it once without a system sleep");
+                        "The controller's last sleep; root writes 1 to park and resume it without a system sleep, 2 to cut its power");
     if(qbt_bt_trace_enabled)
         bt_tty_register_oid(&bt_uptime_oid,"piano_bt_uptime_ms",CTLTYPE_QUAD,bt_uptime_sysctl,"Q","BT observation monotonic milliseconds");
     if(qbt_bt_wait_baseline)
@@ -856,7 +902,7 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
     }
     if(sleeps) {
         ++bt_tty.retired_sleeps;
-        BT_LOG("[bluetooth tty] sleep: the controller loses its power; file retired, bluetoothd starts again at the wake");
+        BT_LOG("[bluetooth tty] sleep: the controller loses its power; file retired");
     }
     if(firmware) strlcpy(bt_tty.firmware,firmware,sizeof(bt_tty.firmware));
     if(!boot){bt_tty.speed=speed;if(!bt_tty.session.open)bt_tty_termios_default();}
@@ -873,6 +919,7 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
         BT_LOG("[bluetooth tty] wake result=%d; retired reader must reopen",boot);
     }
     wakeup(&bt_tty.session.boot);
+    if(held_result || wake_result)bt_tty_expect_leave();
     /* Blocked clients observe the new state on their next pass. */
     bt_tty_wake_readers();bt_tty_wake_writers();
     lck_mtx_unlock(&bt_tty_lock);
@@ -903,7 +950,10 @@ bool qbt_transport_fault(int error,uint32_t speed)
 void qbt_transport_fault_finished(void)
 {
     lck_mtx_lock(&bt_tty_lock);
-    if(bt_tty_session_fault_finished(&bt_tty.session))bt_tty_wake_readers();
+    if(bt_tty_session_fault_finished(&bt_tty.session)) {
+        bt_tty_expect_leave();
+        bt_tty_wake_readers();
+    }
     lck_mtx_unlock(&bt_tty_lock);
 }
 void qbt_transport_suspend(bool sleeping,uint32_t speed)
