@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Fx64_t::multiply as the collection's own function computes it: on the magnitudes, half by half, and the sign afterwards.
+// c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined scaler_fixed_point_host.cpp -o /tmp/scaler_fixed_point && /tmp/scaler_fixed_point
 #include "../ScalerFixedPoint.h"
 #include <cstdio>
 
