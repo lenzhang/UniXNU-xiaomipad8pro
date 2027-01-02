@@ -35,6 +35,7 @@
 #include <CommonCrypto/CommonSymmetricKeywrap.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -46,7 +47,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sys_domain.h>
-#include <sys/time.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -782,19 +782,35 @@ static bool handshake_is_open(const struct handshake *h)
   return h && !h->pairwise && !h->group && !h->akm;
 }
 
-static bool handshake_m1_timed_out(const struct handshake *h, time_t associated_at, time_t now)
+// wpa_supplicant's wait for the first EAPOL frame of an association.
+enum { M1_TIMEOUT_MS = 10000 };
+
+// Stands still while the tablet sleeps, as poll(2)'s timeout does.
+static uint64_t uptime_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
+
+static bool handshake_m1_timed_out(const struct handshake *h, uint64_t associated_at, uint64_t now)
 {
-  return h && !handshake_is_open(h) && h->state == 0 && associated_at && now - associated_at > 10;
+  return h && !handshake_is_open(h) && h->state == 0 && associated_at && now - associated_at >= M1_TIMEOUT_MS;
 }
 
-static void on_link_authorized(struct handshake *h, time_t *associated_at, uint32_t generation)
+// How long the port may be waited for in poll(2): until the first of the two deadlines, for ever (-1) without one.
+static int port_wait_ms(const struct handshake *h, uint64_t associated_at, uint64_t now)
+{
+  uint64_t due = h->managed.deadline_ms;
+  if (associated_at && !handshake_is_open(h) && h->state == 0 && (!due || associated_at + M1_TIMEOUT_MS < due))
+    due = associated_at + M1_TIMEOUT_MS;
+  if (!due) return -1;
+  return due > now ? (int)(due - now) : 0;
+}
+
+static void on_link_authorized(struct handshake *h, uint64_t *associated_at, uint32_t generation)
 {
   if (!h || generation != h->generation) return;
   if (associated_at) *associated_at = 0;
   if (h->managed.ready) h->managed.deadline_ms = 0;
 }
 
-static void process_key(struct handshake *h, const uint8_t *pmk, const uint8_t *pdu, size_t size, time_t *started)
+static void process_key(struct handshake *h, const uint8_t *pmk, const uint8_t *pdu, size_t size, uint64_t *started)
 {
   int rc = on_eapol(pmk, h, pdu, size, sock_send, NULL);
   if (rc == 1) {
@@ -823,26 +839,23 @@ static int run(const char *profile_path, bool once)
   struct profile menu_profile = {0};
   bool menu_profile_valid = false;
   uint32_t menu_profile_generation = 0;
-  struct timeval tv = { .tv_sec = 1 };
-  if (setsockopt(gSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv)) {
-    say("cannot arm handshake timeout: %d", errno);
-    close(gSock);
-    return 1;
-  }
-  time_t associated_at = 0;
+  uint64_t associated_at = 0;   // uptime_ms() since when message 1 is awaited; 0: it is not
   uint32_t nopmk_generation = 0;   // the association whose EAPOL frames found no profile (said once)
   for (;;) {
     uint8_t msg[PIANO_WIFI_8021X_MSG_MAX];
-    ssize_t n = recv(gSock, msg, sizeof msg, 0);
+    struct pollfd port = { .fd = gSock, .events = POLLIN };
+    const int ready = poll(&port, 1, port_wait_ms(&h, associated_at, uptime_ms()));
+    if (ready < 0 && errno == EINTR) continue;
+    const ssize_t n = ready > 0 ? recv(gSock, msg, sizeof msg, 0) : ready;
     const int receive_error = errno;
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
+    const uint64_t now = uptime_ms();
     if (managed_expired(&h.managed, now)) {
       send_request(sock_send, NULL, PIANO_WIFI_8021X_LEAVE, h.generation, 15);
       wipe(&h, sizeof h);
     }
     errno = receive_error;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (handshake_m1_timed_out(&h, associated_at, time(NULL))) {
+    if (ready == 0) {
+      if (handshake_m1_timed_out(&h, associated_at, now)) {
         say("no four-way message 1 within 10 s of the association: leaving (reason 15)");
         sock_send(NULL, PIANO_WIFI_8021X_LEAVE, &(struct piano_wifi_8021x_request){ .generation = h.generation, .reason = 15 },
                   sizeof(struct piano_wifi_8021x_request), NULL, 0);
@@ -895,7 +908,7 @@ static int run(const char *profile_path, bool once)
           wipe(msg, sizeof msg);
           continue;
         }
-        associated_at = time(NULL);
+        associated_at = uptime_ms();
         if (managed_akm(h.akm)) {
           associated_at = 0;
           managed_begin(&h.managed, h.generation, now);
@@ -1767,19 +1780,31 @@ static int self_test(void)
     check(link_is_open(&open_l) && !link_is_open(&wpa2_l) && !link_is_open(&sae_l) && !link_is_open(&eap_l),
           "open LINK detection matches open associations only");
     struct handshake ho = { .generation = 31 };
-    check(handshake_is_open(&ho) && !handshake_m1_timed_out(&ho, 100, 120),
+    check(handshake_is_open(&ho) && !handshake_m1_timed_out(&ho, 100, 20100) && port_wait_ms(&ho, 100, 20100) == -1,
           "an open association never triggers the 10 s four-way message 1 timeout");
     struct handshake hw = { .generation = 32, .pairwise = 4, .group = 4, .akm = 2 };
-    check(!handshake_is_open(&hw) && !handshake_m1_timed_out(&hw, 100, 110) && handshake_m1_timed_out(&hw, 100, 111),
+    check(!handshake_is_open(&hw) && !handshake_m1_timed_out(&hw, 100, 10099) && handshake_m1_timed_out(&hw, 100, 10100),
           "a WPA2 association still times out after 10 s without message 1");
-    time_t started = 100;
+    struct handshake idle = {0};
+    check(port_wait_ms(&idle, 0, 50000) == -1 && port_wait_ms(&hw, 0, 50000) == -1,
+          "the port is waited for without a timeout while nothing is due");
+    check(port_wait_ms(&hw, 100, 100) == 10000 && port_wait_ms(&hw, 100, 10099) == 1 && port_wait_ms(&hw, 100, 10100) == 0 &&
+          port_wait_ms(&hw, 100, 99999) == 0, "message 1 is waited for exactly as long as it may take");
+    hw.state = 1;
+    check(port_wait_ms(&hw, 100, 5000) == -1, "message 1 that came ends the wait");
+    hw.state = 0;
+    hw.managed.deadline_ms = 60000;
+    check(port_wait_ms(&hw, 0, 50000) == 10000 && port_wait_ms(&hw, 100, 100) == 10000 && port_wait_ms(&hw, 55000, 56000) == 4000 &&
+          port_wait_ms(&hw, 0, 60000) == 0, "a system join's deadline counts too, the first of the two");
+    uint64_t started = 100;
     hw.managed.ready = true;
     hw.managed.deadline_ms = 5000;
     on_link_authorized(&hw, &started, 31);
     check(started == 100 && hw.managed.deadline_ms == 5000,
           "a stale AUTHORIZED generation does not clear the active deadline");
     on_link_authorized(&hw, &started, 32);
-    check(started == 0 && hw.managed.deadline_ms == 0 && !handshake_m1_timed_out(&hw, started, 120),
+    check(started == 0 && hw.managed.deadline_ms == 0 && !handshake_m1_timed_out(&hw, started, 20100) &&
+          port_wait_ms(&hw, started, 20100) == -1,
           "AUTHORIZED for the current generation clears the handshake timeout");
   }
   printf("%s: %d failure(s)\n", gFails ? "FAIL" : "PASS", gFails);
