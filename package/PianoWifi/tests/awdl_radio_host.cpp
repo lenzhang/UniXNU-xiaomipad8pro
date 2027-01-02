@@ -720,6 +720,163 @@ static void testAwdlRx()
         *dp.reo.theirs = ((head + 1u) % dp.reo.entries) * dp.reo.words;
       };
 
+      // The A-MSDU of an AWDL peer: only its first MSDU has rx_mpdu_start. Every ring that carries AWDL frames hands on all of it.
+      {
+        AwdlRxFilter filter;
+        filter.enabled = true;
+        macCopy(filter.selfMac, staSelf);
+        auto prepAwdlSub = [&](uint32_t c, bool first, bool last, uint8_t tag, uint16_t extraInfo5 = 0u) {
+          prepAmsduSub(c, first, last, first ? kRxDescCoreAddrValid : 0u, staSelf, srcMac, kAwdlDefaultBssid, 0x0088u,
+                       first ? 7u : 0u, 3u, 0u, extraInfo5, 0u, 0u, kAwdlSnapAndDataBytes + 1u);
+          uint8_t *b = rx.refillVa[c];
+          put32(b + kRxDescInfo11, kRxDecap8023 << kRxDescDecapShift);
+          uint8_t *frame = b + kRxDescBytes;
+          macCopy(frame, staSelf);
+          macCopy(frame + 6, srcMac);
+          std::memcpy(frame + 14, kAwdlAppleSnap, sizeof(kAwdlAppleSnap));
+          uint8_t *data = frame + 14 + sizeof(kAwdlAppleSnap);
+          data[0] = 0x03u;
+          data[1] = 0x04u;
+          data[6] = 0x86u;
+          data[7] = 0xddu;
+          data[kAwdlDataHdrBytes] = tag;
+        };
+        auto pushRel = [&](uint32_t c, uint32_t info0) {
+          const uint32_t slot = dpdetail::slotOf(dp.rel3, *dp.rel3.theirs);
+          uint8_t *e = dp.rel3.va + slot * dp.rel3.words * 4;
+          std::memset(e, 0, dp.rel3.words * 4);
+          put32(e + 0, uint32_t(rx.refillBus[c] & 0xffffffffu));
+          put32(e + 4, uint32_t((rx.refillBus[c] >> 32) & 0xffu) | (httRefillCookie(rx, c) << 12));
+          put32(e + 8, info0);
+          *dp.rel3.theirs = ((slot + 1u) % dp.rel3.entries) * dp.rel3.words;
+        };
+        std::vector<uint8_t> got;
+        uint32_t en0 = 0;
+        auto receive = [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t len) {
+          if (kind != kDpRxOther) {
+            ++en0;
+            return;
+          }
+          awdlForEachRxData(meta, frame, len, filter, [&](const AwdlRxData &view) { got.push_back(view.payload[0]); });
+        };
+        enum class Ring { reo, errDst, released };
+        struct Part { uint32_t cookie; bool first, last; uint32_t relInfo0 = kDpRelSrcRxdma; };
+        auto send = [&](Ring ring, const std::vector<Part> &parts) {
+          if (ring == Ring::errDst) {
+            std::vector<std::pair<uint32_t, uint32_t>> msdus;
+            for (const Part &p : parts) msdus.push_back({p.cookie, (p.first ? kDpMsduFirst : 0u) | (p.last ? kDpMsduLast : 0u)});
+            enqueueErrLink(64u, msdus);
+          }
+          for (const Part &p : parts) {
+            if (ring == Ring::reo) pushReo(p.cookie, (p.first ? kDpMsduFirst : 0u) | (p.last ? kDpMsduLast : 0u));
+            if (ring == Ring::released) pushRel(p.cookie, p.relInfo0);
+          }
+        };
+        auto turn = [&] {
+          got.clear();
+          en0 = 0;
+          *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;   // the chip took them all
+          dpPollEx(dp, io, receive, true);
+        };
+        using Tags = std::vector<uint8_t>;
+        const Part one{64u, true, false}, two{65u, false, false}, three{66u, false, true};
+        for (Ring ring : {Ring::reo, Ring::errDst, Ring::released}) {
+          auto fresh = [&] {
+            prepAwdlSub(64u, true, false, 1u);
+            prepAwdlSub(65u, false, false, 2u);
+            prepAwdlSub(66u, false, true, 3u);
+          };
+          fresh();
+          send(ring, {one, two, three});
+          turn();
+          assert((got == Tags{1, 2, 3}));
+          assert(!en0);
+          // After the last one the frame is over: one more without a first has no addresses and goes to nobody.
+          prepAwdlSub(65u, false, false, 2u);
+          send(ring, {two});
+          turn();
+          assert(got.empty());
+          // A subframe the parser could not read ends the frame; what follows it is not handed on.
+          fresh();
+          put16(rx.refillVa[65] + kRxDescInfo7, kRxDescAmsduParserError);
+          send(ring, {one, two, three});
+          turn();
+          assert((got == Tags{1}));
+          // So does a receive error in the middle.
+          fresh();
+          put32(rx.refillVa[65] + kRxDescInfo13, 1u << 31);
+          send(ring, {one, two, three});
+          turn();
+          assert((got == Tags{1}));
+          // A direction bit in a later subframe counts for it and for the rest: not a frame between two stations.
+          fresh();
+          prepAwdlSub(65u, false, false, 2u, kRxDescInfo5FromDs);
+          send(ring, {one, two, three});
+          turn();
+          assert((got == Tags{1}));
+          // A new first one starts again, with its own addresses.
+          fresh();
+          prepAwdlSub(67u, true, false, 4u);
+          macCopy(rx.refillVa[67] + kRxDescAddr3, apBssid);
+          send(ring, {one, {67u, true, false}, two, three});
+          turn();
+          assert((got == Tags{1}));
+          // The memory of it lasts over a turn on the two rings that carry one MSDU an entry, and ends when AWDL is turned off.
+          if (ring != Ring::errDst) {
+            fresh();
+            send(ring, {one});
+            turn();
+            send(ring, {two, three});
+            Tags all = got;
+            turn();
+            all.insert(all.end(), got.begin(), got.end());
+            assert((all == Tags{1, 2, 3}));
+            fresh();
+            send(ring, {one});
+            turn();
+            assert((got == Tags{1}));
+            dpAwdlRx(dp, false);
+            dpAwdlRx(dp, true);
+            send(ring, {two, three});
+            turn();
+            assert(got.empty());
+          }
+        }
+        // en0's frame between AWDL's on the data ring: neither goes on with the other's addresses.
+        prepAwdlSub(64u, true, false, 1u);
+        prepAmsduSub(67u, true, true, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 0u, 0x61u, 0u, 0u, 0u, 0x0800u);
+        prepAwdlSub(65u, false, false, 2u);
+        prepAwdlSub(66u, false, true, 3u);
+        send(Ring::reo, {one, {67u, true, true}, two, three});
+        turn();
+        assert((got == Tags{1}));
+        assert(en0 == 1u);
+        prepAwdlSub(64u, true, false, 1u);
+        prepAmsduSub(67u, false, true, 0u, otherSta, otherSta, otherSta, 0u, 0u, 0u, 0x62u, 0u, 0u, 0u, 0x0800u);
+        send(Ring::reo, {one, {67u, false, true}});
+        turn();
+        assert((got == Tags{1}));
+        assert(!en0);
+        // On the release ring an entry of the reorder unit, or one the receive DMA flushed, ends AWDL's frame.
+        for (uint32_t between : {kDpRelSrcReo | (1u << 24), kDpRelSrcRxdma | (2u << 17)}) {
+          prepAwdlSub(64u, true, false, 1u);
+          prepAwdlSub(67u, false, false, 9u);
+          prepAwdlSub(65u, false, false, 2u);
+          prepAwdlSub(66u, false, true, 3u);
+          send(Ring::released, {one, {67u, false, false, between}, two, three});
+          turn();
+          assert((got == Tags{1}));
+        }
+        // An MSDU that goes on in the next buffer is not handed on, and nothing after it.
+        prepAwdlSub(64u, true, false, 1u);
+        prepAwdlSub(65u, false, false, 2u);
+        prepAwdlSub(66u, false, true, 3u);
+        send(Ring::released, {one, two, three});
+        put32(dp.rel3.va + ((dpdetail::slotOf(dp.rel3, *dp.rel3.theirs) + dp.rel3.entries - 2u) % dp.rel3.entries) * dp.rel3.words * 4 + kDpRelInfo3At, kDpRelContinuation);
+        turn();
+        assert((got == Tags{1}));
+        std::puts("AWDL A-MSDU: every subframe on all three rings; an error, a stranger or the off switch ends it: ok");
+      }
       // (f2.1) 3-subframe encrypted AP->STA A-MSDU on kHttErrDst: sub1/sub2 have mpduInfo4=0 and poisoned stale
       // addr1/2/3/fctrl/peerId/tid -> all 3 inherit sub0's MPDU header and pass dpAllowEn0Frame.
       prepAmsduSub(70u, true, false, kGoodWpa2, staSelf, apBssid, srcMac, 0x4288u, 7u, 3u, 0x11u, 0u, 0u, 0u, 0x0800u);

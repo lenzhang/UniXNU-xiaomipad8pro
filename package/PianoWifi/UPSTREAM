@@ -401,3 +401,7 @@ yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 a
   d9254280a43ec5135228539680534bad29aa5bf1: byte counts of 64 bits (WifiDp.h, PianoWifi.cpp level8Rates and level8Status, tests/dp_host.cpp).
   56a4c0d874e2a5ad7a67594bc378680b404b615f: no count before a group key's first frame (WifiSta.h staGroupFrames, tests/sae_host.cpp).
   463a364a the commands of a join follow one another (WifiSta.h)
+  646e99665e649a0478a238b21c483568dd611d99,
+  6e5f9190c35e25b6817acac312f63e435a857b49:
+    the later MSDUs of an AWDL A-MSDU take the first one's addresses (WifiDp.h deliverOther, WifiHw.h, tests/awdl_radio_host.cpp).
+    Piano's own: AWDL's memory apart from en0's, one for each ring.

@@ -1231,6 +1231,8 @@ constexpr uint32_t kDpTclMetaVdevType = 1, kDpTclMetaVdevShift = 3, kDpTclMetaPd
 // A transmit completion on WBM2SW0 has the same first words (the buffer's address info, as no cookie conversion runs) and the
 // TQM's reason in 16:13 of info0.
 constexpr uint32_t kDpRelSrcMask = 0x7, kDpRelSrcTqm = 0, kDpRelSrcRxdma = 1, kDpRelSrcReo = 2, kDpRelSrcFw = 3;
+// Receive entries, one a buffer: info3 (word 5) bit 2, the MSDU goes on in the next buffer (ath12k wifi7/hal_desc.h).
+constexpr uint32_t kDpRelInfo3At = 20, kDpRelContinuation = 1u << 2;
 constexpr uint32_t kDpRelSrcSw = 4, kDpWbmPutInIdle = 0u << 3, kDpWbmMsduLink = 1u << 6;
 // The receive DMA's error codes the release summary must be read by (ath12k hal.h enum hal_reo_entr_rxdma_ecode, values only):
 // 3 the frame failed its decryption, 5 a frame arrived unencrypted for a peer that has a key. Unicast frames with these while
