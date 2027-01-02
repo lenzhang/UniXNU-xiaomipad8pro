@@ -1178,8 +1178,10 @@ public:
       const bool noPixels = noShow || !v[7];
       if (!multiPicture && !corrupt) {
         if (!layout.hevc && noShow) return completionError(event, "picture-noshow");
-        if (!v[7] && !noShow) return completionError(event, "empty-raw");
-        if (!noShow && !(picture & (layout.hevc ? 0x3f : 15u))) return completionError(event, "picture-type");
+        // An empty buffer completes its frame, as Linux's does with V4L2_BUF_FLAG_ERROR (iris_hfi_gen2_response.c:393-396): an AVC or
+        // HEVC access unit has no other picture to come. One that names no waiting frame only goes back.
+        if (!v[7] && !noShow && (!frame || frame->phase != stream::Phase::Submitted)) return recycleRaw(*b, event, "empty-raw");
+        if (v[7] && !noShow && !(picture & (layout.hevc ? 0x3f : 15u))) return completionError(event, "picture-type");
       }
       // Linux returns each non-displayable capture slot with a per-buffer error.
       // VT keeps one callback per input. Only a known hidden-only unit needs a NULL callback here.
@@ -1200,7 +1202,7 @@ public:
       frameError = false;
       publishOutput(returnedToken, b->index, (noPixels || corrupt) ? 0 : v[7]);
       event.verdict = CompletionVerdict::Delivered;
-      event.reason = corrupt ? "corrupt-no-output" : noPixels ? "noshow-no-output" : "picture";
+      event.reason = corrupt ? "corrupt-no-output" : noShow ? "noshow-no-output" : noPixels ? "empty-no-output" : "picture";
       deadline = o.hw.nowUs() + 5000000;
       if (corrupt)
         o.hw.note("V6 corrupt-drop session %08x token %llu index %u picture %08x count %u bundled-FBD 1 no-output 1",

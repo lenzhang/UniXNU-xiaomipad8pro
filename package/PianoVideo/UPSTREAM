@@ -232,3 +232,5 @@ BSD-2-Clause-Patent, Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributor
   (the reader) -> tests/vt_cancel_kernel_shim.h and tests/vt_contract_host.cpp.
   0def6f37f80f9d4f1cf8fd4619f84d6318e880bb, drivers/soc/video/VideoLoad.h (Sessions::acquire) -> VideoStreamState.h
   (NativeSlots::acquire) and VideoNativeState.h, re-expressed; the test follows its tests/load_host.cpp sessionIdTests.
+  a71b10f52c99b269851b38718ce953ac27c17a27, drivers/soc/video/VideoSession.h (an empty picture completes its frame) -> VideoSession.h,
+  re-expressed in the completion path; its test emptyPictureTests -> tests/stream_host.cpp.
