@@ -195,10 +195,20 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
   - Cost: the driver does not know the setting, so everybody has it: who taps and points on from the same place within 0.3 s drags.
   - **Tablet row** (a person, no boot argument): on the desktop, tap, put the finger down again at once and move: a selection frame that ends
     with the lift. Then a double tap on a folder opens it, and a tap followed by a two-finger scroll only scrolls. Kernel log: `a drag after a tap`.
-- **Clicks at the start of a scroll** (W-618, open). In the same report three clicks came from the plain pointer device, without a movement, 132, 82
-  and 5 ms before the multitouch device had two fingers. Slides of two fingers made up of steady contacts do not do that here (400,000 random ones,
-  way over 2 mm: about 15 left clicks), so one contact ended or pressed first: a finger that bounced, a new contact number, or a light press. Every touch
-  is logged now (it was one in twenty after the first hundred) and a problem report has the lines: read the one before the `2 fingers` line.
+- **Clicks at the start of a scroll** (W-618, 2027-01-02; host-tested, not run on a tablet). In the same report three clicks came from the plain pointer
+  device, without a movement, 132, 82 and 5 ms before the multitouch device had two fingers. Slides of two fingers made up of steady contacts do not do
+  that here (400,000 random ones, way over 2 mm: about 15 left clicks), so one contact ended or pressed first: a finger that bounced, a new contact
+  number, or a light press. Every touch is logged now (it was one in twenty after the first hundred) and a problem report has the lines: read the one
+  before the `2 fingers` line.
+  - *The report's log, 55 two-finger gestures, 24 of them this*: a one-finger touch that lies still (`travel 0`, 29–144 ms), lifts in a tap, and the
+    two fingers come 4–11 ms later, one or two reports. One finger ends before the scroll: the pad framed the lift (or the second contact) first.
+  - *Now*: a plain one-finger tap's two click reports wait `kTapHoldMs` (20 ms). A two-finger touch in that time is the scroll's, and the click is
+    dropped; otherwise the loop's deadline (`PianoKeyboard::flushTap`) sends it once the hold is over, and a tap made in the hold sends the earlier
+    one first. Right and middle clicks, a press and the tap veto are as before. `Pointer::tapHeld` / `tapDue` / `takeHeldTap`, the host fixture
+    `CoverFixture::flushTap`, and `tests/cover_rest_host.cpp`'s tap-before-scroll case cover it.
+  - Cost: a one-finger tap clicks up to 20 ms late.
+  - **Tablet row** (a person, no boot argument): scroll with two fingers over links and buttons: no clicks. Read `PianoKeyboard: touch gesture`
+    lines: a `1 finger ... TAP (left click)` line 4–11 ms before a `2 fingers` one as in the report, and no click.
 - **After a three-finger drag** (W-539, 2027-01-01; host-tested, not run on a tablet). With Accessibility's three-finger drag on, macOS keeps the
   button down after the lift so that the hand can be set down again, and a one-finger move in that time dragged the window on
   (*user report*: three of five one-finger starts came 390, 438 and 489 ms after the lift).
