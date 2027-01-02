@@ -445,6 +445,7 @@ Read by the kernel between polls, with no driver code, through registers the dri
 | 4 | USB-C attach change | the charger PMIC's Type-C block +0x0b bit 0 (located as PianoPower does) | any change of the attach bit |
 | 8 | volume-down | PON INT_RT_STS bit 6 | a press |
 | 16 | keyboard | TLMM gpio95 INTR_STATUS (rising edges latched by PianoKeyboard, §4) | armed only with the cover open and the latch configured and clear at entry; out for the rest of the suspend once the cover reads anything but open (0186); never gpio97 |
+| (none) | bluetooth | TLMM gpio27 (RX of UART14) through the PDC, falling edge (0238) | armed while PianoBluetooth says that the controller is in its in-band sleep; a dark wake ([bluetooth.md](drivers/bluetooth.md) §6h) |
 | — | timer | `piano-sleep-max=S`, or once `machdep.piano_sleep_max_next` (k27 0082) | a test's automatic wake |
 | — | a peripheral interrupt | any SPI pending at the boot CPU (drivers with `armcpu_spi_attach` lines) | ends the suspend; its handler runs after the wake |
 

@@ -434,7 +434,8 @@ spmi_chnl(uint32_t apid, uint32_t off, bool store, uint32_t v)
 
 struct pin { uint32_t gpio, pdc, intid; uint32_t level, cfg, status, wakes; };
 static struct pin hall = { .gpio = 80, .pdc = 122, .intid = 665, .level = 1, .cfg = 0x3dd },
-    kbd = { .gpio = 95, .pdc = 128, .intid = 671, .level = 0, .cfg = 0x0d6 };
+    kbd = { .gpio = 95, .pdc = 128, .intid = 671, .level = 0, .cfg = 0x0d6 },
+    bt = { .gpio = 27, .pdc = 84, .intid = 592, .level = 1, .cfg = 0x0c0 };     /* k27 0238: UART14's RX, idle high */
 static uint32_t pdc_cfg[192], spi_cfg[25];
 static unsigned pdc_wakes;
 
@@ -466,8 +467,8 @@ pin_set(struct pin *p, uint32_t level)
 static void
 lines_changed(void)
 {
-	struct pin *const pins[2] = { &hall, &kbd };
-	for (int i = 0; i < 2; i++) {
+	struct pin *const pins[3] = { &hall, &kbd, &bt };
+	for (int i = 0; i < 3; i++) {
 		const uint32_t spi = pins[i]->intid - 32;
 		level_line[pins[i]->intid] = (spi_cfg[spi / 32] >> (spi % 32) & 1) != 0 && pins[i]->level != 0;
 	}
@@ -494,6 +495,8 @@ pdc_access(uint32_t off, bool store, uint32_t v)
 				edge(hall.intid);
 			} else if (n == kbd.pdc) {
 				edge(kbd.intid);
+			} else if (n == bt.pdc) {
+				edge(bt.intid);
 			}
 		}
 		return 0;
@@ -725,8 +728,8 @@ mmio(uint64_t pa, bool store, uint32_t v)
 		}
 		broken("a GICR register", off);
 	}
-	if ((pa & ~0xfffull) == 0x0F150000 || (pa & ~0xfffull) == 0x0F15f000) {
-		struct pin *p = (pa & ~0xfffull) == 0x0F150000 ? &hall : &kbd;
+	if ((pa & ~0xfffull) == 0x0F150000 || (pa & ~0xfffull) == 0x0F15f000 || (pa & ~0xfffull) == 0x0F11b000) {
+		struct pin *p = (pa & ~0xfffull) == 0x0F150000 ? &hall : (pa & ~0xfffull) == 0x0F15f000 ? &kbd : &bt;
 		uint32_t *const r[4] = { NULL, &p->level, &p->cfg, &p->status };
 		const uint32_t i = (pa & 0xfff) / 4;
 		if (i == 0 || i > 3 || (store && i < 2)) {
@@ -995,7 +998,7 @@ idle(bool system)
 	const uint64_t from = now;
 	while (true) {
 		if (collapsed ? (line_pending(778) && pdc_on(1)) || (line_pending(665) && pdc_on(122)) ||
-		    (line_pending(671) && pdc_on(128)) || line_pending(261) : gic_pending() != 1023) {
+		    (line_pending(671) && pdc_on(128)) || (line_pending(592) && pdc_on(84)) || line_pending(261) : gic_pending() != 1023) {
 			break;
 		}
 		uint64_t t = next_event();
@@ -1535,13 +1538,21 @@ armcpu_spi_mask(uint32_t id, bool masked)
 static int reason;
 static uint64_t slept;          /* ticks from the freeze to the wake */
 static struct periph before[P_N];
-static uint32_t hall_cfg0, kbd_cfg0;
+static uint32_t hall_cfg0, kbd_cfg0, bt_cfg0;
 
 static void e_power(uint64_t down) { periph_line(&per[P_PON], 0x80, down != 0); }
 static void e_volume_down(uint64_t down) { periph_line(&per[P_PON], 0x40, down != 0); }
 static void e_volume_up(uint64_t down) { periph_line(&per[P_GPIO6], 0x01, down != 0); }
 static void e_hall(uint64_t open) { pin_set(&hall, open != 0); }
 static void e_kbd(uint64_t high) { pin_set(&kbd, high != 0); }
+/* k27 0238: the controller's WAKE_IND: a start bit, nine bits of FD at 3.2 Mbit/s and the line is high again */
+static void
+e_bt(uint64_t n)
+{
+	(void)n;
+	pin_set(&bt, 0);
+	pin_set(&bt, 1);
+}
 static void e_ring(uint64_t n) { ipcc_pending += (unsigned)n; lines_changed(); }
 static void e_stray(uint64_t id) { edge((uint32_t)id); }
 
@@ -1678,9 +1689,10 @@ sleep_now(void)
 	memcpy(before, per, sizeof(before));
 	hall_cfg0 = hall.cfg;
 	kbd_cfg0 = kbd.cfg;
+	bt_cfg0 = bt.cfg;
 	reason = piano_s2idle_enter(began, ended);
 	/* the drivers get their hardware back as they left it */
-	check(hall.cfg == hall_cfg0 && kbd.cfg == kbd_cfg0, "the pins' interrupt configuration is the drivers' again");
+	check(hall.cfg == hall_cfg0 && kbd.cfg == kbd_cfg0 && bt.cfg == bt_cfg0, "the pins' interrupt configuration is the drivers' again");
 	for (unsigned i = 0; i < P_N; i++) {
 		if (per[i].owner == 0 && i != P_SDAM && i != P_ALARM) {
 			check(per[i].enabled == before[i].enabled && memcmp(&per[i].reg[0x11], &before[i].reg[0x11], 3) == 0,
@@ -1688,6 +1700,7 @@ sleep_now(void)
 		}
 	}
 	check(!alarm_on(), "no RTC alarm is left armed");
+	check((gicd_enable[592 / 32] >> (592 % 32) & 1) == 0, "the Bluetooth line is masked after it");
 	check((gicd_enable[665 / 32] >> (665 % 32) & 1) == 0 && (gicd_enable[778 / 32] >> (778 % 32) & 1) == 0,
 	    "the suspend's lines are masked after it");
 	check((gicd_enable[261 / 32] >> (261 % 32) & 1) != 0 && (gicd_enable[400 / 32] >> (400 % 32) & 1) != 0,
@@ -1960,6 +1973,61 @@ s_keyboard(void)
 	at(now + SEC(60) + MS(100), e_power, 0);
 	sleep_now();
 	woke("keyboard", SEC(22), SEC(23) + MS(100));
+}
+
+/* The older series of the test have no such function. */
+__attribute__((weak)) int
+piano_s2idle_bluetooth(bool on)
+{
+	return on;
+}
+
+/* k27 0238: the Bluetooth controller has something for the host: its first byte ends the suspend with CX off. */
+static void
+s_bluetooth(void)
+{
+	boot();
+	votes();
+	for (int i = 0; i < 2; i++) {           /* the first sleep takes the line, the second has it */
+		check(piano_s2idle_bluetooth(true) == 0, "the kernel takes the controller's line");
+		at(now + SEC(23), e_bt, 0);
+		at(now + SEC(23) + MS(20), e_bt, 0);
+		sleep_now();
+		woke("bluetooth", SEC(22), SEC(23) + MS(100));
+		cx_off(collapsed_ticks > slept / 100 * 80, "CX was off until then");
+		check(piano_s2idle_bluetooth(false) == 2, "the driver hears that its controller was the wake");
+		check(piano_s2idle_bluetooth(false) == 0, "once");
+		now += SEC(2);
+	}
+}
+
+/* The power key in the same moment: the person is the wake, whichever line came first. */
+static void
+s_bluetooth_key(void)
+{
+	boot();
+	votes();
+	check(piano_s2idle_bluetooth(true) == 0, "the kernel takes the controller's line");
+	at(now + SEC(23), e_power, 1);
+	at(now + SEC(23), e_bt, 0);
+	at(now + SEC(23) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(22), SEC(24));
+	check(piano_s2idle_bluetooth(false) == 0, "the controller is not named for it");
+}
+
+/* Its power is off, or it is awake: whatever its pin does is no wake. */
+static void
+s_bluetooth_off(void)
+{
+	boot();
+	votes();
+	check(piano_s2idle_bluetooth(true) == 0 && piano_s2idle_bluetooth(false) == 0, "back before the sleep");
+	at(now + SEC(23), e_bt, 0);
+	at(now + SEC(60), e_power, 1);
+	at(now + SEC(60) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(59), SEC(61));
 }
 
 /* The same under a cover that has closed: never a wake. */
@@ -3012,6 +3080,7 @@ static const struct { const char *name; void (*fn)(void); } scenarios_0228[] = {
 	{ "first-again", s_first_again }, { "no-record", s_no_record }, { "lost-sleep", s_lost_sleep }, { "shallow", s_shallow }, { "alarm-late", s_alarm_late },
 	{ "long-timer", s_long_timer }, { "own-side", s_own_side }, { "display", s_display },
 	{ "display-unread", s_display_unread }, { "devices", s_devices }, { "awake-wfi", s_awake_wfi },
+	{ "bluetooth", s_bluetooth }, { "bluetooth-off", s_bluetooth_off }, { "bluetooth-key", s_bluetooth_key },
 };
 
 static const struct { const char *name; void (*fn)(void); } scenarios[] = {

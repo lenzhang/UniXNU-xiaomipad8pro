@@ -788,3 +788,11 @@ kernel's own code and controls: `tooling/k27/test-k27-fault-cost.py`. Row for th
   Its first form never filled anything on the tablet: it asked the pager of memory that has none yet.
 - [0237](0237-k27-nest-the-shared-region-a-table-at-a-time.patch): a new address space takes the shared region's 2 MiB entries table by
   table. Before, each entry was up to three walks from the root.
+
+### A wake by Bluetooth (0238)
+
+- [0238](0238-k27-the-bluetooth-controller-ends-a-system-sleep.patch): while PianoBluetooth says that the controller sleeps with its power
+  on, a falling edge of gpio27 (RX of UART14, PDC pin 84, INTID 592) ends the suspend with the reason `bluetooth`, as the stock system's
+  `hs_uart_wakeup` does. A dark wake; input of a keyboard or a mouse makes it a full one. PianoBluetooth asks by
+  `callPlatformFunction("piano-sleep-bluetooth")`: under a kernel without it the driver cuts the controller's power as before. Host test:
+  `tooling/k27/test-piano-suspend.py`. Not run on a tablet yet.

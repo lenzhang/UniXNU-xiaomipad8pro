@@ -30,6 +30,7 @@ test_pins(void)
 	CHECK(piano_pdc_pin_to_intid(PIANO_PDC_SPMI_PIN) == PIANO_PDC_SPMI_INTID);
 	CHECK(piano_pdc_pin_to_intid(PIANO_PDC_HALL_PIN) == PIANO_PDC_HALL_INTID);
 	CHECK(piano_pdc_pin_to_intid(PIANO_PDC_KBD_PIN) == PIANO_PDC_KBD_INTID);
+	CHECK(piano_pdc_pin_to_intid(PIANO_PDC_BT_PIN) == PIANO_PDC_BT_INTID);
 
 	/* One bit per SPI from 0x164400f0, 0x64 bytes of them. */
 	CHECK(piano_pdc_spi_cfg_pos(32, &off, &bit) && off == 0xf0 && bit == 1);

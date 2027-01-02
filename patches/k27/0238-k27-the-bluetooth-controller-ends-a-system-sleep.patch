@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 20:00:00 +0800
+Subject: [PATCH] k27 0238: the Bluetooth controller ends a system sleep
+
+SPDX-License-Identifier: APSL-2.0
+
+A Bluetooth keyboard or mouse did nothing in a system sleep: its controller
+had no power, and no line of it was a wake source. PianoBluetooth now leaves
+the controller in its in-band sleep. Its first byte to the host (WAKE_IND)
+ends the suspend, as on the stock system (hs_uart_wakeup, msmgpio 27).
+
+- gpio27 (RX of UART14) is PDC pin 84, INTID 592: armed as a falling edge, and
+  only while the driver says that the controller sleeps
+  (callPlatformFunction "piano-sleep-bluetooth"). With its power off the line
+  is no wake source.
+- The reason is "bluetooth", unless a source of the user's fired with it.
+- The wake is a dark one, as on a Mac: the input of a keyboard or a mouse
+  makes it a full one, and without any the system sleeps again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/IOPMrootDomain.cpp | 23 ++++++++++++++
+ osfmk/arm64/piano_pdc.h         |  5 ++++
+ osfmk/arm64/piano_pm.c          | 66 +++++++++++++++++++++++++++++++----------
+ osfmk/arm64/piano_pm.h          |  9 ++++++
+ 4 files changed, 87 insertions(+), 16 deletions(-)
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index ade3ba7..d28bdd5 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -538,6 +538,7 @@ static IOPMrootDomain * gRootDomain;
+ extern "C" bool piano_sleep_enabled(void);
+ extern "C" int piano_s2idle_last_reason(void);
+ extern "C" const char *piano_s2idle_reason_name(int reason);
++extern "C" int piano_s2idle_bluetooth(bool on);   /* k27 0238 */
+ extern "C" void piano_sleep_system_up(void (*request_sleep)(void));
+ /* k27 0064: a driver's cancel of the suspend in progress */
+ extern "C" int piano_s2idle_cancel(const char *who, const char *why);
+@@ -3477,6 +3478,17 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 			    piano_type ? "WakeType of " : piano_kind == 1 ? "no WakeType (AutoWake: powerd decides)" :
+ 			    "no WakeType (the platform's battery check)", piano_type ? piano_type->getCStringNoCopy() : "");
+ 			piano_sleep_system_up(&piano_request_sleep);
++		} else if (piano_wake && !strcmp(piano_s2idle_reason_name(piano_s2idle_last_reason()), "bluetooth")) {
++			/*
++			 * piano (k27 0238): the Bluetooth controller has something for the host: a key, or a device that connects again, or
++			 * only a notice. As on a Mac a dark wake, and the input of a keyboard or a mouse makes it a full one (PianoPolicy's
++			 * requestUserActive); without any the system goes back to sleep.
++			 */
++			setProperty(kIOPMRootDomainWakeReasonKey, "piano.bluetooth");
++			setProperty("piano-wake-reason", "bluetooth");
++			claimSystemWakeEvent(this, kIOPMWakeEventSource, "piano.bluetooth", NULL);
++			IOLog("piano-sleep: woken by Bluetooth: a dark wake until there is input\n");
++			piano_sleep_system_up(&piano_request_sleep);
+ 		} else if (piano_wake) {
+ 			const char *piano_reason = piano_s2idle_reason_name(piano_s2idle_last_reason());
+ 			char piano_name[48];
+@@ -10191,6 +10203,17 @@ IOPMrootDomain::callPlatformFunction(
+ 		default: return kIOReturnBusy;
+ 		}
+ 	}
++	/*
++	 * piano (k27 0238): the Bluetooth controller sleeps with its power on (param1 non-null), or is back; then param2, a bool *, says
++	 * whether it ended the suspend: piano_s2idle_bluetooth
++	 */
++	else if (functionName && functionName->isEqualTo("piano-sleep-bluetooth")) {
++		const int piano_r = piano_s2idle_bluetooth(param1 != NULL);
++		if (param2 != NULL) {
++			*(bool *)param2 = piano_r == 2;
++		}
++		return piano_r == 1 ? kIOReturnUnsupported : kIOReturnSuccess;
++	}
+ 	/*
+ 	 * piano (k27 0088): a scheduled wake for the suspend's timer, without linking the kernel's piano_sleep_sched_set: param1 =
+ 	 * the kind (1 AutoWake, 2 Maintenance, 3 SleepService: UTC seconds; 4 WakeRelativeToSleep: seconds after the next suspend's
+diff --git a/osfmk/arm64/piano_pdc.h b/osfmk/arm64/piano_pdc.h
+index 63e541b..2323848 100644
+--- a/osfmk/arm64/piano_pdc.h
++++ b/osfmk/arm64/piano_pdc.h
+@@ -32,6 +32,7 @@
+ #define PIANO_PDC_IRQ_CFG_BASE      0x110u        /* pdc_v3_2.irq_cfg_reg */
+ #define PIANO_PDC_TYPE_MASK         0x7u
+ #define PIANO_PDC_LEVEL_HIGH        4u
++#define PIANO_PDC_EDGE_FALLING      2u
+ #define PIANO_PDC_EDGE_RISING       6u
+ #define PIANO_PDC_EDGE_DUAL         7u
+ #define PIANO_PDC_IRQ_ENABLE        (1u << 3)     /* pdc_cfg_v3_2.irq_enable */
+@@ -47,6 +48,10 @@
+ #define PIANO_PDC_KBD_GPIO          95u           /* the keyboard MCU's status line */
+ #define PIANO_PDC_KBD_PIN           128u
+ #define PIANO_PDC_KBD_INTID         671u
++/* k27 0238: { 27, 84 }; <51 527 47>: 527 + (84 - 51) + 32 */
++#define PIANO_PDC_BT_GPIO           27u           /* UART14's RX, the Bluetooth controller's line to us */
++#define PIANO_PDC_BT_PIN            84u
++#define PIANO_PDC_BT_INTID          592u
+ 
+ /* SM8750 TLMM GPIO INTR_CFG / INTR_STATUS (drivers/pinctrl/qcom/pinctrl-sm8750.c) */
+ #define PIANO_TLMM_INTR_CFG_OFF     0x08u
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 46ccde4..77eab04 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2164,8 +2164,11 @@ struct piano_wake_gpio {
+ 	uint32_t irqs;
+ };
+ static struct piano_wake_gpio piano_wake_hall = { .pin = PIANO_PDC_HALL_PIN, .intid = PIANO_PDC_HALL_INTID },
+-    piano_wake_kbd = { .pin = PIANO_PDC_KBD_PIN, .intid = PIANO_PDC_KBD_INTID };
+-static volatile uint32_t *piano_hall, *piano_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
++    piano_wake_kbd = { .pin = PIANO_PDC_KBD_PIN, .intid = PIANO_PDC_KBD_INTID },
++    piano_wake_bt = { .pin = PIANO_PDC_BT_PIN, .intid = PIANO_PDC_BT_INTID };    /* k27 0238 */
++static volatile bool piano_bt_asleep;                      /* k27 0238: the controller sleeps with its power on */
++static volatile bool piano_bt_woke;                        /* and ended the suspend since that was said */
++static volatile uint32_t *piano_hall, *piano_kbd_status, *piano_bt_rx;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
+ static bool piano_sleep_hw_ready;
+ static struct piano_pm_irq_allow piano_sleep_irq_allow;    /* piano-sleep-wake-irq: default none, every real wake is polled */
+ static struct piano_pm_irq_mask piano_sleep_irq_mask;      /* this suspend's stray lines, from the freeze to before the release */
+@@ -2230,9 +2233,10 @@ _Static_assert(PIANO_WAKE_POWER_KEY == PIANO_PM_WAKE_POWER_KEY && PIANO_WAKE_LID
+ static const char *const piano_wake_names[] = {
+ 	"none", "aborted", "power-key", "lid", "usb", "volume-down", "timer", "irq", "keyboard", "cancelled",
+ 	"rtc",   /* k27 0088: a scheduled wake (piano-sleep-sched=1) */
++	"bluetooth",   /* k27 0238 */
+ };
+-_Static_assert(sizeof(piano_wake_names) / sizeof(piano_wake_names[0]) == PIANO_WAKE_SCHED + 1 &&
+-    PIANO_WAKE_SCHED < 12, "a name and a counter (piano_sleep_reasons) per wake reason");
++_Static_assert(sizeof(piano_wake_names) / sizeof(piano_wake_names[0]) == PIANO_WAKE_BLUETOOTH + 1 &&
++    PIANO_WAKE_BLUETOOTH < 12, "a name and a counter (piano_sleep_reasons) per wake reason");
+ 
+ const char *
+ piano_s2idle_reason_name(int reason)
+@@ -2255,6 +2259,16 @@ piano_s2idle_last_reason(void)
+ 	return piano_sleep_last_reason;
+ }
+ 
++/* k27 0238: PianoBluetooth's word on the controller. Before the first suspend it is not known yet whether its line can be taken. */
++int
++piano_s2idle_bluetooth(bool on)
++{
++	const bool woke = piano_bt_woke;
++	piano_bt_woke = false;
++	piano_bt_asleep = on && piano_sleep_on && (!piano_sleep_hw_ready || piano_wake_bt.attached);
++	return on ? (piano_bt_asleep ? 0 : 1) : woke ? 2 : 0;
++}
++
+ /* ---- the wake sources: SPMI (observer reads, writes through the channels EE 0 owns) and TLMM levels ---- */
+ 
+ static bool
+@@ -2563,6 +2577,7 @@ piano_sleep_hw_setup(void)
+ 	}
+ 	piano_hall = (volatile uint32_t *)ml_io_map(PIANO_TLMM + PIANO_GPIO_HALL * 0x1000ULL, 0x1000);
+ 	piano_kbd_status = (volatile uint32_t *)ml_io_map(PIANO_TLMM + PIANO_GPIO_KBD_STATUS * 0x1000ULL, 0x1000);
++	piano_bt_rx = (volatile uint32_t *)ml_io_map(PIANO_TLMM + PIANO_PDC_BT_GPIO * 0x1000ULL, 0x1000);
+ 	if (piano_pdc_ok) {
+ 		if (piano_spmi_intr != NULL && piano_spmi_chnls != NULL && piano_spmi_count != 0) {
+ 			piano_pdc_spmi_attached = piano_pdc_line_take(PIANO_PDC_SPMI_INTID, false);
+@@ -2576,14 +2591,16 @@ piano_sleep_hw_setup(void)
+ 		}
+ 		piano_wake_hall.attached = piano_hall != NULL && piano_pdc_line_take(piano_wake_hall.intid, true);
+ 		piano_wake_kbd.attached = piano_kbd_status != NULL && piano_pdc_line_take(piano_wake_kbd.intid, true);
++		piano_wake_bt.attached = piano_bt_rx != NULL && piano_pdc_line_take(piano_wake_bt.intid, true);
+ 	}
+ 	printf("piano-sleep: wake sources: power key and volume-down PON APID %d, RTC count APID %d, alarm APID %d, USBIN APID %d, "
+ 	    "Type-C APID %d, cover gpio80 IO %#x, keyboard gpio95 INTR_CFG %#x\n", piano_pon_apid, piano_rtc_read_apid,
+ 	    piano_rtc_alarm_apid, piano_usbin_apid, piano_typec_apid, piano_hall ? piano_hall[1] : 0,
+ 	    piano_kbd_status ? piano_kbd_status[2] : 0);
+-	printf("piano-sleep: PDC v%#x (%s); lines: SPMI %d (interrupts ours: PON %d, RTC alarm %d, USBIN %d), cover %d, keyboard %d\n",
+-	    piano_pdc_version, piano_pdc_ok ? "v3.2+" : "refused", piano_pdc_spmi_attached, piano_wake_pon.apid >= 0,
+-	    piano_wake_rtc.apid >= 0, piano_wake_usbin.apid >= 0, piano_wake_hall.attached, piano_wake_kbd.attached);
++	printf("piano-sleep: PDC v%#x (%s); lines: SPMI %d (interrupts ours: PON %d, RTC alarm %d, USBIN %d), cover %d, keyboard %d, "
++	    "Bluetooth %d\n", piano_pdc_version, piano_pdc_ok ? "v3.2+" : "refused", piano_pdc_spmi_attached, piano_wake_pon.apid >= 0,
++	    piano_wake_rtc.apid >= 0, piano_wake_usbin.apid >= 0, piano_wake_hall.attached, piano_wake_kbd.attached,
++	    piano_wake_bt.attached);
+ }
+ 
+ /* Feed the generic bit-zero comparator a qualified external supply level, never raw CC.
+@@ -2790,6 +2807,10 @@ piano_pdc_arm_s2idle(const struct piano_pm_wake *b)
+ 	if ((b->src & PIANO_SRC_KEYBOARD) != 0u) {
+ 		piano_gpio_wake_arm(&piano_wake_kbd, piano_kbd_status, PIANO_PDC_EDGE_RISING);
+ 	}
++	/* k27 0238: a byte that came before this is no loss: the controller repeats its WAKE_IND until the host answers */
++	if (piano_bt_asleep) {
++		piano_gpio_wake_arm(&piano_wake_bt, piano_bt_rx, PIANO_PDC_EDGE_FALLING);
++	}
+ 	/*
+ 	 * The PMIC RTC alarm through the PDC is the timed wake that survives CX collapse; the vtimer (a CPU timer PPI) does not reach
+ 	 * a collapsed SoC. It is armed for the suspend's timer and, while the Gunyah watchdog is on, for each 10 s feed before that
+@@ -2821,6 +2842,7 @@ piano_pdc_disarm_s2idle(bool bus)
+ {
+ 	piano_gpio_wake_disarm(&piano_wake_hall, piano_hall);
+ 	piano_gpio_wake_disarm(&piano_wake_kbd, piano_kbd_status);
++	piano_gpio_wake_disarm(&piano_wake_bt, piano_bt_rx);
+ 	if (!piano_pdc_spmi_attached) {
+ 		return;
+ 	}
+@@ -3331,7 +3353,7 @@ piano_take_pending(bool *ipi)
+ 	uint32_t id = (uint32_t)(__builtin_arm_rsr64(ICC_HPPIR1_EL1) & 0xffffff);
+ 	const bool spmi = piano_wake_pon.armed || piano_wake_rtc.armed || piano_wake_usbin.armed;
+ 	const bool ours = (id == piano_wake_hall.intid && piano_wake_hall.armed) || (id == piano_wake_kbd.intid && piano_wake_kbd.armed) ||
+-	    (id == PIANO_PDC_SPMI_INTID && spmi) || (id == PIANO_IPCC_INTID && piano_ipcc != NULL);
++	    (id == piano_wake_bt.intid && piano_wake_bt.armed) || (id == PIANO_PDC_SPMI_INTID && spmi) || (id == PIANO_IPCC_INTID && piano_ipcc != NULL);
+ 	if (id >= 1020 || (id != PIANO_INTID_VTIMER && !piano_intid_ipi(id) && !ours)) {
+ 		return id;
+ 	}
+@@ -3559,6 +3581,12 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 				break;
+ 			}
+ 			piano_gpio_wake_disarm(&piano_wake_kbd, piano_kbd_status);   /* closed: no source for the rest of this suspend */
++		} else if (id == piano_wake_bt.intid && piano_wake_bt.armed) {   /* k27 0238 */
++			piano_wake_bt.irqs++;
++			reason = piano_wake_poll(b, supply, frq, &now);   /* of the user's, in the same moment: it names the wake */
++			piano_bt_woke = reason == 0;
++			reason = reason != 0 ? reason : PIANO_WAKE_BLUETOOTH;
++			break;
+ 		} else if (id == PIANO_PDC_SPMI_INTID && (piano_wake_pon.armed || piano_wake_rtc.armed || piano_wake_usbin.armed)) {
+ 			uint8_t keys;
+ 			bool rtc, plug;
+@@ -4557,11 +4585,11 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		piano_s2idle_lid_opened();
+ 	}
+ 	piano_wdt_arm();
+-	printf("piano-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
++	printf("piano-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
+ 	    piano_idle_e[level].name, base.src & PIANO_SRC_POWER ? " power-key" : "", !(base.src & PIANO_SRC_LID) ? "" :
+ 	    base.cover_closed ? " cover-open" : " cover-open(once-closed)",
+ 	    base.src & PIANO_SRC_KEYBOARD ? " keyboard" : "", base.src & PIANO_SRC_USB ? " usb" : "",
+-	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_sleep_cur_max_s ? " timer" : "", piano_sleep_poll_ms,
++	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_bt_asleep ? " bluetooth" : "", piano_sleep_cur_max_s ? " timer" : "", piano_sleep_poll_ms,
+ 	    piano_wdt_on ? "armed (32 s bite)" : "off");
+ 	if (next_s != 0) {   /* k27 0082 */
+ 		printf("piano-sleep: automatic wake after %u s (machdep.piano_sleep_max_next, once: cleared; piano-sleep-max %u s)\n",
+@@ -4709,8 +4737,8 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		reason = PIANO_WAKE_SCHED;
+ 	}
+ 	piano_rpmh_disarm_irqs_off();   /* k27 0205: before anything else runs */
+-	const bool pdc_was[5] = { piano_wake_pon.armed, piano_wake_rtc.armed, piano_wake_usbin.armed, piano_wake_hall.armed,
+-		                  piano_wake_kbd.armed };
++	const bool pdc_was[6] = { piano_wake_pon.armed, piano_wake_rtc.armed, piano_wake_usbin.armed, piano_wake_hall.armed,
++		                  piano_wake_kbd.armed, piano_wake_bt.armed };
+ 	piano_pdc_disarm_s2idle(false);
+ 	const uint64_t ss3_entered = pc->entries[3] - ss3_entries0, ss3_denied = pc->denied[3] - ss3_denied0,
+ 	    ss3_rejected = pc->rejected[3] - ss3_rejected0, ss3_ticks = pc->ticks[3] - ss3_ticks0;
+@@ -4787,10 +4815,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious\n", n, ms / 1000,
+ 		    ms % 1000, piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
+ 	}
+-	printf("piano-sleep: suspend %u: latched by PON %d, RTC alarm %d, USBIN %d, cover %d, keyboard %d; interrupts so far %u, %u, %u, %u, "
+-	    "%u; watchdog feeds by the RTC %llu, doorbells cleared %llu; other PMIC interrupts masked so far %u\n", n, pdc_was[0], pdc_was[1],
+-	    pdc_was[2], pdc_was[3], pdc_was[4], piano_wake_pon.irqs, piano_wake_rtc.irqs, piano_wake_usbin.irqs, piano_wake_hall.irqs,
+-	    piano_wake_kbd.irqs, piano_sleep_last_feeds, piano_sleep_last_ipcc, piano_spmi_foreign);
++	printf("piano-sleep: suspend %u: latched by PON %d, RTC alarm %d, USBIN %d, cover %d, keyboard %d, Bluetooth %d; interrupts so far %u, %u, "
++	    "%u, %u, %u, %u; watchdog feeds by the RTC %llu, doorbells cleared %llu; other PMIC interrupts masked so far %u\n", n, pdc_was[0], pdc_was[1],
++	    pdc_was[2], pdc_was[3], pdc_was[4], pdc_was[5], piano_wake_pon.irqs, piano_wake_rtc.irqs, piano_wake_usbin.irqs, piano_wake_hall.irqs,
++	    piano_wake_kbd.irqs, piano_wake_bt.irqs, piano_sleep_last_feeds, piano_sleep_last_ipcc, piano_spmi_foreign);
+ 	piano_rpmh_log("wake", n);
+ 	piano_rpmh_log_tcs_snap(n);
+ 	piano_sleep_votes_wake(flushed, aop0, aop1, cnt1 - cnt0);   /* k27 0228 */
+@@ -5202,6 +5230,12 @@ piano_rpmh_tcs_format(char *buf, size_t len)
+ 	return (size_t)snprintf(buf, len, "not built\n");
+ }
+ 
++int
++piano_s2idle_bluetooth(bool on)
++{
++	return on ? 1 : 0;
++}
++
+ /* ==== k27 0064 stubs ==== */
+ int
+ piano_s2idle_cancel(const char *who __unused, const char *why __unused)
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index ebe426b..c026342 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -79,6 +79,14 @@ void piano_sleep_system_up(void (*request_sleep)(void));
+  * kIOReturnBusy; an older kernel answers kIOReturnUnsupported).
+  */
+ int piano_s2idle_cancel(const char *who, const char *why);
++/*
++ * k27 0238: PianoBluetooth, in its kOff: the controller is in its in-band sleep with its power on, and its first byte to the host (a
++ * falling edge of UART14's RX, gpio27, already a plain input) ends the suspend; off at its kOn. Returns 0, 1 (on) when there is
++ * no such wake, or 2 (off) when the controller ended the suspend. Kexts ask IOPMrootDomain's callPlatformFunction(
++ * "piano-sleep-bluetooth", false, on, bool *woke or NULL, NULL, NULL) (kIOReturnSuccess, kIOReturnUnsupported; an older kernel answers
++ * kIOReturnUnsupported).
++ */
++int piano_s2idle_bluetooth(bool on);
+ /* IOPMrootDomain (FRESH: the drivers about to go down) and IOCPUSleepKernel (before PreSleep): the window for the next suspend. */
+ void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ /* The root domain received a lid-open notification during the current attempt. */
+@@ -151,5 +159,6 @@ __END_DECLS
+ #define PIANO_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by PianoKeyboard) */
+ #define PIANO_WAKE_CANCELLED    9   /* k27 0064: driver veto or stale lid sleep; nothing was suspended */
+ #define PIANO_WAKE_SCHED        10  /* k27 0088: a scheduled wake (piano-sleep-sched=1): the loop's timer, armed by macOS's schedule */
++#define PIANO_WAKE_BLUETOOTH    11  /* k27 0238: the Bluetooth controller has something for the host */
+ 
+ #endif /* _ARM64_PIANO_PM_H_ */
