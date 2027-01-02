@@ -111,7 +111,8 @@ of OS3.0.303); a later stage asks for more, as the maintenance Linux ran at 3187
 trust caches, the page tables and the record of each page of memory were written at the gear that loses writes, and our drivers voted for less
 only after that, within the first 2 s of the kernel. That this is what ended macOS there is likely, not proved.
 
-**What the always-on processor takes** (the handler in `aop.mbn` of OS3.0.303, `{class: ddr, res: R, val: MHZ}`):
+**What the always-on processor takes** (the handler in `aop.mbn`, `{class: ddr, res: R, val: MHZ}`; OS3.0.303, and the same instructions in
+OS4.0.4, 4.0.5 and 4.0.6):
 
 | `R` | What it does |
 | --- | --- |
@@ -119,9 +120,13 @@ only after that, within the first 2 s of the kernel. That this is what ended mac
 | `fixed` | the same, and MHZ is the lowest gear too: what Linux's `ddr_frequency_mhz` sends. The DRAM never goes slower, which costs battery |
 | `floor` | only the lowest gear |
 
-MHZ means the slowest gear that is not below it. Each message takes back the one before, `val: 0` takes the limit back altogether, and nothing else
-in that firmware does: it holds through a sleep, until the SoC is reset. That a limit beats a higher vote was measured on the tablet of #58 with
-`fixed`, under Linux's standing vote for 3187 MHz; `capped` goes through the same lines of the firmware, but no tablet has run it yet.
+MHZ means the slowest gear that is not below it. Each of these messages (and `pair`, a fourth one) takes back the one before, `val: 0` takes the
+limit back altogether, and nothing else in that firmware does: it holds through a sleep, until the SoC is reset. Every other message of class `ddr`
+leaves it alone: `action: freqsync` adds up the times, `res: drvs_ddr_votes` writes down the votes, and an unknown one does nothing. The handlers of
+OS3.0.303 and OS4.0.5, run on a computer with a limit set, wrote to no gear for any of the three.
+
+That a limit beats a higher vote was measured on the tablet of #58 with `fixed`, under Linux's standing vote for 3187 MHz; `capped` goes through the
+same lines of the firmware, but no tablet has run it yet.
 
 **DarwinBoot** sends `capped` with the number of `piano-ddr-max` as soon as it knows the line, before it opens the kernel's file
 ([PianoDdrHold.h](../../firmware/memory/PianoDdrHold.h), [0019](../../firmware/patches/darwinboot/0019-DarwinBoot-the-DRAM-stays-below-a-tablets-bad-gear.patch)).

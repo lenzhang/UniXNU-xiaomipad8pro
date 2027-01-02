@@ -9,6 +9,8 @@
 //
 //   +0 magic, +4 number of entries; an entry: name (bits 31:16 MHz, 15:8 type, 1: a gear), count, u64 time in 19.2 MHz ticks
 //   behind the last entry, a word for each processor: average in bits 27:14, peak in 13:0, as in an RPMh vote for MC0
+// Neither message touches a limit that DarwinBoot set (docs/drivers/ddr-gears.md): the AOP changes its gears only for a `res` of capped,
+// fixed, floor or pair, and the host test keeps these out of here.
 // Portable; host test: tests/ddr_stats_host.cpp.
 #pragma once
 #include <stdint.h>

@@ -3,6 +3,7 @@
 #include <PianoObserve.h>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include "DdrStats.h"
 
 using namespace ddrstats;
@@ -21,6 +22,9 @@ int main()
 {
     static_assert(kTable + 4 * kWords <= kBytes);
     static_assert(sizeof "{class: ddr, res: drvs_ddr_votes}" <= 0x64);   // QcomQmp.h's message length
+    // A reading must not take a faulty tablet's limit back: the AOP does that for these values of `res` only, `val: 0` included.
+    for (const char *message : {kSync, kVotes})
+        for (const char *limit : {"capped", "fixed", "floor", "pair", "val"}) CHECK(!strstr(message, limit));
     static uint32_t a[kWords], b[kWords];
     Gears seen;
     auto t = text();
