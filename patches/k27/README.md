@@ -814,3 +814,5 @@ here too. Host test with the kernel's own code and controls: `tooling/k27/test-k
 - [0241](0241-k27-a-programs-signed-pointer-is-checked-without-a-trap.patch): a wrong signed pointer of a program ends that program. On a CPU with FPAC it stopped the whole tablet. OnePlus `8f4911fb`.
 - [0242](0242-k27-what-a-program-writes-past-a-mapped-files-end-is-clean-once-synced.patch): what a program writes between a mapped file's end and the end of its own 16 KiB page is clean once synced; each sync failed
   on it before. Pages further out are refused as they were. OnePlus `7382ae60`; test in `test-k27-user-pages.py`.
+- [0243](0243-k27-a-compressed-file-that-could-not-be-read-is-asked-again.patch): a failed read of a compressed file's flags or header is done again, up to four times, and never kept. Before, the file was
+  empty for everybody until its vnode went. `sysctl kern.decmpfs_failed_looks` counts the failures. OPPO pull request 522, open there.

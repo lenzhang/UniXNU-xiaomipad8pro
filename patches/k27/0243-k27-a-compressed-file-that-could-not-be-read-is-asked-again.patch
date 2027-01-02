@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 2 Jan 2027 23:55:00 +0800
+Subject: [PATCH] k27 0243: a compressed file that could not be read is asked again
+
+SPDX-License-Identifier: APSL-2.0
+
+decmpfs_file_is_compressed() kept "not compressed" in the vnode's cnode also
+when only the read of the flags or of the header had failed. The data fork of a
+compressed file is empty: for as long as the vnode lived, everybody who opened
+the file got an empty one. Apple's compressed system files are the ones it hits.
+
+A failed read is done up to four times, 1 ms apart. What is still unknown then
+is not kept, so the next one who asks reads again. ENOATTR and EPERM are about
+the file itself and are kept as before, as is a header that is nonsense each
+time. The first 32 failures are logged, without the name of a file on a volume
+that can be written; kern.decmpfs_failed_looks counts them. An ERANGE of the
+file system itself, without a header, no longer dereferences NULL.
+
+From GuangYiDing/OPPO-Pad-Mini-macOS-Release pull request 522 (APSL-2.0, 2026-2027
+GuangYiDing and contributors), which is still open there; only the comments are ours.
+tooling/k27/test-k27-upstream-0102.py,
+test_a_compressed_file_that_could_not_be_read.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/kern/decmpfs.c | 76 +++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 72 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
+index 4c4b204..ad1475f 100644
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -72,6 +72,8 @@ UNUSED_SYMBOL(decmpfs_validate_compressed_file)
+ #include <libkern/OSByteOrder.h>
+ #include <libkern/section_keywords.h>
+ #include <sys/fsctl.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
+ 
+ #include <sys/kdebug_triage.h>
+ 
+@@ -621,7 +623,7 @@ decmpfs_fetch_compressed_header(vnode_t vp, decmpfs_cnode *cp, decmpfs_header **
+ 	}
+ 
+ out:
+-	if (err && (err != ERANGE)) {
++	if (err && (err != ERANGE || hdr == NULL)) {   /* ERANGE also comes from vn_getxattr(), without a header */
+ 		DebugLogWithPath("err %d\n", err);
+ 		kfree_data(data, alloc_size);
+ 		*hdrOut = NULL;
+@@ -639,6 +641,46 @@ out:
+ 	return err;
+ }
+ 
++/*
++ * k27 0243: the cnode keeps what is said about a file for as long as the vnode
++ * lives, and the data fork of a compressed file is empty. "Not compressed", only
++ * because a read failed, made it an empty file for everybody. A failed read is
++ * done again; what is still unknown then is not kept. Two errors are about the
++ * file itself: it has no such attribute, or it is of a kind that has none.
++ */
++#define DECMPFS_LOOKS 4         /* so often, 1 ms apart */
++#define DECMPFS_LOOKS_SHOWN 32  /* so many lines are written to the log */
++static _Atomic uint32_t decmpfs_failed_looks;
++SYSCTL_UINT(_kern, OID_AUTO, decmpfs_failed_looks, CTLFLAG_RD | CTLFLAG_LOCKED,
++    (uint32_t *)&decmpfs_failed_looks, 0, "looks at compressed files that failed");
++
++static bool
++decmpfs_look_again(int error, int look)
++{
++	if (error == 0 || error == ENOATTR || error == EPERM || look == DECMPFS_LOOKS) {
++		return false;
++	}
++	delay_for_interval(1, NSEC_PER_MSEC);
++	return true;
++}
++
++/* One line for each time somebody asks, not for each look. Names only from
++ * read-only volumes, as the one Apple ships. */
++static void
++decmpfs_looks_failed(vnode_t vp, mount_t mp, const char *what, int first, int last, int looks)
++{
++	if (first == 0 || first == ENOATTR || first == EPERM ||
++	    os_atomic_inc_orig(&decmpfs_failed_looks, relaxed) >= DECMPFS_LOOKS_SHOWN) {
++		return;
++	}
++	const char *name = (mp->mnt_flag & MNT_RDONLY) ? vnode_getname(vp) : NULL;
++	printf("decmpfs: %s of %s (vnode %u): error %d, after %d looks %d\n", what,
++	    name ? name : "<private>", vp->v_id, first, looks, last);
++	if (name) {
++		vnode_putname(name);
++	}
++}
++
+ static int
+ decmpfs_fast_get_state(decmpfs_cnode *cp)
+ {
+@@ -757,6 +799,9 @@ decmpfs_file_is_compressed(vnode_t vp, decmpfs_cnode *cp)
+ 	mount_t mp = NULL;
+ 	int cnode_locked = 0;
+ 	int saveInvalid = 0; // save the header data even though the type was out of range
++	bool unsure = false; // the reads failed: nothing is known about the file, so nothing is kept
++	int first = 0, look = 1;
++	bool read = true;   // every look read something, if only nonsense
+ 	uint64_t decompression_flags = 0;
+ 	bool is_mounted, is_local_fs;
+ 
+@@ -829,15 +874,38 @@ decmpfs_file_is_compressed(vnode_t vp, decmpfs_cnode *cp)
+ 
+ 	VATTR_INIT(&va_fetch);
+ 	VATTR_WANTED(&va_fetch, va_flags);
+-	error = vnode_getattr(vp, &va_fetch, decmpfs_ctx);
++	while ((error = vnode_getattr(vp, &va_fetch, decmpfs_ctx)) != 0) {
++		first = first ? first : error;
++		if (!decmpfs_look_again(error, look)) {
++			break;
++		}
++		++look;
++		VATTR_INIT(&va_fetch);
++		VATTR_WANTED(&va_fetch, va_flags);
++	}
++	decmpfs_looks_failed(vp, mp, "flags", first, error, look);
+ 	if (error) {
++		unsure = error != EPERM;
+ 		/* failed to get the bsd flags so the file is not compressed */
+ 		ret = FILE_IS_NOT_COMPRESSED;
+ 		goto done;
+ 	}
+ 	if (va_fetch.va_flags & UF_COMPRESSED) {
+ 		/* UF_COMPRESSED is on, make sure the file has the DECMPFS_XATTR_NAME xattr */
+-		error = decmpfs_fetch_compressed_header(vp, cp, &hdr, 1, &alloc_size);
++		for (first = 0, look = 1;; ++look) {
++			error = decmpfs_fetch_compressed_header(vp, cp, &hdr, 1, &alloc_size);
++			if (error == 0 || (hdr != NULL && error == ERANGE)) {
++				break;
++			}
++			first = first ? first : error;
++			read = read && error == EINVAL;
++			if (!decmpfs_look_again(error, look)) {
++				/* EINVAL every time: what is written there is no header */
++				unsure = error != ENOATTR && error != EPERM && !read;
++				break;
++			}
++		}
++		decmpfs_looks_failed(vp, mp, "header", first, error, look);
+ 		if ((hdr != NULL) && (error == ERANGE)) {
+ 			saveInvalid = 1;
+ 		}
+@@ -905,7 +973,7 @@ done:
+ 			lck_rw_unlock_shared(&decompressorsLock);
+ 			decmpfs_cnode_set_decompression_flags(cp, decompression_flags);
+ 		}
+-	} else {
++	} else if (!unsure) {
+ 		/* we might have already taken the lock above; if so, skip taking it again by passing cnode_locked as the skiplock parameter */
+ 		decmpfs_cnode_set_vnode_state(cp, ret, cnode_locked);
+ 	}
+-- 
+2.50.1
+

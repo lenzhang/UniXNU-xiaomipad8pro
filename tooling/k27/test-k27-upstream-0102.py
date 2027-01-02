@@ -135,6 +135,16 @@ class Upstream(unittest.TestCase):
         self.assertFalse(traps(text))
         self.assertTrue(traps(once(text, 'APPLEVIRTUALPLATFORM || defined(BCM2837)\n/*', 'APPLEVIRTUALPLATFORM\n/*')))
 
+    def test_a_compressed_file_that_could_not_be_read(self):
+        source = self.source(DECMPFS)
+        parts = between(source, '#define DECMPFS_LOOKS 4', 'static int\ndecmpfs_fast_get_state(') + self.function(
+            DECMPFS, 'decmpfs_file_is_compressed')
+        passes = lambda text: self.run_c('decmpfs_looks.c', {'decmpfs.h': text})
+        self.assertTrue(passes(parts))
+        self.assertFalse(passes(once(parts, '} else if (!unsure) {', '} else if (!unsure || cp) {')))
+        self.assertFalse(passes(once(parts, '#define DECMPFS_LOOKS 4 ', '#define DECMPFS_LOOKS 1 ')))
+        self.assertIn('if (err && (err != ERANGE || hdr == NULL)) {', self.function(DECMPFS, 'decmpfs_fetch_compressed_header'))
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
