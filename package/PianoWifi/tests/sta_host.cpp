@@ -715,7 +715,7 @@ struct Model {
       const uint8_t *r = wmiFind(tlvs, left, kWmiTagArrayByte, &size);
       if (r) rates.assign(r, r + peerAssocRates);
       if (confirmAssoc) {
-        std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0});
+        std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0, 0});
         macInto(conf, 1, bssid());
         event(4, kWmiEvtPeerAssocConf, conf);
       }
@@ -2249,6 +2249,85 @@ static void testScanParts()
   CHECK(!r.due(50205, true, false) && r.settled >= t3);
 }
 
+static void testPeerAssocConfirmation()
+{
+  const auto start = [](Model &m) {
+    m.networks();
+    m.list.entries[0] = m.list.entries[1];   // the 5 GHz access point alone: no next candidate
+    m.list.count = 1;
+    m.confirmAssoc = false;
+    m.deauthAfterUpMs = 100;
+    m.begin(fastOptions());
+    const uint64_t end = m.now + 10000;
+    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.peerAssocAid && m.sta.step == kStaPeerAssoc && !m.sta.outLength && !m.sta.peerAssocConf);
+  };
+  const auto confirm = [](Model &m, uint32_t vdev, const uint8_t *mac, uint32_t status) {
+    auto ev = Model::fixed(kWmiTagPeerAssocConfEvent, {vdev, 0, 0, status});
+    Model::macInto(ev, 1, mac);
+    return staOnEvent(m.sta, kWmiEvtPeerAssocConf, ev.data(), uint32_t(ev.size()), m.now);
+  };
+
+  {   // Firmware explicitly reports that the peer does not exist.
+    Model m;
+    start(m);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 1));
+    CHECK(!m.sta.peerAssocConf);
+    CHECK(m.run() == kStaStopped && m.sta.error != kStaErrNone);
+    CHECK(std::strcmp(staErrorName(m.sta.error), "the firmware refused the peer's association") == 0);
+    CHECK(m.upAid == 0 && m.peerDeleted && m.stopped && staAppleAssociateResult(m.sta) == 2u);
+  }
+  {   // The existing next-candidate policy still applies to a firmware refusal.
+    Model m;
+    m.networks();
+    m.confirmAssoc = false;
+    m.deauthAfterUpMs = 100;
+    m.begin(fastOptions());
+    const uint64_t end = m.now + 10000;
+    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.peerAssocAid && m.sta.candAt == 0 && !m.sta.outLength);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 1));
+    m.confirmAssoc = true;
+    CHECK(m.run() == kStaDone && m.sta.candAt == 1 && m.sta.error == kStaErrNone);
+    CHECK(std::memcmp(m.upBssid, kAp24, 6) == 0 &&
+          std::strcmp(staErrorName(m.sta.candResult[0]), "the firmware refused the peer's association") == 0);
+  }
+  {   // A different peer's event, a different VDEV, or a truncated event is not this confirmation.
+    Model m;
+    start(m);
+    const uint32_t vdev = m.sta.options.vdevId;
+    CHECK(!confirm(m, vdev + 1, m.bssid(), 1));
+    (void)confirm(m, vdev, kOther, 1);
+    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
+    (void)confirm(m, vdev, kOther, 0);
+    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
+    auto shortEvent = Model::fixed(kWmiTagPeerAssocConfEvent, {vdev, 0, 0});
+    Model::macInto(shortEvent, 1, m.bssid());
+    CHECK(!staOnEvent(m.sta, kWmiEvtPeerAssocConf, shortEvent.data(), uint32_t(shortEvent.size()), m.now));
+    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
+    // No usable confirmation retains the existing timeout behaviour.
+    CHECK(m.run() == kStaDone && m.upAid == 5 && m.hasReport(kStaRepPeerAssocConf, 0));
+  }
+  {   // Success cannot be latched before the association command is sent.
+    Model m;
+    m.networks();
+    m.confirmAssoc = false;
+    m.deauthAfterUpMs = 100;
+    m.notSendTurns = 2;
+    m.begin(fastOptions());
+    const uint64_t end = m.now + 10000;
+    while (!(m.sta.step == kStaPeerAssoc && m.sta.outLength) &&
+           !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.sta.step == kStaPeerAssoc && m.sta.outLength && !m.peerAssocAid);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 0));
+    CHECK(!m.sta.peerAssocConf);
+    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.peerAssocAid && !m.sta.outLength && !m.sta.peerAssocConf);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 0) && m.sta.peerAssocConf);
+    CHECK(m.run() == kStaDone && m.upAid == 5 && m.hasReport(kStaRepPeerAssocConf, 1));
+  }
+}
+
 int main()
 {
   testScanParts();
@@ -2306,6 +2385,7 @@ int main()
   testJoinWpa2();
   testLivePowerSave();
   testJoinOpen();
+  testPeerAssocConfirmation();
   testFailures();
   testWifiGap();
   testWifi6HeKeepsVht();

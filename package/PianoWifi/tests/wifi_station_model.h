@@ -202,7 +202,7 @@ struct Station {
       break;
     }
     case kWmiCmdPeerAssoc:
-      event(kWmiEvtPeerAssocConf, kWmiTagPeerAssocConfEvent, {0, 0, 0}, 1);
+      event(kWmiEvtPeerAssocConf, kWmiTagPeerAssocConfEvent, {0, 0, 0, 0}, 1);
       break;
     case kWmiCmdPeerDelete:
       event(kWmiEvtPeerDeleteResp, kWmiTagPeerDeleteRespEvent, {0, 0, 0}, 1);

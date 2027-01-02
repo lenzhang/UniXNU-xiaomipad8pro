@@ -390,3 +390,8 @@ AWDL link made anew on a channel change, 2027-01-01 · yzddmr6/onepluspad-2pro-m
 AWDL thread sleeps until its next real work, 2027-01-02 · yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and contributors):
   750cc6997b7e652ecc28d350f75aa6fa20f9c29f drivers/soc/wifi/Sm8750Wifi/{WifiAwdlBridge.h,WifiDp.h,Sm8750WifiAwdlGlue.h,Sm8750Wifi.cpp,tests/awdl_bridge_host.cpp} -> WifiAwdlBridge.h (needsFastWake, nextWakeMs), WifiDp.h (dpTrafficPending), PianoWifiAwdlGlue.h, PianoWifi.cpp (turnSleep), tests/awdl_bridge_host.cpp.
   Piano's own: a pending block-ack queue update keeps the 2 ms step; the deadline goes into turnSleep's list of dues beside the other ones.
+
+yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and contributors: fixes of 2026-12-27 to 2027-01-02 (W-654),
+  drivers/soc/wifi/Sm8750Wifi, each with its host test:
+  09635765145f38eab3793a4a7d3a4edcbaa8e552, 8335b8b6b9f81be093ac9f28253f39a7f994948e: the status of the peer association's confirmation
+    (WifiAssoc.h, WifiSta.h, tests/sta_host.cpp testPeerAssocConfirmation).

@@ -1157,7 +1157,7 @@ struct Model {
         peerAssocFlags = wmiGet(c, 5);
         peerAssocAid = wmiGet(c, 4);
       }
-      std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0});
+      std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0, 0});
       macInto(conf, 1, sta.choice.found ? sta.bssid : kAp5);
       event(4, kWmiEvtPeerAssocConf, conf);
       return;
