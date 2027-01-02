@@ -82,6 +82,8 @@ static void testMoveTapDragScrollAndPalm()
   const auto one = contacts(0, 1, {{1, 1000, 700}});
   CHECK(cover.i2cRead(packet({contacts(0, 1, {{1, 2000, 700}})}), 0) && cover.pointer.empty());   // not where the next touch is: no drag
   CHECK(cover.i2cRead(packet({kLift}), 30));
+  CHECK(cover.pointer.empty());   // W-618: the click waits kTapHoldMs for a two-finger touch
+  CHECK(cover.i2cRead(packet({kLift}), 55));   // the hold is over: the click goes out
   CHECK((cover.pointer == std::vector<PointerReport>{{1}, kPointerUp}));
   CHECK(cover.gestures.back().most == 1 && cover.gestures.back().tap == 1);
 
