@@ -7,6 +7,7 @@
 // A task of PianoHelper in the desktop session and at the login window (docs/startup-jobs.md), beside PianoTouchKeyboard. Event driven:
 //   - PianoKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
 //   - IOHIDDevice arrival/termination: external typing keyboards
+//   - The first letter of an external keyboard that is a mouse or a trackpad too (W-666)
 //   - On the desktop, Piano Monitor's word that the user chose between the two
 //   - At the login window, piano-unlockd's word of the page for the PIN or the pattern
 //   - Local user activity while dark, at the login window, or locked: native screen Tip Switches, magnetic cover /
@@ -53,6 +54,10 @@ _Static_assert(OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
                    OSK_HID_USAGE_GD_WHEEL == kHIDUsage_GD_Wheel &&
                    OSK_HID_PAGE_KEYBOARD_OR_KEYPAD == kHIDPage_KeyboardOrKeypad &&
                    OSK_HID_USAGE_KEY_A == kHIDUsage_KeyboardA &&
+                   OSK_HID_USAGE_KEY_Z == kHIDUsage_KeyboardZ &&
+                   OSK_HID_USAGE_KEY_LEFT_CONTROL == kHIDUsage_KeyboardLeftControl &&
+                   OSK_HID_USAGE_KEY_LEFT_SHIFT == kHIDUsage_KeyboardLeftShift &&
+                   OSK_HID_USAGE_KEY_RIGHT_SHIFT == kHIDUsage_KeyboardRightShift &&
                    OSK_HID_USAGE_KEY_RIGHT_GUI == kHIDUsage_KeyboardRightGUI &&
                    OSK_HID_PAGE_BUTTON == kHIDPage_Button &&
                    OSK_HID_PAGE_CONSUMER == kHIDPage_Consumer &&
@@ -91,7 +96,10 @@ typedef struct {
     char ioClass[128];
     char transport[64];
     char product[128];
-} ExternalKeyboard;
+    bool letters;  // an external keyboard, by what it says of itself
+    bool points;   // a mouse or a trackpad, which its keyboard may be beside or a part of
+    bool typed;    // a letter came from it, now or at an earlier connection
+} HidDevice;
 
 static os_log_t gLog;
 static bool gStderr = false;
@@ -117,8 +125,8 @@ static io_object_t gRootDomainInterest = 0;
 
 static io_iterator_t gHidMatchIter = 0;
 static io_iterator_t gHidTermIter = 0;
-enum { kMaxExternalKeyboards = 32, kMaxWakeDevices = 64, kWakeReportBytes = 128 };
-static ExternalKeyboard gExternals[kMaxExternalKeyboards];
+enum { kMaxExternals = 64, kMaxWakeDevices = 64, kWakeReportBytes = 128 };
+static HidDevice gExternals[kMaxExternals];  // keyboards, mice and trackpads
 static unsigned gExternalCount = 0;
 static int gModeToken = NOTIFY_TOKEN_INVALID, gPageToken = NOTIFY_TOKEN_INVALID;
 static int gMode = -1;  // enum OskMode, once one is set
@@ -137,6 +145,7 @@ typedef struct {
     enum OskWakeDevice kind;
     bool isCoverMt;
     bool denied;
+    OskTyping typing;
     IOHIDDeviceRef hid;
     uint8_t report[kWakeReportBytes];
 } WakeHidEntry;
@@ -221,45 +230,29 @@ static void readStringProperty(io_service_t service, CFStringRef key, bool searc
     }
 }
 
-static void hidInspectUsages(io_service_t service,
-                             uint32_t *primaryPage,
-                             uint32_t *primaryUsage,
-                             bool *hasKeyboard) {
-    *primaryPage = 0;
-    *primaryUsage = 0;
-    readUint32Property(service, CFSTR(kIOHIDPrimaryUsagePageKey), primaryPage);
-    readUint32Property(service, CFSTR(kIOHIDPrimaryUsageKey), primaryUsage);
-    if (!hasKeyboard) return;
-    *hasKeyboard = (*primaryPage == kHIDPage_GenericDesktop && *primaryUsage == kHIDUsage_GD_Keyboard);
-    if (*hasKeyboard) return;
-
-    CFTypeRef pairs = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDDeviceUsagePairsKey), kCFAllocatorDefault, 0);
-    if (!pairs) return;
-    if (CFGetTypeID(pairs) == CFArrayGetTypeID()) {
-        CFArrayRef arr = (CFArrayRef)pairs;
-        CFIndex count = CFArrayGetCount(arr);
-        for (CFIndex i = 0; i < count; ++i) {
-            CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
-            if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
-            CFDictionaryRef dict = (CFDictionaryRef)item;
-            CFTypeRef p = CFDictionaryGetValue(dict, CFSTR(kIOHIDDeviceUsagePageKey));
-            CFTypeRef u = CFDictionaryGetValue(dict, CFSTR(kIOHIDDeviceUsageKey));
-            long pv = -1, uv = -1;
-            if (p && u &&
-                CFGetTypeID(p) == CFNumberGetTypeID() &&
-                CFGetTypeID(u) == CFNumberGetTypeID() &&
-                CFNumberGetValue((CFNumberRef)p, kCFNumberLongType, &pv) &&
-                CFNumberGetValue((CFNumberRef)u, kCFNumberLongType, &uv) &&
-                pv == kHIDPage_GenericDesktop && uv == kHIDUsage_GD_Keyboard) {
-                *hasKeyboard = true;
-                break;
-            }
-        }
+static void readUsages(io_service_t service, HidDevice *info, bool *hasKeyboard) {
+    readUint32Property(service, CFSTR(kIOHIDPrimaryUsagePageKey), &info->primaryUsagePage);
+    readUint32Property(service, CFSTR(kIOHIDPrimaryUsageKey), &info->primaryUsage);
+    info->points = osk_points(info->primaryUsagePage, info->primaryUsage);
+    *hasKeyboard = info->primaryUsagePage == kHIDPage_GenericDesktop && info->primaryUsage == kHIDUsage_GD_Keyboard;
+    // Each collection, those inside another too.
+    NSArray *pairs = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDDeviceUsagePairsKey), kCFAllocatorDefault, 0));
+    if (![pairs isKindOfClass:NSArray.class]) return;
+    for (NSDictionary *pair in pairs) {
+        if (![pair isKindOfClass:NSDictionary.class]) continue;
+        NSNumber *page = pair[@kIOHIDDeviceUsagePageKey], *usage = pair[@kIOHIDDeviceUsageKey];
+        if (![page isKindOfClass:NSNumber.class] || ![usage isKindOfClass:NSNumber.class]) continue;
+        info->points |= osk_points(page.unsignedIntValue, usage.unsignedIntValue);
+        *hasKeyboard |= page.unsignedIntValue == kHIDPage_GenericDesktop && usage.unsignedIntValue == kHIDUsage_GD_Keyboard;
     }
-    CFRelease(pairs);
 }
 
-static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool *hasUsage, bool *isExternal) {
+// What is kept of a device that has typed: its maker, its model and the way it is connected, no serial number, address or name.
+static NSString *typedKey(const HidDevice *info) {
+    return [NSString stringWithFormat:@"oskTyped %04x:%04x %s", info->vendorId, info->productId, info->transport];
+}
+
+static void inspectHidDevice(io_service_t service, HidDevice *info, bool *hasKeyboard) {
     memset(info, 0, sizeof(*info));
     IORegistryEntryGetRegistryEntryID(service, &info->regId);
     io_name_t cls = {};
@@ -270,40 +263,61 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     readUint32Property(service, CFSTR(kIOHIDProductIDKey), &info->productId);
     readStringProperty(service, CFSTR(kIOHIDTransportKey), true, info->transport, sizeof(info->transport));
     readStringProperty(service, CFSTR(kIOHIDProductKey), false, info->product, sizeof(info->product));
-    hidInspectUsages(service, &info->primaryUsagePage, &info->primaryUsage, hasUsage);
+    readUsages(service, info, hasKeyboard);
     bool builtIn = false;
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
-    *isExternal = osk_is_external_keyboard(builtIn, info->transport, info->product, info->vendorId, info->productId,
-                                           info->primaryUsagePage, info->primaryUsage);
-    if (!*isExternal) return;
+    if (!osk_is_external_keyboard(builtIn, info->transport, info->product, info->vendorId, info->productId, info->primaryUsagePage,
+                                  info->primaryUsage))
+        return;
     // Origin: onepluspad-2pro-macos 5a77dded, userland/osk/erhai-osk.m (NOTICE).
     CFTypeRef descriptor = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), kCFAllocatorDefault, 0);
-    *isExternal = descriptor && CFGetTypeID(descriptor) == CFDataGetTypeID() &&
-                  osk_types_letters(CFDataGetBytePtr(descriptor), (size_t)CFDataGetLength(descriptor));
+    info->letters = descriptor && CFGetTypeID(descriptor) == CFDataGetTypeID() &&
+                    osk_types_letters(CFDataGetBytePtr(descriptor), (size_t)CFDataGetLength(descriptor));
     if (descriptor) CFRelease(descriptor);
+    info->typed = info->letters && CFPreferencesGetAppBooleanValue((__bridge CFStringRef)typedKey(info), OWN_DOMAIN, NULL);
 }
 
-static bool addExternalKeyboard(const ExternalKeyboard *info) {
-    for (unsigned i = 0; i < gExternalCount; ++i) {
-        if (gExternals[i].regId == info->regId) return false;
-    }
-    if (gExternalCount >= kMaxExternalKeyboards) {
-        note("external keyboard table full (%u), ignoring %#llx", gExternalCount, (unsigned long long)info->regId);
+// The interfaces of one receiver are devices of their own, with the same numbers.
+static bool sameModel(const HidDevice *a, const HidDevice *b) {
+    return a->vendorId == b->vendorId && a->productId == b->productId && !strcmp(a->transport, b->transport);
+}
+
+// It describes a keyboard, but it, or what it came with, points too, and no letter has come from it.
+static bool isUnheard(const HidDevice *keyboard) {
+    if (!keyboard->letters || keyboard->typed) return false;
+    for (unsigned i = 0; i < gExternalCount; ++i)
+        if (gExternals[i].points && sameModel(&gExternals[i], keyboard)) return true;
+    return false;
+}
+
+static unsigned externalKeyboards(void) {
+    unsigned count = 0;
+    for (unsigned i = 0; i < gExternalCount; ++i) count += gExternals[i].letters && !isUnheard(&gExternals[i]);
+    return count;
+}
+
+static HidDevice *findExternal(uint64_t regId) {
+    for (unsigned i = 0; i < gExternalCount; ++i)
+        if (gExternals[i].regId == regId) return &gExternals[i];
+    return NULL;
+}
+
+static bool addExternal(const HidDevice *info) {
+    if (!(info->letters || info->points) || findExternal(info->regId)) return false;
+    if (gExternalCount >= kMaxExternals) {
+        note("external device table full (%u), ignoring %#llx", gExternalCount, (unsigned long long)info->regId);
         return false;
     }
     gExternals[gExternalCount++] = *info;
     return true;
 }
 
-static bool removeExternalKeyboard(uint64_t regId, ExternalKeyboard *removed) {
-    for (unsigned i = 0; i < gExternalCount; ++i) {
-        if (gExternals[i].regId == regId) {
-            if (removed) *removed = gExternals[i];
-            gExternals[i] = gExternals[--gExternalCount];
-            return true;
-        }
-    }
-    return false;
+static bool removeExternal(uint64_t regId, HidDevice *removed) {
+    HidDevice *const found = findExternal(regId);
+    if (!found) return false;
+    *removed = *found;
+    *found = gExternals[--gExternalCount];
+    return true;
 }
 
 static void refreshCoverAttached(void) {
@@ -343,7 +357,7 @@ static void readByHand(void) {
 static OskFacts facts(void) {
     return (OskFacts){
         .switchControl = gSwitchControlEnabled && gSwitchControlEnabled(),
-        .keyboard = gCoverAttached || gExternalCount > 0,
+        .keyboard = gCoverAttached || externalKeyboards() > 0,
         .cover = gCoverAttached,
         .coverUnknown = !gCoverKnown,
         .loginOrLocked = gLocked || atLoginWindow(),
@@ -650,11 +664,29 @@ static void screenTip(void *ctx, IOReturn result, void *sender, IOHIDValueRef va
     declareUserActivity();
 }
 
+// The first letter of a device that points too: it is a keyboard from now on, here and at each later connection.
+static void firstLetter(uint64_t regId) {
+    HidDevice *const from = findExternal(regId);
+    if (!from || !isUnheard(from)) return;
+    for (unsigned i = 0; i < gExternalCount; ++i)
+        if (gExternals[i].letters && sameModel(&gExternals[i], from)) gExternals[i].typed = true;
+    if (from->vendorId) {  // without one another maker's mouse would be taken for it
+        CFPreferencesSetAppValue((__bridge CFStringRef)typedKey(from), kCFBooleanTrue, OWN_DOMAIN);
+        CFPreferencesAppSynchronize(OWN_DOMAIN);
+    }
+    note("external keyboard: reg=%#llx has typed", (unsigned long long)regId);
+    reconcile("first-letter");
+    // Later: this is the callback of the device that it closes.
+    dispatch_async(dispatch_get_main_queue(), ^{ syncWakeDevices(); });
+}
+
 static void wakeHidValue(void *ctx, IOReturn result, void *sender, IOHIDValueRef value) {
-    (void)ctx;
     (void)sender;
     if (result != kIOReturnSuccess || !gActive) return;
+    WakeHidEntry *const entry = ctx;
     IOHIDElementRef element = IOHIDValueGetElement(value);
+    if (osk_typed(&entry->typing, IOHIDElementGetUsagePage(element), IOHIDElementGetUsage(element), IOHIDValueGetIntegerValue(value)))
+        firstLetter(entry->regId);
     if (!osk_wake_on_hid_value(&gWake, gDisplayOff, gLocked || atLoginWindow(),
                                IOHIDElementGetUsagePage(element), IOHIDElementGetUsage(element),
                                IOHIDValueGetIntegerValue(value), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)))
@@ -717,23 +749,25 @@ static void closeWakeEntry(WakeHidEntry *entry) {
     IOHIDDeviceClose(entry->hid, kIOHIDOptionsTypeNone);
     CFRelease(entry->hid);
     entry->hid = NULL;
+    entry->typing = (OskTyping){0};
 }
 
 // Keep keyboard, pointer and button HID devices closed during unlocked lit desktop use so normal typing and cursor
-// movement incur zero callbacks. Open them only while dark, locked, or at the login window.
+// movement incur zero callbacks. Open them only while dark, locked, or at the login window; and, until its first letter, a keyboard that
+// is a mouse or a trackpad too. Only its keys are heard then, not its movements.
 static void syncWakeDevices(void) {
-    if (!wakeArmed()) {
-        for (unsigned i = 0; i < kMaxWakeDevices; ++i) {
-            if (!gWakeDevices[i].inUse) continue;
-            closeWakeEntry(&gWakeDevices[i]);
-            gWakeDevices[i].denied = false;
-        }
-        return;
-    }
+    const bool armed = wakeArmed();
     int listenAccess = -1;
     for (unsigned i = 0; i < kMaxWakeDevices; ++i) {
         WakeHidEntry *entry = &gWakeDevices[i];
-        if (!entry->inUse || entry->hid || entry->denied) continue;
+        if (!entry->inUse) continue;
+        const HidDevice *const external = findExternal(entry->regId);
+        if (!armed && !(gRunning && gActive && external && isUnheard(external))) {
+            closeWakeEntry(entry);
+            entry->denied = false;
+            continue;
+        }
+        if (entry->hid || entry->denied) continue;
         if (entry->kind == OSK_WAKE_KEYBOARD) {
             if (listenAccess < 0)
                 listenAccess = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted ? 1 : 0;
@@ -756,14 +790,14 @@ static void syncWakeDevices(void) {
         }
         entry->hid = hid;
         IOHIDDeviceSetInputValueMatchingMultiple(hid, (__bridge CFArrayRef)wakeMatchingFor(entry->kind));
-        IOHIDDeviceRegisterInputValueCallback(hid, wakeHidValue, NULL);
+        IOHIDDeviceRegisterInputValueCallback(hid, wakeHidValue, entry);
         if (entry->isCoverMt)
             IOHIDDeviceRegisterInputReportCallback(hid, entry->report, sizeof(entry->report), wakeMtReport, NULL);
         IOHIDDeviceScheduleWithRunLoop(hid, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
     }
 }
 
-static void addWakeDevice(io_service_t service, const ExternalKeyboard *info, enum OskWakeDevice kind) {
+static void addWakeDevice(io_service_t service, const HidDevice *info, enum OskWakeDevice kind) {
     int freeSlot = -1;
     for (unsigned i = 0; i < kMaxWakeDevices; ++i) {
         if (gWakeDevices[i].inUse && gWakeDevices[i].regId == info->regId) return;
@@ -823,9 +857,9 @@ static void watchScreen(io_service_t service, uint64_t regId) {
 static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
     bool changed = false, wakeAdded = false;
     for (io_service_t s; (s = IOIteratorNext(iterator));) {
-        ExternalKeyboard info;
-        bool isExternal = false;
-        inspectHidDevice(s, &info, NULL, &isExternal);
+        HidDevice info;
+        bool hasKeyboard = false;
+        inspectHidDevice(s, &info, &hasKeyboard);
         const enum OskWakeDevice wakeKind =
             osk_wake_device(info.transport, info.product, TOUCH_KEYBOARD_PRODUCT, info.primaryUsagePage, info.primaryUsage);
         if (wakeKind == OSK_WAKE_SCREEN) {
@@ -835,15 +869,15 @@ static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
             wakeAdded = true;
         }
         IOObjectRelease(s);
-        if (isExternal && addExternalKeyboard(&info)) {
-            note("external keyboard added: reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=%s (total=%u)",
-                 (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
-                 info.primaryUsagePage, info.primaryUsage,
-                 info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-", gExternalCount);
+        if (addExternal(&info)) {
+            if (info.letters)
+                note("external keyboard added: reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=%s points=%d typed=%d",
+                     (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId, info.primaryUsagePage, info.primaryUsage,
+                     info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-", info.points, info.typed);
             changed = true;
         }
     }
-    if (wakeAdded && gRunning) syncWakeDevices();
+    if ((wakeAdded || changed) && gRunning) syncWakeDevices();
     if (changed && notifyReconcile) reconcile("hid-added");
 }
 
@@ -855,13 +889,15 @@ static void drainHidTerminated(io_iterator_t iterator, bool notifyReconcile) {
         IOObjectRelease(s);
         if (regId == gScreenId) stopWatchingScreen();
         removeWakeDevice(regId);
-        ExternalKeyboard removed;
-        if (removeExternalKeyboard(regId, &removed)) {
-            note("external keyboard removed: reg=%#llx class=%s vid=%#06x pid=%#06x (total=%u)",
-                 (unsigned long long)removed.regId, removed.ioClass, removed.vendorId, removed.productId, gExternalCount);
+        HidDevice removed;
+        if (removeExternal(regId, &removed)) {
+            if (removed.letters)
+                note("external keyboard removed: reg=%#llx class=%s vid=%#06x pid=%#06x", (unsigned long long)removed.regId, removed.ioClass,
+                     removed.vendorId, removed.productId);
             changed = true;
         }
     }
+    if (changed && gRunning) syncWakeDevices();
     if (changed && notifyReconcile) reconcile("hid-removed");
 }
 
@@ -887,7 +923,7 @@ static void lookAgain(const char *trigger) {
     drainHidTerminated(gHidTermIter, false);
     drainHidMatched(gHidMatchIter, false);
     syncWakeDevices();
-    note("%s: locked=%d display-off=%d cover=%d ext=%u", trigger, gLocked, gDisplayOff, gCoverAttached, gExternalCount);
+    note("%s: locked=%d display-off=%d cover=%d ext=%u", trigger, gLocked, gDisplayOff, gCoverAttached, externalKeyboards());
     reconcile(trigger);
 }
 
@@ -917,22 +953,25 @@ static void probe(void) {
     io_iterator_t it = 0;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &it) == KERN_SUCCESS) {
         for (io_service_t s; (s = IOIteratorNext(it));) {
-            ExternalKeyboard info;
-            bool hasUsage = false, isExternal = false;
-            inspectHidDevice(s, &info, &hasUsage, &isExternal);
+            HidDevice info;
+            bool hasKeyboard = false;
+            inspectHidDevice(s, &info, &hasKeyboard);
             IOObjectRelease(s);
-            if (isExternal) addExternalKeyboard(&info);
-            if (!hasUsage) continue;
-            printf("    reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=\"%s\" external=%s\n",
+            addExternal(&info);
+            if (!hasKeyboard) continue;
+            printf("    reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=\"%s\" external=%s points=%d typed=%d\n",
                    (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId, info.primaryUsagePage, info.primaryUsage,
-                   info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-", isExternal ? "yes" : "no");
+                   info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-", info.letters ? "yes" : "no",
+                   info.points, info.typed);
         }
         IOObjectRelease(it);
     }
     const OskFacts now = facts();
     uint64_t mode = 0;
     notify_get_state(gModeToken, &mode);
-    printf("  external-keyboards: %u\n", gExternalCount);
+    unsigned unheard = 0;
+    for (unsigned i = 0; i < gExternalCount; ++i) unheard += isUnheard(&gExternals[i]);
+    printf("  external-keyboards: %u, and %u that point too and have not typed\n", externalKeyboards(), unheard);
     printf("  login-or-locked=%d display-off=%d lock-needs-input=%d switch-control=%d unlock-page=%d by-hand=%d\n",
            now.loginOrLocked, now.displayOff, now.lockNeedsInput, now.switchControl, unlockPage(), now.byHand);
     printf("  touch keyboard: %s, by the rules %s\n", modeName((enum OskMode)(mode & OSK_MODE_BITS)), modeName(osk_mode(now)));
@@ -1022,7 +1061,7 @@ int main(int argc, char **argv) {
         gRunning = true;
         syncWakeDevices();
         note("started (session=%s cover=%s ext=%u locked=%d)", atLoginWindow() ? "loginwindow" : "aqua",
-             !gCoverKnown ? "unknown" : gCoverAttached ? "attached" : "away", gExternalCount, gLocked);
+             !gCoverKnown ? "unknown" : gCoverAttached ? "attached" : "away", externalKeyboards(), gLocked);
         startPolicy();
         turnSystemKeyboardOffOnce();
         // The distributed center delivers on the main run loop, which also drains the main queue.

@@ -226,6 +226,7 @@ static IOHIDDeviceRef createHidDevice(CFAllocatorRef allocator, io_service_t ser
                    [props[@kIOHIDPrimaryUsageKey] isEqual:@4];
     return (IOHIDDeviceRef)CFBridgingRetain(dev);
 }
+static bool inHidCallback;
 static IOReturn openHidDevice(IOHIDDeviceRef ref, IOOptionBits options) {
     HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
     assert(dev && !options);
@@ -254,9 +255,9 @@ static void matchMultiple(IOHIDDeviceRef ref, CFArrayRef multiple) {
 }
 static void registerHidValue(IOHIDDeviceRef ref, IOHIDValueCallback callback, void *context) {
     HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
-    assert(dev && !context);
+    assert(dev && (!context || !dev.isScreen));
     if (dev.isScreen) world.tip = callback;
-    else dev.valueCallback = callback;
+    else dev.valueCallback = callback, dev.valueContext = context;
 }
 static void registerHidReport(IOHIDDeviceRef ref, uint8_t *report, CFIndex reportLength, IOHIDReportCallback callback, void *context) {
     HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
@@ -269,6 +270,7 @@ static void checkLoop(IOHIDDeviceRef ref, CFRunLoopRef loop, CFStringRef mode) {
 static IOReturn closeHidDevice(IOHIDDeviceRef ref, IOOptionBits options) {
     HostHidDevice *dev = (__bridge HostHidDevice *)(void *)ref;
     assert(dev && !options && dev.opened);
+    assert(!inHidCallback);  // IOKit goes on with the device after its callback
     dev.opened = NO;
     if (dev.isScreen) {
         assert(!world.tip);
@@ -519,7 +521,9 @@ static void hidInput(io_service_t entry, uint32_t page, uint32_t usage, CFIndex 
     assert(dev && dev.valueCallback);
     HostHidValue value = {1, page, usage, val};
     world.nowNs = (uint64_t)ms * NSEC_PER_MSEC;
-    dev.valueCallback(NULL, kIOReturnSuccess, (__bridge void *)dev, (IOHIDValueRef)&value);
+    inHidCallback = true;
+    dev.valueCallback(dev.valueContext, kIOReturnSuccess, (__bridge void *)dev, (IOHIDValueRef)&value);
+    inHidCallback = false;
 }
 
 static void mtReport(io_service_t entry, const uint8_t *bytes, CFIndex length, unsigned ms) {
@@ -799,6 +803,139 @@ static void testAccessories(void) {
     onlyOurs();
 }
 
+// A device of this maker, model and bus. Its first collection is its primary one.
+static NSDictionary *hidDevice(unsigned vendor, unsigned product, NSString *transport, bool letters, NSArray<NSArray<NSNumber *> *> *collections) {
+    NSMutableDictionary *what = [NSMutableDictionary new];
+    NSMutableArray *pairs = [NSMutableArray new];
+    for (NSArray<NSNumber *> *c in collections) [pairs addObject:@{@kIOHIDDeviceUsagePageKey: c[0], @kIOHIDDeviceUsageKey: c[1]}];
+    what[@kIOHIDDeviceUsagePairsKey] = pairs;
+    what[@kIOHIDPrimaryUsagePageKey] = collections[0][0], what[@kIOHIDPrimaryUsageKey] = collections[0][1];
+    what[@kIOHIDProductKey] = @"Device", what[@kIOHIDTransportKey] = transport;
+    what[@kIOHIDVendorIDKey] = @(vendor), what[@kIOHIDProductIDKey] = @(product);
+    if (letters) what[@kIOHIDReportDescriptorKey] = bluetoothKeyboard()[@kIOHIDReportDescriptorKey];
+    return what;
+}
+static void key(io_service_t entry, uint32_t usage) {
+    hidInput(entry, kHIDPage_KeyboardOrKeypad, usage, 1, 0), hidInput(entry, kHIDPage_KeyboardOrKeypad, usage, 0, 0);
+    pump(0.01);
+}
+
+// W-666: a mouse that describes a whole keyboard is none until it types, and what has typed is one for good.
+static void testPointers(void) {
+    NSArray *const mouseToo = @[@[@1, @6], @[@1, @2], @[@1, @1]];  // as the mouse of upstream's issue 1364 has them
+    NSArray *const keys = @[@[@1, @6]], *const mouse = @[@[@1, @2], @[@1, @1], @[@12, @1]];
+    NSDictionary *const plainMouse = hidDevice(0x25a7, 0xfaa3, @"Bluetooth", true, mouseToo);
+
+    fresh(@"a mouse with a keyboard part that never types");
+    begin(501);
+    deviceComes(300, plainMouse);
+    assert(touchKeyboard() && world.modePosts == 1 && world.openWakeDevices == 1);
+    // Its buttons: back (Alt Left), copy (Control C, in one report), a digit, Return.
+    hidInput(300, 7, kHIDUsage_KeyboardLeftAlt, 1, 0), key(300, kHIDUsage_KeyboardLeftArrow), hidInput(300, 7, kHIDUsage_KeyboardLeftAlt, 0, 0);
+    hidInput(300, 7, kHIDUsage_KeyboardC, 1, 0), hidInput(300, 7, kHIDUsage_KeyboardLeftControl, 1, 0);
+    hidInput(300, 7, kHIDUsage_KeyboardC, 0, 0), hidInput(300, 7, kHIDUsage_KeyboardLeftControl, 0, 0);
+    key(300, kHIDUsage_Keyboard1), key(300, kHIDUsage_KeyboardReturnOrEnter);
+    assert(touchKeyboard());
+    setLocked(true);
+    assert(touchLockKeyboard());
+    setLocked(false);
+    setDisplayPower(false), setDisplayPower(true), lookAgain("wake");
+    assert(touchKeyboard() && world.openWakeDevices == 1);
+    sessionActive(false);
+    assert(!world.openWakeDevices);
+    sessionActive(true);
+    assert(touchKeyboard() && world.openWakeDevices == 1);
+    setCover(true);
+    assert(touchMode() == OSK_HARDWARE);
+    setCover(false);
+    // A real keyboard beside it, and another mouse: both as before.
+    deviceComes(301, hidDevice(0x05ac, 0x029c, @"Bluetooth", true, keys));
+    assert(touchMode() == OSK_HARDWARE && world.openWakeDevices == 1);
+    deviceComes(302, hidDevice(0x046d, 0xb034, @"Bluetooth", false, mouse));
+    assert(touchMode() == OSK_HARDWARE && world.openWakeDevices == 1);
+    deviceGoes(301);
+    assert(touchKeyboard());
+    deviceGoes(300), deviceComes(300, plainMouse);
+    begin(501);
+    assert(touchKeyboard() && !world.declarations);
+    for (NSString *write in writes) assert(![write containsString:@"oskTyped"]);
+    onlyOurs();
+
+    for (int usb = 0; usb < 2; ++usb) {
+        fresh(usb ? @"a USB keyboard with a trackpad" : @"a Bluetooth keyboard with a trackpad");
+        NSDictionary *const combo = hidDevice(0x17ef, 0x60ee, usb ? @"USB" : @"Bluetooth Low Energy", true, usb ? @[@[@1, @6], @[@13, @5]] : mouseToo);
+        devices[@300] = combo;
+        begin(501);
+        assert(touchKeyboard() && world.openWakeDevices == 1);
+        key(300, kHIDUsage_KeyboardA);
+        assert(touchMode() == OSK_HARDWARE && !world.openWakeDevices);  // from now on nobody listens
+        setDisplayPower(false), setDisplayPower(true), lookAgain("wake");
+        assert(touchMode() == OSK_HARDWARE && !world.openWakeDevices);
+        setLocked(true);
+        assert(touchMode() == OSK_FINGER);
+        setLocked(false);
+        // Away and back, after a restart too, and its twin: known from the first moment.
+        deviceGoes(300);
+        assert(touchKeyboard());
+        deviceComes(303, combo);
+        assert(touchMode() == OSK_HARDWARE && !world.openWakeDevices);
+        begin(501);
+        assert(touchMode() == OSK_HARDWARE && !world.openWakeDevices);
+        // Another model is not, nor the same one on another bus.
+        deviceGoes(303);
+        deviceComes(304, plainMouse);
+        deviceComes(305, hidDevice(0x17ef, 0x60ee, @"Other", true, mouseToo));
+        assert(touchKeyboard() && world.openWakeDevices == 2);
+        onlyOurs();
+    }
+
+    for (int first = 0; first < 2; ++first) {
+        fresh(first ? @"a receiver, its mouse first" : @"a receiver, its keyboard first");
+        NSDictionary *const receiverKeys = hidDevice(0x046d, 0xc52b, @"USB", true, keys), *const receiverMouse = hidDevice(0x046d, 0xc52b, @"USB", false, mouse);
+        begin(501);
+        if (first) deviceComes(310, receiverMouse);
+        deviceComes(311, receiverKeys);
+        if (!first) deviceComes(310, receiverMouse);
+        assert(touchKeyboard() && world.openWakeDevices == 1);
+        // A second one of the same model: what one has typed counts for both.
+        deviceComes(312, receiverKeys), deviceComes(313, receiverMouse);
+        assert(touchKeyboard() && world.openWakeDevices == 2);
+        key(311, kHIDUsage_KeyboardZ);
+        assert(touchMode() == OSK_HARDWARE && !world.openWakeDevices);
+        deviceGoes(311), deviceGoes(310);
+        assert(touchMode() == OSK_HARDWARE);
+        deviceGoes(312), deviceGoes(313);
+        assert(touchKeyboard());
+    }
+
+    fresh(@"login window: the mouse leaves the keyboard there, the first letter of a real one makes ours wait for a finger");
+    devices[@300] = plainMouse;
+    devices[@301] = hidDevice(0x17ef, 0x60ee, @"Bluetooth", true, mouseToo);
+    begin(0);
+    assert(touchLockKeyboard());
+    key(301, kHIDUsage_KeyboardP);
+    assert(touchMode() == OSK_FINGER && world.openWakeDevices == 2);  // still open: a key lights the display there
+    begin(0);
+    assert(touchMode() == OSK_FINGER);
+    deviceGoes(301);
+    assert(touchLockKeyboard());
+    onlyOurs();
+
+    fresh(@"a keyboard that tells no maker counts while it is there, and is not kept");
+    begin(501);
+    deviceComes(300, hidDevice(0, 0, @"Bluetooth", true, mouseToo));
+    key(300, kHIDUsage_KeyboardA);
+    assert(touchMode() == OSK_HARDWARE);
+    deviceGoes(300), deviceComes(300, hidDevice(0, 0, @"Bluetooth", true, mouseToo));
+    assert(touchKeyboard());
+
+    fresh(@"without the right to listen nothing is opened, and the keyboard still comes");
+    world.denyListenAccess = true;
+    devices[@300] = plainMouse;
+    begin(501);
+    assert(touchKeyboard() && !world.wakeOpens);
+}
+
 static void testDesktop(void) {
     fresh(@"desktop and its lock screen");
     begin(501);
@@ -1015,6 +1152,7 @@ int main(void) {
         assert(gSwitchControlEnabled && gDeviceLockState);
         testUnlockPage();
         testAccessories();
+        testPointers();
         testDesktop();
         testByHand();
         testInputSources();

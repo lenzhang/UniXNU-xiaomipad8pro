@@ -12,7 +12,9 @@ in SkyLight space level 400 with OskMode / OskRise. Its AssistiveControl fallbac
 ca2a842a7e95b34d5a38b721ca2fb94912dadadf adds two-window landscape split thumb mode on hold of kTouchHide,
 adapted to Piano's 62-quarter rows, frosted TouchBoard.m and TouchHands.h accented forms.
 99d2b9a1c38a434be5ad628b9edae93be050b299 adds ScreenshotKeys.h and touch_shortcut (⇧⌘3).
-Piano skips long items, honours page-qualified usages and ignores constant padding.
+Piano skips long items, honours page-qualified usages and ignores constant padding. Upstream's rule for a mouse
+(no lock lights, their #831) is not here any more: what points too counts once it has typed (W-666, their #1364, open
+there without a repair; the mouse's descriptor in tests/osk_policy.cpp is from that issue).
 PianoKeyboard still supplies piano-keyboard-attached. No Erhai identifiers or driver code.
 
 Additional upstream: GuangYiDing/OPPO-Pad-Mini-macOS-Release

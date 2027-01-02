@@ -25,6 +25,10 @@ extern "C" {
 
 #define OSK_HID_PAGE_KEYBOARD_OR_KEYPAD 0x07u
 #define OSK_HID_USAGE_KEY_A 0x04u
+#define OSK_HID_USAGE_KEY_Z 0x1du
+#define OSK_HID_USAGE_KEY_LEFT_CONTROL 0xe0u
+#define OSK_HID_USAGE_KEY_LEFT_SHIFT 0xe1u
+#define OSK_HID_USAGE_KEY_RIGHT_SHIFT 0xe5u
 #define OSK_HID_USAGE_KEY_RIGHT_GUI 0xe7u
 
 #define OSK_HID_PAGE_BUTTON 0x09u
@@ -199,9 +203,7 @@ static inline bool osk_is_external_keyboard(bool builtIn,
 static inline bool osk_types_letters(const uint8_t *d, size_t length) {
     const uint32_t a = 0x00070004u;
     uint32_t page = 0, first = UINT32_MAX;
-    // A mouse can advertise a full set of keys for its programmable buttons. Look through all collections
-    // for a mouse and for lock LED outputs, including those that follow the letter input.
-    bool letter = false, mouseUsage = false, letters = false, mouse = false, lights = false;
+    bool letter = false;
     for (size_t i = 0; i < length;) {
         const uint8_t item = d[i++];
         if (item == 0xfe) {  // long item: length, tag, payload
@@ -217,26 +219,54 @@ static inline bool osk_types_letters(const uint8_t *d, size_t length) {
         const uint32_t usage = size == 4 ? value : (page << 16) | value;
         switch (item & 0xfcu) {
             case 0x04: page = value; break;
-            case 0x08: letter |= usage == a; mouseUsage |= usage == 0x00010002u; break;
+            case 0x08: letter |= usage == a; break;
             case 0x18: first = usage; break;
             case 0x28: letter |= first <= a && usage >= a && (first >> 16) == (usage >> 16); break;
-            case 0x80: letters |= letter && !(value & 1u); break;
-            case 0x90: lights |= page == 8 && !(value & 1u); break;
-            case 0xa0: mouse |= mouseUsage; break;
-            case 0xb0: case 0xc0: break;
+            case 0x80: if (letter && !(value & 1u)) return true; break;
+            case 0x90: case 0xa0: case 0xb0: case 0xc0: break;
             default: continue;
         }
         if ((item & 0x0c) == 0) {  // Each main item consumes its local usages.
-            letter = mouseUsage = false;
+            letter = false;
             first = UINT32_MAX;
         }
     }
-    return letters && (!mouse || lights);
+    return false;
+}
+
+// A mouse, or the receiver of one, can describe a whole keyboard with its lock lights and have no key at all (W-666, upstream's #831 and
+// #1364). So what points too is a keyboard once it has typed.
+static inline bool osk_points(uint32_t page, uint32_t usage) {
+    return (page == OSK_HID_PAGE_GENERIC_DESKTOP && (usage == OSK_HID_USAGE_GD_POINTER || usage == OSK_HID_USAGE_GD_MOUSE)) ||
+           (page == OSK_HID_PAGE_DIGITIZER && usage == OSK_HID_USAGE_DIG_TOUCH_PAD);
+}
+
+// Whether it has typed: a letter went down and up with no Control, Alt or Command in between. A mouse's buttons send shortcuts
+// (Control C) and digits (the twelve at the thumb of some). At the release, because the letter and the modifier of a shortcut can come in
+// one report, and then in either order.
+typedef struct {
+    uint8_t held;  // the modifiers that are down, without the shifts
+    bool letter;   // a letter went down and no such modifier since
+} OskTyping;
+
+static inline bool osk_typed(OskTyping *t, uint32_t page, uint32_t usage, int64_t value) {
+    if (page != OSK_HID_PAGE_KEYBOARD_OR_KEYPAD) return false;
+    if (usage >= OSK_HID_USAGE_KEY_LEFT_CONTROL && usage <= OSK_HID_USAGE_KEY_RIGHT_GUI) {
+        if (usage == OSK_HID_USAGE_KEY_LEFT_SHIFT || usage == OSK_HID_USAGE_KEY_RIGHT_SHIFT) return false;
+        const uint8_t bit = (uint8_t)(1u << (usage - OSK_HID_USAGE_KEY_LEFT_CONTROL));
+        t->held = (uint8_t)(value ? t->held | bit : t->held & ~bit);
+        if (value) t->letter = false;
+        return false;
+    }
+    if (usage < OSK_HID_USAGE_KEY_A || usage > OSK_HID_USAGE_KEY_Z) return false;
+    const bool typed = !value && t->letter;
+    t->letter = value && !t->held;
+    return typed;
 }
 
 // What raises PianoTouchKeyboard: its menu bar icon alone, a finger in a text too, or nothing has to, where there is no focus to
 // follow. OSK_HARDWARE is OSK_MANUAL because the cover's or an external keyboard is there: the unlock page asks which it is. Of an
-// external one only the connection is known: it may be in the next room, or a receiver that calls itself a keyboard. A locked screen has
+// external one only the connection is known: it may be in the next room, or a receiver without its keyboard. A locked screen has
 // no menu bar icon, and who cannot type there stays locked out: OSK_FINGER, down until a finger touches the screen.
 enum OskMode { OSK_MANUAL, OSK_AUTO, OSK_ALWAYS, OSK_HARDWARE, OSK_FINGER };
 enum { OSK_MODE_BITS = 7 };

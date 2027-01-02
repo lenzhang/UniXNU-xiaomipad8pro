@@ -9,6 +9,7 @@ over Apple's pages, whose field is in the lower half, and at the bottom over our
 | Where | Keyboard |
 | --- | --- |
 | the cover attached, or a USB or Bluetooth keyboard | by its menu bar icon alone (`OSK_HARDWARE`) |
+| a USB or Bluetooth device that describes a keyboard and is a mouse or a trackpad too | as if it were not there, until a letter comes from it: then it is a keyboard, for good ("A mouse that describes a keyboard", below; W-666) |
 | locked or at the login window with a USB or Bluetooth keyboard alone | down until a finger touches the screen (`OSK_FINGER`): the keyboard may be in the next room, and there is no menu bar icon (W-654) |
 | desktop, no physical keyboard | `PianoTouchKeyboard` (`OSK_AUTO`), in `/Library/Input Methods`, raised by a finger or a tap of the pen in a text field |
 | the same, with "only from the keyboard icon in the menu bar" chosen | `PianoTouchKeyboard` by its menu bar icon alone (`OSK_MANUAL`, below) |
@@ -47,6 +48,22 @@ more than 8 points beside it raises nothing (Android's touch slop, `View.pointIn
 would raise the keyboard. As before, the keyboard comes when the place is not known: the program does not tell, no finger was reported,
 the element is narrower than 24 points (a terminal or an editor made of a web page types into such a one) or on no screen. A field that
 *gets* the focus raises the keyboard wherever the finger was, as on an iPad: a button for a new note, a new tab.
+
+**A mouse that describes a keyboard** (`W-666`, upstream's issues 831 and 1364). Mice with programmable buttons, and the 2.4 GHz receivers
+of many, describe a whole keyboard, some with its lock lights, and cannot be told from a keyboard by that. So an external keyboard that is
+also a mouse or a trackpad, by any of its collections or by another interface with the same vendor, product and transport, counts once it
+has typed: a letter went down and up without Control, Alt or Command. Shortcuts and digits do not count, mouse buttons send those.
+`piano-osk` listens to the keys of such a device alone, and only until that letter. The user types it with our keyboard still up, which
+then goes away as for any keyboard.
+
+- *It is remembered* as `oskTyped VENDOR:PRODUCT TRANSPORT` in the account's `com.unixnu.piano` preferences, without a serial number, an
+  address or a name. Each account learns it by itself, and so does the login window. A device without a vendor number is not remembered.
+- *A keyboard that does not point* counts at once, as before, whatever mouse is connected beside it.
+- *A receiver that had a keyboard once* counts as one from then on, with its mouse alone too: the numbers are the receiver's. Then the menu
+  bar icon raises our keyboard, or `defaults delete com.unixnu.piano "oskTyped 046d:c52b USB"` (the numbers from `piano-osk --probe`) and
+  connecting it again make it forget.
+- *In a password field* macOS lets no other program hear the keys, so there a first letter should not count; the next one elsewhere does
+  (inferred, not tried).
 
 **By the icon alone** (`W-657`). Piano Monitor has the choice, on the panel's keyboard page and in the settings under Touch & Keyboard:
 the keyboard comes up by itself (the default), or only from its icon in the menu bar. One place keeps it: `byHand` in the user's
@@ -179,14 +196,15 @@ System Settings, Keyboard. Up to v1.3 it turned the system's Accessibility Keybo
 It turns that switch (`com.apple.universalaccess` `virtualKeyboardOnOff`) off once for each account, root's at the login window among
 them, notes that as `systemKeyboardTurnedOff` in `com.unixnu.piano`, and never looks at it again. The user's setting for clicking by
 resting the pointer (`dwellEnabled`) stays as it is, and with Switch Control on nothing is changed. The marks of the watcher before this
-one (`osk...` in `com.unixnu.piano`) are removed at the first start. To do without the keyboard, switch the task off
+one (`oskSessionProvisioned` and six more in `com.unixnu.piano`) are removed at the first start. To do without the keyboard, switch the task off
 ([startup-jobs.md](startup-jobs.md), "Switching a task off").
 
 **Sleep.** While the display is off, at the login window, or in the active locked session, `piano-osk` reports local user
 activity (a new finger on the native screen, a key press on the magnetic cover or an external keyboard, pointer movement or
 clicks, and when dark a power/wake button or kernel user-active request) so `IOMobileFramebuffer` lights the dark panel and
 the idle lock screen reveals the password prompt. Keyboard, pointer and button HID devices are opened only while locked, at
-the login window or while the display is off, so normal desktop typing and pointer movement have zero overhead. It reports
+the login window or while the display is off, so normal desktop typing and pointer movement have zero overhead (the one exception: the
+keys of a mouse that describes a keyboard, until it has typed). It reports
 at most once a second and releases each successful assertion immediately. Holding a finger down does not renew activity.
 The keyboard's window stands above the lock screen, so before a
 lock, sleep and a change of session it goes at once, without its slide: keys that are down are released and no further touch counts.
