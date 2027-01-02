@@ -201,6 +201,29 @@ static void retries()
   r.d.frame();
   r.d.settle();
   CHECK(r.d.dpu.picture == &r.b && !r.d.fUnfinished);
+
+  // A frame that the output can never take (its size, its format, ...) is offered once. The one before stays, the vsync interrupt and the
+  // copy thread rest, a pointer move is not held up by it, and the next frame is shown.
+  for (uint32_t why : {kPianoDpuFlipFormat, kPianoDpuFlipPlanes, kPianoDpuFlipSize, kPianoDpuFlipStride, kPianoDpuFlipAlign}) {
+    Rig q;
+    q.show(q.a);
+    q.d.settle();
+    q.d.dpu.refuseFrames = 1000;
+    q.d.dpu.refusal = why;
+    q.show(q.b);
+    q.d.settle();
+    const size_t offered = q.d.dpu.frames.size();
+    for (unsigned i = 0; i < 200; ++i) q.d.frame(), q.d.settle();
+    CHECK(q.d.dpu.frames.size() == offered && !q.d.fUnfinished && !q.d.dpu.armed);
+    CHECK(q.d.dpu.picture == &q.a && q.d.completed.size() == 2);
+    q.d.dpu.refuseFrames = 0;
+    q.cursor(&q.arrow, 1, 1);
+    q.d.settle();
+    CHECK(q.d.dpu.picture == &q.a && q.d.dpu.glyph == &q.arrow);
+    q.show(q.c);
+    q.d.settle();
+    CHECK(q.d.dpu.picture == &q.c && !q.d.fUnfinished);
+  }
 }
 
 // At rest there is no vsync interrupt and no timer; a swap starts it again.

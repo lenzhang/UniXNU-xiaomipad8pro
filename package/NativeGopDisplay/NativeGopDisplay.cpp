@@ -3376,12 +3376,13 @@ bool NativeGopDisplay::runDpJob(const Job &job, bool retired, bool covered)
         !gopcompose::overlayOnPanel(o, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height)).empty()) {
         glyphMemory = fillExternalCursor(glyph, o, r.cursor);
     }
-    bool shown = false, paused = !generation;   // no display: nothing is owed
+    bool shown = false, paused = !generation, final = false;   // no display: nothing is owed
     if (finished && generation && findFlipService()) {
         const IOReturn status = fDpu->callPlatformFunction(fDpuFlipSymbol, false, &r, reinterpret_cast<void *>(kPianoDpuFlipExternal),
                                                           nullptr, nullptr);
         shown = status == kIOReturnSuccess && r.flip.result == kPianoDpuFlipShown;
         paused = status == kIOReturnSuccess && r.flip.result == kPianoDpuFlipPaused;
+        final = status == kIOReturnSuccess && pianoDpuFlipFinal(r.flip.result);
         if (shown) {
             // The vsync that took it, while this display's client has one: less than a refresh ago.
             const uint64_t vsync = __atomic_load_n(&fTimedVblankStamp, __ATOMIC_ACQUIRE);
@@ -3391,9 +3392,9 @@ bool NativeGopDisplay::runDpJob(const Job &job, bool retired, bool covered)
         }
         static unsigned refusals;
         if (!shown && !paused && refusals++ < 8)
-            GOPLOG("the output refused a frame (%#x, %s): %llux%llu row %llu format %#x%s; tried again at the next vsync\n", status,
+            GOPLOG("the output refused a frame (%#x, %s): %llux%llu row %llu format %#x%s; %s\n", status,
                    pianoDpuFlipResultName(r.flip.result), r.flip.width, r.flip.height, r.flip.rowBytes, r.flip.format,
-                   r.keepBase ? " (its cursor)" : "");
+                   r.keepBase ? " (its cursor)" : "", final ? "left out" : "tried again at the next vsync");
     }
     OSSafeReleaseNULL(frameMemory);
     OSSafeReleaseNULL(glyphMemory);
@@ -3401,7 +3402,7 @@ bool NativeGopDisplay::runDpJob(const Job &job, bool retired, bool covered)
     // A display that showed again meanwhile asks for the frame itself (pollDpHead).
     IOLockLock(fCopyLock);
     if (generation == dpGeneration())
-        __atomic_store_n(&fUnfinished, !gopdp::settled(base != nullptr, shown, paused), __ATOMIC_RELEASE);
+        __atomic_store_n(&fUnfinished, !gopdp::settled(base != nullptr, shown, paused, final), __ATOMIC_RELEASE);
     IOLockUnlock(fCopyLock);
     return shown;
 }

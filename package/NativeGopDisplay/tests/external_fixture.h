@@ -130,6 +130,7 @@ struct IOService : OSObject {
   bool sameRegisters = false;   // the output has the picture already: nothing is flushed
   uint64_t *vsyncStamp = nullptr;
   unsigned refuseFrames = 0;   // the next ones, as a full window table or a latch timeout does
+  uint32_t refusal = kPianoDpuFlipSlots;
   void (*during)(NativeGopDisplay &) = nullptr;   // while the worker is inside the call
   NativeGopDisplay *display = nullptr;
 
@@ -426,7 +427,7 @@ inline IOReturn IOService::flip(PianoDpuExternalRequest &r)
   frames.push_back(r);
   if (refuseFrames) {
     --refuseFrames;
-    r.flip.result = kPianoDpuFlipSlots;
+    r.flip.result = refusal;
     return kIOReturnSuccess;
   }
   if (!r.keepBase && r.flip.surface) {

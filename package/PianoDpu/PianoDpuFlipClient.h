@@ -153,6 +153,16 @@ enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipScale,         // a frame of another size than the panel: the scaler, its clock at this rate or its vote does not take it
   kPianoDpuFlipResults
 };
+// Refused for what the frame itself is: offered again as it is, it is refused again. (The idea is yzddmr6/onepluspad-2pro-macos
+// 527347ec's sm8750DpuFlipPasses; the reasons are this client's.)
+constexpr bool pianoDpuFlipFinal(uint32_t result)
+{
+  switch (result) {
+  case kPianoDpuFlipFormat: case kPianoDpuFlipPlanes: case kPianoDpuFlipSize: case kPianoDpuFlipStride: case kPianoDpuFlipAlign:
+  case kPianoDpuFlipVersionMismatch: case kPianoDpuFlipScale: return true;
+  default: return false;
+  }
+}
 
 // The panel's IOMFB work loop subscribes with a provider-less IOInterruptEventSource
 // in p2. Status returns NotReady for a blanked scanout awaiting native pixels

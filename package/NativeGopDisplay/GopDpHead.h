@@ -71,7 +71,8 @@ class HeadState {
 };
 
 // What a job of the display leaves to do. A display that is dark is owed nothing: when it lights, the frame of the moment is brought to
-// it. Black is not offered twice either: there is no surface a retry could hold.
-constexpr bool settled(bool frame, bool shown, bool paused) { return !frame || shown || paused; }
+// it. Black is not offered twice either: there is no surface a retry could hold. Nor is a frame that the output can never take
+// (pianoDpuFlipFinal): the frame before stays until the next one, and no vsync interrupt and copy thread run for it.
+constexpr bool settled(bool frame, bool shown, bool paused, bool final = false) { return !frame || shown || paused || final; }
 
 }  // namespace gopdp
