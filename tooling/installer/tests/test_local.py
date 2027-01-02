@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """The bootloader's partition commands done on the tablet, over a scratch tree in the shape of sysfs and /dev."""
+import errno
 import json
 from pathlib import Path
 import shutil
@@ -128,6 +129,24 @@ class Partitions(unittest.TestCase):
         other.mkdir(parents=True, exist_ok=True)
         (other / 'uevent').write_bytes(b'DEVNAME=sda1\nPARTN=1\nPARTNAME=' + local.kernel_name('数据é盘').encode('latin-1') + b'\n')
         self.assertEqual(self.fastboot.active_slot(), 'a')
+
+    def test_a_partition_is_found_while_a_mapping_goes_away(self):
+        """touch.py ends with its mapping of Android's odm between the list of the block devices and their reading (tablet 1, 2027-01-02)."""
+        read = local.read_uevent
+        for error in (FileNotFoundError(errno.ENOENT, 'gone'), OSError(errno.ENODEV, 'gone while it was open')):
+            mapping = self.root / 'sys/class/block/dm-0'
+            mapping.mkdir(parents=True, exist_ok=True)
+            (mapping / 'uevent').write_text('DEVNAME=dm-0\nDEVTYPE=disk\n')
+            seen = []
+
+            def gone(place):
+                if place.name == 'dm-0':
+                    seen.append(place)
+                    raise error
+                return read(place)
+            with mock.patch.object(local, 'read_uevent', gone):
+                self.assertEqual(self.fastboot.sysfs('esp').name, 'sda35')
+            self.assertTrue(seen)
 
     def test_a_table_that_names_no_slot_or_both_is_refused(self):
         for slots in ({12: '0' * 16, 48: '0' * 16}, {12: SLOTS[12], 48: SLOTS[12]}):

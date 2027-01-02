@@ -213,7 +213,11 @@ class LocalFastboot:
 
     def sysfs(self, name):
         for uevent in sorted(self.shell.path('/sys/class/block').glob('*/uevent')):
-            if f'PARTNAME={name}\n' in read_uevent(uevent.parent) + '\n':
+            try:
+                found = f'PARTNAME={name}\n' in read_uevent(uevent.parent) + '\n'
+            except OSError:   # gone since the list was made: touch.py takes its mapping of Android's odm (dm-0) away in the same seconds
+                continue
+            if found:
                 return uevent.parent
         raise ValueError(f'No partition named {name}')
 
