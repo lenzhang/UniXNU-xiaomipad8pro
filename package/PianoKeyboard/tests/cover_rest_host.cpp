@@ -395,6 +395,73 @@ static void testThreeFingersAndLater()
   }
 }
 
+// W-618: a tap, and the same finger down again within 0.3 s, as in the report (137 to 266 ms from the click to the next movement).
+static void testDragAfterTap()
+{
+  const P at{1500, 900};
+  using Clicks = std::vector<uint8_t>;
+  const auto held = [](const Run &r) { return r.cover.pointer.size() && r.cover.pointer.back()[0] == 1; };
+  for (const bool mt : {true, false}) {
+    for (const int gap : {64, 130, 250}) {
+      const int down = 160 + gap;
+      const Path drag = along(down, down + 600, {at, {2300, 900}});
+      for (const int until : {down + 560, down + 700}) {
+        Run r(mt);
+        r.play({lying(100, 160, at), drag}, until);
+        EXPECT((r.clicks == Clicks{1, 1}));                 // the tap's click, then the drag's press
+        EXPECT(held(r) == (until < down + 600));            // held until the finger lifts
+        EXPECT(r.starts == 0 && r.wheel == 0 && r.pan == 0);
+        unsigned loose = 0;                                 // the pointer does not leave the place before the button is down
+        for (const PointerReport &p : r.cover.pointer) loose += !p[0] && (le16(p.data() + 1) || le16(p.data() + 3));
+        EXPECT(loose == 0);
+        if (until > down + 600) {
+          EXPECT(r.pointerX > 800 - 6 * kMmX && r.pointerX <= 800);
+          EXPECT(r.cover.gestures.back().dragged && !r.cover.gestures.back().tap);
+        }
+      }
+      {   // it lies still after the tap: the button is down all the same, as in a press
+        Run r(mt);
+        r.play({lying(100, 160, at), lying(down, down + 600, at)}, down + 560);
+        EXPECT((r.clicks == Clicks{1, 1}) && held(r) && r.pointerReports == 0);
+      }
+      {   // a second tap: two clicks; and the next touch drags what the two have selected
+        Run r(mt);
+        r.play({lying(100, 160, at), lying(down, down + 60, at)}, down + 300);
+        EXPECT((r.clicks == Clicks{1, 1}) && !held(r) && !r.cover.gestures.back().dragged);
+        Run s(mt);
+        s.play({lying(100, 160, at), lying(down, down + 60, at), along(down + 200, down + 600, {at, {2000, 900}})}, down + 560);
+        EXPECT((s.clicks == Clicks{1, 1, 1}) && held(s));
+      }
+      for (const int late : {0, 8, 48}) {   // two fingers: a scroll, whichever comes first
+        Run r(mt);
+        const Path upper = along(down, down + 400, {{1500, 1300}, {1500, 300}}, 64);
+        r.play({lying(100, 160, {1500, 1300}), upper, beside(upper, {300, 550}, down + late, down + 400)}, down + 500);
+        EXPECT((r.clicks == Clicks{1}) && r.pointerReports == 0);
+        EXPECT(mt ? r.starts == 2 && r.ends == 1 : r.wheel != 0);
+      }
+      {   // the thumb lies there all the time
+        Run r(mt);
+        r.play({lying(0, 1500, {1600, 1900}), lying(100, 160, at), drag}, down + 560);
+        EXPECT((r.clicks == Clicks{1, 1}) && held(r) && r.pointerX > 500 && r.starts == 0);
+      }
+    }
+    const auto free = [&](const std::vector<Path> &paths, int ms, const Clicks &clicks) {   // the pointer moves without a button
+      Run r(mt);
+      r.play(paths, ms);
+      EXPECT(r.clicks == clicks && !held(r) && r.pointerReports > 10);
+    };
+    free({lying(100, 160, at), along(480, 900, {at, {2300, 900}})}, 860, {1});                     // later
+    free({lying(100, 160, at), along(290, 700, {{2100, 900}, {2900, 900}})}, 660, {1});            // elsewhere
+    free({lying(100, 400, at), along(530, 900, {at, {2300, 900}})}, 860, {});                      // after no tap
+    free({lying(100, 160, at), along(290, 600, {at, {1900, 900}}), along(700, 1000, {at, {1900, 900}})}, 960, {1, 1});   // after a drag
+    {   // the pad pressed during it is the press, and its end
+      Run r(mt);
+      r.play({lying(100, 160, at), along(290, 900, {at, {2300, 900}}, 200)}, 860, [](int t) { return t >= 320 && t < 700; });
+      EXPECT((r.clicks == Clicks{1, 1}) && !held(r) && !r.cover.gestures.back().dragged);
+    }
+  }
+}
+
 int main(int argc, char **argv)
 {
   gVerbose = argc > 1 && std::string_view(argv[1]) == "-v";
@@ -410,6 +477,7 @@ int main(int argc, char **argv)
   run("pointing beside a thumb", testPointingBesideThumb);
   run("presses and taps", testPressesAndTaps);
   run("three fingers, and what comes later", testThreeFingersAndLater);
+  run("a drag after a tap", testDragAfterTap);
   std::printf("cover_rest_host: %u failure(s)\n", gFailed);
   return gFailed != 0;
 }

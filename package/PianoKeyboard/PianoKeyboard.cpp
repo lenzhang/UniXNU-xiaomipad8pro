@@ -1874,13 +1874,13 @@ void PianoKeyboard::dispatch(const Report &r)
     }
     Gesture g;
     if (fPointer.takeGesture(&g) && (fPointer.gestures() <= 100 || fPointer.gestures() % 20 == 0))
-      note("touch gesture %u: %u finger%s, %u ms, (%d,%d) -> (%d,%d), travel %u, %u moves, %u scrolls%s%s%s%s%s%s%s",
+      note("touch gesture %u: %u finger%s, %u ms, (%d,%d) -> (%d,%d), travel %u, %u moves, %u scrolls%s%s%s%s%s%s%s%s",
            fPointer.gestures(), g.most, g.most == 1 ? "" : "s", g.ms, g.x0, g.y0, g.x1, g.y1, g.travel, g.moves, g.scrolls,
            !g.pressed ? "" : g.pressButton == 2 ? ", pressed (right)" : ", pressed (left)",
            g.tap == 1 ? ", TAP (left click)" : g.tap == 2 ? ", TAP (right click)" : g.tap == 4 ? ", TAP (middle click)" : "",
-           g.vetoed ? ", tap dropped (a finger on the screen)" : "", g.rested ? ", a resting thumb left out" : "",
-           g.typing ? ", ignored (typing)" : "", g.swipe != Swipe::none ? ", three-finger swipe " : "",
-           g.swipe != Swipe::none ? swipeName(g.swipe) : "");
+           g.dragged ? ", a drag after a tap" : "", g.vetoed ? ", tap dropped (a finger on the screen)" : "",
+           g.rested ? ", a resting thumb left out" : "", g.typing ? ", ignored (typing)" : "",
+           g.swipe != Swipe::none ? ", three-finger swipe " : "", g.swipe != Swipe::none ? swipeName(g.swipe) : "");
     return;
   }
   case kIdMouse: {

@@ -830,6 +830,9 @@ struct MtFrameClock {
 //   - one finger within kDragHoldMs of a three-finger touch (W-539) is the multitouch device's too, as on a Mac's own trackpad, once it is
 //     no tap any more (tapMs, tapTravel); until then the pointer waits, and a tap is the plain device's click, once, whatever "Tap to
 //     click" says. Pressed before that, it stays the plain pointer's.
+//   - one finger within kTapDragMs of a one-finger tap, where the tap was (W-618), holds the left button until every finger is up, once it
+//     is no tap any more; until then the pointer waits, so a drag begins where the tap was. A second tap is a second click. macOS's own
+//     drag ("Use trackpad for dragging") cannot do it here: its plug-in never sees one finger.
 constexpr unsigned kPointerBytes = 7;
 constexpr int32_t kYNum = 2, kYDen = 3;
 constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb comes down
@@ -985,9 +988,11 @@ struct Gesture {
   bool pressed, typing;                  // the pad was pressed; ignored as typing
   uint8_t pressButton;                   // the press's button (1 left, 2 right; 0 no press)
   bool vetoed, rested;                   // a tap dropped by tapVeto; a resting thumb was left out
+  bool dragged;                          // it held the button after a tap
 
   Swipe swipe;                           // a three-finger swipe recognised (sent only with gestures on)
 };
+constexpr uint32_t kTapDragMs = 300;   // the glass trackpad's (TouchTrackpad.h kDragGapMs)
 class Pointer {
  public:
   explicit Pointer(const PointerConfig &c = PointerConfig()) : cfg_(c) {}
@@ -1128,7 +1133,10 @@ class Pointer {
       pressed_ = pressing_ || second_;
       tapDisqualified_ = restoredThumb;
       swipeDone_ = false;
-      afterDrag_ = mt_.mayDrag(ms);
+      afterTap_ = tapped_ && !restoredThumb && ms > tapMs_ && ms - tapMs_ <= kTapDragMs && nearTap(x, y);
+      if (!restoredThumb) tapped_ = false;   // a thumb left alone by the tap's lift is not the next touch
+      dragging_ = false;
+      afterDrag_ = mt_.mayDrag(ms) && !afterTap_;
       ignored_ = cfg_.typingMs && typed_ && ms - lastKeyMs_ < cfg_.typingMs;
       claimedTouch_ = false;
       g_ = Gesture();
@@ -1175,6 +1183,10 @@ class Pointer {
     second_ = switches & 2;
     uint8_t buttons = press ? pressButton_ : 0;
     if (switches & 2) buttons |= 2;
+    const bool waits = afterTap_ && !dragging_ && fingers == 1 && most_ == 1 && !pressed_;
+    if (!fingers) dragging_ = false;
+    else if (waits && !held && !ignored_ && !tapStill(ms)) dragging_ = g_.dragged = true;
+    if (dragging_) buttons |= 1;
     const bool threeSwipe = fingers >= 3;
     // Rebase when membership changes. Slot reordering alone preserves motion.
     if (fingers != fingers_ || replaced) {
@@ -1189,7 +1201,7 @@ class Pointer {
         if (threeSwipe) swipe(x, y);   // recognised either way; with gestures on three fingers do nothing else
         if (threeSwipe && cfg_.gestures) {
         } else if (fingers == 1) {
-          if (!frameClaim_) {   // claimed: a remaining finger after a gesture moves nothing until every finger is up
+          if (!frameClaim_ && !waits) {   // claimed: a remaining finger after a gesture moves nothing until every finger is up
             moveX_ += dx;
             moveY_ += kYNum * dy;
           }
@@ -1302,6 +1314,12 @@ class Pointer {
   {
     return cfg_.tap && !pressed_ && !ignored_ && !tapDisqualified_ && ms - downMs_ <= cfg_.tapMs && travel_ <= cfg_.tapTravel;
   }
+  // Within two taps' travel of where the last touch ended.
+  bool nearTap(int32_t x, int32_t y) const
+  {
+    const int64_t dx = x - finished_.x1, dy = int64_t(y - finished_.y1) * kYNum / kYDen, far = 2 * int64_t(cfg_.tapTravel);
+    return dx * dx + dy * dy <= far * far;
+  }
   uint8_t finishTouch(uint64_t ms, bool buttonsDown)
   {
     const uint64_t duration = ms - downMs_;
@@ -1319,6 +1337,8 @@ class Pointer {
     g_.pressed = pressed_;
     g_.tap = tapped ? (most_ >= 3 ? 4 : most_ == 2 ? 2 : 1) : 0;
     finished_ = g_;
+    tapped_ = g_.tap == 1;
+    tapMs_ = ms;
     ++gestures_;
     gestureDone_ = true;
     return g_.tap;
@@ -1377,6 +1397,9 @@ class Pointer {
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;
   bool palmBlocked_ = false;
+  bool tapped_ = false;      // the last touch was a one-finger tap, at tapMs_ (finished_ has where)
+  bool afterTap_ = false, dragging_ = false;   // this touch follows it; it holds the left button
+  uint64_t tapMs_ = 0;
   bool afterDrag_ = false;   // the touch began while macOS might hold a three-finger drag's button
   bool frameClaim_ = false, claimedTouch_ = false;   // this frame's MT claim; the touch has been claimed at all
   int32_t x_ = 0, y_ = 0, moveX_ = 0, moveY_ = 0, scrollX_ = 0, scrollY_ = 0, swipeX0_ = 0, swipeY0_ = 0;

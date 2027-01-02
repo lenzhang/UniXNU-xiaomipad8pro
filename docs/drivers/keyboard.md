@@ -132,7 +132,7 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
   axis locks after 1.2 mm when one is at least twice the other (straight vertical scrolling, no sideways drift); a diagonal start
   stays free. No inertia (the risk of a runaway scroll without a way to stop it).
 - **Clicks.** Taps on: one finger left, two right, three middle; a press is left, or right when it starts with two fingers; the
-  pad's second button right. No drag lock. 50 ms without motion after a press changes (a clickpad moves under the press).
+  pad's second button right. A tap and the same finger down again drags (below). No drag lock. 50 ms without motion after a press changes (a clickpad moves under the press).
 - **A resting thumb** (2026-11-12; decided once per contact since W-582, 2027-01-01, host-tested, not run on a tablet). A thumb that lies
   in the pad's bottom fifth (Y past 1708 of 2135, 8.4 of 42 mm, the edge nearest the user) beside a finger is not counted: a press with
   it is a left click, one finger moving above it moves the pointer, and it does not move the fingers' mean. Two fingers pressing more
@@ -185,6 +185,16 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
   line names the press's button (`pressed (left)` / `pressed (right)`), `a resting thumb left out` and `tap dropped (a finger on the
   screen)`; the alive line is two lines now (the console cut the first at ~255 characters) with the vetoed taps and the LED
   requests; every LED request from macOS (`LED request N from macOS: 0x02 (Caps Lock on)`) and every 0x2e command is logged.
+- **A drag after a tap** (W-618, 2027-01-02; host-tested, not run on a tablet). A finger that lands within 300 ms (`kTapDragMs`) of a one-finger
+  tap, within 8.8 mm of it, holds the left button until every finger is up. A second tap is a second click.
+  - *Why in the driver*: one finger is the plain pointer's, so macOS's plug-in never sees it, and macOS's own setting ("Use trackpad for
+    dragging", without or with drag lock; off on a new Mac) does nothing on the cover. Three-finger drag does work, the plug-in has those.
+  - *The report*: after a click the next movement began 137 to 266 ms later, and it only moved the pointer. 300 ms is the glass trackpad's too.
+  - The button goes down once the touch is no tap any more (`-tap-ms`, `-tap-travel`), and the pointer waits until then: the drag begins where the
+    tap was, up to 4.4 mm or 220 ms late. A second finger before that makes it a scroll. A thumb lying in the bottom fifth does not count.
+  - Cost: the driver does not know the setting, so everybody has it: who taps and points on from the same place within 0.3 s drags.
+  - **Tablet row** (a person, no boot argument): on the desktop, tap, put the finger down again at once and move: a selection frame that ends
+    with the lift. Then a double tap on a folder opens it, and a tap followed by a two-finger scroll only scrolls. Kernel log: `a drag after a tap`.
 - **After a three-finger drag** (W-539, 2027-01-01; host-tested, not run on a tablet). With Accessibility's three-finger drag on, macOS keeps the
   button down after the lift so that the hand can be set down again, and a one-finger move in that time dragged the window on
   (*user report*: three of five one-finger starts came 390, 438 and 489 ms after the lift).

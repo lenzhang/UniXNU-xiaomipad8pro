@@ -80,7 +80,7 @@ static void testMoveTapDragScrollAndPalm()
 {
   CoverFixture cover;
   const auto one = contacts(0, 1, {{1, 1000, 700}});
-  CHECK(cover.i2cRead(packet({one}), 0) && cover.pointer.empty());
+  CHECK(cover.i2cRead(packet({contacts(0, 1, {{1, 2000, 700}})}), 0) && cover.pointer.empty());   // not where the next touch is: no drag
   CHECK(cover.i2cRead(packet({kLift}), 30));
   CHECK((cover.pointer == std::vector<PointerReport>{{1}, kPointerUp}));
   CHECK(cover.gestures.back().most == 1 && cover.gestures.back().tap == 1);
