@@ -1,0 +1,119 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Copyright (c) 2026, Leo Zhang. All rights reserved. Made into one file by make-page.py (README.md). -->
+<meta charset="utf-8"><title>piano video page</title>
+<style>
+  body { font: 16px -apple-system, sans-serif; margin: 16px; background: #fff; color: #111 }
+  video { width: 480px; height: 270px; background: #888 } #side { width: 240px; height: 135px }
+  table { border-collapse: collapse; margin-top: 10px } td, th { border: 1px solid #999; padding: 3px 8px; text-align: left }
+  .bad { background: #f99 } .ok { background: #cfc } button { font-size: 20px; margin-right: 12px } #say { font-size: 22px; margin: 10px 0 }
+</style>
+<button id="go">Start (65 s, with sound)</button><button id="windows">Window switching (20 s)</button>
+<div id="say">Nothing runs.</div>
+<div><video id="main" playsinline></video> <span id="side-place"></span></div>
+<table><thead><tr><th>step<th>result<th>longest still picture (s)<th>at<th>longest still clock (s)<th>pictures<th>played (s)<th>dropped</thead><tbody id="rows"></tbody></table>
+<script>
+/*JUDGE*/
+const CLIPS = /*CLIPS*/{};
+const main = document.getElementById("main"), say = text => { document.getElementById("say").textContent = text; };
+const sleep = s => new Promise(done => setTimeout(done, s * 1000));
+const bytes = name => Uint8Array.from(atob(CLIPS[name].data), c => c.charCodeAt(0));
+const judges = [];
+let judge = null;
+main.requestVideoFrameCallback(function shown() { judge?.picture(); main.requestVideoFrameCallback(shown); });
+main.addEventListener("error", () => judge?.error(`media error ${main.error?.code} ${main.error?.message ?? ""}`));
+main.addEventListener("seeking", () => judge?.restart());
+setInterval(() => judge?.look(performance.now() / 1000, main.currentTime, { paused: main.paused || main.ended, seeking: main.seeking,
+  seen: document.visibilityState === "visible" && main.style.display !== "none" }), 50);
+
+async function until(ready, seconds, what) {
+  const end = performance.now() + seconds * 1000;
+  while (!ready()) {
+    if (performance.now() > end) throw new Error(`no ${what} in ${seconds} s`);
+    await sleep(0.02);
+  }
+}
+async function seek(time) { main.currentTime = time; await until(() => !main.seeking, 5, "end of a seek"); }
+async function step(name, work) {
+  say(name);
+  judge = new Judge(name);
+  const before = main.getVideoPlaybackQuality().droppedVideoFrames;
+  try { await work(); } catch (error) { judge.error(error.message); }
+  const done = judge; judge = null; judges.push(done);
+  const verdict = done.verdict(), row = document.getElementById("rows").insertRow();
+  row.className = verdict === "ok" ? "ok" : "bad";
+  for (const cell of [name, verdict, done.worst.toFixed(2), done.worstAt.toFixed(1), done.clockWorst.toFixed(2), done.pictures, done.played.toFixed(1),
+    Math.max(0, main.getVideoPlaybackQuality().droppedVideoFrames - before)]) row.insertCell().textContent = cell;
+  document.title = title(judges, false);
+}
+// The parts of `plan`, one behind the other, as a page of short videos appends them.
+async function mediaSource(video, plan, sound) {
+  const source = new (window.MediaSource ?? window.ManagedMediaSource)();
+  video.disableRemotePlayback = true;
+  video.src = URL.createObjectURL(source);
+  await until(() => source.readyState === "open", 5, "open media source");
+  const append = async (buffer, name) => {
+    buffer.appendBuffer(bytes(name));
+    await until(() => !buffer.updating, 10, `append of ${name}`);
+  };
+  const pictures = source.addSourceBuffer(CLIPS[plan[0]].type);
+  const tones = sound ? source.addSourceBuffer(CLIPS.sound.type) : null;
+  let at = 0, type = CLIPS[plan[0]].type;
+  for (const name of plan) {
+    if (CLIPS[name].type !== type) pictures.changeType(type = CLIPS[name].type);
+    pictures.timestampOffset = at;
+    await append(pictures, name);
+    at += CLIPS[name].seconds;
+  }
+  if (tones) await append(tones, "sound");
+  source.endOfStream();
+}
+const plain = name => URL.createObjectURL(new Blob([bytes(name)], { type: "video/mp4" }));
+
+async function run() {
+  main.volume = 0.2;
+  // 0 h264 720p, 6 h264 1080p, 12 h264 720p, 18 hevc 1080p, 24 hevc 720p with open groups, 30 end
+  try { await mediaSource(main, ["h264-720", "h264-1080", "h264-720", "hevc-1080", "hevc-720-open"], true); }
+  catch (error) { await step("media source", async () => { throw error; }); }
+  await step("size change, H.264", async () => { await seek(4); await main.play(); await sleep(10); });
+  await step("codec change, then size, HEVC", async () => { await seek(16); await main.play(); await sleep(10); });
+  await step("eight seeks", async () => { for (const at of [26.6, 8.3, 20.9, 2.7, 27.8, 13.4, 25.9, 9.9]) { await seek(at); await sleep(0.9); } });
+  await step("loop by the page", async () => {
+    for (let i = 0; i < 2; i++) { await seek(28.6); await main.play(); await until(() => main.ended, 5, "end"); await seek(0); await main.play(); await sleep(1); } });
+  await step("other videos come and go", async () => {
+    await seek(1);
+    for (const name of ["h264-1080", "hevc-1080", "h264-720", "hevc-720-open", "h264-1080", "hevc-1080"]) {
+      const side = document.createElement("video");
+      side.id = "side"; side.muted = side.playsInline = true;
+      document.getElementById("side-place").replaceChildren(side);
+      await mediaSource(side, [name], false);
+      await side.play(); await sleep(1);
+      side.removeAttribute("src"); side.load(); side.remove();
+    } });
+  await step("hidden and shown", async () => {
+    await seek(1);
+    for (let i = 0; i < 3; i++) { main.style.display = "none"; await sleep(0.8); main.style.display = ""; await sleep(1.5); } });
+  main.pause();
+  await step("plain file, loop", async () => { main.loop = true; main.src = plain("plain-1080"); await main.play(); await sleep(8); main.loop = false; });
+  await step("plain file, next one", async () => {
+    for (const name of ["plain-720", "plain-1080", "plain-720", "plain-1080"]) { judge.restart(); main.src = plain(name); await main.play(); await sleep(1.8); } });
+  main.pause();
+}
+async function windows() {
+  main.volume = 0.2;
+  await mediaSource(main, ["h264-1080", "h264-1080", "hevc-1080", "hevc-1080"], true);
+  await step("window switching", async () => { await main.play(); say("Now switch between this window and another app, every 3 s, for 20 s."); await sleep(20); });
+  main.pause();
+}
+for (const [id, work] of [["go", run], ["windows", windows]])
+  document.getElementById(id).addEventListener("click", async () => {
+    for (const button of document.querySelectorAll("button")) button.disabled = true;
+    judges.length = 0; document.getElementById("rows").replaceChildren();
+    try { await work(); } catch (error) { const j = new Judge("the page"); j.error(error.message); judges.push(j); }
+    document.title = title(judges, true); say(document.title);
+    for (const button of document.querySelectorAll("button")) button.disabled = false;
+  });
+if (!CLIPS.sound) say("This is the template: make the page with make-page.py.");
+else if (self.origin === "null") say("WebKit has no Media Source for a page opened as a file: open it through a server (README.md).");
+else if (location.hash === "#auto") { main.muted = true; document.getElementById("go").click(); }      // without a click only a silent video may start
+</script>
