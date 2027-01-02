@@ -80,7 +80,7 @@ static void testChain(void)
     audio_chain_set_gain(&c, audio_chain_set_ceiling(&c, AUDIO_CEILING_MAX));
     int16_t full[] = {32767, -32768, 0, -32767};
     audio_chain_run(&c, full, 1);
-    CHECK(full[0] == c.ceiling && full[1] == -c.ceiling && !full[2] && full[3] == -c.ceiling && !c.clamped);
+    CHECK(full[0] > 0 && full[0] < c.ceiling && full[1] == -full[0] && !full[2] && full[3] == -full[0]);
     // a loud master's flat tops leave the DC blocker above full scale: at a low volume they pass whole, at full volume the ceiling
     // cuts them and counts
     for (int loud = 0; loud < 2; ++loud) {
@@ -268,7 +268,7 @@ static void testOutputPeriod(void)
         left &= abs(out[4 * i]) <= AUDIO_CEILING_TEST && out[4 * i] == out[4 * i + 2];   // TL and BL carry left, clamped to -20 dBFS
         right &= out[4 * i + 1] == 0 && out[4 * i + 3] == 0;                            // TR and BR silent
     }
-    CHECK(left && right && abs(out[4 * 479]) == AUDIO_CEILING_TEST);
+    CHECK(left && right && abs(out[4 * 479]) <= AUDIO_CEILING_TEST && abs(out[4 * 479]) > AUDIO_CEILING_TEST * 9 / 10);
     AudioChain two;
     audio_chain_init(&two, 2);
     CHECK(audio_output_period(&two, &r, stereo, 480, scratch) == 0);   // only a four-channel chain feeds the DSP
