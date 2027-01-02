@@ -262,7 +262,7 @@ NativeRamBlock on: its held requests released
 - `native_ufs_dme_get` refuses while the queue is held.
 - The order needs NativeRamBlock to be NativeUfs's power child (`native_ufs_power_parent`, `addPowerChild`); with Data volatile it
   does not join and only the root windows are synced (the development build writes them in place).
-- Worst cases (failure paths only; the normal case takes milliseconds): off <= ~1 s drain + the sync's 10 s timeout + ~1 s of UIC
+- Worst cases (failure paths only; the normal case takes milliseconds): off <= ~1 s drain + the sync's 60 s timeout (Linux's) + ~1 s of UIC
   waits; on <= ~8 s before the panic. Both synchronous (`kIOPMAckImplied`), which IOKit allows (it only records a slow call);
   IOPMrootDomain's sleep/wake watchdog is far above.
 
