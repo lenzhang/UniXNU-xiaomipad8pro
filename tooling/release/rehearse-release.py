@@ -1845,8 +1845,8 @@ def _worker_run(spec):
                 return ''
             if name == 'sgdisk' and words[1] == '--verify':
                 return 'No problems found.'
-            if name == 'sgdisk':
-                disks.Gpt(vt.disk).sgdisk(*words[1:-1])
+            if words[:2] == ['installer-device', 'write-table']:   # gpt_write.py: sgdisk's options, the disk is the device's own
+                disks.Gpt(vt.disk).sgdisk(*words[2:])
                 vt.table = None
                 vt.sysfs()
                 vt.log.append(['table'])

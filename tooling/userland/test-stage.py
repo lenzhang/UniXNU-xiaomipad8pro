@@ -2129,7 +2129,7 @@ def live_tests(tmp):
             prog = j.get('Program') or argv[0]
             if prog in ('/bin/sh', '/bin/bash', '/usr/bin/open'):
                 if argv[:2] == ['/bin/sh', '-c'] and len(argv) == 3:
-                    m = re.search(r'exec\s+(/\S+)\s*$', argv[2])
+                    m = re.search(r'exec\s+(/\S+)[^;&|]*$', argv[2])
                     if m and m[1] in machos:
                         return m[1]
                 return prog
