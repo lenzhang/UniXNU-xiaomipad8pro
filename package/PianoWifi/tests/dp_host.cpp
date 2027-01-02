@@ -461,11 +461,14 @@ int main()
   auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
     got.push_back({kind, length, std::vector<uint8_t>(frame, frame + length)});
   };
+  constexpr uint64_t nearWrap = (1ull << 32) - 100;   // the byte counts go on past 4 GiB
+  dp.st.rxBytes = nearWrap;
   CHECK(dpPoll(dp, io, deliver) == 2);
   CHECK(got.size() == 2);
   CHECK(got[0].kind == kDpRxEapol && got[0].length == 99 && got[0].bytes == eapol);
   CHECK(got[1].kind == kDpRxEthernet && got[1].length == ip.size() && got[1].bytes == ip);
   CHECK(dp.st.rxEapol == 1 && dp.st.rxFrames == 2 && dp.st.lastEapolLength == 99 && dp.st.rxRecycled == 2);
+  CHECK(dp.st.rxBytes == nearWrap + eapol.size() + ip.size());
   CHECK(chip.regs[kDpReo2Sw1R2 + 4] == 2 * 8);          // our tail, in words
   CHECK(refill.ours == (refillBefore + 2) % refill.entries);
   CHECK(*refill.head == refill.ours * refill.entryWords);
@@ -997,6 +1000,7 @@ int main()
   dpTxSetupPeer(dp, io, 1, kDpPdevSingle, &peer);
   CHECK(dp.txReady);
   CHECK(chip.regs[kDpTclBankConfig] == 0x4a04u);
+  dp.st.txBytes = nearWrap;
   CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())));
   {
     const uint8_t *e = dp.tcl.va;
@@ -1010,7 +1014,7 @@ int main()
     CHECK(get32(e + 28) == 0);
     CHECK(std::memcmp(dp.tx[0].va, out.data(), out.size()) == 0);
     CHECK(chip.regs[kDpTcl1R2] == 8);
-    CHECK(dp.tx[0].busy && dp.st.txEapol == 1 && dp.st.txFrames == 1 && dp.st.txBytes == 121);
+    CHECK(dp.tx[0].busy && dp.st.txEapol == 1 && dp.st.txFrames == 1 && dp.st.txBytes == nearWrap + 121);
   }
   // its completion: acknowledged, the buffer free again, our tail moved
   {

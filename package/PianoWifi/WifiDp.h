@@ -100,7 +100,8 @@ constexpr unsigned kDpRelRecords = 16;
 
 struct DpStats {
   // receive
-  uint32_t rxEntries = 0, rxFrames = 0, rxEapol = 0, rxBytes = 0, rxNotDone = 0, rxBadCookie = 0, rxErrors = 0, rxNullData = 0,
+  uint64_t rxBytes = 0;
+  uint32_t rxEntries = 0, rxFrames = 0, rxEapol = 0, rxNotDone = 0, rxBadCookie = 0, rxErrors = 0, rxNullData = 0,
            rxMulti = 0 /* buffers of MSDUs over more than one receive buffer: dropped, not put together */,
            rxAmsdu = 0 /* subframes delivered */, rxAmsduDropped = 0 /* subframes DpRxMpdu refused */,
            rxNotEthernet = 0, rxTooLong = 0, rxLinkDesc = 0, rxRecycled = 0, rxRecycleFull = 0;
@@ -117,7 +118,8 @@ struct DpStats {
   uint32_t reoUpdateStatuses = 0, reoUpdateFailures = 0;
   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
   // transmit
-  uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
+  uint64_t txBytes = 0;
+  uint32_t txFrames = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
            txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
   uint32_t txUnicastAcked = 0, lastTxReason = 0, lastTxSource = 0;
 };

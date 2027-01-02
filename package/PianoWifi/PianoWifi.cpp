@@ -6481,8 +6481,8 @@ struct PsState {
 PsState gPs;
 // VdevCounters and gVdevCounters: declared with the snapshot, before it publishes the real rate (20261201-wifi-160).
 struct RateWindow {
-  uint64_t at = 0;
-  uint32_t rxBytes = 0, txBytes = 0, rxFrames = 0, txFrames = 0, txAcked = 0, txNotAcked = 0;
+  uint64_t at = 0, rxBytes = 0, txBytes = 0;
+  uint32_t rxFrames = 0, txFrames = 0, txAcked = 0, txNotAcked = 0;
   uint32_t rxEntries = 0, decryptErrors = 0, unencrypted = 0;   // the window's key verdict (dpKeyLost)
 };
 RateWindow gRates;
@@ -7155,7 +7155,7 @@ __attribute__((noinline)) void level8Rates(uint64_t now, const char *why)
   // (a counter below its last value: the data path began again, a new association or a restart's pass: the window too)
   const bool reset = st.rxBytes < gRates.rxBytes || st.txBytes < gRates.txBytes || st.rxFrames < gRates.rxFrames;
   const uint64_t ms = !reset && gRates.at && now > gRates.at ? now - gRates.at : 0;
-  auto kbps = [ms](uint32_t bytes) -> uint32_t { return ms ? uint32_t(uint64_t(bytes) * 8 / ms) : 0; };
+  auto kbps = [ms](uint64_t bytes) -> uint32_t { return ms ? uint32_t(bytes * 8 / ms) : 0; };
   if (ms)
     note("level 8 %s: over the last %llu ms: in %u kbit/s (%u frames), out %u kbit/s (%u frames, %u acked, %u not); power "
          "save %s (%u change(s))",
@@ -7365,10 +7365,10 @@ __attribute__((noinline)) void level8Status(uint64_t now, const char *why)
   IOLockLock(gPortLock);
   const uint32_t unit = gCtlUnit, connects = gCtlConnects, bad = gCtlBadMessages;
   IOLockUnlock(gPortLock);
-  note("level 8 %s (%llu ms after the association): received %u entries, %u frames (%u bytes), %u EAPOL (to the port %u, "
+  note("level 8 %s (%llu ms after the association): received %u entries, %u frames (%llu bytes), %u EAPOL (to the port %u, "
        "no client %u), to en0 %u (%u dropped, link down)",
-       why, (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0), st.rxEntries, st.rxFrames, st.rxBytes,
-       st.rxEapol, gL8.eapolToPort, gL8.eapolDropped, gL8.toEn0, gL8.en0Dropped);
+       why, (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0), st.rxEntries, st.rxFrames,
+       (unsigned long long)st.rxBytes, st.rxEapol, gL8.eapolToPort, gL8.eapolDropped, gL8.toEn0, gL8.en0Dropped);
   note("level 8 %s: not delivered: not done %u, errors %u (last %#x), null data %u, multi-buffer %u, not Ethernet %u, "
        "bad cookie %u, link descriptors %u; A-MSDU subframes %u, refused %u",
        why, st.rxNotDone, st.rxErrors, st.lastErrors, st.rxNullData, st.rxMulti, st.rxNotEthernet, st.rxBadCookie, st.rxLinkDesc,
@@ -7379,9 +7379,9 @@ __attribute__((noinline)) void level8Status(uint64_t now, const char *why)
        st.lastPushReason, st.lastErrorCode, gTransport->htt.refillTaken);
   note("level 8 %s: PianoWifiRxRecycleV1 exceptions %u: link descriptors %u (foreign %u), buffers posted again %u, not ours %u",
        why, st.excEntries, st.excLinks, st.excLinkForeign, st.excBufRecycled, st.excBufOther);
-  note("level 8 %s: sent %u frames (%u bytes, %u EAPOL); completions %u (acked %u, not %u, last reason %u, firmware %u, "
+  note("level 8 %s: sent %u frames (%llu bytes, %u EAPOL); completions %u (acked %u, not %u, last reason %u, firmware %u, "
        "other %u, bad cookie %u)",
-       why, st.txFrames, st.txBytes, st.txEapol, st.txCompletions, st.txAcked, st.txNotAcked, st.lastTxReason, st.txFwReleased,
+       why, st.txFrames, (unsigned long long)st.txBytes, st.txEapol, st.txCompletions, st.txAcked, st.txNotAcked, st.lastTxReason, st.txFwReleased,
        st.txOtherRelease, st.txBadCookie);
   note("level 8 %s: held back: not ready %u, no buffer %u, ring full %u; queue %u waiting, %u sent, %u dropped, %u full",
        why, st.txNotReady, st.txNoBuffer, st.txRingFull, queued, sent, dropped, full);

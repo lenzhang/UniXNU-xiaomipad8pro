@@ -398,3 +398,4 @@ yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 a
   a3cd44360a372595ebafa77268995d674d4112af, 688d15c731e15dc1beceec6bf0a60d1cc9f1703e: AWDL's legacy rates, its pair of reorder queues
     (WifiAwdlBridge.h, tests/awdl_bridge_host.cpp). Piano's second command takes the pair from activeReoqOff.
   cbb71e9771acabee8704ff1cb90c0aa7cf33ed0e: a whole beacon replaces the entry's security (WifiWmi.h, tests/wmi_host.cpp).
+  d9254280a43ec5135228539680534bad29aa5bf1: byte counts of 64 bits (WifiDp.h, PianoWifi.cpp level8Rates and level8Status, tests/dp_host.cpp).
