@@ -410,7 +410,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     if !meta.contact.isEmpty { text += "- 联系昵称：\(meta.contact)\n" }
     text += "- 版本：UniXNU \(meta.piano_version.isEmpty ? "-" : meta.piano_version) · macOS \(meta.macos_build) · 内存 \(meta.ram_tier) · \(meta.storage_tier)\n"
     if meta.repro_duration_sec > 0 { text += "- 复现录制：\(meta.repro_duration_sec) 秒\n" }
-    text += "- 内核崩溃：\(meta.panic_count)\n- GPU：\(firstLine("piano_gpu_state"))\n- GPU 恢复：\(firstLine("piano_gpu_recovery"))\n- 上次关机：\(firstLine("piano_last_halt"))\n"
+    text += "- 内核崩溃：\(meta.panic_count)\n- GPU：\(firstLine("piano_gpu_state"))\n- GPU 恢复：\(firstLine("piano_gpu_recovery"))\n- 播放：\(firstLine("piano_audio_play"))\n- 上次关机：\(firstLine("piano_last_halt"))\n"
     if !meta.crash_headlines.isEmpty { text += "\n## 崩溃与卡死\n" + meta.crash_headlines.map { "- \($0)\n" }.joined() }
     if !dropped.isEmpty { text += "\n因大小限制未附上：\(dropped.joined(separator: "、"))\n" }
     return text + "\n已去除序列号、设备标识、网络名称、MAC、IP、用户名和邮箱；不含任何键盘输入。\n"

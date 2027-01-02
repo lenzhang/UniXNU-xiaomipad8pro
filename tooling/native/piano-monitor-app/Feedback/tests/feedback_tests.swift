@@ -42,7 +42,7 @@ private let kCoverAuthState = "auth=1 cover=1 running=1 attached_s=1500 requests
 final class FakeTablet: @unchecked Sendable {
   private let lock = NSLock()
   private var values: [String: String] = ["kern.bootsessionuuid": "BOOT-1", "kern.osversion": "26C62", "machdep.piano_gpu_recovery": "recoveries 0 replays 0",
-                                          "machdep.piano_last_halt": "clean", "machdep.piano_keyboard_auth": kCoverAuthState, "machdep.piano_wifi_ends": "peer 02:00:5e:aa:bb:cc"]  // privacy-scan: ok (made up)
+                                          "machdep.piano_last_halt": "clean", "machdep.piano_audio_play": "speaker running; hal-late 783 frames 178448", "machdep.piano_keyboard_auth": kCoverAuthState, "machdep.piano_wifi_ends": "peer 02:00:5e:aa:bb:cc"]  // privacy-scan: ok (made up)
   private var commands: [[String]] = []
   subscript(name: String) -> String? {
     get { lock.withLock { values[name] } }
@@ -304,6 +304,8 @@ struct FeedbackTests {
     let (files, listing) = try unpack(bundle.archive, root.appendingPathComponent("unpacked"))
     check(files.count == bundle.files.count && Set(files.keys) == Set(bundle.files.map(\.name)), "tar reads every file: \(files.keys.sorted())")
     check(files["SUMMARY.md"] == bundle.summary, "the summary shown is the summary sent")
+    // W-599: a report of a noise had 783 late periods in sysctls.txt, and the summary said nothing of playback.
+    check(bundle.summary.contains("\n- 播放：speaker running; hal-late 783 frames 178448\n"), "playback's counters are in the summary")
     for name in ["meta.json", "sysctls.txt", "ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl", "last-console.txt", "pen-pair.txt", "crash-summary.txt", "processes.txt",
                  "repro.txt", "pictures.txt", "log-repro.txt", "reports/WeChat-2026-12-21-0609.ips"] { check(files[name] != nil, "\(name) is there") }
     check(files["repro.txt"]!.contains("recoveries 1") && files["repro.txt"]!.contains("recoveries 2") && files["repro.txt"]!.contains("WeChat-2026"), "what the recording changed")
