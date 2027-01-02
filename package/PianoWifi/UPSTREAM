@@ -405,3 +405,5 @@ yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 a
   6e5f9190c35e25b6817acac312f63e435a857b49:
     the later MSDUs of an AWDL A-MSDU take the first one's addresses (WifiDp.h deliverOther, WifiHw.h, tests/awdl_radio_host.cpp).
     Piano's own: AWDL's memory apart from en0's, one for each ring.
+  71069384fb57d41c0e42a79d89b9ca1fb2d89fcb: an enterprise network is up at association
+    (WifiApple80211.h associationUp, tests/apple80211_host.cpp).

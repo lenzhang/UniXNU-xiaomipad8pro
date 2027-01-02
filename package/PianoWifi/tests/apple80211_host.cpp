@@ -1281,6 +1281,26 @@ int main()
           events.codes[2] == 2 && events.codes[3] == 3);
     events = associationEvents(open, failed, false);
     CHECK(events.count == 3 && events.codes[0] == 4 && events.codes[1] == 2 && events.codes[2] == 3);
+
+    // An enterprise network is up for the system at association, and not a second time with its keys.
+    piano_wifi_assoc_snapshot raw = {};
+    CHECK(associationLinkEvent(pending, raw).down == 1);   // a personal one still waits for them
+    for (const uint8_t security : {PianoWifiSecEnterprise, PianoWifiSecEnterprise256}) {
+      Association asking = pending;
+      asking.authType = security;
+      events = associationEvents(old, asking, false);
+      CHECK(events.count == 4 && events.codes[0] == 9 && events.codes[1] == 4 &&
+            events.codes[2] == 2 && events.codes[3] == 3);
+      CHECK(associationLinkEvent(asking, raw).down == 0);
+      Association done = asking;
+      done.authorized = true;
+      CHECK(associationEvents(asking, done, false).count == 0 && associationLinkEvent(done, raw).down == 0);
+      // Refused, or lost while the user reads: the link goes down, once.
+      events = associationEvents(asking, Association{}, false);
+      CHECK(events.count == 3 && events.codes[0] == 4 && associationLinkEvent(Association{}, raw).down == 1);
+      CHECK(associationEvents(Association{}, Association{}, false).count == 0);
+      CHECK(!associationUp(Association{}) && !associationEvents(old, old, false).count);
+    }
   }
 
   // Post-size checks include both BSD vectors and the 24-byte kernel header.

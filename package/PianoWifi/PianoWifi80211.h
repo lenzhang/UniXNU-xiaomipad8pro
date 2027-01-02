@@ -1388,8 +1388,7 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   syncDriverAvailableLocked(false, nullptr);
   syncScanPublication();
   if (!changed) { IOLockUnlock(fSyncLock); return; }
-  // Emit the association notice before the public link-up sequence, which
-  // waits for AUTHORIZE so configd cannot start DHCP early.
+  // Emit the association notice before the public link-up sequence.
   const auto events = associationEvents(old, next, raw.user_stop);
   for (unsigned i = 0; i < events.count; ++i) postEvent(events.codes[i], link);
   note80211("%s: association state %s (channel %u, rssi %d, rate %u; events emitted)", fIfName,

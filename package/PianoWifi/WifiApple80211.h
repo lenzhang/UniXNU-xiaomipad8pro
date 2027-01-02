@@ -1029,10 +1029,18 @@ inline LinkCaps linkCaps(const Association &a)
           uint8_t(channelOfFreq(a.centerFrequencyMhz))};
 }
 
+// An enterprise network is up for the system at association: its 802.1X client then talks to the user for as long as they take,
+// and airportd gives a join that reports no link about ten seconds. A personal network is up with its keys. IFF_RUNNING, and with it
+// DHCP, waits for the keys in both (syncRunning).
+inline bool associationUp(const Association &a)
+{
+  return a.associated && (a.authorized || piano_wifi_managed(a.authType));
+}
+
 inline LinkEvent associationLinkEvent(const Association &next, const struct piano_wifi_assoc_snapshot &raw)
 {
   LinkEvent link = {};
-  link.down = !next.authorized;
+  link.down = !associationUp(next);
   link.rssi = next.rssi;
   link.noise = uint16_t(next.noise);
   link.involuntary = !raw.user_stop;
@@ -1054,11 +1062,9 @@ inline const char *associateWaitOutcome(const struct piano_wifi_assoc_snapshot &
   return nullptr;
 }
 
-// Event ordering shared by the kernel front end and its host contract.  The
-// custom 802.1X path reports ASSOC_DONE as soon as 802.11 association is
-// complete, while SSID/BSSID/LINK-up wait for the private port's AUTHORIZE.
-// That lets airportd observe the 540-byte completion without advertising a
-// DHCP-capable link before the WPA2 keys are installed.
+// Event ordering shared by the kernel front end and its host contract.  ASSOC_DONE
+// goes out as soon as 802.11 association is complete, SSID/BSSID/LINK-up when
+// the association is up (associationUp).
 struct AssociationTransition {
   bool assocDone = false;
   bool connected = false;
@@ -1072,8 +1078,7 @@ inline AssociationTransition associationTransition(const Association &old, const
   for (unsigned i = 0; i < sizeof old.bssid; ++i) bssidChanged = bssidChanged || old.bssid[i] != next.bssid[i];
   for (unsigned i = 0; i < kSsidMax; ++i) ssidChanged = ssidChanged || old.ssid[i] != next.ssid[i];
   t.assocDone = next.associated && (!old.associated || bssidChanged || ssidChanged);
-  t.connected = next.associated && next.authorized &&
-                (!old.associated || !old.authorized || bssidChanged || ssidChanged);
+  t.connected = associationUp(next) && (!associationUp(old) || bssidChanged || ssidChanged);
   t.disconnected = !next.associated && (old.associated || old.authorized);
   return t;
 }
