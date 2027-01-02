@@ -61,6 +61,7 @@
       "data_role": "0x2100c",
       "pd_state": "0x2100d",
       "mipps_adapter_id": "0x2100e",
+      "mipps_adapter_svid": "0x2100f",
       "pd_verified": "0x21010",
       "pdos": "0x21011",
       "mipps_uvdm_state": "0x21012",

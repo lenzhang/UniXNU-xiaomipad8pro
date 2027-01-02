@@ -6,6 +6,13 @@
  *
  *   - Eligible: a PD source (real type PD, PD verified or PD PPS) with an object above 5 V, the key file
  *     loaded, no voltage step and no pump yet, not tried on this attachment.
+ *   - Only with a Xiaomi partner (W-652). Before the first write, and again before every command as stock does, the partner's vendor
+ *     number is read (0x2100f): the firmware takes it from the partner's Discover SVIDs answer, 0x2717 when the list has it, else the
+ *     first of the list (0xff01 for a monitor), 0 while it has none. Another number ends the exchange: nothing was or is written. 0
+ *     with the tablet as data host ends it after 1 s: in that role the firmware asks every partner, and it is the role in which it
+ *     negotiates DisplayPort; a vendor command replaces the next step of that negotiation (the firmware's pe_set_request_vdm_cmd).
+ *     0 with the tablet as data device proves nothing (the firmware does not ask then): the exchange starts, after the caller's
+ *     settle_ms, in which a monitor swaps the roles.
  *   - 0x21002 (VERIFY_PROCESS) = 1, then VDM command n through property 0x21003 + n - 1; after each write the engine waits 10 ms and
  *     polls VBUS (0x20002, at least 4 V) and the UVDM state (0x21012) every 10 ms until it reads n, within the
  *     command's deadline (1: 500 ms, 2: 500, 3: 1000, 4: 1500, 5: 2500, 6: 1000 (500 when its flag is 1), 7: 1000); one resend.
@@ -40,11 +47,16 @@ extern "C" {
 #define PIANO_MIPPS_PROP_VERSION 0x21003u         /* read after command 1 */
 #define PIANO_MIPPS_PROP_AUTH 0x21007u            /* command 5's challenge (write) and the adapter's answer (read), 16 bytes */
 #define PIANO_MIPPS_PROP_ADAPTER_ID 0x2100eu      /* read */
+#define PIANO_MIPPS_PROP_ADAPTER_SVID 0x2100fu    /* the partner's vendor number: read */
 #define PIANO_MIPPS_PROP_PD_VERIFIED 0x21010u     /* 0 / 1: write */
 #define PIANO_MIPPS_PROP_UVDM_STATE 0x21012u      /* the last command the adapter answered: read */
 #define PIANO_MIPPS_VDM_BYTES 16u
 #define PIANO_MIPPS_VBUS_ONLINE_UV 4000000u
 #define PIANO_MIPPS_POLL_MS 10u
+#define PIANO_MIPPS_SVID_XIAOMI 0x2717u           /* stock's only vendor for these messages (batterysecret) */
+#define PIANO_MIPPS_SVID_POLL_MS 50u
+#define PIANO_MIPPS_SVID_HOST_MS 1000u            /* no number that long as data host: the partner has none for us */
+#define PIANO_MIPPS_SVID_SETTLE_MS 500u           /* settle_ms of an attach's first exchange: stock looks that long for the data role */
 #define PIANO_MIPPS_ID_SEARCH 65536u
 #define PIANO_MIPPS_ID_CHUNK 256u                 /* IDs tried per piano_mipps_next call (the caller's thread yields between) */
 #define PIANO_MIPPS_BUDGET_VERIFIED_MA 6000u
@@ -95,6 +107,7 @@ enum {
     PIANO_MIPPS_E_NOADAPTER = -6, /* version 0 or all ones: not a MiPPS adapter */
     PIANO_MIPPS_E_REJECTED = -7,  /* the answer matches no adapter ID */
     PIANO_MIPPS_E_BUSY = -8,      /* started while running */
+    PIANO_MIPPS_E_VENDOR = -9,    /* the partner is not Xiaomi's (a monitor, a dock): no vendor message to it */
 };
 
 #define PIANO_MIPPS_STEPS 17u    /* the exchange's steps 1..16 (piano_mipps_step_name), without the failure branch */
@@ -125,6 +138,13 @@ typedef struct {
     int32_t pending_error;
     uint8_t challenge[16], response[16];
     const PianoMippsKeys *keys;
+    /* the partner's vendor number. The caller sets data_host (the partner is a USB device to us) before every piano_mipps_next, and
+     * settle_ms after piano_mipps_start. */
+    uint32_t data_host, settle_ms;
+    uint32_t svid;                /* as last read; 0: none */
+    uint32_t begun;               /* the first write was given: the cleanup is owed */
+    uint32_t svid_ok, svid_asked; /* the next command may go / its question is out */
+    uint64_t svid_since_ms;       /* since when the number is 0 before this command (0: it is not being waited for) */
 } PianoMipps;
 
 /* Eligibility (STACK.md MiPPS row): a live PD session (fresh UCSI status of a connected PD sink: the VDM exchange needs

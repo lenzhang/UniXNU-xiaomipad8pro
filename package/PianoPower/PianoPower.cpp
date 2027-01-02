@@ -2673,6 +2673,7 @@ void PianoPower::serviceMipps(uint64_t now)
     gMippsTriedSeq = gMippsAttachSeq;
     const int r = piano_mipps_start(&gMipps, &gMippsKeys, pick % gMippsKeys.count, challenge, now);
     if (r) {note("MiPPS: not started (%s): standard PPS requires fresh source proof", piano_mipps_error_name(r)); return;}
+    gMipps.settle_ms = gMippsAttempts ? 0 : PIANO_MIPPS_SVID_SETTLE_MS;
     gMippsUps = ups;
     gMippsLink = fMca.links;
     gMippsAttachMs = fLink.st.attach_ms;
@@ -2687,6 +2688,7 @@ void PianoPower::serviceMipps(uint64_t now)
   // shutdown or a detach ends the attempt (the engine still writes its 0x21002 = 0 cleanup)
   const int current = attached && gMippsAttachSeq == gMippsTriedSeq && !fHandover.active() && !fShutdownSeen &&
                       gMippsLink == fMca.links && gMippsAttachMs == fLink.st.attach_ms;
+  gMipps.data_host = peripheralPartner(fContract);   // UCSI: the partner is a USB device to us (a monitor, a hub, a dock)
   for (unsigned i = 0; i < 512; ++i) {
     PianoMippsRequest req{};
     piano_mipps_next(&gMipps, now, current, pdUp && ups == gMippsUps, &req);
@@ -2706,7 +2708,7 @@ void PianoPower::serviceMipps(uint64_t now)
     gMippsResultSeen++; gMippsLastError = uint32_t(gMipps.error); gMippsLastVerified = gMipps.verified;
     gMippsLastAdapter = gMipps.adapter_id; gMippsDoneMs = now;
     if (gMipps.error != PIANO_MIPPS_E_GONE) gMippsGone = 0;
-    else if (pdUp && ups == gMippsUps && !fHandover.active() && !fShutdownSeen) gMippsGone++;
+    else if (gMipps.begun && pdUp && ups == gMippsUps && !fHandover.active() && !fShutdownSeen) gMippsGone++;
     if (fCycleDue > now + 500) fCycleDue = now + 500;
     if (!gMipps.verified)
       note("MiPPS: authentication failed at %s (%s; last command %u, UVDM state %u, attempt %u, %u ms)",
@@ -2722,7 +2724,8 @@ void PianoPower::serviceMipps(uint64_t now)
 }
 
 // The authentication as one line: whether it ran on this attach, and of the last one that ran (this attach's or an earlier one's, a
-// charger that resets makes a new attach) the step it is at or stopped at. What it waits for. No adapter ID: a user's feedback holds
+// charger that resets makes a new attach) the step it is at or stopped at. What it waits for. vendor: the partner's vendor number as
+// last read (0x2717 Xiaomi, 0xff01 DisplayPort, 0 none), host: the partner is a USB device. No adapter ID: a user's feedback holds
 // this text.
 void PianoPower::mippsText(char *buf, size_t cap, uint64_t now) const
 {
@@ -2732,13 +2735,13 @@ void PianoPower::mippsText(char *buf, size_t cap, uint64_t now) const
   char pdv[12] = "-";
   if (piano_mca_has(&fMca, McaPdVerified)) snprintf(pdv, sizeof pdv, "%d", fMca.value[McaPdVerified]);
   snprintf(buf, cap, "mipps: keys=%u this_attach=%s wait=%s ordinary_pd=%u first_turn=%u runs=%u tries=%u gone=%u "
-           "last: step=%s error=%d (%s) cmd=%u uvdm=%u start_ms=%u took_ms=%u version=%#x cleared=%u pd_verified=%s",
+           "last: step=%s error=%d (%s) cmd=%u uvdm=%u start_ms=%u took_ms=%u version=%#x cleared=%u pd_verified=%s vendor=%#x host=%u",
            gMippsKeys.count, gMippsActive ? "running" : !mine ? "not-run" : gMipps.verified ? "verified" : "failed",
            wait ? wait : "-", buckStandardCurrent(now), mippsFirstTurn(now), gMippsRuns, mine ? gMippsAttempts : 0, gMippsGone,
            piano_mipps_step_name(gMipps.failed_step ? gMipps.failed_step : gMipps.step), int(gMipps.error),
            gMippsActive ? "running" : ran ? piano_mipps_error_name(gMipps.error) : "-", gMipps.last_cmd, gMipps.uvdm_state,
            ran ? uint32_t(gMippsStartMs - gMippsAttachMs) : 0,
-           ran ? uint32_t((gMippsActive ? now : gMippsDoneMs) - gMippsStartMs) : 0, gMipps.version, gMipps.cleared, pdv);
+           ran ? uint32_t((gMippsActive ? now : gMippsDoneMs) - gMippsStartMs) : 0, gMipps.version, gMipps.cleared, pdv, gMipps.svid, peripheralPartner(fContract));
 }
 
 // What the charger gives while the pump runs: its bus voltage times the pump's and the buck's current.

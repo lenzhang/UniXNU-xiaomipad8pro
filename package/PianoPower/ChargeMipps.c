@@ -176,9 +176,36 @@ static void goto_finish(PianoMipps *m, int32_t error)
     if (m->pending_error == PIANO_MIPPS_OK) m->pending_error = error;
     if (error != PIANO_MIPPS_OK && !m->failed_step) m->failed_step = m->step;
     m->error = m->pending_error;
+    if (!m->begun) { m->cleared = 1; m->step = F_DONE; m->state = PIANO_MIPPS_DONE; return; }   /* nothing was written */
     m->state = PIANO_MIPPS_CLEANUP;
-    m->step = (m->error != PIANO_MIPPS_OK && m->discovered) ? F_UNVERIFY0 : F_CLEAR;
+    /* the failure branch has a command of its own: never to a partner that is not Xiaomi's */
+    m->step = (m->error != PIANO_MIPPS_OK && m->error != PIANO_MIPPS_E_VENDOR && m->discovered) ? F_UNVERIFY0 : F_CLEAR;
     m->sub = V_WRITE;
+}
+
+/* The next write is one that stock makes only after it has read the partner's vendor number: the start, and every command of the exchange
+ * (a resend too). The cleanup's are not asked for: they end what was begun. */
+static int svid_step(const PianoMipps *m)
+{
+    return m->state == PIANO_MIPPS_RUNNING && m->sub == V_WRITE && (m->step == P_VERIFY1 || vdm_step(m->step));
+}
+
+/* The answer to that question (0 when the firmware gave none). */
+static void svid_judge(PianoMipps *m, uint64_t now_ms, uint32_t svid)
+{
+    m->svid = svid;
+    if (svid) {
+        m->svid_since_ms = 0;
+        if (svid == PIANO_MIPPS_SVID_XIAOMI) m->svid_ok = 1;
+        else goto_finish(m, PIANO_MIPPS_E_VENDOR);
+        return;
+    }
+    if (!m->svid_since_ms) m->svid_since_ms = now_ms ? now_ms : 1;
+    const uint64_t limit = m->data_host ? PIANO_MIPPS_SVID_HOST_MS : m->begun ? 0 : m->settle_ms;
+    if (now_ms - m->svid_since_ms < limit) { m->wait_until_ms = now_ms + PIANO_MIPPS_SVID_POLL_MS; return; }
+    if (m->data_host) { goto_finish(m, PIANO_MIPPS_E_VENDOR); return; }
+    m->svid_since_ms = 0;
+    m->svid_ok = 1;
 }
 
 static void advance(PianoMipps *m)
@@ -293,6 +320,11 @@ void piano_mipps_next(PianoMipps *m, uint64_t now_ms, int attach_current, int se
     if (now_ms < m->wait_until_ms) { req->wait_until_ms = m->wait_until_ms; return; }
     if (m->state == PIANO_MIPPS_CLEANUP && m->step == F_VDM7_FAIL && !attach_current) { m->step = F_CLEAR; m->sub = V_WRITE; }
 
+    if (svid_step(m)) {
+        if (!m->svid_ok) { req_read(req, PIANO_MIPPS_PROP_ADAPTER_SVID, 4); m->svid_asked = 1; m->awaiting = 1; return; }
+        m->svid_ok = 0;   /* for this write only */
+        m->begun = 1;
+    }
     if (vdm_step(m->step)) {
         switch (m->sub) {
         case V_WRITE:
@@ -355,6 +387,11 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
     if (!m->awaiting) return;   /* nothing was asked */
     m->awaiting = 0;
     m->wait_until_ms = m->now_ms = now_ms;
+    if (m->svid_asked) {
+        m->svid_asked = 0;
+        if (m->state == PIANO_MIPPS_RUNNING) svid_judge(m, now_ms, !status && data && len >= 4 ? le32(data) : 0);
+        return;
+    }
     if (vdm_step(m->step)) {
         if (status) {
             if (!failed_hard(m)) { m->step = F_CLEAR; m->sub = V_WRITE; }   /* the failure branch's command 7: skip to the clear */
@@ -474,6 +511,7 @@ const char *piano_mipps_error_name(int error)
     case PIANO_MIPPS_E_NOADAPTER: return "not a MiPPS adapter";
     case PIANO_MIPPS_E_REJECTED: return "answer matches no adapter ID";
     case PIANO_MIPPS_E_BUSY: return "busy";
+    case PIANO_MIPPS_E_VENDOR: return "not a Xiaomi charger";
     default: return "unknown";
     }
 }

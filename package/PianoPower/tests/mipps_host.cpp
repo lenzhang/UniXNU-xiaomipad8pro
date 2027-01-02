@@ -89,9 +89,19 @@ struct Model {
     uint8_t answer[16] = {};
     bool sent8 = false;
     uint32_t fail_prop = 0; int fail_times = 0;               // transport failures on one property
+    uint32_t svid = 0; uint64_t svid_at = 0;                  // the partner's vendor number, there from svid_at on (0: none)
+    uint32_t svid_reads = 0, unasked = 0;                     // its reads; vendor writes and starts without a read just before
+    bool fresh = false;
     int handle(const PianoMippsRequest &r, uint64_t now, uint8_t *out, uint32_t *len)
     {
         *len = 0;
+        if (r.prop == PIANO_MIPPS_PROP_ADAPTER_SVID && r.kind == PIANO_MIPPS_REQ_READ) {svid_reads++; fresh = true;}
+        else if (r.kind == PIANO_MIPPS_REQ_WRITE) {
+            const bool start = r.prop == PIANO_MIPPS_PROP_VERIFY_PROCESS && rd(r.data) == 1;
+            const bool cleanup = r.prop == PIANO_MIPPS_PROP_VDM_BASE + 6 && !rd(r.data);   // command 7 with flag 0
+            if ((start || (r.prop >= PIANO_MIPPS_PROP_VDM_BASE && r.prop <= PIANO_MIPPS_PROP_VDM_BASE + 7 && !cleanup)) && !fresh) unasked++;
+            fresh = false;
+        }
         if (fail_times > 0 && r.prop == fail_prop) { fail_times--; return -1; }
         if (r.kind == PIANO_MIPPS_REQ_WRITE) {
             if (r.prop >= PIANO_MIPPS_PROP_VDM_BASE && r.prop <= PIANO_MIPPS_PROP_VDM_BASE + 7) {
@@ -130,6 +140,7 @@ struct Model {
             case PIANO_MIPPS_PROP_VERSION: wr(out, mipps ? version : 0); *len = 4; return 0;
             case PIANO_MIPPS_PROP_AUTH: swap4(out, answer); *len = 16; return 0;
             case PIANO_MIPPS_PROP_ADAPTER_ID: wr(out, reported_id); *len = 4; return 0;
+            case PIANO_MIPPS_PROP_ADAPTER_SVID: wr(out, now >= svid_at ? svid : 0); *len = 4; return 0;
             default: return -4;
             }
         }
@@ -139,13 +150,15 @@ struct Model {
 
 struct Run { PianoMipps m; uint64_t end_ms; int requests; };
 static Run run(Model &mo, const PianoMippsKeys &keys, uint32_t key_index, uint64_t detach_at = UINT64_MAX,
-               uint64_t service_lost_at = UINT64_MAX, uint64_t limit = 120000)
+               uint64_t service_lost_at = UINT64_MAX, uint64_t limit = 120000, uint64_t host_from = UINT64_MAX, uint32_t settle = 0)
 {
     Run r{}; uint8_t ch[16]; for (int i = 0; i < 16; i++) ch[i] = (uint8_t)(0xc0 + i * 3);
     piano_mipps_start(&r.m, &keys, key_index, ch, 0);
+    r.m.settle_ms = settle;
     uint64_t now = 0;
     while (r.m.state != PIANO_MIPPS_DONE && now < limit) {
         PianoMippsRequest q;
+        r.m.data_host = now >= host_from;
         piano_mipps_next(&r.m, now, now < detach_at, now < service_lost_at, &q);
         if (q.kind == PIANO_MIPPS_REQ_NONE) {
             if (r.m.state == PIANO_MIPPS_DONE) break;
@@ -176,9 +189,10 @@ static bool last_verify_is_zero(const Model &mo)
 static void common_invariants(const Model &mo, const Run &r, const char *what)
 {
     CHECK(!mo.sent8 && !r.m.sent8, "%s: command 8 sent", what);
+    CHECK(!mo.unasked, "%s: %u writes without the partner's vendor number asked before", what, mo.unasked);
     for (auto c : mo.cmds) CHECK(c >= 1 && c <= 7, "%s: command %u", what, c);
     CHECK(r.m.state == PIANO_MIPPS_DONE, "%s: not done (state %u step %u)", what, r.m.state, r.m.step);
-    if (r.m.cleared) CHECK(last_verify_is_zero(mo) && mo.verify_process == 0, "%s: 0x21002 not cleared last", what);
+    if (r.m.cleared && r.m.begun) CHECK(last_verify_is_zero(mo) && mo.verify_process == 0, "%s: 0x21002 not cleared last", what);
     CHECK(piano_mipps_budget_ma(&r.m) == (r.m.verified ? 6000u : 4100u), "%s: budget", what);
     if (r.m.verified) CHECK(mo.pd_verified == 1 && r.m.error == PIANO_MIPPS_OK, "%s: verified without PD_VERIFIED 1", what);
 }
@@ -195,6 +209,67 @@ static void test_verified()
     CHECK(mo.flag_writes.size() == 2 && mo.flag_writes[0] == std::make_pair(7u, 1u) && mo.flag_writes[1] == std::make_pair(6u, 1u), "7 then 6, flag 1");
     struct piano_cp_in in{}; piano_mipps_fill_cp_in(&r.m, 1, &in);
     CHECK(in.mipps_done == 1 && in.mipps_verified == 1 && in.source_budget_ma == 6000, "cp_in verified");
+}
+// W-652: the partner's vendor number, before the first write and before every command (stock's batterysecret: 0x2717, or it ends).
+static void test_vendor()
+{
+    auto k = parsed(test_keys(0));
+    const uint64_t never = UINT64_MAX, lim = 120000;
+    { // a monitor, its list not there yet: waited for, then nothing was written
+        Model mo; mo.svid = 0xff01; mo.svid_at = 300;
+        Run r = run(mo, k, 1, never, never, lim, 0);
+        common_invariants(mo, r, "monitor");
+        CHECK(r.m.error == PIANO_MIPPS_E_VENDOR && r.m.svid == 0xff01 && r.m.cleared && !r.m.begun && r.end_ms >= 300 && r.end_ms <= 360,
+              "monitor: err=%d svid=%x at %llu", r.m.error, r.m.svid, (unsigned long long)r.end_ms);
+        CHECK(mo.cmds.empty() && mo.u32_writes.empty() && !piano_mipps_cleanup_pending(&r.m), "monitor: %zu commands, %zu writes", mo.cmds.size(), mo.u32_writes.size());
+    }
+    { // a device without any vendor: a second, no write
+        Model mo;
+        Run r = run(mo, k, 1, never, never, lim, 0);
+        common_invariants(mo, r, "no vendor");
+        CHECK(r.m.error == PIANO_MIPPS_E_VENDOR && mo.cmds.empty() && mo.u32_writes.empty() && r.end_ms >= 1000 && r.end_ms <= 1100, "no vendor: err=%d at %llu",
+              r.m.error, (unsigned long long)r.end_ms);
+    }
+    { // the same, and the firmware refuses the read: no number, no command
+        Model mo; mo.svid = 0x2717; mo.fail_prop = PIANO_MIPPS_PROP_ADAPTER_SVID; mo.fail_times = 1000;
+        Run r = run(mo, k, 1, never, never, lim, 0);
+        CHECK(r.m.error == PIANO_MIPPS_E_VENDOR && mo.cmds.empty(), "refused read as host: err=%d", r.m.error);
+        Model dev; dev.fail_prop = PIANO_MIPPS_PROP_ADAPTER_SVID; dev.fail_times = 1000;
+        Run d = run(dev, k, 1);
+        CHECK(d.m.verified, "refused read as device: err=%d", d.m.error);   // as before W-652
+    }
+    { // a Xiaomi charger with the tablet as data host
+        Model mo; mo.svid = 0x2717; mo.svid_at = 700;
+        Run r = run(mo, k, 1, never, never, lim, 0);
+        common_invariants(mo, r, "xiaomi, host");
+        CHECK(r.m.verified && r.m.svid == 0x2717 && mo.svid_reads > 8, "xiaomi, host: err=%d", r.m.error);
+    }
+    { // the tablet as data device: the settling time once, then as ever
+        Model mo;
+        Run r = run(mo, k, 1, never, never, lim, never, 500);
+        common_invariants(mo, r, "settle");
+        CHECK(r.m.verified && r.m.step_ms[1] >= 500 && r.m.step_ms[1] <= 560, "settle: err=%d, start after %u", r.m.error, r.m.step_ms[1]);
+        Model plain;
+        Run p = run(plain, k, 1);
+        CHECK(p.m.verified && p.m.step_ms[1] < 10, "no settle: start after %u", p.m.step_ms[1]);
+    }
+    { // a monitor that swaps the roles in the middle: no command after that, not even the failure branch's, and the flag is taken back
+        for (uint64_t at : {45u, 150u, 400u}) {
+            Model mo; mo.svid = 0xff01; mo.svid_at = at + 250;
+            Run r = run(mo, k, 1, never, never, lim, at);
+            common_invariants(mo, r, "swap");
+            const size_t sent = mo.cmds.size();
+            CHECK(r.m.error == PIANO_MIPPS_E_VENDOR && r.m.begun && r.m.cleared && mo.verify_process == 0 && sent >= 1 && sent <= 5,
+                  "swap at %llu: err=%d, %zu commands", (unsigned long long)at, r.m.error, sent);
+            CHECK(mo.flag_writes.empty(), "swap at %llu: command 7 or 6 to a monitor", (unsigned long long)at);
+        }
+    }
+    { // gone while its number is waited for: nothing was written, so nothing is owed
+        Model mo; mo.svid = 0xff01; mo.svid_at = 900;
+        Run r = run(mo, k, 1, 200, never, lim, 0);
+        CHECK(r.m.error == PIANO_MIPPS_E_GONE && !r.m.begun && r.m.cleared && mo.u32_writes.empty(), "gone early: err=%d", r.m.error);
+    }
+    CHECK(!piano_mipps_again(PIANO_MIPPS_E_VENDOR, 1, 0) && !std::strcmp(piano_mipps_error_name(PIANO_MIPPS_E_VENDOR), "not a Xiaomi charger"), "one try");
 }
 static void test_search()
 {
@@ -373,7 +448,7 @@ int main()
 {
     test_vectors();
     test_keys_file();
-    test_verified();
+    test_verified(); test_vendor();
     test_search();
     test_wrong();
     test_timeouts();

@@ -13,7 +13,7 @@
       "restart_aicl": "0x2014", "input_suspend": "0x2019", "otg_cfg": "0x201a", "cid_cfg": "0x201b", "cp_state": "0x201c",
       "qc_pulse": "0x201d", "qc_volt": "0x2011", "aicl_status": "0x2029", "pack_voltage": "0x2026", "pack_current": "0x2027",
       "tbat": "0x202a", "charge_enable": "0x2003", "verify": "0x21002", "mipps_version": "0x21003", "mipps_vdm_base": "0x21003",
-      "mipps_auth": "0x21007", "data_role": "0x2100d", "pd_state": "0x2100e", "mipps_adapter_id": "0x2100f",
+      "mipps_auth": "0x21007", "data_role": "0x2100d", "pd_state": "0x2100e", "mipps_adapter_id": "0x2100f", "mipps_adapter_svid": "0x21010",
       "pd_verified": "0x21011", "pdos": "0x21012", "mipps_uvdm_state": "0x21013", "typec_mode": "0x21016",
       "pps": "0x21018", "pd_fixed": "0x21019", "otg_plugin": "0x21021", "cc_toggle": "0x21022", "snk_src": "0x21023"
     }

@@ -31,8 +31,14 @@ struct Adapter {
   uint32_t idleFor = 0;        // the charger chip's state still reads 7 (idle) this long after the plug, as before it
   uint32_t rdo9 = 0x230280a0u; // what UCSI says of the fixed 9 V request
   uint32_t latency = 120;      // ms from a command to its answer
+  // The partner (W-652). UCSI calls each Xiaomi charger of a report whose exchange passed a DFP (status 0x200b0000, v1.3.9 to v1.3.11);
+  // the tablet is the data device then, and the firmware asks nobody for vendors. A monitor or a dock makes the tablet the data host, at
+  // once or swapAt ms after the plug, and the firmware has its vendor list svidMs later.
+  bool device = false;
+  uint32_t swapAt = 0, svidMs = 250, svid = 0x2717;
   // what happened
   uint32_t verify = 0, verified = 0, pending = 0, state = 0, exchanges = 0, reset = 0, asked9 = 0;
+  uint32_t asHost = 0;         // commands while the tablet is the data host and the partner is not known for Xiaomi's
   uint64_t due = 0, listAt = 0, backAt = 0;
   uint8_t challenge[16] = {}, seed[16] = {};
   std::vector<uint32_t> commands;
@@ -93,6 +99,7 @@ struct Plug : Bench {
     if (write && property >= 0x21003 && property <= 0x2100a) {
       const uint32_t cmd = property - 0x21002;
       gA.commands.push_back(cmd);
+      gA.asHost += hosts() && vendor() != 0x2717;
       twoAtOnce |= gA.pending != 0 && gNow < gA.due && cmd != gA.pending;
       if (cmd == 4) std::memcpy(gA.seed, in, 16);
       if (cmd == 5) std::memcpy(gA.challenge, in, 16);
@@ -127,6 +134,7 @@ struct Plug : Bench {
     case 0x21012: put32(out, gA.state); return true;
     case 0x21003: put32(out, gA.version); return true;
     case 0x2100e: put32(out, 0x1234); return true;
+    case 0x2100f: put32(out, vendor()); return true;
     case 0x21007: {
       uint8_t m[20] = {}, d[32];
       unsigned k = 0;
@@ -161,12 +169,15 @@ struct Plug : Bench {
     return false;
   }
   bool change = false, dip = false;
-  void plugIn() {at = gNow; plug(PIANO_CHG_T_PD, 3000, 2); gFw.capableMa = 3000;}
+  bool hosts() const {return gA.device && gNow >= at + gA.swapAt;}
+  uint32_t vendor() const {return hosts() && gNow >= at + gA.swapAt + gA.svidMs ? gA.svid : 0;}
+  void plugIn() {at = gNow; plug(PIANO_CHG_T_PD, 3000, gA.device && !gA.swapAt ? 2 : 1); gFw.capableMa = 3000;}
   // The charger's own side of time, 10 ms at a time.
   void go(uint64_t ms)
   {
     for (uint64_t t = 0; t < ms; t += 10) {
       run(10);
+      if (gA.device && gFw.plugged && gFw.partner == 1 && hosts()) {gFw.partner = 2; gFw.display = true; change = true;}   // the swap
       if (change) {change = false; connectorChange(false); notify();}
       if (gA.backAt && gFw.plugged && gNow + 800 < gA.backAt + 10) {unplug();}
       if (gA.backAt && gNow >= gA.backAt) {gA.backAt = 0; gA.verify = 0; source(); plugIn();}
@@ -605,7 +616,7 @@ void newListUnderThePump()
     b.keeps = true; b.gives = 5.0; b.ohm = 0.25; b.cellMv = 4370;
     b.chip.starved = [&] {return b.source / 1000.0 - b.amps() * b.ohm < 2 * b.cellMv / 1000.0;};
     b.start();
-    b.live(60000);
+    b.live(60100);                           // what follows depends on where in the worker's cycles it falls, and did before W-652: no more is shown here
     const double before = b.pumpAmps();
     CHECK(gA.verified == 1 && gSession.st.state == PIANO_CPS_CC && gSession.st.sessions == 1 && before > 2 && b.source > 10000 && gOffer.word);
     const unsigned total = gSession.st.total_errors;
@@ -842,15 +853,17 @@ void settles()
     gFw.ppmMs = ms;
     gFw.rdo ^= 1;                                 // the source's answer names 50 mA less
     b.connectorChange(false);
-    uint64_t lost = 0, down = 0;
+    uint64_t lost = 0, since = 0, down = 0;        // the first loss, and the one that lasts
     for (unsigned i = 0; i < 1500 && !down; ++i) {
       b.live(10);
       const bool gone = !(b.p.fLink.in.valid & PIANO_CHG_IN_PD_STANDARD);
       if (!lost && gone) lost = gNow;
+      if (!gone) since = 0; else if (!since) since = gNow;
       if (b.source == 5000) down = gNow;
-      else if (lost && gone && gNow > lost + 20) CHECK(b.icl() <= 1600);
+      else if (since && gNow > since + 200) CHECK(b.icl() <= 1600);   // a reading in flight comes first: 100 ms at most, at any phase
     }
     std::printf("  %s: %s, %lld ms after the proof was gone\n", gCase.c_str(), down ? "back to 5 V" : "9 V stayed", down ? (long long)(down - lost) : 0ll);
+    for (unsigned i = 0; ms == 100 && i < 200 && b.icl() != 2800; ++i) b.live(10);   // the end may fall into one more such reading
     CHECK(lost && (ms == 100 ? !down && b.icl() == 2800 : down && down - lost <= 2000));
   }
 }
@@ -970,12 +983,75 @@ void sixAmps()
   }
 }
 
+// W-652, report 9e1512c7: a monitor that charges the tablet by the cable that should carry the picture (status 0x404b0000: a UFP that
+// feeds us, in an alternate mode). The firmware asks it for its vendors and modes as soon as the tablet is the data host, and our vendor
+// command takes the place of the next step. Stock sends none to a partner without Xiaomi's number.
+void monitor()
+{
+  struct Case {const char *name; uint32_t swapAt, svidMs, svid; uint64_t within;};
+  const Case cases[] = {
+    {"a monitor", 0, 250, 0xff01, 5000},
+    {"a monitor that swaps the roles after 200 ms", 200, 250, 0xff01, 5000},
+    {"a monitor that swaps the roles after 1.5 s", 1500, 250, 0xff01, 6000},
+    {"a dock with another vendor first", 200, 100, 0x05ac, 5000},
+    {"a hub that answers no vendor message", 0, 0, 0, 7000},
+  };
+  for (const Case &c : cases) {
+    for (const bool os4 : {false, true}) {
+      gCase = std::string(c.name) + (os4 ? ", HyperOS 4" : ", HyperOS 3");
+      Adapter a;
+      a.os4 = os4; a.device = true; a.swapAt = c.swapAt; a.svidMs = c.svidMs; a.svid = c.svid; a.answers = false;
+      Plug b(a);
+      b.plugIn();
+      b.go(60000);
+      std::printf("  %s: %zu command(s), 9 V %.1f s after the plug\n    %s\n", gCase.c_str(), gA.commands.size(), double(b.nine - b.at) / 1000,
+                  b.text().c_str());
+      CHECK(gA.commands.empty() && !gA.asHost && !gA.exchanges);
+      // it charges as before, sooner: no try, no second one
+      CHECK(gFw.busUv == 9000000 && b.nine && b.nine - b.at <= c.within && gA.asked9 == 1 && b.icl() == 3000);
+      CHECK(gMippsRuns == 1 && !gMippsGone && b.shows("this_attach=failed") && b.shows("(not a Xiaomi charger)") && b.shows("ordinary_pd=1") &&
+            b.shows("host=1"));
+      char vendor[24];
+      std::snprintf(vendor, sizeof vendor, "vendor=%#x ", c.svid);
+      CHECK(b.shows(vendor));
+      // a Xiaomi charger afterwards has its exchange
+      b.unplug();
+      b.go(6000);
+      gA = {};
+      gA.os4 = os4;
+      b.source();
+      b.plugIn();
+      b.go(15000);
+      CHECK(gA.exchanges == 1 && gA.verified == 1);
+    }
+  }
+  // the swap comes in the middle of the exchange: no further command
+  gCase = "the roles swap in the exchange";
+  Adapter a;
+  a.device = true; a.swapAt = 2700; a.svid = 0xff01; a.answers = false;
+  Plug b(a);
+  b.plugIn();
+  b.go(60000);
+  std::printf("  %s: %zu command(s), 9 V %.1f s after the plug\n    %s\n", gCase.c_str(), gA.commands.size(), double(b.nine - b.at) / 1000,
+              b.text().c_str());
+  CHECK(!gA.asHost && gA.commands.size() == 1 && gA.exchanges == 1 && !gA.verify && b.nine && b.shows("(not a Xiaomi charger)"));
+  // a Xiaomi charger that is a USB device to us is known by its number
+  gCase = "a Xiaomi charger with the tablet as data host";
+  a = {};
+  a.device = true; a.svidMs = 400;
+  Plug x(a);
+  x.plugIn();
+  x.go(20000);
+  CHECK(!gA.asHost && gA.exchanges == 1 && gA.verified == 1 && x.shows("vendor=0x2717 "));
+}
+
 // Pure helpers.
 void table()
 {
   gCase = "another try";
   CHECK(piano_mipps_again(PIANO_MIPPS_E_TIMEOUT, 1, 0) && !piano_mipps_again(PIANO_MIPPS_E_TIMEOUT, 2, 0));
   CHECK(piano_mipps_again(PIANO_MIPPS_E_GONE, 2, 1) && !piano_mipps_again(PIANO_MIPPS_E_GONE, 3, 1) && !piano_mipps_again(PIANO_MIPPS_E_GONE, 1, 2));
+  CHECK(!piano_mipps_again(PIANO_MIPPS_E_VENDOR, 1, 0));
   CHECK(!piano_mipps_again(PIANO_MIPPS_E_NOADAPTER, 1, 0) && !piano_mipps_again(PIANO_MIPPS_E_NOKEY, 0, 0) && !piano_mipps_again(PIANO_MIPPS_OK, 1, 0));
   for (uint32_t i = 0; i < 22; ++i) CHECK(std::strcmp(piano_mipps_step_name(i), "?"));
   CHECK(!std::strcmp(piano_mipps_step_name(22), "?"));
@@ -987,7 +1063,7 @@ int main(int argc, char **argv)
   testKeys();
   const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"idle", idle},
                                                            {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"list", newListUnderThePump}, {"quiet", quietLog}, {"os4", hyperOs4}, {"settles", settles},
-                                                           {"rules", settleRules}, {"table", table}, {"6a", sixAmps}};
+                                                           {"rules", settleRules}, {"table", table}, {"6a", sixAmps}, {"monitor", monitor}};
   bool ran = false;
   for (const auto &c : cases) {
     if (argc > 1 && std::strcmp(argv[1], c.name)) continue;

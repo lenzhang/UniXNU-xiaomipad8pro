@@ -89,6 +89,7 @@ static const struct {uint32_t property; const char *key;} kAllProps[] = {
     {PIANO_MCA_DATA_ROLE, "data_role"},
     {PIANO_MCA_PD_STATE, "pd_state"},
     {0x2100eu, "mipps_adapter_id"},
+    {0x2100fu, "mipps_adapter_svid"},
     {PIANO_MCA_PD_VERIFIED, "pd_verified"},
     {PIANO_MCA_PDOS, "pdos"},
     {0x21012u, "mipps_uvdm_state"},
@@ -371,8 +372,8 @@ int piano_mca_aux_allowed(int write, uint32_t property, const uint8_t *data, uin
         }
     }
     switch (property) {
-    /* VBUS, VERIFY_PROCESS, version, adapter ID, UVDM state */
-    case 0x20002u: case 0x21002u: case 0x21003u: case 0x2100eu: case 0x21012u: return len == 4;
+    /* VBUS, VERIFY_PROCESS, version, adapter ID, the partner's vendor number, UVDM state */
+    case 0x20002u: case 0x21002u: case 0x21003u: case 0x2100eu: case 0x2100fu: case 0x21012u: return len == 4;
     case 0x21007u: return len == 16;                                                 /* the adapter's answer */
     default: return 0;
     }

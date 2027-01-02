@@ -2008,9 +2008,23 @@ turn every 10 s without an end**. That loop is the third item above: each raise 
 the 40 ms and was seen once. It may be what users describe as "stays at 5 V" (GitHub #40); that is not shown. Two more ways past 15 s: each pump session
 that fails starts the 15 s anew (at most three quick tries), and so does a charger that resets its link under load.
 
-**MiPPS itself is unchanged.** 4.2 of the 4.8 s are its two tries and the pause. The firmware knows after 30 ms that the adapter did not take the first command
-(state 101 in `0x21012`), and it has the adapter's vendor number in `0x2100f`; the driver reads neither for this. Whether both are reliable with the Xiaomi
-charger has to be read on a tablet first.
+4.2 of the 4.8 s are MiPPS's two tries and the pause. The firmware knows after 30 ms that the adapter did not take the first command (state 101 in
+`0x21012`); the driver does not read that for this. Whether it is reliable with the Xiaomi charger has to be read on a tablet first.
+
+**MiPPS only with Xiaomi's vendor number (`W-652`, 2027-01-02, host-tested).** Every command of the handshake is a vendor message that breaks into what the
+firmware does with the partner, a monitor's DisplayPort negotiation too ([displayport.md](displayport.md)). `0x2100f` (OS 4: `0x21010`) is set when the partner has
+named its vendors: `0x2717` if Xiaomi's is among them, else the first one, `0xff01` for a monitor; 0 before that, and for as long as the tablet is the data device.
+Stock's `batterysecret` reads it before every command and ends unless it is `0x2717`. So does `ChargeMipps.c` now:
+
+| Vendor number | The tablet is | |
+|---|---|---|
+| `0x2717` | either | the handshake, as before |
+| another | either | it ends, nothing (more) is sent; the charger is an ordinary PD or PPS source |
+| 0 | data host | asked again for 1 s, then it ends |
+| 0 | data device | the handshake, 0.5 s after the attach. The three Xiaomi chargers in our reports are data hosts (`0x200b0000`), and nobody is asked for a vendor then |
+
+Stock asks for the data role in the last case, and so always has the number; we do not. The `mipps:` line shows `vendor=` and `host=`. The price is up to half a second
+for a Xiaomi charger (9 V 4.3 to 5.8 s after the plug on the host); a monitor or a dock that charges gets to its 9 V sooner.
 
 #### 34.2 The battery's rows without the tablet's load (W-558)
 
