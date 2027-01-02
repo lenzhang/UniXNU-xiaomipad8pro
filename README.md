@@ -46,9 +46,9 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 | 电脑系统 | 一键离线整包直链（内置 `cache/` 离线依赖） | 体积 |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.11-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-windows.zip) | 194.9 MiB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.11-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-macos.zip) | 194.9 MiB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.11-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-linux.zip) | 194.9 MiB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.11-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-windows.zip) | 212.1 MiB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.11-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-macos.zip) | 212.1 MiB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.11-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-linux.zip) | 212.1 MiB |
 
 全部发布包均不含任何 Apple 系统镜像、厂商私有固件或单机校准数据（小体积 UEFI 引导模块约 8 MB，由安装脚本在启动平板之前先在电脑上取好，GitHub 连不上时自动改用镜像，更新要用的 Apple 内核文件约 31 MiB 也由脚本先从 Apple 官方服务器取好，所以用电脑更新时平板不用联网；全新安装和重装的 macOS 镜像由平板从国内 Apple 官方 CDN 满速直连下载；也可执行 `./install.sh --prefetch-apple` 提前在电脑预下好 Apple 镜像拷入 U 盘全离线安装）。
 

@@ -99,6 +99,9 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   a line for every touch: please send one when it happens.
 - **The screen stays black after a change of the refresh rate that failed, about 2 s after a start** (one tablet, once, v1.3.10, GitHub #62): hold the power
   button to restart; the next start is normal. Being looked into (`W-627`).
+- **The menu bar flickers while the picture is still, on some tablets with a BOE screen** (GitHub #63). Being looked into (`W-631`).
+- **The sound stops for about 1.6 s when a charger is connected** (`W-629`), and **a Bluetooth mouse or keyboard may not come back after the tablet slept**
+  (`W-630`): changes for both are written, not tested on a tablet yet.
 - **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
 - **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Repaired since v1.3.10 (`W-609`); verified on tablet 1.
 - **The on-screen keyboard comes up by itself in Maps, Weather and other programs made with UIKit** up to v1.3.9. Changed since v1.3.10
