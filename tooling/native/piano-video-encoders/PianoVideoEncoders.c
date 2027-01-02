@@ -2,13 +2,10 @@
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
 //
 // PianoVideoEncoders.bundle, in /Library/Video/Plug-Ins: a Mac app that asks VideoToolbox for an encoder by Apple's name gets the
-// tablet's (GitHub #65, docs/drivers/video.md section 21). The bundle encodes nothing. Info.plist gives VideoToolbox four names, and the
-// one function behind them hands back the encoder PianoVideo publishes, which VideoToolbox lists as "paravirtualized:<name>":
-//   ...videoencoder.ave.avc, .ave.hevc     the hardware encoder by name. Apple's own record of these names needs Apple's encoder in the
-//                                          IORegistry, so VideoToolbox drops it here.
-//   ...videoencoder.h264.rtvc, .hevc.rtvc  the low latency encoder (EnableLowLatencyRateControl). Apple's drives each slice of an Apple
-//                                          encoder by private frame options no other encoder has; ours has a higher version and takes its place.
-// Rating -1 (Apple's for rtvc): VideoToolbox never picks a record by itself, only by name.
+// tablet's (GitHub #65, docs/drivers/video.md section 21). The bundle encodes nothing. Info.plist gives VideoToolbox the names of
+// Apple's two hardware encoders, and the one function behind them hands back the encoder PianoVideo publishes, which VideoToolbox
+// lists as "paravirtualized:<name>". Apple's own record of these names needs Apple's encoder in the IORegistry, so it is dropped here.
+// Rating -1: VideoToolbox never picks a record by itself, only by name.
 #include <VideoToolbox/VideoToolbox.h>
 
 #include "../../../package/PianoVideo/vt/PianoVideoVTEncoderNames.h"

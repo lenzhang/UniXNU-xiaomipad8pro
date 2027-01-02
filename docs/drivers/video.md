@@ -822,29 +822,51 @@ to ask failed. A Mac answers all of them (measured on an M5 Pro, macOS 27.2.1).
 | `EncoderID` = `...ave.avc` / `...ave.hevc` | create -12908 | the ID is compared whole. Apple's record of these names (AppleVideoEncoder.bundle) is valid only with Apple's encoder in the IORegistry, and VideoToolbox puts `paravirtualized:` in front of every name a host publishes |
 | H.264 1400x934 | frame -12912 | our own check of the firmware's SPS allowed no cropping on the right and none at the bottom but 1080's. The firmware was right: coded 1408x944, cropped to the picture, as Linux asks it to |
 
+Both sister projects met the first two before us; what follows takes over their way: the encoder's side from
+[onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (`28042d8d`), the property of the bus from the OPPO Pad Mini
+project (`f4ff6db`). Files: `package/PianoVideo/UPSTREAM-low-latency-0102`.
+
 **The names.** PianoVideo publishes Apple's two names (`vt/PianoVideoVTEncoderNames.h`), which appear as `paravirtualized:<name>`, as in Apple's
 own virtual Macs. This opens the low latency gate.
 
+**Apple's low latency encoder on ours.** `h264.rtvc` and `hevc.rtvc` are rate controls in software. They open a hardware encoder and decide
+type, quantiser and reference pictures of every frame themselves.
+
+- *Which encoder they open.* In a virtual Mac the `paravirtualized:` one, and VideoProcessing knows a virtual Mac by `compatible` of
+  `/arm-io` beginning with `arm-io,vmapple`. Our device tree gives that node no `compatible`, so `publishGuestBus` sets `arm-io,vmapple` at
+  run time, just before the VideoToolbox service appears, and only when the node has none. The device tree of the boot stays as it is.
+- *Who else reads it.* In the whole shared cache of macOS 27.2.1 only VideoProcessing has the string. Of the kexts only AppleVirtualPlatform
+  has it, and it matches the whole string `arm-io,vmapple1`, which ours is not.
+- *What our encoder does for it.* `EnableUserRefForFacetime` turns the firmware's rate control off (one key frame, then only what the app asks
+  for). `UseLongTermReference` gives two long-term slots, `NumberOfTemporalLayers` up to two layers. Every frame brings its options:
+  `SliceQP`, `UserFrameType`, `MarkCurrentFrameAsLTR`, `ReferenceL0`, and for HEVC the reference picture set. They go to the firmware as
+  properties before the picture they belong to. With `AttachDPB` the sample carries `DecodedPictureBuffer`, the list of pictures the encoder
+  holds; without it the rate control throws the sample away. A frame that names a picture the encoder no longer holds fails with -12902, and
+  the rate control then asks for a key frame.
+- *In the stream.* H.264 with two layers has a prefix NAL (type 14) before each slice. `avc1` has no place for it, so it is left out.
+
 **PianoVideoEncoders.bundle** (`tooling/native/piano-video-encoders`, installed in `/Library/Video/Plug-Ins`, which VideoToolbox scans in every
-process) leads four names without the prefix to the same encoder: `ave.avc`, `ave.hevc`, `h264.rtvc`, `hevc.rtvc`. It encodes nothing. All
-four have rating -1: VideoToolbox takes them only by name, so an app that asks for nothing special gets the encoder exactly as before.
+process) leads the two names without the prefix, `ave.avc` and `ave.hevc`, to the same encoder. It encodes nothing. Both have rating -1:
+VideoToolbox takes them only by name, so an app that asks for nothing special gets the encoder exactly as before.
 
 - *Why it is accepted.* VideoToolbox takes an encoder bundle only when its signature satisfies `anchor apple` (or an Apple certificate).
   Security's rule for that is also true for code whose CDHash is in the trust cache (AMFI call 95; `reqinterp.cpp`, `inTrustCache`), and
   `stage.py` puts both slices there. A stock Mac ignores the bundle. The service's sandbox profile permits that call.
-- *Why not Apple's low latency encoder.* Apple's `h264.rtvc` is a wrapper: it opens `ave.avc` with `IsWrappedEncoder` and drives it picture by
-  picture with private options (`SliceQP`, `UserQpMap`, `POCLsb`, `MarkCurrentFrameAsLTR`). Over another encoder it gave 0 of 5 frames. Our
-  two `rtvc` records have a higher `CMClassImplementationVersion`, and the registry prefers that one whatever folder it is in.
-- *What is not there.* Low latency's extras (temporal layers, long-term reference pictures, a QP ceiling) are properties ours refuses with
-  -12900; an app that insists on them will not be content. Apple's wrapper under its other codec type, `ftvc` (FaceTime), is not replaced.
-  Sizes below 128x128 (H.264) and 96x96 (HEVC) go to the software encoder; a Mac's hardware takes 64x64.
 
-**Evidence.** The three errors came back on a Mac with "running in a guest" answered yes and our names in the list. There, with the trust cache
-answer supplied by a debugger, the bundle built from this source was loaded with 27.3's scan option, took low latency over, and gave 5 of 5
-H.264 frames, also at 1400x934. For HEVC the session was made, but no encoder on that Mac can stand in for ours with low latency, so its
-frames are unproven. The 27.3 facts (the folder, the option, the version rule, the order of the arguments) are from the binary. **Pending on a tablet.**
+**Key frames an app asks for.** `kVTEncodeFrameOptionKey_ForceKeyFrame` is the string `EncoderForceKeyframe`. Our encoder looked for
+`ForceKeyFrame` and so never saw the wish: a viewer who joined late or lost a packet waited for the next regular key frame. Corrected.
 
-**Tablet row.** `vtenc-probe --asks` asks in 28 ways, one frame each, and prints `VTENC result PASS` only when every one gets a Mac's answer.
+**What is not there.** More than two long-term pictures or layers. Sizes below 128x128 (H.264) and 96x96 (HEVC) go to the software encoder; a
+Mac's hardware takes 64x64. The OPPO project appends a filler NAL of 1024 bytes to each picture, because its rate control refused samples
+with -12703 without it; OnePlus needs none, and neither do we until a tablet shows it.
+
+**Evidence.** On a Mac with "running in a guest" answered yes and our names in the list, -12902, -12908 and the order of the bundle's
+arguments came back; the bundle built from this source was loaded there with 27.3's scan option. Low latency over our encoder is proven by the
+sister projects on their tablets (by their own account) and by host tests here: the kernel side gets the option lists of a low latency session
+and answers with the samples and the list of pictures. Apple's rate control itself has not met our encoder yet. **Pending on a tablet.**
+
+**Tablet row.** `vtenc-probe --asks` asks in 28 ways, four frames each with the third asked for as a key frame, and prints
+`VTENC result PASS` only when every one gets a Mac's answer: the encoder, the size, all four frames, key frames exactly at one and three.
 
 **What can be lost until a restart.** `machdep.piano_video_vt_state` and the kernel log tell them apart:
 

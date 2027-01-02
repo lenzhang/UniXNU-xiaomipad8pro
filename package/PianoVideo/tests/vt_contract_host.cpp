@@ -1049,7 +1049,20 @@ static void attachTests() {
   OSMetaClass::loaderRuns = false;
 }
 
+// VideoProcessing reads a string list, so the bytes end in a zero; a node that says what it is keeps its own word.
+static void guestBusTests() {
+  publishGuestBus();   // no device tree: nothing to do
+  IORegistryEntry::bus = new IORegistryEntry;
+  publishGuestBus();
+  CHECK(IORegistryEntry::bus->compatible == std::string("arm-io,vmapple", 15));
+  IORegistryEntry::bus->compatible = "arm-io,other";
+  publishGuestBus();
+  CHECK(IORegistryEntry::bus->compatible == "arm-io,other");
+  OSSafeReleaseNULL(IORegistryEntry::bus);
+}
+
 int main() {
+  guestBusTests();
   attachTests();
   gridWriterTests();
   grantListTests();

@@ -402,7 +402,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-video-encoders"
-about = "Leads the names Mac apps ask VideoToolbox's encoders by (Apple's H.264 and HEVC hardware encoders, and the low latency ones) to the tablet's encoder (GitHub #65, docs/drivers/video.md section 21); a bundle of names that encodes nothing itself"
+about = "Leads the names of Apple's H.264 and HEVC hardware encoders, by which Mac apps ask VideoToolbox, to the tablet's encoder (GitHub #65, docs/drivers/video.md section 21); a bundle of names that encodes nothing itself"
 default_on = true
 
 [[unit.file]]

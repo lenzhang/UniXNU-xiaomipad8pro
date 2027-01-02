@@ -268,8 +268,8 @@ inline std::function<int(uint32_t)> encoderCloseModel;
 inline int piano_video_native_encoder_prepare(uint32_t sid,const pianovideo::enc::Settings *s,uint32_t w,uint32_t h){
   if(!encoderPrepareModel)std::abort();return encoderPrepareModel(sid,s,w,h);
 }
-inline int piano_video_native_encoder_submit(uint32_t,const uint8_t *,uint32_t,uint64_t,bool){std::abort();}
-inline int piano_video_native_encoder_submit_direct(uint32_t,pianovideo::enc::DirectInput **,uint32_t,uint64_t,bool){std::abort();}
+inline int piano_video_native_encoder_submit(uint32_t,const uint8_t *,uint32_t,uint64_t,const pianovideo::enc::FrameControl *){std::abort();}
+inline int piano_video_native_encoder_submit_direct(uint32_t,pianovideo::enc::DirectInput **,uint32_t,uint64_t,const pianovideo::enc::FrameControl *){std::abort();}
 inline int piano_video_native_encoder_retune(uint32_t,uint32_t,uint32_t,uint32_t){std::abort();}
 inline int piano_video_native_encoder_poll(uint32_t){std::abort();}
 inline int piano_video_native_encoder_take(uint32_t,uint8_t *,uint32_t,uint32_t *,uint64_t *){std::abort();}
@@ -308,6 +308,22 @@ struct OSMetaClass {
     if(loaderRuns)hung=true;   // it has sKextLock and waits for the stalled-classes lock this thread keeps
     stalledLock=false;
     return 0;
+  }
+};
+// The device tree's one node a case looks at: /arm-io, with the "compatible" it has, if any.
+struct IORegistryPlane;
+inline const IORegistryPlane *gIODTPlane=nullptr;
+class IORegistryEntry:public OSObject {
+public:
+  inline static IORegistryEntry *bus=nullptr;
+  std::string compatible;
+  static IORegistryEntry *fromPath(const char *path,const IORegistryPlane *){
+    if(!bus||std::strcmp(path,"/arm-io"))return nullptr;
+    bus->retain();return bus;
+  }
+  OSObject *copyProperty(const char *name){assert(!std::strcmp(name,"compatible"));return compatible.empty()?nullptr:new OSString(compatible.c_str());}
+  void setProperty(const char *name,void *bytes,unsigned size){
+    assert(!std::strcmp(name,"compatible"));compatible.assign(static_cast<const char *>(bytes),size);
   }
 };
 #define OSTypeAlloc(type) new type

@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Leo Zhang.
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
 // Epba request lifetime adapted from Sm8750VideoVTEncHost.cpp (UPSTREAM-full-session-1227).
+// Client rate control: Copyright (c) 2026 yzddmr6 and contributors (UPSTREAM-low-latency-0102).
 // Included by VTHost after the transport and IOSurface helpers. The worker is
 // the only encoder HFI caller. The session lock covers dispatch, queue writes
 // and ACK registration; it is dropped for surface copies and firmware waits.
@@ -48,7 +49,8 @@ struct EncoderSession {
     int64_t token = 0;
     uint8_t pixel[16] = {};
     Time pts, duration;
-    bool forceKeyFrame = false;
+    enc::FrameControl control;
+    PictureReport pictures;
   } frames[8];
 
   struct Submission {
@@ -80,6 +82,7 @@ struct EncoderSession {
     unsigned long long accepted = 0, delivered = 0, failed = 0;
     int64_t firstPts = 0, lastPts = 0;
   } witness;
+  ReferencePictures references;
   bool retune = false;     // the client's hints moved the running stream's rate or key frame distance
   uint32_t refusedKeys = 0, unknownKeys = 0;     // settings already named in the log: a bit per property, a few others
   uint64_t prepareRequest = 0, flushRequest = 0, flushDeadline = 0, invalidateRequest = 0, invalidateDeadline = 0;
@@ -109,9 +112,10 @@ struct EncoderSession {
       const auto c = [&](unsigned shift) { const int v = int(w.format >> shift & 255); return v >= 32 && v < 127 ? v : '?'; };
       // Every parameter set the framers admit is chroma_format_idc 1.
       piano_log::logf("PianoVideoVT encoder ", "stream %08x pid %d first picture after %llu ms: %s 4:2:0 %u-bit %s range %ux%u from %c%c%c%c, "
-            "fps %u bitrate %u gop %u\n", w.sid, client->pid, (unsigned long long)(now - w.openedMs), isHevc() ? "HEVC" : "H.264",
+            "fps %u bitrate %u gop %u rc %u ltr %u layers %u\n", w.sid, client->pid, (unsigned long long)(now - w.openedMs), isHevc() ? "HEVC" : "H.264",
             settings.tenBit ? 10u : 8u, streamFullRange ? "full" : "video", geometry.width, geometry.height,
-            c(24), c(16), c(8), c(0), settings.fps, settings.bitrate, settings.gop);
+            c(24), c(16), c(8), c(0), settings.fps, settings.bitrate, settings.gop, settings.rc,
+            settings.ltrCount, settings.layers);
     }
     if (now - w.lastMs > w.gapMs) w.gapMs = now - w.lastMs;
     w.lastMs = now;
@@ -167,7 +171,8 @@ struct EncoderSession {
     // The full geometry closes at reserve time: the rate control picks the stage
     // and the BIN size, and the 10-bit lane (Main10 + P010) doubles the raw stride.
     enc::Geometry next;
-    if (!next.configure(geometry.width, geometry.height, settings.codec, settings.rc, settings.tenBit, settings.fastCq)) return false;
+    if (!next.configure(geometry.width, geometry.height, settings.codec, settings.rc, settings.tenBit, settings.fastCq,
+                        settings.refs())) return false;
     if (geometry.rawBytes && (geometry.rawBytes != next.rawBytes || geometry.bitstreamBytes != next.bitstreamBytes))
       freeBuffers();
     geometry = next;
@@ -434,7 +439,7 @@ struct EncoderSession {
   int submitCaptured(uint64_t timestamp) {
     if (auto *pin = input.pin) {
       enc::DirectInput *source = pin;
-      const int rc = piano_video_native_encoder_submit_direct(sid, &source, geometry.rawBytes, timestamp, input.frame.forceKeyFrame);
+      const int rc = piano_video_native_encoder_submit_direct(sid, &source, geometry.rawBytes, timestamp, &input.frame.control);
       if (!source) {
         releaseSourceMap(*pin); // Only the descriptor and IOSurface ownership are needed after install.
         pin->next = activeSources;
@@ -447,7 +452,7 @@ struct EncoderSession {
       input.pin = nullptr;
       if (!releaseSource(pin) || !copied) return kErrArgument;
     }
-    const int rc = piano_video_native_encoder_submit(sid, raw, geometry.rawBytes, timestamp, input.frame.forceKeyFrame);
+    const int rc = piano_video_native_encoder_submit(sid, raw, geometry.rawBytes, timestamp, &input.frame.control);
     if (!rc) __atomic_fetch_add(&gVt.encoderStaged, 1, __ATOMIC_RELAXED);
     return rc;
   }
@@ -579,9 +584,9 @@ struct EncoderSession {
       samplePlist->reset();
       const uint32_t n = hevc ?
         sample(sampleData, HevcSampleCapacity, *hevc, annexB, bytes, f.pts, f.duration, *samplePlist,
-               geometry.width, geometry.height, f.forceKeyFrame, color, codecConfig) :
+               geometry.width, geometry.height, f.control.key, color, codecConfig, &f.pictures) :
         sample(sampleData, SampleCapacity, avc, annexB, bytes, f.pts, f.duration, *samplePlist,
-               geometry.width, geometry.height, f.forceKeyFrame, color, codecConfig);
+               geometry.width, geometry.height, f.control.key, color, codecConfig, &f.pictures);
       IOLockLock(lock);
       if (!n) malfunction("sample", 0, bytes);
       if (!abandon) emit(f, n && !invalid ? 0 : Malfunction, invalid ? 0 : n);
@@ -939,17 +944,22 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     if (!token || !pixel || zeroUuid(pixel) || surfaces != 1 || !ids || !ids[0] ||
         !pts.read(m, cc(",pts")) || !pts.numeric() ||
         !duration.read(m, cc(",dur")) || !duration.validDuration()) return answer(Parameter);
-    bool forceKeyFrame = false;
+    FrameOptions how;
     if (options) {
-      const int rc = frameOptions(m.get(cc(",fpr"), cc("=pls")), forceKeyFrame);
+      const int rc = how.parse(m.get(cc(",fpr"), cc("=pls")));
       if (rc) return answer(rc);
     }
     if (!s.configured) return answer(InvalidSession);
     if (s.fault) return answer(s.fault);
     if (s.prepareRequest || s.input.request || s.flushRequest || (s.reply.request && s.reply.type == cc("ecfr")))
       return answer(Busy);
-    if (!s.startWorker()) return answer(Allocation);
     auto &job = s.input;
+    job.frame.control = {.key = how.key, .qp = how.qp, .layers = how.temporalId ? how.temporalId + 1 : 0};
+    job.frame.pictures.count = 0;
+    if (s.settings.rc == enc::RcOff &&
+        !s.references.code(how, s.settings.ltrCount, job.frame.control, job.frame.pictures)) return answer(Parameter);
+    if (!how.reportPictures) job.frame.pictures.count = 0;
+    if (!s.startWorker()) return answer(Allocation);
     job.request = request;
     job.deadline = nowMs() + EncoderSession::ControlMs;
     job.surface = ids[0];
@@ -957,7 +967,6 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     memcpy(job.frame.pixel, pixel, sizeof job.frame.pixel);
     job.frame.pts = pts;
     job.frame.duration = duration;
-    job.frame.forceKeyFrame = forceKeyFrame;
     if (!s.witness.openedMs) s.witness.openedMs = nowMs();
     break;
   }

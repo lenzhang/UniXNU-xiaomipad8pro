@@ -334,7 +334,8 @@ void deadFirmware(bool directFirst)
   CHECK(pageReachable(rawIova, surface.page));
   Source source(c.owner->tx.g.rawBytes);
   enc::DirectInput *input = &source;
-  CHECK(!piano_video_native_encoder_submit_direct(c.sid, &input, c.owner->tx.g.rawBytes, 7, false) && !input);
+  const enc::FrameControl plainFrame;
+  CHECK(!piano_video_native_encoder_submit_direct(c.sid, &input, c.owner->tx.g.rawBytes, 7, &plainFrame) && !input);
   const uint32_t inputIova = c.owner->tx.layout.find(enc::BufRaw, 0)->iova();
   CHECK(pageReachable(inputIova, source.frames[0]) && !source.released);
 
@@ -474,7 +475,8 @@ void heldCore(unsigned kind)
   CHECK(!piano_video_native_output_arm(b.sid, 1, &surface, 41, nullptr));
   Source source(c.owner->tx.g.rawBytes);
   enc::DirectInput *input = &source;
-  CHECK(!piano_video_native_encoder_submit_direct(c.sid, &input, c.owner->tx.g.rawBytes, 7, false));
+  const enc::FrameControl plainFrame;
+  CHECK(!piano_video_native_encoder_submit_direct(c.sid, &input, c.owner->tx.g.rawBytes, 7, &plainFrame));
   w.hw.f.fwNoReply = true;
   if (kind == 0) w.hw.f.scmFail = "shutdown";
   if (kind == 1) w.hw.f.tlbStuckBank = w.core.pixelPlan.bank;

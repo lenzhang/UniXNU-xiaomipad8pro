@@ -2,6 +2,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // Native V5a bounded transport adapted from the approved UniXNU frontend (UPSTREAM).
+// publishGuestBus: Copyright (c) 2026 OPPO Pad Mini (OPD2515) Native macOS Port contributors (UPSTREAM-low-latency-0102).
 // Apple's 27.3 PV support opens this exact service/type0. Selectors:0 shared
 // send/queue buffers,1/2 UUID register/deregister,3 copied vtpv message plus up
 // to5 IOSurface IDs,4 queue-drained; notification type0. Replies are enqueued
@@ -15,6 +16,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOSharedDataQueue.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -187,6 +189,20 @@ static bool pianoVtGrant() {
     if (grant < 0) { uint32_t v = 1; PE_parse_boot_argn("piano-video-vt-grant", &v, sizeof v); grant = v == 1; }
     return grant == 1;
 }
+// This service makes every process a guest for VideoToolbox. VideoProcessing's low-latency rate control (h264.rtvc, hevc.rtvc)
+// takes a guest's encoder only where /arm-io is compatible with "arm-io,vmapple", as in Apple's virtual Macs. It is the only
+// reader of that string in 27's shared cache, and AppleVirtualPlatform.kext matches another whole string, "arm-io,vmapple1".
+// Said here and not in the boot device tree, whose /arm-io names no machine: nothing that runs before this service sees it
+// (docs/drivers/video.md section 21). Design: Opd2515VideoProbe.cpp ensureArmIoVmappleCompatible (UPSTREAM-low-latency-0102).
+static void publishGuestBus() {
+    static const char kGuestBus[] = "arm-io,vmapple";
+    IORegistryEntry *bus = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    if (!bus) return;
+    OSObject *own = bus->copyProperty("compatible");
+    if (!own) bus->setProperty("compatible", const_cast<char *>(kGuestBus), sizeof kGuestBus);
+    OSSafeReleaseNULL(own);
+    bus->release();
+}
 class AppleVideoToolboxParavirtualizationDriver : public IOService {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationDriver)
 public:
@@ -203,6 +219,7 @@ public:
                   vtclient::GrantList);
         }
         IOLog("PianoVideo: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
+        publishGuestBus();
         // The boot attachment returns after the service is available to clients.
         registerService(kIOServiceSynchronous);
         IOLog("PianoVideo: vt service started: AppleVideoToolboxParavirtualizationDriver user-client AppleVideoToolboxParavirtualizationUserClient\n");

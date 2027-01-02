@@ -2362,7 +2362,7 @@ static void testEncoderRaw(Run &x, SessionMemory &mem, const enc::Geometry &g, u
   auto &sync = x.m->R(kSmmu + (l.pixelBank ? core.pixelPlan : core.plan).cb() + vsmmu::kTlbSync);
   auto &primary = x.m->R(kSmmu + core.plan.cb() + vsmmu::kTlbSync);
   sync = primary = 0;
-  CHECK(!tx.submitStream(nullptr, g.rawBytes, 2, false, &input) && !input && sync && (!l.pixelBank || !primary));
+  CHECK(!tx.submitStream(nullptr, g.rawBytes, 2, {}, &input) && !input && sync && (!l.pixelBank || !primary));
   uint64_t pa = 0;
   const uint32_t last = slot.iova() + slot.size - 1;
   CHECK(x.m->translate(0x1947, slot.iova(), &pa) && pa == pages.front());

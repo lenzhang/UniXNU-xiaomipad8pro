@@ -1,0 +1,22 @@
+Low latency: macOS's own rate control on Piano's encoder (W-651). Supplement to UPSTREAM and UPSTREAM-full-session-1227.
+Docs: docs/drivers/video.md section 21.
+
+yzddmr6/onepluspad-2pro-macos at 28042d8d086248266f7535d0fd40b459d5e4d954, with the bound of ReferenceL0 of
+4ab9b570. BSD-2-Clause-Patent (LICENSE). Copyright (c) 2026 yzddmr6 and contributors. Paths under drivers/soc/video/.
+
+VideoEncGeometry.h -> VideoEncode.h: references and motion vectors of long-term pictures, stage of a session
+without rate control, quantiser packing, FrameControl.
+VideoEncSession.h -> VideoEncodeSession.h: properties of the session and of each picture, their order before the
+picture's buffer.
+vt/Sm8750VideoVTEncoder.h -> vt/PianoVideoVTEncodeWire.h, vt/PianoVideoVTEncoder.h: the three properties, options of a
+frame, reference pictures, the list of pictures with a sample, HEVC levels.
+vt/Sm8750VideoVTEncHost.cpp -> vt/PianoVideoVTEncoder.h, VideoEncodeContract.h, VideoEncodeHEVC.h: use of these;
+the layer's prefix NAL and the temporal id.
+tests/{enc_host,vt_enc_host,vt_enc_host_session}.cpp -> tests/{enc_host,vt_encode_host}.cpp.
+
+Changed: Piano's ports for bitrate and GOP, its option parser and its direct input path.
+
+OPPO Pad Mini (OPD2515) Native macOS Port (GuangYiDing/OPPO-Pad-Mini-macOS-Release) at f4ff6db3dac7e27a785eedad8ee604d88bdfd981. BSD-2-Clause-Patent (LICENSE).
+Copyright (c) 2026 OPPO Pad Mini (OPD2515) Native macOS Port contributors.
+Opd2515VideoProbe.cpp, ensureArmIoVmappleCompatible -> vt/PianoVideoVTParavirt.cpp, publishGuestBus: "arm-io,vmapple"
+on /arm-io when the node has no compatible of its own. Its 1024-byte filler NAL after each picture is not taken.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
+// Client rate control: Copyright (c) 2026 yzddmr6 and contributors (UPSTREAM-low-latency-0102).
 // E1 host tests: the encoder geometry, the VPU35 size table, the arena layout, the property script in Linux iris_venc's order,
 // the Annex B scan, the test pattern, and the HFI transaction against a scripted encoder firmware peer (success, session error,
 // missing LAST, missing CLOSE ack, system error, export truncation, a malformed bitstream, a wrong buffer address, SMMU fault,
@@ -358,7 +359,8 @@ static void settingsAndReopenTests()
       {.bitrate = 0}, {.bitrate = 99999}, {.bitrate = 160000001}, {.bitrate = UINT32_MAX},
       {.gop = 0}, {.gop = 301}, {.gop = UINT32_MAX},
       {.frames = 0}, {.frames = 1}, {.frames = 121}, {.frames = UINT32_MAX},
-      {.rc = RcOff}, {.rc = RcCbrVfr}, {.rc = RcLossless},
+      {.rc = RcOff}, {.ltrCount = 1}, {.layers = 1}, {.gop = kClientGop, .rc = RcOff, .ltrCount = kMaxLtr + 1},
+      {.gop = kClientGop, .rc = RcOff, .layers = kMaxLayers + 1}, {.rc = RcCbrVfr}, {.rc = RcLossless},
       {.rc = RcCq, .quality = 101}, {.rc = RcCq, .quality = UINT32_MAX},
       {.rc = RcCbrCfr, .peak = 1999999},
       {.profile = 3}, {.profile = 5}, {.profile = AvcConstrainedHigh + 1},
@@ -372,6 +374,8 @@ static void settingsAndReopenTests()
       {.profile = HevcMainStill, .codec = CodecEncodeHevc, .tenBit = true},
   };
   for (const auto &settings : hevcInvalid) CHECK(!admitted(settings));
+  CHECK(admitted(Settings{.gop = kClientGop, .rc = RcOff, .ltrCount = kMaxLtr, .layers = kMaxLayers}) &&
+        admitted(Settings{.gop = 1, .rc = RcOff}));
   CHECK(!admitted(Settings{.profile = HevcMainStill, .codec = CodecEncodeHevc}));   // default level is AVC's 5.0
   CHECK(admitted(Settings{.profile = HevcMainStill, .level = LevelHevc50, .codec = CodecEncodeHevc}));
   Settings hevcTen{};
@@ -539,7 +543,7 @@ static void arenaViewTests()
     // The second frame, the first still in flight, goes into the second RAW slot (not at offset 0): its pattern lands there
     // through that slot's own view.
     pattern(t.g, 1, [&](uint32_t at, uint8_t v) { raw[at] = v; });
-    CHECK(!t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(1, 30), true) && t.r.etb == 2);
+    CHECK(!t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(1, 30), {true}) && t.r.etb == 2);
     CHECK(peer.patternOk == 2 && !peer.patternBad);
     CHECK(!t.pump());
     CHECK(t.takeStream(out.data(), uint32_t(out.size()), bytes, timestamp) == 1);   // nothing before DRAIN
@@ -851,7 +855,7 @@ static void vtStreamingTests()
     for (unsigned i = 0; i < 2; ++i) {
       pattern(r.t.g, i, [&](uint32_t at, uint8_t v) { raw[at] = v; });
       const auto first = r.peer.sent.size();
-      CHECK(!r.t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(i, 30), i == 1));
+      CHECK(!r.t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(i, 30), {i == 1}));
       CHECK(r.peer.sent.size() == first + 1 + i);
       if (i) {
         const auto &sync = r.peer.sent[first];
@@ -881,13 +885,74 @@ static void vtStreamingTests()
       CHECK(!r.t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(i, 30)));
     }
     const auto before = r.peer.sent.size();
-    CHECK(r.t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(kRaws, 30), true) == 1);
+    CHECK(r.t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(kRaws, 30), {true}) == 1);
     CHECK(r.peer.sent.size() == before && !r.t.pump());
     uint8_t sentinel = 0xa5;
     uint32_t bytes = 0;
     uint64_t timestamp = 0;
     CHECK(r.t.takeStream(&sentinel, 1, bytes, timestamp) == kErrHfi && sentinel == 0xa5 && !bytes);
     CHECK(!r.t.shutdown() && r.t.r.closed);
+  }
+  {
+    // A client that brings its own rate control (macOS's low-latency one; enc_host.cpp of UPSTREAM-low-latency-0102): every
+    // property goes to the firmware before the picture it belongs to, and nothing else does.
+    Run r(640, 480);
+    r.t.set.rc = RcOff;
+    r.t.set.gop = kClientGop;
+    r.t.set.ltrCount = kMaxLtr;
+    CHECK(r.t.g.configure(640, 480, CodecEncodeAvc, RcOff, false, false, r.t.set.refs()) && r.t.g.stage == Stage1);
+    Geometry plain;
+    CHECK(plain.configure(640, 480, CodecEncodeAvc, RcOff));
+    // Two more pictures to predict from, and their motion vectors: 48 bytes for each of the 40 * 30 macroblocks and 32 more.
+    CHECK(r.t.g.internal.comv == plain.internal.comv + 2 * 59136 && r.t.g.internal.bin == plain.internal.bin);
+    CHECK(r.t.g.internal.dpb == plain.internal.dpb + 2 * ((480 + 256) * 640 + 2 * 4096));
+    CHECK(buildLayout(r.layout, r.t.g));
+    r.peer.bind(r.t.g, r.layout);
+    r.t.streaming = r.peer.streaming = true;
+    CHECK(!r.t.startSession());
+    const auto sent = [&](uint32_t type, uint32_t port, uint32_t payload, uint32_t value) {
+      unsigned n = 0;
+      for (const auto &p : r.peer.sent) n += p.type == type && p.port == port && p.payload == payload && p.v0 == value;
+      return n == 1;
+    };
+    CHECK(sent(PropRateControl, PortBitstream, PayloadEnum, RcOff) && sent(PropLtrCount, PortBitstream, PayloadU32, 2));
+    CHECK(sent(PropFrameQp, PortBitstream, Payload32Packed, 0x07141414) && sent(PropMaxGopFrames, PortRaw, PayloadU32, INT32_MAX));
+    std::vector<uint8_t> raw(r.t.g.rawBytes), out(r.t.g.bitstreamBytes);
+    unsigned frame = 0;
+    struct Sent { uint32_t type, port, value; bool operator==(const Sent &) const = default; };
+    const auto send = [&](const FrameControl &control) {
+      pattern(r.t.g, frame, [&](uint32_t at, uint8_t v) { raw[at] = v; });
+      const auto first = r.peer.sent.size();
+      CHECK(!r.t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(frame++, 30), control) && !r.t.pump());
+      std::vector<Sent> list;
+      for (auto i = first; i < r.peer.sent.size() && r.peer.sent[i].type != Buffers; ++i)
+        list.push_back({r.peer.sent[i].type, r.peer.sent[i].port, r.peer.sent[i].v0});
+      uint32_t bytes = 0;
+      uint64_t timestamp = 0;
+      while (!r.t.takeStream(out.data(), uint32_t(out.size()), bytes, timestamp)) {}
+      return list;
+    };
+    using List = std::vector<Sent>;
+    CHECK((send({.key = true, .qp = 31, .markLtr = 1}) == List{{PropRequestSyncFrame, PortRaw, SyncWithoutHeader},
+           {PropFrameQp, PortRaw, 0x071f1f1f}, {PropLtrMark, PortRaw, 1}}));
+    CHECK((send({.qp = 40, .useLtr = 2}) == List{{PropFrameQp, PortRaw, 0x07282828}, {PropLtrUse, PortRaw, 2}}));
+    CHECK((send({.layers = 2}) == List{{PropLayerCount, PortBitstream, 2}}) && send({.layers = 2}).empty());
+    const auto before = r.peer.sent.size();   // nothing for the firmware to spend a rate on
+    CHECK(!r.t.retuneStream(r.t.set.bitrate + 100000, 0, kClientGop) && r.peer.sent.size() == before);
+    CHECK(!r.t.shutdown());
+    // Other rate controls have a quantiser of their own.
+    Run other(640, 480);
+    other.t.streaming = other.peer.streaming = true;
+    CHECK(!other.t.startSession());
+    const auto start = other.peer.sent.size();
+    CHECK(!other.t.submitStream(raw.data(), uint32_t(raw.size()), 0, {.qp = 31}) && other.peer.sent.size() == start + 1);
+    CHECK(!other.t.shutdown());
+    // The pictures of a 4K session have room in the arena with either codec.
+    for (const auto codec : {CodecEncodeAvc, CodecEncodeHevc}) {
+      Geometry g;
+      session::Layout l;
+      CHECK(g.configure(4096, 2160, codec, RcOff, false, false, kRefs + kMaxLtr) && buildLayout(l, g));
+    }
   }
   {
     // A running stream's rate: only what changed is sent, on the RAW port, and nothing while it drains.
@@ -1058,16 +1123,16 @@ static void directEncoderTests()
     DirectPin first(g.rawBytes, 0xa00000000ull), second(g.rawBytes, 0xa10000000ull);
     DirectInput *candidate = &first;
     first.frames.back() |= 1;
-    CHECK(tx.submitStream(nullptr, g.rawBytes, 1, false, &candidate) == kCopyRawInput);
+    CHECK(tx.submitStream(nullptr, g.rawBytes, 1, {}, &candidate) == kCopyRawInput);
     CHECK(candidate == &first && tables == pristine && peer.ops.writes.empty() && !peer.etbs && first.prepared);
     first.frames.back() &= ~1ull;
     peer.expected = &first;
     const auto cleans = peer.hw.cleans.size();
-    CHECK(!tx.submitStream(nullptr, g.rawBytes, 1, false, &candidate) && !candidate && tx.r.etb == 1 && first.prepared);
+    CHECK(!tx.submitStream(nullptr, g.rawBytes, 1, {}, &candidate) && !candidate && tx.r.etb == 1 && first.prepared);
     CHECK(peer.ops.writes.size() == 2 && peer.hw.cleans.size() == cleans + 2);
     peer.expected = &second;
     candidate = &second;
-    CHECK(!tx.submitStream(nullptr, g.rawBytes, 2, false, &candidate) && !candidate && tx.r.etb == 2 && second.prepared);
+    CHECK(!tx.submitStream(nullptr, g.rawBytes, 2, {}, &candidate) && !candidate && tx.r.etb == 2 && second.prepared);
     CHECK(peer.ops.writes.size() == 4 && peer.hw.cleans.size() == cleans + 4);
     CHECK(peer.rawPending.size() == 2 && peer.rawPending[0][1] == 0 && peer.rawPending[1][1] == 1);
     RetiredInputs retired;
@@ -1122,7 +1187,7 @@ static void directEncoderTests()
     CHECK(!failed.startSession());
     DirectPin uncertain(g.rawBytes, 0xa20000000ull);
     candidate = &uncertain;
-    CHECK(failed.submitStream(nullptr, g.rawBytes, 1, true, &candidate) == kErrSmmu && !candidate);
+    CHECK(failed.submitStream(nullptr, g.rawBytes, 1, {true}, &candidate) == kErrSmmu && !candidate);
     CHECK(!failed.r.etb && peer.etbs == 2 && uncertain.prepared && tables != pristine);
     failed.takeRetiredInputs(retired);
     CHECK(retired.release() && uncertain.prepared && failed.restoreDirectInputs() == kErrSmmu);

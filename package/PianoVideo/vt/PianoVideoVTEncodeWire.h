@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Auto levels, Epba and colour extension entries: Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors (UPSTREAM).
+// The client's own rate control: Copyright (c) 2026 yzddmr6 and contributors (UPSTREAM-low-latency-0102).
 // MaxFrameDelayCount property: Snapdragon8Elite-Hackintosh vt/PianoVideoVTEncoder.h (MIT), Copyright (c) 2026 mccding and contributors.
 #pragma once
 #ifdef KERNEL
@@ -142,7 +143,7 @@ class PropertyList {
 public:
   unsigned top = 0;
   explicit PropertyList(Param p) {
-    if (p.size < 42 || p.size > 8192 || memcmp(p.value, "bplist00", 8)) return;
+    if (p.size < 42 || p.size > MessageLimit || memcmp(p.value, "bplist00", 8)) return;
     const auto *trailer = p.value + p.size - 32;
     offsetWidth = trailer[6];
     refWidth = trailer[7];
@@ -155,13 +156,7 @@ public:
     count = unsigned(objects);
     top = unsigned(root);
   }
-  // Compare in place so unrelated option names need no scratch buffer.
-  bool keyMatches(unsigned id, const char *name, bool &matches) const {
-    const auto key = body(id, 5, 1);
-    if (!key.value) return false;
-    matches = key.size == strlen(name) && !memcmp(key.value, name, key.size);
-    return true;
-  }
+  bool isString(unsigned id) const { return body(id, 5, 1).value; }
   bool string(unsigned id, char *out, uint32_t cap) const {
     const auto p = body(id, 5, 1);
     if (!p.value || p.size >= cap) return false;
@@ -250,21 +245,161 @@ public:
   }
 };
 
-inline int frameOptions(Param param, bool &forceKeyFrame)
-{
-  const PropertyList options(param);
-  const int count = options.dictionary(options.top);
-  if (count < 0) return Parameter;
-  bool seen = false;
-  for (int i = 0; i < count; ++i) {
-    bool force;
-    if (!options.keyMatches(options.reference(options.top, i), "ForceKeyFrame", force)) return Parameter;
-    if (!force) continue;
-    if (seen || !options.boolean(options.reference(options.top, count + i), forceKeyFrame)) return Parameter;
-    seen = true;
+// The options of one frame that change how it is coded. FrameOptions, CodedPicture, PictureReport, ReferencePictures and
+// writePictures below are adapted from Sm8750VideoVTEncoder.h (UPSTREAM-low-latency-0102): macOS's low-latency rate control
+// (VideoProcessing) runs in software on top of an encoder and chooses the type, the quantiser and the references of every picture.
+struct FrameOptions {
+  bool key = false, reportPictures = false, nonReference = false, longTerm = false;
+  uint32_t qp = 0, temporalId = 0;
+  int64_t replaces = -1;   // number of the long-term picture whose slot the new one takes
+  int64_t references[4] = {};
+  uint32_t referenceCount = 0;
+  // HEVC: the place in output order, and the reference picture set as distances back from it.
+  static constexpr uint32_t kMaxSet = 16;
+  bool hasSet = false;
+  uint32_t order = 0, setCount = 0, set[kMaxSet] = {};
+
+  bool keeps(uint32_t pictureOrder) const {
+    for (uint32_t i = 0; i < setCount; ++i) if (order - set[i] == pictureOrder) return true;
+    return false;
   }
-  return 0;
-}
+  // 0, or Parameter: not a dictionary with string keys, or a key frame request that is no single boolean.
+  int parse(Param param) {
+    const PropertyList list(param);
+    bool keySeen = false, keyValue = false, ok = true;
+    const bool read = each(list, list.top, [&](const char *name, unsigned value) {
+      int64_t v = 0;
+      const auto is = [&](const char *want) { return !strcmp(name, want); };
+      // The string behind kVTEncodeFrameOptionKey_ForceKeyFrame, which is not the constant's name.
+      if (is("EncoderForceKeyframe")) {
+        ok &= !keySeen && list.boolean(value, keyValue);
+        keySeen = true;
+      }
+      // 3 = IDR, 0 = I, 1 = P, 2 = B. The firmware has no I picture that is not an IDR.
+      else if (is("UserFrameType")) { if (list.integer(value, v) && (v == 3 || v == 0)) key = true; }
+      else if (is("AttachDPB")) list.boolean(value, reportPictures);
+      else if (is("RequestNonReferenceFrame")) list.boolean(value, nonReference);
+      else if (is("MarkCurrentFrameAsLTR")) list.boolean(value, longTerm);
+      else if (is("FrameNumForLTRToReplace")) list.integer(value, replaces);
+      else if (is("SliceQP")) { if (list.integer(value, v) && v >= 1 && v <= 63) qp = uint32_t(v); }
+      else if (is("TemporalID")) { if (list.integer(value, v) && v >= 0 && v < kMaxLayers) temporalId = uint32_t(v); }
+      else if (is("POCLsb")) { if (list.integer(value, v)) order = uint32_t(v); }
+      else if (is("RPSInfo")) parseSet(list, value);
+      else if (is("ReferenceL0")) {
+        const int n = list.array(value);
+        for (int i = 0; i < n && i < 4; ++i)
+          each(list, list.element(value, unsigned(i)), [&](const char *k, unsigned number) {
+            if (referenceCount < 4 && !strcmp(k, "ReferenceFrameNumDriver") && list.integer(number, v)) references[referenceCount++] = v;
+          });
+      }
+    });
+    if (!read || !ok) return Parameter;
+    key |= keyValue;
+    return 0;
+  }
+
+private:
+  template <class Fn> static bool each(const PropertyList &list, unsigned id, Fn fn) {
+    const int count = list.dictionary(id);
+    for (int i = 0; i < count; ++i) {
+      char name[80];
+      if (!list.isString(list.reference(id, unsigned(i)))) return false;
+      if (list.string(list.reference(id, unsigned(i)), name, sizeof name)) fn(name, list.reference(id, unsigned(count + i)));
+    }
+    return count >= 0;
+  }
+  void parseSet(const PropertyList &list, unsigned info) {
+    int64_t v = 0, count = -1;
+    each(list, info, [&](const char *name, unsigned value) {
+      // The rate control numbers its sets by length: set n is the last n + 1 pictures.
+      if (!strcmp(name, "ShortTermRefPicSetIdx")) {
+        if (list.integer(value, v) && v >= 0 && v < kMaxSet) count = v + 1;
+        for (uint32_t i = 0; i < kMaxSet; ++i) set[i] = i + 1;
+      } else if (!strcmp(name, "RPSData")) {
+        each(list, value, [&](const char *k, unsigned data) {
+          if (!strcmp(k, "NumNegativePics")) list.integer(data, count);
+          else if (!strcmp(k, "DeltaPOCS0Minus1")) {
+            const int n = list.array(data);
+            uint32_t back = 0;
+            for (int i = 0; i < n && i < int(kMaxSet); ++i)
+              set[i] = back += list.integer(list.element(data, unsigned(i)), v) ? uint32_t(v) + 1 : 0;
+          }
+        });
+      }
+    });
+    hasSet = count >= 0 && count <= kMaxSet;
+    setCount = hasSet ? uint32_t(count) : 0;
+  }
+};
+
+struct CodedPicture {
+  int32_t number = -1;
+  bool reference = false, longTerm = false;
+  uint32_t order = 0;
+};
+struct PictureReport {
+  // The coded picture and up to 15 before it, the most an HEVC picture buffer holds.
+  static constexpr uint32_t kMax = 16;
+  CodedPicture picture[kMax];
+  uint32_t count = 0;
+  void add(const CodedPicture &p) { if (p.number >= 0 && count < kMax) picture[count++] = p; }
+  void push(const CodedPicture &p) {
+    if (count < kMax) ++count;
+    for (uint32_t i = count - 1; i; --i) picture[i] = picture[i - 1];
+    picture[0] = p;
+  }
+  template <class Fn> void keep(Fn wanted) {
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; ++i) if (wanted(picture[i])) picture[kept++] = picture[i];
+    count = kept;
+  }
+};
+
+// The pictures the firmware can still predict from: the last reference picture and the long-term slots.
+class ReferencePictures {
+public:
+  // False if the frame asks for a picture that is gone. The rate control then starts again with a key frame.
+  bool code(const FrameOptions &o, uint32_t slots, enc::FrameControl &frame, PictureReport &report) {
+    if (o.key) {
+      const int32_t first = next;
+      *this = ReferencePictures{};
+      next = first;
+    }
+    bool useLast = o.key || !o.referenceCount;
+    uint32_t mask = 0;
+    for (uint32_t i = 0; !o.key && i < o.referenceCount; ++i) {
+      if (o.references[i] == last) useLast = true;
+      for (uint32_t l = 0; l < slots; ++l) if (slot[l] >= 0 && o.references[i] == slot[l]) mask |= 1u << l;
+    }
+    if (!useLast && !mask) return false;
+    int32_t mark = -1;
+    if (o.longTerm && slots) {
+      mark = 0;
+      for (uint32_t l = 1; l < slots; ++l) if (slot[l] < slot[mark]) mark = int32_t(l);
+      for (uint32_t l = 0; o.replaces >= 0 && l < slots; ++l) if (slot[l] == o.replaces) mark = int32_t(l);
+    }
+    frame.useLtr = useLast ? 0 : mask;
+    frame.markLtr = mark;
+    const CodedPicture current{next++, !o.nonReference, o.longTerm, o.order};
+    // The rate control wants to find every picture here that its own buffer holds: in HEVC those the set names, in H.264
+    // all it has not replaced. It predicts from the last one, and only after a loss from an older one.
+    if (o.longTerm) marked.keep([&](const CodedPicture &p) { return p.number != o.replaces; });
+    if (o.hasSet) recent.keep([&](const CodedPicture &p) { return o.keeps(p.order); });
+    report.count = 0;
+    report.add(current);
+    for (uint32_t i = 0; i < marked.count; ++i) report.add(marked.picture[i]);
+    for (uint32_t i = 0; i < recent.count; ++i) report.add(recent.picture[i]);
+    if (mark >= 0) slot[mark] = current.number;
+    if (!o.nonReference && !o.temporalId) last = current.number;
+    if (current.longTerm) marked.push(current);
+    else if (current.reference) recent.push(current);
+    return true;
+  }
+
+private:
+  int32_t next = 0, last = -1, slot[enc::kMaxLtr] = {-1, -1};
+  PictureReport marked, recent;   // since the last key frame, the newest first
+};
 
 // ------------------------------------------------------------------ the per-format surface (ANALYSIS.md 4.2)
 // A VT profile-level name with the HFI payload it selects. The AVC names are
@@ -347,12 +482,15 @@ constexpr ProfileLevel HevcProfileLevels[] = {
 };
 constexpr unsigned HevcProfileLevelCount = 2;   // without Main10
 
-// Accept explicit HEVC levels as well as the SDK AutoLevel inventory.
+// Accept explicit HEVC levels as well as the SDK AutoLevel inventory: the low-latency rate control names every level of
+// H.265 table A.8.
 constexpr ProfileLevel FixedHevcLevels[] = {
-  {"HEVC_Main_3_1", HevcMain, 4}, {"HEVC_Main_4_0", HevcMain, 5}, {"HEVC_Main_4_1", HevcMain, 6},
-  {"HEVC_Main_5_0", HevcMain, 7}, {"HEVC_Main_5_1", HevcMain, 8}, {"HEVC_Main_5_2", HevcMain, 9},
-  {"HEVC_Main10_3_1", HevcMain10, 4}, {"HEVC_Main10_4_0", HevcMain10, 5}, {"HEVC_Main10_4_1", HevcMain10, 6},
-  {"HEVC_Main10_5_0", HevcMain10, 7}, {"HEVC_Main10_5_1", HevcMain10, 8}, {"HEVC_Main10_5_2", HevcMain10, 9},
+  {"HEVC_Main_1_0", HevcMain, 0}, {"HEVC_Main_2_0", HevcMain, 1}, {"HEVC_Main_2_1", HevcMain, 2}, {"HEVC_Main_3_0", HevcMain, 3}, {"HEVC_Main_3_1", HevcMain, 4},
+  {"HEVC_Main_4_0", HevcMain, 5}, {"HEVC_Main_4_1", HevcMain, 6}, {"HEVC_Main_5_0", HevcMain, 7}, {"HEVC_Main_5_1", HevcMain, 8}, {"HEVC_Main_5_2", HevcMain, 9},
+  {"HEVC_Main_6_0", HevcMain, 10}, {"HEVC_Main_6_1", HevcMain, 11}, {"HEVC_Main_6_2", HevcMain, 12},
+  {"HEVC_Main10_1_0", HevcMain10, 0}, {"HEVC_Main10_2_0", HevcMain10, 1}, {"HEVC_Main10_2_1", HevcMain10, 2}, {"HEVC_Main10_3_0", HevcMain10, 3}, {"HEVC_Main10_3_1", HevcMain10, 4},
+  {"HEVC_Main10_4_0", HevcMain10, 5}, {"HEVC_Main10_4_1", HevcMain10, 6}, {"HEVC_Main10_5_0", HevcMain10, 7}, {"HEVC_Main10_5_1", HevcMain10, 8}, {"HEVC_Main10_5_2", HevcMain10, 9},
+  {"HEVC_Main10_6_0", HevcMain10, 10}, {"HEVC_Main10_6_1", HevcMain10, 11}, {"HEVC_Main10_6_2", HevcMain10, 12},
 };
 // With no client ProfileLevel, use AVC High or HEVC Main at the picture's level.
 constexpr unsigned AvcDefaultProfileLevel = [] {
@@ -421,6 +559,8 @@ struct Hints {
   uint64_t fpsBits = 0, durationBits = 0, cbrBits = 0, qualityBits = 0; // client reals, echoed exactly
   bool fpsReal = false, durationReal = false, cbrReal = false, qualityReal = false, qualitySet = false;
   bool realTime = false, reorder = false, temporal = true, speed = false;
+  bool clientControl = false, longTerm = false;   // the client is the low-latency rate control
+  uint32_t layers = 0;                            // NumberOfTemporalLayers, 0 = unset
   uint64_t limitBytes = 0, limitBits = 0;   // DataRateLimits: the tightest pair, its seconds as the client's real
   uint32_t limitMs = 0;
   bool limitReal = false;
@@ -430,7 +570,7 @@ struct Hints {
 
 enum class Kind : uint8_t { BitRate, FrameRate, Interval, IntervalDuration, FrameDelay, Profile, Reorder, Temporal, RealTime,
                             Entropy, Primaries, Transfer, Matrix, FieldCount, Hardware, ConstantBitRate, Quality,
-                            DataRateLimits, Speed };
+                            DataRateLimits, Speed, ClientControl, LongTerm, Layers };
 struct Property {
   const char *name;
   Kind kind;
@@ -445,7 +585,11 @@ inline constexpr Property Properties[] = {
   {"FieldCount", Kind::FieldCount}, {"UsingHardwareAcceleratedVideoEncoder", Kind::Hardware},
   {"ConstantBitRate", Kind::ConstantBitRate}, {"Quality", Kind::Quality},
   {"DataRateLimits", Kind::DataRateLimits}, {"PrioritizeEncodingSpeedOverQuality", Kind::Speed},
-  {"MaxFrameDelayCount", Kind::FrameDelay}
+  {"MaxFrameDelayCount", Kind::FrameDelay},
+  // The low-latency rate control's. VideoToolbox passes on only what the supported-property dictionary lists, and the rate
+  // control goes on without what is refused.
+  {"EnableUserRefForFacetime", Kind::ClientControl}, {"UseLongTermReference", Kind::LongTerm},
+  {"NumberOfTemporalLayers", Kind::Layers}
 };
 constexpr unsigned PropertyCount = sizeof Properties / sizeof *Properties;
 static_assert(PropertyCount <= 32);   // emul keeps one bit per key
@@ -481,10 +625,12 @@ inline uint32_t derivedFps(const Hints &h)
 // The RC table over the wire (VTCompressionProperties.h): ConstantBitRate and
 // AverageBitRate are incompatible (VT refuses the combination); a staged
 // ConstantBitRate wins the lane, then Quality (CQ), then plain VBR.
-inline uint32_t stagedRc(const Hints &h) { return h.cbrRate ? enc::RcCbrCfr : h.qualitySet ? enc::RcCq : enc::RcVbrCfr; }
+// The low-latency rate control decides every picture itself.
+inline uint32_t stagedRc(const Hints &h) { return h.clientControl ? enc::RcOff : h.cbrRate ? enc::RcCbrCfr : h.qualitySet ? enc::RcCq : enc::RcVbrCfr; }
 inline uint64_t effectiveGop(const Hints &h)
 {
   if (!h.temporal) return 1;
+  if (h.clientControl) return enc::kClientGop;
   uint64_t gop = h.interval ? h.interval : 300;
   if (h.intervalMs) {
     const uint64_t frames = uint64_t(h.intervalMs) * h.fpsMilli / 1000000;
@@ -507,6 +653,8 @@ inline void derive(const Hints &h, enc::Settings &s)
   s.rc = stagedRc(h);
   s.fastCq = h.realTime || h.speed;
   s.quality = h.qualitySet ? h.qualityPct : 0;
+  s.ltrCount = h.clientControl && h.longTerm ? enc::kMaxLtr : 0;
+  s.layers = h.clientControl ? h.layers : 0;
   const auto &pl = h.profile ? *h.profile : profileLevel(s, defaultProfileLevel(s.codec));
   s.profile = pl.profile;
   s.level = pl.level != AutoLevel ? pl.level : hevcSettings(s) ? autoHevcLevel(h.width, h.height, s.fps)
@@ -523,7 +671,7 @@ inline void derive(const Hints &h, enc::Settings &s)
     if (limit < target) target = limit;
   }
   s.bitrate = target < enc::kMinBitrate ? enc::kMinBitrate : target > maxBitrate(s) ? maxBitrate(s) : uint32_t(target);
-  s.peak = h.cbrRate ? s.bitrate : 0;
+  s.peak = s.rc == enc::RcCbrCfr ? s.bitrate : 0;
 }
 
 inline int propertyValue(Plist &p, const Property &item, const enc::Settings &s, const Hints &h, int &error)
@@ -552,6 +700,9 @@ inline int propertyValue(Plist &p, const Property &item, const enc::Settings &s,
   case Kind::ConstantBitRate: return h.cbrReal ? p.real(h.cbrBits) : p.integer(h.cbrRate);
   case Kind::Quality: return h.qualityReal ? p.real(h.qualityBits) : p.integer(h.qualityPct);
   case Kind::Speed: return p.boolean(h.speed);
+  case Kind::ClientControl: return p.boolean(h.clientControl);
+  case Kind::LongTerm: return p.boolean(h.longTerm);
+  case Kind::Layers: return p.integer(h.layers ? h.layers : 1);
   case Kind::DataRateLimits: {
     if (!h.limitMs) { error = Unsupported; return -1; }
     const int pair[] = {p.integer(int64_t(h.limitBytes)), h.limitReal ? p.real(h.limitBits) : p.integer(h.limitMs / 1000)};
@@ -586,7 +737,7 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
     }
     keys[count] = p.string(item.name);
     const int access = item.kind == Kind::Hardware ? readOnly : readWrite;
-    if (numeric || item.kind == Kind::FieldCount) {
+    if (numeric || item.kind == Kind::FieldCount || item.kind == Kind::Layers) {
       int64_t lo = 1, hi = 1;
       switch (item.kind) {
       case Kind::BitRate: case Kind::ConstantBitRate: lo = enc::kMinBitrate; hi = maxBitrate(s); break;
@@ -594,6 +745,7 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
       case Kind::Interval: lo = 0; hi = INT32_MAX; break;
       case Kind::IntervalDuration: lo = 0; hi = UINT32_MAX / 1000; break;
       case Kind::FrameDelay: lo = -1; hi = 64; break;
+      case Kind::Layers: hi = enc::kMaxLayers; break;
       case Kind::Quality: lo = 0; hi = enc::kMaxQuality; break;
       default: break;
       }
@@ -603,7 +755,8 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
     } else if (item.kind == Kind::DataRateLimits || (item.kind >= Kind::Primaries && item.kind <= Kind::Matrix)) {
       values[count++] = p.dict(&accessKey, &access, 1);   // an array, or any CoreVideo name: VT has no type for either
     } else if (item.kind == Kind::Reorder || item.kind == Kind::Temporal || item.kind == Kind::RealTime ||
-               item.kind == Kind::Speed || item.kind == Kind::Hardware) {
+               item.kind == Kind::Speed || item.kind == Kind::Hardware ||
+               item.kind == Kind::ClientControl || item.kind == Kind::LongTerm) {
       const int names[] = {typeKey, accessKey};
       const int fields[] = {boolean, access};
       values[count++] = p.dict(names, fields, 2);
@@ -628,7 +781,7 @@ inline int propertyDictionary(Plist &p, const enc::Settings &s, const Hints &h, 
 inline bool sameStream(const enc::Settings &a, const enc::Settings &b)
 {
   return a.rc == b.rc && a.quality == b.quality && a.profile == b.profile && a.level == b.level && a.tenBit == b.tenBit &&
-         a.transfer == b.transfer;
+         a.transfer == b.transfer && a.ltrCount == b.ltrCount && a.layers == b.layers;
 }
 
 // Stage one value; s and h change only when it is accepted. Once `started`, s describes the running stream and is
@@ -719,6 +872,14 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
     }
     break;
   }
+  case Kind::Layers:
+    if (!value.number(id, 1, scaled) || !scaled || scaled > enc::kMaxLayers) return Parameter;
+    staged.layers = uint32_t(scaled);
+    break;
+  case Kind::ClientControl: case Kind::LongTerm:
+    if (!value.boolean(id, flag)) return Parameter;
+    (kind == Kind::LongTerm ? staged.longTerm : staged.clientControl) = flag;
+    break;
   case Kind::Reorder: case Kind::Temporal: case Kind::RealTime: case Kind::Speed:
     if (!value.boolean(id, flag)) return Parameter;
     // Reordering is a permission: the native stream never reorders (B0), which
@@ -841,12 +1002,55 @@ inline void little(uint8_t *p, uint64_t value, unsigned bytes)
 }
 
 constexpr uint32_t SamplePrefix = 120; // sbuf + stia, nsmp, ssiz and sdat headers
-constexpr uint32_t SampleCapacity = enc::AvcFraming::MaxAvcc + 8192;
-constexpr uint32_t HevcSampleCapacity = enc::HevcFraming::MaxHvcc + 8192;
+constexpr uint32_t PicturesCapacity = 16384; // the longest list of coded pictures takes 14.5 KiB
+constexpr uint32_t SampleCapacity = enc::AvcFraming::MaxAvcc + 8192 + PicturesCapacity;
+constexpr uint32_t HevcSampleCapacity = enc::HevcFraming::MaxHvcc + 8192 + PicturesCapacity;
+
+// kVTSampleAttachment_GetDPB, without which the low-latency rate control drops the sample. It finds the pictures of its
+// own list here by number and type, reads one more than NumberOfReferenceFrames (the coded picture itself), and needs
+// the three dictionaries to exist, which describe data and buffers that stay in the firmware. VideoToolbox's reader
+// refuses a sample with an empty dictionary (-12893), so each says so in one entry: no data, and no surface.
+__attribute__((noinline)) inline void writePictures(Atoms &a, Plist &p, const PictureReport &r)
+{
+  const auto named = [&](const char *key) {
+    const auto pair = a.begin(cc("keyv"));
+    p.reset();
+    a.plist(cc("strk"), p, p.string(key));
+    return pair;
+  };
+  const auto number = [&](const char *key, int64_t value) {
+    const auto pair = named(key);
+    p.reset();
+    a.plist(cc("nmbv"), p, p.integer(value));
+    a.end(pair);
+  };
+  const auto entry = named("DecodedPictureBuffer"), held = a.begin(cc("dict"));
+  const auto frames = named("DPBReferenceFrames"), list = a.begin(cc("aray"));
+  for (uint32_t i = 0; i < r.count; ++i) {
+    const auto &picture = r.picture[i];
+    const auto one = a.begin(cc("dict"));
+    number("FrameNumber", picture.number);
+    number("ReferenceType", picture.longTerm ? 2 : picture.reference ? 1 : 0);
+    static constexpr const char *kNone[][2] = {{"SWRCMetaData", "Reserved"}, {"OriginalBuffer", "IOSurfaceID"},
+                                               {"RVRABuffer", "IOSurfaceID"}};
+    for (const auto &none : kNone) {
+      const auto pair = named(none[0]), empty = a.begin(cc("dict"));
+      number(none[1], 0);
+      a.end(empty);
+      a.end(pair);
+    }
+    a.end(one);
+  }
+  a.end(list);
+  a.end(frames);
+  number("NumberOfReferenceFrames", int64_t(r.count) - 1);
+  a.end(held);
+  a.end(entry);
+}
 
 __attribute__((noinline)) inline uint32_t writeSample(uint8_t *out, uint32_t cap, enc::FramedSample payload, uint32_t codec,
                             const uint8_t *config, uint32_t configBytes, Time pts, Time dur, Plist &p,
-                            uint32_t width, uint32_t height, const ColorNames &color)
+                            uint32_t width, uint32_t height, const ColorNames &color, const PictureReport *pictures)
 {
   if (!payload.bytes || !configBytes) return 0;
   Atoms a(out, cap);
@@ -926,6 +1130,7 @@ __attribute__((noinline)) inline uint32_t writeSample(uint8_t *out, uint32_t cap
     p.reset();
     a.end(pair);
   }
+  if (pictures && pictures->count) writePictures(a, p, *pictures);
   a.end(dependency);
   a.end(array);
   a.end(attachments);
@@ -936,25 +1141,25 @@ __attribute__((noinline)) inline uint32_t writeSample(uint8_t *out, uint32_t cap
 inline uint32_t sample(uint8_t *out, uint32_t cap, enc::AvcFraming &avc,
                        const uint8_t *input, uint32_t bytes, Time pts, Time dur, Plist &p,
                        uint32_t width, uint32_t height, bool requireSync, const ColorNames &color,
-                       uint8_t *config)
+                       uint8_t *config, const PictureReport *pictures = nullptr)
 {
   if (cap < SamplePrefix || !config) return 0;
   const auto payload = avc.convert(input, bytes, out + SamplePrefix, cap - SamplePrefix);
   if (!payload.bytes || (requireSync && !payload.sync)) return 0;
   const auto n = avc.writeAvcC(config, enc::AvcFraming::MaxAvcC);
-  return writeSample(out, cap, payload, cc("avc1"), config, n, pts, dur, p, width, height, color);
+  return writeSample(out, cap, payload, cc("avc1"), config, n, pts, dur, p, width, height, color, pictures);
 }
 
 inline uint32_t sample(uint8_t *out, uint32_t cap, enc::HevcFraming &hevc,
                        const uint8_t *input, uint32_t bytes, Time pts, Time dur, Plist &p,
                        uint32_t width, uint32_t height, bool requireSync, const ColorNames &color,
-                       uint8_t *config)
+                       uint8_t *config, const PictureReport *pictures = nullptr)
 {
   if (cap < SamplePrefix || !config) return 0;
   const auto payload = hevc.convert(input, bytes, out + SamplePrefix, cap - SamplePrefix);
   if (!payload.bytes || (requireSync && !payload.sync)) return 0;
   const auto n = hevc.writeHvcC(config, enc::HevcFraming::MaxHvcC);
-  return writeSample(out, cap, payload, cc("hvc1"), config, n, pts, dur, p, width, height, color);
+  return writeSample(out, cap, payload, cc("hvc1"), config, n, pts, dur, p, width, height, color, pictures);
 }
 
 inline uint32_t fragment(uint8_t *out, const uint8_t *uuid, uint64_t request, int64_t token, const uint8_t *pixel,

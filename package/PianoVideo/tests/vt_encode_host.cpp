@@ -3,6 +3,7 @@
 #include <type_traits>
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
+// Client rate control: Copyright (c) 2026 yzddmr6 and contributors (UPSTREAM-low-latency-0102).
 // Drive the real VT dispatcher, IOSurface-copy adapter, worker and serializer.
 #define PIANO_VIDEO_VT_ENCODER_HOST_TEST
 #include "vt_cancel_kernel_shim.h"
@@ -129,8 +130,9 @@ struct NativeScript {
   const hevcfixture::Fixture *probeSets = nullptr;
   Bytes *repeatRaw = nullptr;
   bool paused = false;
-  struct Submission { uint64_t timestamp; bool forceKeyFrame; };
+  struct Submission { uint64_t timestamp; enc::FrameControl frame; };
   std::deque<Submission> queues[stream::kMaxNativeSessions];
+  std::vector<enc::FrameControl> lastControls;
   auto &inputs(uint32_t sid) { return queues[slots.find(sid, stream::Kind::Encode)]; }
 
   void check(uint32_t sid) { assert(slots.find(sid, stream::Kind::Encode) >= 0); }
@@ -265,11 +267,11 @@ int piano_video_native_encoder_prepare(uint32_t sid,const enc::Settings *setting
   iris.bitrate = settings->bitrate;
   iris.gop = settings->gop;
   iris.preparedSettings = *settings;
-  assert(iris.preparedGeometry.configure(width, height, settings->codec, settings->rc, settings->tenBit, settings->fastCq));
+  assert(iris.preparedGeometry.configure(width, height, settings->codec, settings->rc, settings->tenBit, settings->fastCq, settings->refs()));
   ++iris.prepares;
   return 0;
 }
-int piano_video_native_encoder_submit(uint32_t sid,const uint8_t *raw,uint32_t size,uint64_t timestamp,bool forceKeyFrame) {
+int piano_video_native_encoder_submit(uint32_t sid,const uint8_t *raw,uint32_t size,uint64_t timestamp,const enc::FrameControl *frame) {
   std::lock_guard guard(iris.lock);
   iris.check(sid);
   assert(!kernel.locked && !iris.paused && timestamp && size == iris.preparedGeometry.rawBytes);
@@ -297,12 +299,13 @@ int piano_video_native_encoder_submit(uint32_t sid,const uint8_t *raw,uint32_t s
       assert(!memcmp(raw + geometry.uvOffset + row * geometry.stride, source.data() + UVOffset + row * UVPitch, geometry.width));
   }
   assert(raw[iris.preparedGeometry.height * iris.preparedGeometry.stride] == 0 && raw[size - 1] == 0);
-  iris.inputs(sid).push_back({timestamp, forceKeyFrame});
+  iris.inputs(sid).push_back({timestamp, *frame});
+  iris.lastControls.push_back(*frame);
   ++iris.copySubmits;
   ++iris.submits;
   return 0;
 }
-int piano_video_native_encoder_submit_direct(uint32_t sid,enc::DirectInput **source,uint32_t size,uint64_t timestamp,bool forceKeyFrame) {
+int piano_video_native_encoder_submit_direct(uint32_t sid,enc::DirectInput **source,uint32_t size,uint64_t timestamp,const enc::FrameControl *frame) {
   std::lock_guard guard(iris.lock);
   iris.check(sid);
   assert(!iris.directInput && paddedSource && source && *source && !iris.paused && timestamp);
@@ -314,7 +317,8 @@ int piano_video_native_encoder_submit_direct(uint32_t sid,enc::DirectInput **sou
   assert(pin.pages[0] == 0x10000000 + poolOffset + paddedSource->planes[0].offset && pin.pages[pin.count - 1] == pin.pages[0] + size - 4096);
   if (iris.refuseRetarget) return enc::kCopyRawInput;
   iris.directInput = std::exchange(*source, nullptr);
-  iris.inputs(sid).push_back({timestamp, forceKeyFrame});
+  iris.inputs(sid).push_back({timestamp, *frame});
+  iris.lastControls.push_back(*frame);
   ++iris.directSubmits;
   ++iris.submits;
   return 0;
@@ -348,7 +352,7 @@ int piano_video_native_encoder_take(uint32_t sid,uint8_t *data,uint32_t cap,uint
   if (iris.directInput || iris.inputs(sid).empty() || (iris.deferOutput && !iris.paused)) return 1;
   const auto input = iris.inputs(sid).front();
   iris.inputs(sid).pop_front();
-  const bool sync = iris.outputCount[iris.slots.find(sid, stream::Kind::Encode)]++ == 0 || (input.forceKeyFrame && !iris.ignoreKeyFrame);
+  const bool sync = iris.outputCount[iris.slots.find(sid, stream::Kind::Encode)]++ == 0 || (input.frame.key && !iris.ignoreKeyFrame);
   auto nal = iris.encoderCodec == enc::CodecEncodeHevc ? hevcAccessUnit(sync) : accessUnit(sync);
   if (iris.malformed) nal.resize(5);
   assert(nal.size() <= cap);
@@ -726,7 +730,7 @@ Bytes setNumber(Harness &h, const char *name, int64_t number)
 void appendKeyFrameOption(Bytes &b, bool force, bool wrongType = false)
 {
   Plist p;
-  const int key = p.string("ForceKeyFrame");
+  const int key = p.string("EncoderForceKeyframe");
   const int value = wrongType ? p.integer(force) : p.boolean(force);
   parameter(b, cc(",fpr"), cc("=pls"), plistBytes(p, p.dict(&key, &value, 1)));
 }
@@ -1611,6 +1615,225 @@ void oddSize() {
   paddedSource = nullptr;
 }
 
+// ------------------------------------------------------------------ macOS's low-latency rate control (vt_enc_host.cpp and
+// vt_enc_host_session.cpp of UPSTREAM-low-latency-0102)
+using Pictures = std::vector<std::pair<int64_t, int64_t>>;   // number, type: 0 no reference, 1 short-term, 2 long-term
+
+// The pictures a sample says the encoder holds. The guest refuses a sample with an empty dictionary.
+Pictures reportedPictures(const Bytes &bytes)
+{
+  const auto entry = [](Atom dictionary, const char *name) {
+    Atom value;
+    assert(vtcontract::dictionaryEntry(dictionary.body, dictionary.size, UINT16_MAX, name, value) && value.size);
+    return value;
+  };
+  const auto number = [&](Atom dictionary, const char *name) {
+    const auto value = entry(dictionary, name);
+    assert(value.type == cc("nmbv"));
+    const e2host::PlistView p({value.body, value.size});
+    return int64_t(*p.integer(p.top));
+  };
+  const auto attachments = child(child(child(child({0, bytes.data(), uint32_t(bytes.size())}, cc("sbuf")), cc("sary")), cc("aray")), cc("dict"));
+  Atom held;
+  if (!vtcontract::dictionaryEntry(attachments.body, attachments.size, UINT16_MAX, "DecodedPictureBuffer", held)) return {};
+  const auto list = entry(held, "DPBReferenceFrames");
+  assert(held.type == cc("dict") && list.type == cc("aray"));
+  Pictures out;
+  for (uint32_t at = 0; at < list.size;) {
+    const uint32_t n = be32(list.body + at);
+    assert(n > 8 && n <= list.size - at && be32(list.body + at + 4) == cc("dict"));
+    const Atom picture{cc("dict"), list.body + at + 8, n - 8};
+    out.push_back({number(picture, "FrameNumber"), number(picture, "ReferenceType")});
+    for (const char *name : {"SWRCMetaData", "OriginalBuffer", "RVRABuffer"}) assert(entry(picture, name).type == cc("dict"));
+    at += n;
+  }
+  assert(number(held, "NumberOfReferenceFrames") == int64_t(out.size()) - 1);   // the reader takes one picture more than this
+  return out;
+}
+
+struct PictureSet { int64_t index = -1; std::vector<int> back; };   // one of the sequence, or how far back each picture is
+Bytes frameOptionList(std::initializer_list<std::pair<const char *, int64_t>> set, std::initializer_list<int64_t> refs,
+                      const PictureSet &held = {})
+{
+  Plist p;
+  int k[12], v[12], l0[6];
+  unsigned n = 0, r = 0;
+  for (const auto &[name, value] : set) {
+    k[n] = p.string(name);
+    const bool flag = !strcmp(name, "AttachDPB") || !strcmp(name, "RequestNonReferenceFrame") || !strcmp(name, "MarkCurrentFrameAsLTR");
+    v[n++] = flag ? p.boolean(value) : p.integer(value);
+  }
+  const int reference = p.string("ReferenceFrameNumDriver");
+  for (const int64_t ref : refs) { const int value = p.integer(ref); l0[r++] = p.dict(&reference, &value, 1); }
+  if (r) { k[n] = p.string("ReferenceL0"); v[n++] = p.array(l0, r); }
+  if (held.index >= 0) {
+    const int sk[] = {p.string("ShortTermRefPicSetIdx"), p.string("ShortTermRefPicSetSPSFlag")};
+    const int sv[] = {p.integer(held.index), p.boolean(true)};
+    k[n] = p.string("RPSInfo"); v[n++] = p.dict(sk, sv, 2);
+  } else if (!held.back.empty()) {
+    int deltas[16], at = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+      deltas[i] = p.integer(i < held.back.size() ? held.back[i] - at - 1 : 0);
+      if (i < held.back.size()) at = held.back[i];
+    }
+    const int sk[] = {p.string("DeltaPOCS0Minus1"), p.string("NumNegativePics"), p.string("UsedByCurrPicS0Flag")};
+    const int sv[] = {p.array(deltas, 16), p.integer(int64_t(held.back.size())), p.integer(1)};
+    const int name = p.string("RPSData"), data = p.dict(sk, sv, 3);
+    k[n] = p.string("RPSInfo"); v[n++] = p.dict(&name, &data, 1);
+  }
+  return plistBytes(p, p.dict(k, v, n));
+}
+
+void referencePictures()
+{
+  using namespace vtencode;
+  const auto options = [](std::initializer_list<std::pair<const char *, int64_t>> set, std::initializer_list<int64_t> refs,
+                          const PictureSet &held = {}) {
+    const auto bytes = frameOptionList(set, refs, held);
+    FrameOptions o;
+    assert(!o.parse({cc("=pls"), bytes.data(), uint32_t(bytes.size())}));
+    return o;
+  };
+  const auto listed = [](const PictureReport &report) {
+    Pictures out;
+    for (uint32_t i = 0; i < report.count; ++i)
+      out.push_back({report.picture[i].number, report.picture[i].longTerm ? 2 : report.picture[i].reference ? 1 : 0});
+    return out;
+  };
+  const std::pair<const char *, int64_t> idr{"UserFrameType", 3}, p{"UserFrameType", 1}, longTerm{"MarkCurrentFrameAsLTR", 1};
+  {
+    ReferencePictures pictures;
+    PictureReport report;
+    enc::FrameControl f;
+    const auto code = [&](const FrameOptions &o) { f = {}; assert(pictures.code(o, 2, f, report)); return f; };
+    auto o = options({idr, {"SliceQP", 28}, {"AttachDPB", 1}}, {});
+    assert(o.key && o.qp == 28 && o.reportPictures);
+    code(o);
+    assert((listed(report) == Pictures{{0, 1}}));
+    o = options({p}, {0});
+    assert(!o.key);
+    code(o);
+    assert((listed(report) == Pictures{{1, 1}, {0, 1}}));
+    // A picture that is no reference, or of the upper layer, leaves the one before it usable.
+    code(options({p, {"RequestNonReferenceFrame", 1}, {"TemporalID", 1}}, {1}));
+    assert((listed(report) == Pictures{{2, 0}, {1, 1}, {0, 1}}));
+    assert(!pictures.code(options({p}, {2}), 2, f, report));
+    code(options({p, {"TemporalID", 1}}, {1}));
+    assert((listed(report) == Pictures{{3, 1}, {1, 1}, {0, 1}}));
+    assert(!pictures.code(options({p}, {3}), 2, f, report) && !pictures.code(options({p}, {-1}), 2, f, report));
+    code(options({idr}, {}));
+    assert((listed(report) == Pictures{{4, 1}}));
+    // Long-term pictures: marked, predicted from after the last picture was lost, replaced by number.
+    assert(code(options({p, longTerm}, {4})).markLtr == 0);
+    assert((listed(report) == Pictures{{5, 2}, {4, 1}}));
+    assert(code(options({p, longTerm}, {5})).markLtr == 1);
+    assert((listed(report) == Pictures{{6, 2}, {5, 2}, {4, 1}}));
+    code(options({p}, {5}));
+    assert(f.useLtr == 1 && f.markLtr == -1);
+    assert((listed(report) == Pictures{{7, 1}, {6, 2}, {5, 2}, {4, 1}}));
+    code(options({p, longTerm, {"FrameNumForLTRToReplace", 5}}, {7}));
+    assert(!f.useLtr && f.markLtr == 0);
+    assert((listed(report) == Pictures{{8, 2}, {6, 2}, {7, 1}, {4, 1}}));
+    // More of them than slots: each stays listed until it is replaced, the newest two are held.
+    assert(code(options({p, longTerm}, {8})).markLtr == 1);
+    assert((listed(report) == Pictures{{9, 2}, {8, 2}, {6, 2}, {7, 1}, {4, 1}}));
+    code(options({p}, {9}));
+    assert(!pictures.code(options({p}, {6}), 2, f, report));
+    assert(code(options({p}, {8})).useLtr == 1 && code(options({p}, {9})).useLtr == 2);
+    // A long-term key frame, and a session without long-term slots.
+    assert(code(options({idr, longTerm}, {})).markLtr == 0 && (listed(report) == Pictures{{13, 2}}));
+    code(options({p}, {13}));
+    assert(code(options({p}, {13})).useLtr == 1);
+    assert(pictures.code(options({idr, longTerm}, {}), 0, f, report) && f.markLtr == -1 && (listed(report) == Pictures{{16, 2}}));
+    // The list never outgrows a picture buffer, and drops the oldest short-term picture first.
+    for (int i = 0; i < 20; ++i) code(options({p}, {}));
+    const auto full = listed(report);
+    assert(full.size() == 16 && full[0] == std::pair(int64_t(36), int64_t(1)) && full[1] == std::pair(int64_t(16), int64_t(2)) &&
+           full.back().first == 22);
+    // More references than a list holds are passed over.
+    assert(options({p}, {1, 2, 3, 4, 5}).referenceCount == 4);
+  }
+  // HEVC: the list is what the reference picture set of the frame names, however old, and nothing else.
+  ReferencePictures pictures;
+  PictureReport report;
+  enc::FrameControl f;
+  const auto code = [&](int64_t order, std::initializer_list<int64_t> refs, const PictureSet &held, int64_t layer = 0) {
+    const auto o = options({{"UserFrameType", order ? 1 : 3}, {"POCLsb", order}, {"TemporalID", layer}}, refs, held);
+    assert(o.hasSet == (order != 0));
+    return pictures.code(o, 2, f, report);
+  };
+  assert(code(0, {}, {}));
+  for (int i = 1; i <= 5; ++i) assert(code(i, {i - 1}, {i - 1, {}}));
+  assert((listed(report) == Pictures{{5, 1}, {4, 1}, {3, 1}, {2, 1}, {1, 1}, {0, 1}}));
+  for (int i = 6; i <= 40; ++i) assert(code(i, {i - 1}, {-1, {1, 2, 3, 4, i}}));
+  assert((listed(report) == Pictures{{40, 1}, {39, 1}, {38, 1}, {37, 1}, {36, 1}, {0, 1}}));
+  assert(!code(41, {0}, {-1, {1, 41}}));   // listed for the rate control, but not held to predict from
+  assert(code(41, {40}, {1, {}}) && (listed(report) == Pictures{{41, 1}, {40, 1}, {39, 1}}));
+  assert(!options({}, {}, {16, {}}).hasSet && !options({}, {}).hasSet);
+}
+
+// The rate control's whole session: it turns the encoder's own off, chooses type, quantiser and references, waits for every
+// picture and wants the list of pictures with it. Once in each codec.
+void lowLatencySession()
+{
+  for (const bool hevc : {false, true}) {
+    iris.args = hevc ? HevcEnabled : Enabled;
+    Harness h;
+    h.create(hevc);
+    // VideoToolbox passes on only a property of the encoder's list.
+    assert(!h.send(h.request(cc("esup"))));
+    const auto supported = h.receive();
+    const std::string text(supported.begin(), supported.end());
+    for (const char *name : {"EnableUserRefForFacetime", "UseLongTermReference", "NumberOfTemporalLayers"})
+      assert(text.find(name) != std::string::npos);
+    const auto set = [&](const char *name, int64_t value, int status = 0) {
+      assert(!h.send(setValue(h, name, [&](Plist &p) { return strcmp(name, "NumberOfTemporalLayers") ? p.boolean(value) : p.integer(value); })));
+      h.expect(cc("eset"), status);
+    };
+    set("EnableUserRefForFacetime", 1);
+    set("UseLongTermReference", 1);
+    set("NumberOfTemporalLayers", 3, vtencode::Parameter);
+    if (hevc) {
+      assert(!h.send(setValue(h, "ProfileLevel", [](Plist &p) { return p.string("HEVC_Main_6_2"); })));
+      h.expect(cc("eset"), 0);
+    }
+    unsigned frame = 0;
+    const auto send = [&](const Bytes &options) {
+      auto b = h.frame(Time{int64_t(frame) * 1001, 30000, 1, 0}, SessionID, Token + frame);
+      parameter(b, cc(",fpr"), cc("=pls"), options);
+      assert(!h.send(b, SurfaceID));
+    };
+    const auto coded = [&](const Bytes &options) {
+      send(options);
+      h.expect(cc("efrm"), 0);
+      const auto [id, sample] = h.emission(0, !frame, Token + frame);
+      assert(!h.ack(id));
+      ++frame;
+      return reportedPictures(sample);
+    };
+    iris.lastControls.clear();
+    const std::pair<const char *, int64_t> idr{"UserFrameType", 3}, p{"UserFrameType", 1}, attach{"AttachDPB", 1};
+    assert((coded(frameOptionList({idr, attach, {"SliceQP", 30}}, {})) == Pictures{{0, 1}}));
+    const auto &settings = iris.preparedSettings;
+    assert(settings.rc == enc::RcOff && settings.gop == enc::kClientGop && settings.ltrCount == 2 && !settings.layers);
+    assert(iris.preparedGeometry.stage == enc::Stage1 && (!hevc || settings.level == 12));
+    assert((coded(frameOptionList({p, attach, {"SliceQP", 31}, {"MarkCurrentFrameAsLTR", 1}}, {0})) == Pictures{{1, 2}, {0, 1}}));
+    assert(coded(frameOptionList({p, {"SliceQP", 32}}, {1})).empty());   // a list only where one is asked for
+    send(frameOptionList({p, attach}, {0}));                             // frame 0 is gone after frame 1
+    h.expect(cc("efrm"), vtencode::Parameter);
+    assert((coded(frameOptionList({p, attach}, {1})) == Pictures{{3, 1}, {1, 2}, {2, 1}, {0, 1}}));
+    const auto &c = iris.lastControls;
+    assert(c.size() == 4 && c[0].key && !c[1].key && !c[2].key && c[0].qp == 30 && c[1].qp == 31 && c[2].qp == 32);
+    assert(c[0].markLtr == -1 && c[1].markLtr == 0 && !c[2].useLtr && c[3].useLtr == 1);
+    // The rate control's own hints go on changing. The stream is not started again for them.
+    assert(!h.send(setNumber(h, "AverageBitRate", 1500000)));
+    h.expect(cc("eset"), 0);
+    set("UseLongTermReference", 0, vtencode::ReadOnly);
+    h.destroySession();
+    h.waitWorker();
+  }
+}
+
 void directIOSurfaceInput() {
   const bool wide = iris.wideAvc;
   iris.wideAvc = true;
@@ -1828,7 +2051,7 @@ void frameAttachmentAtoms()
     bad = h.frame(Pts, SessionID, Token, kGuest);
     {
       Plist p;
-      const int keys[] = {p.string("ForceKeyFrame"), p.string("ForceKeyFrame")};
+      const int keys[] = {p.string("EncoderForceKeyframe"), p.string("EncoderForceKeyframe")};
       const int values[] = {p.boolean(true), p.boolean(false)};
       parameter(bad, cc(",fpr"), cc("=pls"), plistBytes(p, p.dict(keys, values, 2)));
     }
@@ -1847,7 +2070,7 @@ void frameAttachmentAtoms()
       auto b = h.frame(Pts, SessionID, Token, atoms);
       if (!atoms) extra(b, cc(",pat"), cc("=dat"), 132);
       Plist options;
-      const int keys[] = {options.string("NewFrameHint"), options.string("ForceKeyFrame")};
+      const int keys[] = {options.string("NewFrameHint"), options.string("EncoderForceKeyframe")};
       const int values[] = {options.integer(42), options.boolean(true)};
       parameter(b, cc(",fpr"), cc("=pls"), plistBytes(options, options.dict(keys, values, force ? 2 : 1)));
       if (force) {
@@ -2261,6 +2484,8 @@ int main(int argc, char **argv)
   paddedIOSurfaceInput();
   directIOSurfaceInput();
   oddSize();
+  referencePictures();
+  lowLatencySession();
   planarFullRangeInput();
   ownedSourceInput();
   probePressure(false);

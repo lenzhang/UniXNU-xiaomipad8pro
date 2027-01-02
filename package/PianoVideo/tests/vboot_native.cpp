@@ -233,7 +233,8 @@ void suspendEncode()
   CHECK(tx && w.core.routed.bank && w.core.pixelRouted.bank);
   Source source(tx->g.rawBytes);
   enc::DirectInput *input = &source;
-  CHECK(!piano_video_native_encoder_submit_direct(old.sid, &input, tx->g.rawBytes, 7, false) && !input);
+  const enc::FrameControl plainFrame;
+  CHECK(!piano_video_native_encoder_submit_direct(old.sid, &input, tx->g.rawBytes, 7, &plainFrame) && !input);
   {
     NativeOp op;
     w.hw.fw.pcReady = true;

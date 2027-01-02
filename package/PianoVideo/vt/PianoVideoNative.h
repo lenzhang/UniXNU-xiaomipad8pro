@@ -11,7 +11,7 @@
 #include "../VideoStreamState.h"
 #include "../VideoDirectMode.h"
 class IOMemoryDescriptor;
-namespace pianovideo { namespace codec { struct Config; } namespace enc { struct Settings; struct DirectInput; } namespace native {
+namespace pianovideo { namespace codec { struct Config; } namespace enc { struct Settings; struct DirectInput; struct FrameControl; } namespace native {
 // A placement or aggregate budget refusal before starting any firmware session.
 constexpr int AdmissionCapacity = 2;
 struct Layout {
@@ -96,11 +96,12 @@ bool piano_video_native_encoder_direct_enabled(void);
 int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *session);
 // The dimensions are esta's; the kernel re-closes the geometry and its arena envelope.
 int piano_video_native_encoder_prepare(uint32_t session, const pianovideo::enc::Settings *settings, uint32_t width, uint32_t height);
-int piano_video_native_encoder_submit(uint32_t session, const uint8_t *raw, uint32_t size, uint64_t timestamp, bool forceKeyFrame);
+int piano_video_native_encoder_submit(uint32_t session, const uint8_t *raw, uint32_t size, uint64_t timestamp,
+                                      const pianovideo::enc::FrameControl *frame);
 // Same backpressure as submit. kCopyRawInput leaves the source with the caller for staging.
 // A null pointer on return transfers the pin to the RAW slot, including on an unconfirmed install.
 int piano_video_native_encoder_submit_direct(uint32_t session, pianovideo::enc::DirectInput **input,
-                                             uint32_t size, uint64_t timestamp, bool forceKeyFrame);
+                                             uint32_t size, uint64_t timestamp, const pianovideo::enc::FrameControl *frame);
 // Change a running stream's rate, CBR peak (0 otherwise) and key frame distance before its next picture. Not while it drains.
 int piano_video_native_encoder_retune(uint32_t session, uint32_t bitrate, uint32_t peak, uint32_t gop);
 int piano_video_native_encoder_poll(uint32_t session);

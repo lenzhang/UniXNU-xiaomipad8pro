@@ -2049,7 +2049,8 @@ extern "C" int piano_video_native_encoder_prepare(uint32_t sid, const enc::Setti
   if (!narrow && !(settings->codec == enc::CodecEncodeHevc ? piano_video_native_wide_hevc() : piano_video_native_wide_avc()))
     return kErrArgument;
   enc::Geometry geometry;
-  if (!geometry.configure(width, height, settings->codec, settings->rc, settings->tenBit, settings->fastCq)) return kErrArgument;
+  if (!geometry.configure(width, height, settings->codec, settings->rc, settings->tenBit, settings->fastCq,
+                          settings->refs())) return kErrArgument;
   if (const int rc = prepareEncoderArena(unsigned(index), sid, *settings, geometry)) return rc;
   const int rc = slot.owner->tx.startSession();
   if (!rc) {
@@ -2066,22 +2067,23 @@ EncoderTransaction *nativeEncoder(uint32_t sid)
   return owner && !gBringup.coreFault && !owner->tx.coreGone() ? &owner->tx : nullptr;
 }
 
-extern "C" int piano_video_native_encoder_submit(uint32_t sid, const uint8_t *raw, uint32_t size, uint64_t timestamp, bool forceKeyFrame)
+extern "C" int piano_video_native_encoder_submit(uint32_t sid, const uint8_t *raw, uint32_t size, uint64_t timestamp,
+                                                 const enc::FrameControl *frame)
 {
   NativeOp op;
   EncoderTransaction *tx = nativeEncoder(sid);
   if (!tx) return kErrArgument;
-  const int rc = tx->submitStream(raw, size, timestamp, forceKeyFrame);
+  const int rc = tx->submitStream(raw, size, timestamp, *frame);
   if (!rc) videoBurstSubmit(unsigned(gNative.find(sid, stream::Kind::Encode)), codec::macroblocks(tx->g.codedWidth, tx->g.codedHeight));
   return rc;
 }
 extern "C" int piano_video_native_encoder_submit_direct(uint32_t sid, enc::DirectInput **input, uint32_t size,
-                                                        uint64_t timestamp, bool forceKeyFrame)
+                                                        uint64_t timestamp, const enc::FrameControl *frame)
 {
   NativeOp op;
   auto *tx = nativeEncoder(sid);
   if (!tx) return kErrArgument;
-  const int rc = tx->submitStream(nullptr, size, timestamp, forceKeyFrame, input);
+  const int rc = tx->submitStream(nullptr, size, timestamp, *frame, input);
   if (!rc) videoBurstSubmit(unsigned(gNative.find(sid, stream::Kind::Encode)), codec::macroblocks(tx->g.codedWidth, tx->g.codedHeight));
   return rc;
 }

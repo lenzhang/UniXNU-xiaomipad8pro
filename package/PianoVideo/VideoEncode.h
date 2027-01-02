@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Leo Zhang.
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
 // SM8750 encoder geometry and properties adapted from VideoEncGeometry.h and VideoEncSession.h (UPSTREAM-full-session-1227).
+// Client rate control: Copyright (c) 2026 yzddmr6 and contributors (UPSTREAM-low-latency-0102).
 // PianoVideo E1 (piano-video-enc=1) and the VT encoder: the portable half of one bounded native H.264/HEVC encode session on
 // Iris (VPU35, HFI gen2). Portable (host tests in tests/enc_host.cpp and tests/enc_hevc_host.cpp).
 //
@@ -115,11 +116,13 @@ enum : uint32_t {
   PropRateControl = 0x0300012a, PropTimeDeltaBasedRateControl = 0x0300012b, PropIrRandomPeriod = 0x03000131,
   PropTotalBitrate = 0x0300013b, PropRequestSyncFrame = 0x03000145, PropMaxGopFrames = 0x03000146, PropMaxBFrames = 0x03000147,
   PropQualityMode = 0x03000148, PropSeqHeaderMode = 0x03000149, PropFlip = 0x0300014c, PropColorInfo = 0x03000155,
+  PropFrameQp = 0x0300012e, PropLtrCount = 0x03000134, PropLtrMark = 0x03000135, PropLtrUse = 0x03000136,
+  PropLayerType = 0x03000138, PropLayerCount = 0x03000139,
   PropPictureType = 0x03000162, PropPeakBitrate = 0x0300017c, PropRawResolution = 0x03000178, PropComvCount = 0x03000193,
 };
 enum : uint32_t { PayloadU32 = 1, PayloadStructure = 5, PayloadQ16 = 8, PayloadEnum = 9, Payload32Packed = 10, Payload64Packed = 13 };
 enum : uint32_t { PortNone = 0, PortBitstream = 1, PortRaw = 2 };
-enum : uint32_t { CodecEncodeAvc = 2, CodecEncodeHevc = 4, HeaderJoined = 2, SyncWithoutHeader = 1 };
+enum : uint32_t { CodecEncodeAvc = 2, CodecEncodeHevc = 4, HeaderJoined = 2, SyncWithoutHeader = 1, HierPSlidingWindow = 1 };
 // HFI_RATE_CONTROL (iris_hfi_gen2_defines.h:69-74) and the work stages (iris_ctrls.c iris_set_stage: encoder CBR -> stage 1).
 enum : uint32_t { RcVbrCfr = 0, RcCbrCfr = 1, RcCq = 2, RcOff = 3, RcCbrVfr = 4, RcLossless = 5, Stage1 = 1, Stage2 = 2 };
 // HFI_COLOR_FMT (iris_hfi_gen2_defines.h:192-195); BIT_DEPTH (iris_platform_common.h REGISTER_BIT_DEPTH).
@@ -148,11 +151,12 @@ constexpr uint32_t maxHfiBitrate(uint32_t codec, uint32_t profile)
   return codec == CodecEncodeHevc ? kHevcMaxBitrateHardware
                                   : entropyCabac(codec, profile) ? kAvcMaxBitrateCabac : kAvcMaxBitrateCavlc;
 }
+// A client that brings its own rate control (RcOff: macOS's low-latency one, VideoProcessing) waits for every picture, as with CBR.
 // Keep VBR on stage 2 even for a real-time stream. Wide CQ doubles the BIN
 // estimate and needs the single group, as in SM8750 EncSettings::toHfiParams.
 constexpr uint32_t stageFor(uint32_t rc, uint32_t w = 0, uint32_t h = 0, bool fastCq = false)
 {
-  return rc == RcCbrCfr || (rc == RcCq && (fastCq || uint64_t(w) * h > 1920ull * 1080)) ? Stage1 : Stage2;
+  return rc == RcCbrCfr || rc == RcOff || (rc == RcCq && (fastCq || uint64_t(w) * h > 1920ull * 1080)) ? Stage1 : Stage2;
 }
 constexpr uint32_t HostMaxCount = 64, ComvCount = 4;   // BUFFER_HOST_MAX_COUNT and the COMV count the session sends
 // HFI encoder buffer types (DPB is the SCRATCH_2 reconstruction allocation).
@@ -343,7 +347,7 @@ struct Geometry {
   bool tenBit = false;
   Internal internal = {};
   constexpr bool configure(uint32_t w, uint32_t h, uint32_t codec = CodecEncodeAvc, uint32_t rc = RcVbrCfr, bool ten = false,
-                           bool fastCq = false)
+                           bool fastCq = false, uint32_t refs = kRefs)
   {
     *this = Geometry{};
     // The hardware envelope itself (the vendor XML minimums, the per-session MBpf ceiling): outside it no
@@ -380,11 +384,11 @@ struct Geometry {
     bitstreamBytes = align(bits, 4096);
     const uint32_t hevc = codec == CodecEncodeHevc;
     internal.bin = binSize(codedWidth, codedHeight, rc, stage, lcu);
-    internal.comv = comvSize(codedWidth, codedHeight, lcu, hevc);
+    internal.comv = comvSize(codedWidth, codedHeight, lcu, hevc, refs);
     internal.nonComv = nonComvSize(codedWidth, codedHeight, lcu, hevc);
     if (hevc && ten) internal.nonComv += 8192;  // HDR10_LUT_TBL_SIZE (2 x 1024 x 4)
     internal.line = lineSize(codedWidth, codedHeight, lcu, hevc, ten);
-    internal.dpb = reconSize(codedWidth, codedHeight, ten);
+    internal.dpb = reconSize(codedWidth, codedHeight, ten, refs);
     internal.vpss = vpssSize(pixelStride(), scanlines, codedWidth, codedHeight, ten);
     return true;
   }
@@ -413,16 +417,33 @@ struct Settings {
   unsigned frames = 10;
   uint32_t codec = CodecEncodeAvc;
   bool tenBit = false, fullRange = false, fastCq = false;
+  uint32_t ltrCount = 0, layers = 0;   // RcOff: long-term pictures the client may mark; temporal layers, 0 = none
+  constexpr uint32_t refs() const { return kRefs + ltrCount; }
 };
+constexpr uint32_t kMaxLtr = 2, kMaxLayers = 2;   // Linux iris_platform_common.h MAX_LTR_FRAME_COUNT_GEN2; hier-P layers used here
+constexpr uint32_t kClientGop = INT32_MAX;        // the client asks for each key frame itself (Linux GOP_SIZE maximum)
 
-// The native session's envelope: fps 1..120, RC VBR/CBR/CQ (OFF refused), the profile/level/entropy tables, bitrate at the
+// What one picture changes. The firmware applies a property on the RAW port to the next input buffer.
+struct FrameControl {
+  bool key = false;
+  uint32_t qp = 0;        // RcOff: 1..63, 0 = as before
+  int32_t markLtr = -1;   // the long-term slot this picture goes into
+  uint32_t useLtr = 0;    // a mask of the long-term slots to predict from, 0 = the last picture
+  uint32_t layers = 0;
+};
+constexpr uint32_t kDefaultQp = 20;   // Linux iris_platform_common.h DEFAULT_QP
+// One quantiser for I, P and B pictures, all three enabled (Linux iris_ctrls.c iris_set_frame_qp).
+constexpr uint32_t packedQp(uint32_t qp) { return qp | qp << 8 | qp << 16 | 7u << 24; }
+
+// The native session's envelope: fps 1..120, RC VBR/CBR/CQ (OFF: only for a client that decides every picture, key frames too), the profile/level/entropy tables, bitrate at the
 // entropy clamp, CQ quality 0..100, CBR peak >= target (the setter clamps up). B-frames stay 0 (a documented refusal).
 constexpr bool admitted(const Settings &c)
 {
   if (c.fps < kMinFps || c.fps > kMaxFps || c.bitrate < kMinBitrate || c.bitrate > maxHfiBitrate(c.codec, c.profile) ||
-      c.gop < 1 || c.gop > kMaxGop || c.frames < 2 || c.frames > kMaxFrames)
+      c.gop < 1 || (c.gop > kMaxGop && c.rc != RcOff) || c.frames < 2 || c.frames > kMaxFrames)
     return false;
-  if (c.rc != RcVbrCfr && c.rc != RcCbrCfr && c.rc != RcCq) return false;
+  if (c.rc == RcOff ? c.gop != 1 && c.gop != kClientGop : c.rc != RcVbrCfr && c.rc != RcCbrCfr && c.rc != RcCq) return false;
+  if (c.ltrCount > kMaxLtr || c.layers > kMaxLayers || (c.rc != RcOff && (c.ltrCount || c.layers))) return false;
   if (c.rc == RcCq && c.quality > kMaxQuality) return false;
   if (c.rc == RcCbrCfr && c.peak && c.peak < c.bitrate) return false;
   if (!admittedProfile(c.codec, c.profile, c.tenBit) || !admittedLevel(c.codec, c.level)) return false;
@@ -469,7 +490,7 @@ inline Script outputConfig(const Geometry &g, const Settings &c)
 }
 // iris_set_properties' encoder capability loop (cap enum order; each distinct property once, with the port its flags select:
 // INPUT_PORT first, then OUTPUT_PORT, else none). Setters that send nothing with these values are left out (min/max/frame QP
-// without a client value under VBR/CQ, rotation 0, LTR count 0, layers off).
+// without a client value under VBR/CQ, rotation 0, LTR count 0, layers off). The client's own rate control: VideoEncSession.h's.
 inline Script capabilities(const Settings &c, const Geometry &g)
 {
   Script s;
@@ -485,6 +506,12 @@ inline Script capabilities(const Settings &c, const Geometry &g)
   s.add(PropRateControl, PortBitstream, PayloadEnum, c.rc);
   if (c.rc == RcCbrCfr) s.add(PropPeakBitrate, PortRaw, PayloadU32, c.peak > c.bitrate ? c.peak : c.bitrate);
   if (c.rc == RcCq) s.add(PropQualityMode, PortBitstream, PayloadU32, c.quality);
+  if (c.rc == RcOff) s.add(PropFrameQp, PortBitstream, Payload32Packed, packedQp(kDefaultQp));
+  if (c.ltrCount) s.add(PropLtrCount, PortBitstream, PayloadU32, c.ltrCount);
+  if (c.layers) {
+    s.add(PropLayerType, PortBitstream, PayloadEnum, HierPSlidingWindow);
+    s.add(PropLayerCount, PortBitstream, PayloadU32, c.layers);
+  }
   s.add(PropMaxGopFrames, PortRaw, PayloadU32, c.gop);
   if (c.codec == CodecEncodeAvc) s.add(PropCabac, PortBitstream, PayloadU32, entropyCabac(c.codec, c.profile) ? 1 : 0);
   // All boundaries, alpha (AVC) or tc (HEVC) and beta zero with +6 bias.

@@ -171,6 +171,18 @@ void cropping()
     assert(!accepted(width, height, sps1400, sizeof sps1400));
 }
 
+// Two temporal layers: a prefix NAL (type 14) before each slice says which one it is in. avc1 has no place for it.
+void temporalLayerPrefix()
+{
+  const uint8_t prefix[] = {0x6e, 0xc0, 0x80, 0x07};
+  const auto plain = annex({sps, pps, idr0}), layered = annex({sps, pps, prefix, idr0});
+  AvcFraming a, b;
+  Bytes one(plain.size() + 64), two(layered.size() + 64);
+  const auto first = a.convert(plain.data(), plain.size(), one.data(), one.size());
+  const auto second = b.convert(layered.data(), layered.size(), two.data(), two.size());
+  assert(first.bytes && first.sync && second.sync && first.bytes == second.bytes && !memcmp(one.data(), two.data(), first.bytes));
+}
+
 void copyBiPlanar(uint32_t width, uint32_t height, bool uvFirst, bool tenBit = false)
 {
   Geometry g;
@@ -289,6 +301,7 @@ int main()
 {
   framing();
   cropping();
+  temporalLayerPrefix();
   bgraEdges();
   copyBiPlanar(1920, 1080, false);
   copyBiPlanar(320, 240, true);

@@ -347,6 +347,7 @@ public:
         if (reference || p[n - 1] != 0x80) return {};
         for (uint32_t i = 1; i < n - 1; ++i)
           if (p[i] != 0xff) return {};
+      } else if (type == 14) {   // a temporal layer's prefix (SVC): avc1 has no place for it, and its slice says all a decoder needs
       } else {
         if (type == 1 || type == 5) {
           const bool joined = incoming.spsBytes != 0;

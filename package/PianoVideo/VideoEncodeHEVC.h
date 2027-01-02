@@ -98,7 +98,8 @@ public:
       const auto *p = annexB + start;
       const uint32_t n = end - start;
       hevc::Nal h;
-      if (++count > MaxNals || !hevc::header(p, n, h) || h.temporalId || !hevc::ebsp(p, n)) return {};
+      if (++count > MaxNals || !hevc::header(p, n, h) || (h.temporalId && h.type >= 32 && h.type <= 34) ||
+          !hevc::ebsp(p, n)) return {};   // hevc::slice holds a picture's layer against the SPS
       const Nal nal{start, n, uint8_t(h.type)};
       if (h.type >= 32 && h.type <= 34) {
         if (picture || h.type != 32 + setCount || n > hevc::MaxParameter) return {};
@@ -114,7 +115,7 @@ public:
           if ((h.type == 40) != picture || !hevc::sei(p, n)) return {};
           suffix |= h.type == 40;
         } else {
-          if (suffix || (h.type > 1 && h.type != 19 && h.type != 20)) return {};
+          if (suffix || (h.type > 5 && h.type != 19 && h.type != 20)) return {};   // 2..5: TSA and STSA, of an upper layer
           picture = true;
         }
         kept[keptCount++] = nal;

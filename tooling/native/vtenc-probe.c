@@ -360,16 +360,21 @@ static int encode(int argc, char **argv)
   return pass ? 0 : 1;
 }
 
-// --asks: one session and one frame for every way an application asks (GitHub #65). Each row names the encoder a Mac answers with
+// --asks: one session of four frames, the third asked for as a key frame, for every way an application asks (GitHub #65). Only the
+// first and the third may be key frames: low latency's others name the pictures they predict from. Each row names the encoder a Mac answers with
 // (measured on an M5 Pro, macOS 27.2.1). Ours may carry VideoToolbox's "paravirtualized:" in front, and must be a hardware encoder
 // where the Mac's is one; a Mac calls its low latency encoder no hardware one, so that is only printed.
-typedef struct { int frames, error; CMVideoDimensions size; } Answer;
+typedef struct { int frames, keys, error; CMVideoDimensions size; } Answer;   // keys: one bit for each frame
+enum { AskFrames = 4, AskKeys = 1 << 0 | 1 << 2 };
 static void answered(void *ref, void *frame, OSStatus st, VTEncodeInfoFlags flags, CMSampleBufferRef sb)
 {
-  (void)frame; (void)flags;
+  (void)flags;
   Answer *a = ref;
   if (st || !sb) { a->error = st ? st : -1; return; }
   a->frames++;
+  CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false);
+  if (!att || !CFArrayGetCount(att) || CFDictionaryGetValue(CFArrayGetValueAtIndex(att, 0), kCMSampleAttachmentKey_NotSync) != kCFBooleanTrue)
+    a->keys |= 1 << (long)frame;
   a->size = CMVideoFormatDescriptionGetDimensions(CMSampleBufferGetFormatDescription(sb));
 }
 
@@ -389,24 +394,30 @@ static bool ask(const char *question, bool hevc, int w, int h, OSType fmt, CFStr
   if (!created) {
     CFTypeRef v = NULL;
     VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    set_num(s, kVTCompressionPropertyKey_AverageBitRate, 40e6, true);   // with too little, low latency leaves pictures out
     if (!VTSessionCopyProperty(s, kVTCompressionPropertyKey_EncoderID, NULL, &v)) text(v, id, sizeof id);
     if (v) CFRelease(v);
     v = NULL;
     VTSessionCopyProperty(s, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &v);
     hardware = v == kCFBooleanTrue;
     if (v) CFRelease(v);
-    CVPixelBufferRef frame = make_frame(w, h, fmt, 0);
-    submit = frame ? VTCompressionSessionEncodeFrame(s, frame, CMTimeMake(0, 60), kCMTimeInvalid, NULL, NULL, NULL) : -1;
+    const void *force[] = {kVTEncodeFrameOptionKey_ForceKeyFrame}, *yes[] = {kCFBooleanTrue};
+    CFDictionaryRef key = CFDictionaryCreate(NULL, force, yes, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (long i = 0; !submit && i < AskFrames; ++i) {
+      CVPixelBufferRef frame = make_frame(w, h, fmt, (int)i);
+      submit = frame ? VTCompressionSessionEncodeFrame(s, frame, CMTimeMake(i, 60), kCMTimeInvalid, i == 2 ? key : NULL, (void *)i, NULL) : -1;
+      if (frame) CVPixelBufferRelease(frame);
+    }
+    CFRelease(key);
     if (!submit) submit = VTCompressionSessionCompleteFrames(s, kCMTimeInvalid);
     VTCompressionSessionInvalidate(s);   // no callback after this: the answer is this function's
     CFRelease(s);
-    if (frame) CVPixelBufferRelease(frame);
   }
   const char *prefix = "paravirtualized:", *bare = strncmp(id, prefix, strlen(prefix)) ? id : id + strlen(prefix);
-  const bool good = !created && !submit && !a.error && a.frames == 1 && a.size.width == (w & ~1) && a.size.height == (h & ~1) &&
+  const bool good = !created && !submit && !a.error && a.frames == AskFrames && a.keys == AskKeys && a.size.width == (w & ~1) && a.size.height == (h & ~1) &&
                     !strcmp(bare, macId) && (hardware || !macHardware);
-  line("ask", "%s codec=%s %s: create=%d submit=%d frames=%d error=%d size=%dx%d hw=%d encoder=%s", good ? "ok  " : "FAIL", hevc ? "hevc" : "avc",
-       question, (int)created, (int)submit, a.frames, a.error, a.size.width, a.size.height, hardware, id);
+  line("ask", "%s codec=%s %s: create=%d submit=%d frames=%d keys=0x%x error=%d size=%dx%d hw=%d encoder=%s", good ? "ok  " : "FAIL", hevc ? "hevc" : "avc",
+       question, (int)created, (int)submit, a.frames, a.keys, a.error, a.size.width, a.size.height, hardware, id);
   return good;
 }
 

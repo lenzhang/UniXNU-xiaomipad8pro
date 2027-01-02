@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Leo Zhang.
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
 // Paired START and firmware diagnostics adapted from VideoEncSession.h (UPSTREAM-full-session-1227).
+// Client rate control: Copyright (c) 2026 yzddmr6 and contributors (UPSTREAM-low-latency-0102).
 // E1 and VT share one HFI state machine. Configure both ports and scratch before sending both STARTs.
 // Only a successful reply on each port gives the bitstream slots to Iris.
 // The Owner is the decoder's (session::SelfTest's duck type: hw, ops, plan, mem, ids, tx, rx, dma, rep, watchdog words,
@@ -546,7 +547,7 @@ public:
     if (streaming) deadline = UINT64_MAX; // VT owns per-request and progress deadlines.
     return 0;
   }
-  int submitStream(const uint8_t *raw, uint32_t size, uint64_t timestamp, bool forceKeyFrame = false,
+  int submitStream(const uint8_t *raw, uint32_t size, uint64_t timestamp, const FrameControl &frame = {},
                    DirectInput **direct = nullptr)
   {
     if (r.error) return r.error;
@@ -574,10 +575,17 @@ public:
       if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), size);
       else o.hw.barrier();
     }
-    // Arm the request only after claiming a RAW slot. Backpressure must not
-    // change firmware state or apply this request to another frame.
-    const uint32_t sync = SyncWithoutHeader;
-    if (forceKeyFrame && tx(PropRequestSyncFrame, 0, PortRaw, PayloadEnum, &sync, 1)) return r.error;
+    // Arm the requests only after claiming a RAW slot. Backpressure must not
+    // change firmware state or apply them to another frame.
+    const uint32_t sync = SyncWithoutHeader, qp = packedQp(frame.qp), mark = uint32_t(frame.markLtr);
+    if ((frame.key && tx(PropRequestSyncFrame, 0, PortRaw, PayloadEnum, &sync, 1)) ||
+        (frame.qp && set.rc == RcOff && tx(PropFrameQp, 0, PortRaw, Payload32Packed, &qp, 1))) return r.error;
+    if (frame.layers && frame.layers != set.layers) {
+      if (tx(PropLayerCount, 0, PortBitstream, PayloadU32, &frame.layers, 1)) return r.error;
+      set.layers = frame.layers;
+    }
+    if ((frame.markLtr >= 0 && tx(PropLtrMark, 0, PortRaw, PayloadU32, &mark, 1)) ||
+        (frame.useLtr && tx(PropLtrUse, 0, PortRaw, PayloadU32, &frame.useLtr, 1))) return r.error;
     const int rc = buffer(*slot, size, timestamp);
     if (!rc) ++r.etb;
     return rc;
@@ -593,7 +601,8 @@ public:
     next.gop = gop;
     if (!streaming || !outputStarted || drainSent || !admitted(next)) return kErrArgument;
     const uint32_t ceiling = next.peak > next.bitrate ? next.peak : next.bitrate;
-    if ((next.bitrate != set.bitrate && tx(PropTotalBitrate, 0, PortRaw, PayloadU32, &next.bitrate, 1)) ||
+    // With rate control off the firmware has nothing to spend a rate on.
+    if ((next.bitrate != set.bitrate && next.rc != RcOff && tx(PropTotalBitrate, 0, PortRaw, PayloadU32, &next.bitrate, 1)) ||
         (next.rc == RcCbrCfr && (next.bitrate != set.bitrate || next.peak != set.peak) &&
          tx(PropPeakBitrate, 0, PortRaw, PayloadU32, &ceiling, 1)) ||
         (next.gop != set.gop && tx(PropMaxGopFrames, 0, PortRaw, PayloadU32, &next.gop, 1))) return r.error;
