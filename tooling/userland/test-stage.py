@@ -2040,6 +2040,10 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-pen-agent', '/usr/local/bin/piano-pen', '/usr/local/bin/piano-pen-pair',
                               '/usr/local/libexec/piano-thermald', '/usr/local/libexec/piano-panel-rate', '/usr/local/bin/boot-switch',
                               '/usr/local/libexec/piano-update/piano-esp-fat', '/usr/local/libexec/piano-biometrickitd',
+                              '/usr/local/libexec/piano-update/python/bin/python3',
+                              *(f'/usr/local/libexec/piano-update/python/lib/python3.14/lib-dynload/{name}.cpython-314-darwin.so' for name in
+                                ('_blake2 _lzma _posixsubprocess _random _scproxy _socket _struct _zstd binascii grp math pyexpat select '
+                                 'unicodedata zlib').split()),
                               '/usr/local/bin/piano-unlock-ctl', '/usr/local/libexec/piano-unlockd', '/usr/local/libexec/piano-unlock/piano-facecam',
                               '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock',
                               '/usr/local/libexec/piano-wallpaper-sync',
