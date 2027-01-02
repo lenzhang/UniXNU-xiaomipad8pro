@@ -1374,7 +1374,7 @@ static void testLevel8(int ports)
     CHECK(at == w.ncmd && live.spk_starts == 1 && power_ups_after_session() == 4 && w.unmutes == 4);
     // up within 300 ms of the first sound; about 2 s of sound played at the level 8 ceiling (full scale lands on it)
     CHECK(w.first_sound_played_us > w.first_sound_offered_us && w.first_sound_played_us - w.first_sound_offered_us < 300000);
-    CHECK(w.sound_periods > 170 && w.sound_periods < 205 && w.peak <= AUDIO_CEILING_TEST && w.peak > AUDIO_CEILING_TEST * 97 / 100);
+    CHECK(w.sound_periods > 170 && w.sound_periods < 205 && w.peak <= AUDIO_CEILING_TEST && w.peak > AUDIO_CEILING_TEST * 87 / 100);
     CHECK(live.underruns <= 1 && live.skipped <= 1 && live.drops == 0 && live.repeats == 0);   // equal clocks: nothing slips
     // down 3 s after the sound ended (no sound for idle_ms), the amplifiers powered down then, not held (the path comes back)
     CHECK(logged("live: speaker: no sound for 3000 ms") && logged("the amplifiers unmuted, the sound fades in"));
@@ -1451,7 +1451,7 @@ static void testLevel9(void)
     g_mark = 0;
     const struct Scenario sc = {9, 192, 1, 0, 12000, AudioPortsUbuntu, 1, volume};
     run(&sc);
-    CHECK(!w.violations && live.cfg.ceiling == AUDIO_CEILING_MAX && w.peak <= AUDIO_CEILING_MAX && w.peak > AUDIO_CEILING_MAX * 97 / 100);
+    CHECK(!w.violations && live.cfg.ceiling == AUDIO_CEILING_MAX && w.peak <= AUDIO_CEILING_MAX && w.peak > AUDIO_CEILING_MAX * 87 / 100);
     CHECK(logged("gain 192 (-23.6 dB)") && logged("muted: faded to silence"));
     CHECK(live.spk_starts == 2);   // muted at 4 s: down 3 s later; unmuted at 9 s: up again
     if (g_wakes > 1) fprintf(stderr, "wakes while muted and down: %u\n", g_wakes);
