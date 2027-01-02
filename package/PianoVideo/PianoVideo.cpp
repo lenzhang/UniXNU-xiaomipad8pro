@@ -275,14 +275,13 @@ bool scmReady()
   gScmReady = true;
   return true;
 }
-// One secure call with a line before it (and a moment for the console) and one after: a call that does not return leaves the first
+// One secure call with a line before it and one after: a call that does not return leaves the first
 // line last in the log. Ok means x0 == 0 and, for the calls that return a result, x1[31:0] == 0.
 template <typename F>
 int secure(const char *what, bool result, F call)
 {
   if (!scmReady()) return -1;
   if (frameLogging()) note("smc: %s: calling", what);
-  IOSleep(20);
   Sm8750SmcResult r = {};
   const uint64_t t0 = nowUs();
   const Sm8750ScmStatus status = call(&r);
