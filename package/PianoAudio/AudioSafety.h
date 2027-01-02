@@ -2,7 +2,7 @@
 /* The speaker-safety half of PianoAudio's output path (docs/drivers/audio.md 10.2): no speaker protection runs on piano, so every
  * period the kernel hands the DSP goes through this chain, below whatever the HAL does:
  *   stereo (or mono) S16 -> the four slots FL FR LS RS (top left, top right, bottom left, bottom right in landscape)
- *   -> DC blocker (one-pole high-pass, -3 dB near 38 Hz) -> digital gain (<= 0 dB) -> fade in/out -> clamp to +-ceiling
+ *   -> DC blocker (one-pole high-pass, -3 dB near 38 Hz) -> digital gain (<= 0 dB) -> peak limiter -> fade in/out -> clamp to +-ceiling
  * with the ceiling at most -1 dBFS (AUDIO_CEILING_MAX, compile time) and -20 dBFS (AUDIO_CEILING_TEST) until level 8; the test tone
  * (1 kHz, <= -20 dBFS, <= 3 s, 20 ms ramps); the stream guard (a 5 s watchdog for tests, a DSP error, a late period or an amplifier
  * status change stops the stream: zeros, graph stop, amplifiers powered down); and the PCM ring between the macOS engine and the DSP.
@@ -36,6 +36,21 @@ typedef struct {
 void audio_dc_init(AudioDcBlocker *d);
 void audio_dc_run(AudioDcBlocker *d, int16_t *frames, uint32_t count, unsigned channels);
 
+/* The peak limiter. The DC blocker turns a loud master's flat tops into peaks up to 4 dB above full scale; cut hard at the ceiling they
+ * crackle (W-599). The sound waits two blocks of 1 ms, so the gain is down before such a peak comes; it is the same for all four speakers,
+ * stays down for 25 ms (a period at 40 Hz) after the last one and comes back with 64 ms. Sound that stays under the ceiling passes unchanged. */
+#define AUDIO_LIMIT_FRAMES 48u
+#define AUDIO_LIMIT_ONE (INT64_C(1) << 30)
+#define AUDIO_LIMIT_HOLD 25u             /* blocks */
+#define AUDIO_LIMIT_RELEASE 6            /* 1/64 of the way back per block */
+typedef struct {
+    int32_t wait[2 * AUDIO_LIMIT_FRAMES][AUDIO_MAX_CHANNELS];
+    uint32_t at, hold;
+    int64_t peak;                        /* of the block coming in */
+    int64_t need;                        /* the most gain the block before it can have */
+    int64_t from, to;                    /* the gain of the block going out: a straight line */
+} AudioLimiter;
+
 enum {AudioFadeSteady = 0, AudioFadeIn = 1, AudioFadeOut = -1};
 typedef struct {
     unsigned channels;
@@ -44,7 +59,9 @@ typedef struct {
     int32_t ceiling;                     /* |sample| <= ceiling <= AUDIO_CEILING_MAX */
     uint32_t fade_frames, fade_pos;      /* fade length; position 0 (silent) .. fade_frames (full) */
     int fade;                            /* AudioFadeIn, AudioFadeOut or steady */
-    uint32_t clamped;                    /* samples the clamp changed */
+    AudioLimiter limit;
+    uint32_t limited_ms, limited_most;   /* blocks played with a lower gain; the most it took away, in 1/1000 */
+    uint32_t clamped;                    /* samples the clamp changed: none while the limiter works */
 } AudioChain;
 /* Starts silent and fading in (start muted), at the test ceiling and unity digital gain. 0, or -1 for a bad channel count. */
 int audio_chain_init(AudioChain *c, unsigned channels);

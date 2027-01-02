@@ -4586,7 +4586,7 @@ static void testDailySleepAndIdle(void)
     const struct Scenario sc = {10, 243, 1, 15000, 21500, AudioPortsUbuntu, 0, daily_sleep_idle};
     run(&sc);
     CHECK(daily_stage == 6 && !w.violations && !live.sleep_failed && !live.mip_fallbacks && !live.prot_fallbacks);
-    CHECK(live.peak <= AUDIO_CEILING_MAX && !live.chain.clamped && live.mic_starts == 2);
+    CHECK(live.peak <= AUDIO_CEILING_MAX && !live.sh->chain.clamped && live.mic_starts == 2);
     spk_reset();
 }
 

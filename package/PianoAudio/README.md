@@ -56,7 +56,7 @@ See [the driver guide](../../docs/drivers/audio.md) for hardware details, bring-
 | `AudioAmps.{h,c}` | the four amplifiers, each on its own: reset, the preset's verdict, the test gain, the way down, loss and recovery, the `machdep.piano_audio_amps` line |
 | `AudioPreset.{h,c}`, `FatVolume.{h,c}` | the preset read from the ESP (FatVolume: PianoPower's, copied) |
 | `AudioSha256.{h,c}` | the stock preset's published size and digest |
-| `AudioSafety.{h,c}` | the output chain (slots, DC blocker, gain <= 0 dB, fades, ceiling <= -1 dBFS), the test tone, the walk, the stream guard, the PCM ring |
+| `AudioSafety.{h,c}` | the output chain (slots, DC blocker, gain <= 0 dB, peak limiter, fades, ceiling <= -1 dBFS), the test tone, the walk, the stream guard, the PCM ring |
 | `AudioPins.h`, `AudioBoard.{h,cpp}` | the pin values (TDM, reset lines, the bus) and the LPASS loads; the kext's hardware for levels 4-6 |
 | `GeniI2c.h` | amplifier bus clocks, FIFO commands and ACK handling on hub SE0 |
 | `SmmuStream.h` | the SMMU bypass of a stream, copied from PianoDwc3 |

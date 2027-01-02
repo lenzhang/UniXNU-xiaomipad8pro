@@ -27,7 +27,7 @@ static void init(void)
     live.amps=&amps; live.sh=&shared; live.ledger=&events; live.cfg.level=9;
     live.ops.clock_us=clock_us; live.ops.dma=dma; live.ops.dma_bytes=sizeof dma;
     live.spk_mode=SpkQuiet;
-    CHECK(!audio_chain_init(&live.chain,4));
+    CHECK(!audio_chain_init(&shared.chain,4));
     for(unsigned n=0;n<AUDIO_LIVE_RING*2;++n) pcm[n]=(n&1)?-1000:1000;
     audio_live_running(&shared,1,0); shared.accepting=1;
     live.ledger_epoch=shared.epoch;
@@ -151,14 +151,15 @@ static void first_answers(void)
 static void play_text(void)
 {
     init();
-    live.dry=2; live.dry_ms=500; live.low=3; live.refill_gap_ms=57; live.faults[AudioGuardAmplifier]=1; live.clamped=10; live.chain.clamped=5;
+    live.dry=2; live.dry_ms=500; live.low=3; live.refill_gap_ms=57; live.faults[AudioGuardAmplifier]=1; live.clamped=10; shared.chain.clamped=5;
+    live.limited_ms=30; shared.chain.limited_ms=4; live.limited_most=210; shared.chain.limited_most=90;
     const PianoOutputCounts d={4,77,6,1,960,0};
     char b[640], small[40];
     const unsigned n=audio_live_play_text(&live,&d,1234,1500,b,sizeof b);
     CHECK(n==strlen(b) && n<400);
     CHECK(strstr(b,"speaker down quiet starts 0 ") && strstr(b,"; dsp-empty 2 ms-ago 1000 one-left 3 refill-gap-max-ms 57 "));
     CHECK(strstr(b,"; hal-late 4 frames 77; dsp-clock-gaps 6 lag-max-us 1234 catch-ups 1 frames 960; stops dsp 0 late 0 amplifier 1 quiet 0"));
-    CHECK(strstr(b,"; ceiling-cut 15 "));
+    CHECK(strstr(b,"; ceiling-cut 15 limited-ms 34 limited-most 210 peak "));
     CHECK(audio_live_play_text(&live,&d,0,0,small,sizeof small)==sizeof small-1);
 }
 int main(void) {boundaries(); replay(); stale(); first_answers(); play_text(); printf("PASS prime: %u checks\n",checks); return 0;}

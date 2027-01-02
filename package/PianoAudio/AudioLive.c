@@ -636,7 +636,8 @@ unsigned audio_live_play_text(const AudioLive *l, const PianoOutputCounts *devic
         {" catch-ups ", device->catch_ups}, {" frames ", device->passed_frames},
         {"; stops dsp ", l->faults[AudioGuardDsp]}, {" late ", l->faults[AudioGuardLate]},
         {" amplifier ", l->faults[AudioGuardAmplifier]}, {" quiet ", l->faults[AudioGuardQuiet]},
-        {"; ceiling-cut ", l->clamped + l->chain.clamped}, {" peak ", (uint32_t)l->peak},
+        {"; ceiling-cut ", l->clamped + l->sh->chain.clamped}, {" limited-ms ", l->limited_ms + l->sh->chain.limited_ms},
+        {" limited-most ", l->limited_most > l->sh->chain.limited_most ? l->limited_most : l->sh->chain.limited_most}, {" peak ", (uint32_t)l->peak},
         {" volume-q15 ", (uint32_t)__atomic_load_n(&l->sh->volume_q15, __ATOMIC_ACQUIRE)}, {" muted ", (uint32_t)load(&l->sh->muted)},
     };
     lt_s(&t, "speaker "); lt_s(&t, audio_live_state(l->spk_state));
@@ -1566,9 +1567,11 @@ static void stream_begin(AudioLive *l, uint32_t now)
     }
     l->pump.token_base += (l->spk_starts - 1u) << 16;
     l->pulled = 0;
-    l->clamped += l->chain.clamped;
-    (void)audio_chain_init(&l->chain, 4);
-    (void)audio_chain_set_ceiling(&l->chain, l->cfg.ceiling);
+    l->clamped += l->sh->chain.clamped;
+    l->limited_ms += l->sh->chain.limited_ms;
+    if (l->sh->chain.limited_most > l->limited_most) l->limited_most = l->sh->chain.limited_most;
+    (void)audio_chain_init(&l->sh->chain, 4);
+    (void)audio_chain_set_ceiling(&l->sh->chain, l->cfg.ceiling);
     l->gain_now = l->cfg.level >= 9 ? __atomic_load_n(&l->sh->volume_q15, __ATOMIC_ACQUIRE) : AUDIO_Q15_ONE;
     audio_guard_start(&l->sguard, now, 0);   /* no time limit: the device's stream */
     audio_ring_reset(&l->sh->out);
@@ -1579,7 +1582,7 @@ static void stream_begin(AudioLive *l, uint32_t now)
     l->mon_stopping = l->live_bad = 0;
     l->mon_at = now - SPK_MONITOR_MS;   /* the first battery voltage and live data at once */
     LOG(l, "live: speaker: stream up: 10 ms periods, %u in flight, %s, ceiling %d, gain %u, %u silent periods first, amplifiers muted",
-        depth, l->cfg.output.pull ? "WRITE_DONE clock" : "FIFO", l->chain.ceiling, l->cfg.gain, AUDIO_UNMUTE_PERIODS);
+        depth, l->cfg.output.pull ? "WRITE_DONE clock" : "FIFO", l->sh->chain.ceiling, l->cfg.gain, AUDIO_UNMUTE_PERIODS);
     if (l->prot_active)
         LOG(l, PROT ": up: SP_RX protects the four speakers; battery voltage and live data every %u ms", SPK_MONITOR_MS);
     if (l->mip_active)
@@ -1664,10 +1667,10 @@ static void fill_period(AudioLive *l, uint32_t slot, uint32_t burst)
     const int32_t target = l->cfg.level >= 9 ? __atomic_load_n(&l->sh->volume_q15, __ATOMIC_ACQUIRE) : AUDIO_Q15_ONE;
     if (l->gain_now < target) l->gain_now = target - l->gain_now > AUDIO_VOLUME_STEP ? l->gain_now + AUDIO_VOLUME_STEP : target;
     else if (l->gain_now > target) l->gain_now = l->gain_now - target > AUDIO_VOLUME_STEP ? l->gain_now - AUDIO_VOLUME_STEP : target;
-    /* full scale lands on the ceiling (no clipping at the cap; the clamp stays as the last guard) */
-    (void)audio_chain_set_gain(&l->chain, (int32_t)((int64_t)l->gain_now * l->chain.ceiling / AUDIO_Q15_ONE));
+    /* full scale lands on the ceiling (no clipping at the cap; the limiter holds what the DC blocker adds, the clamp is the last guard) */
+    (void)audio_chain_set_gain(&l->sh->chain, (int32_t)((int64_t)l->gain_now * l->sh->chain.ceiling / AUDIO_Q15_ONE));
     audio_stereo_to_quad(l->stereo, l->quad, AUDIO_PERIOD_FRAMES);
-    audio_chain_run(&l->chain, l->quad, AUDIO_PERIOD_FRAMES);
+    audio_chain_run(&l->sh->chain, l->quad, AUDIO_PERIOD_FRAMES);
     volatile uint64_t *d = (volatile uint64_t *)(void *)(l->ops.dma + l->spk_dma_offset + slot * AUDIO_SPK_PERIOD_BYTES);
     int sound = 0;
     const unsigned silent = AUDIO_AMPS_ALL & ~l->amps->started;   /* nothing goes to a slot whose amplifier is not known to be up */
@@ -1809,7 +1812,7 @@ static void stream_end(AudioLive *l, uint32_t now, int flush)
     if (flush) LOG(l, "live: speaker: output boundary, retiring %u submitted periods", l->pump.in_flight);
     else LOG(l, "live: speaker: no sound for %u ms: down after %u ms (%u periods, %u with sound, %u underruns, %u skips, %u frames dropped, %u "
         "repeated; peak %d of ceiling %d): the plan undone, the amplifiers first", l->cfg.idle_ms, now - l->stream_at, l->pump.sent,
-        l->sound_periods, l->underruns, l->skipped, l->drops, l->repeats, l->peak, l->chain.ceiling);
+        l->sound_periods, l->underruns, l->skipped, l->drops, l->repeats, l->peak, l->sh->chain.ceiling);
     ar_seq_stop(&l->splan.seq);
     l->spk_state = LiveStopping;
 }
@@ -1925,7 +1928,7 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         /* Nothing has sounded yet: retain the same bounded prefill as silent
          * refills do, whatever came in during the unmute. */
         if (primed_fill > spk_prefill(l)) audio_ring_skip(&l->sh->out, primed_fill - spk_prefill(l));
-        audio_chain_restart(&l->chain);
+        audio_chain_restart(&l->sh->chain);
         l->unmuted = 1;
         l->gain_witness = 1;
         l->next_status = now + AUDIO_STATUS_MS;   /* establish the post-unmute baseline before the steady cadence */
@@ -1943,19 +1946,19 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         l->dx_fades++;
         l->dx_fades_silent += silent != 0;
         l->fades_silent_total += silent != 0;
-        audio_chain_fade(&l->chain, -1);
+        audio_chain_fade(&l->sh->chain, -1);
         l->spk_mode = SpkFading;
         l->hold_from_sound = silent;
         break;
     case SpkFading:
-        if (active && l->spk_primed && spk_same_epoch(l)) {audio_chain_fade(&l->chain, +1); l->spk_mode = SpkPlaying; break;}
-        if (!audio_chain_silent(&l->chain)) break;
+        if (active && l->spk_primed && spk_same_epoch(l)) {audio_chain_fade(&l->sh->chain, +1); l->spk_mode = SpkPlaying; break;}
+        if (!audio_chain_silent(&l->sh->chain)) break;
         l->mute_after = l->pump.sent;   /* the fade's last periods are still queued at the DSP: muted once they played */
         l->spk_mode = SpkMuting;
         break;
     case SpkMuting:
         if (l->amp_action != AmpMute) {
-            if (active && l->spk_primed && spk_same_epoch(l)) {audio_chain_restart(&l->chain); l->spk_mode = SpkPlaying; break;}
+            if (active && l->spk_primed && spk_same_epoch(l)) {audio_chain_restart(&l->sh->chain); l->spk_mode = SpkPlaying; break;}
             if (l->pump.returned < l->mute_after) break;
             spk_mute_begin(l);
         }

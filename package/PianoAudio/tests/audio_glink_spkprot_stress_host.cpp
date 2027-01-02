@@ -313,7 +313,7 @@ void check_telemetry()
 void check_no_audio()
 {
     CHECK(!w.sound_periods && !w.peak && !live.sound_periods && !w.unmutes);
-    CHECK(!live.chain.clamped && !w.violations);
+    CHECK(!live.sh->chain.clamped && !w.violations);
 }
 
 void check_unmapped()
@@ -540,7 +540,7 @@ void fault_during_playback(uint32_t t)
         CHECK(live.spk_state == (usable ? LiveRunning : LiveDown) && live.amps->started == usable && !live.prot_active);
         CHECK(!usable || (live.unmuted && all_unmuted() && live.cfg.gain == FS19XX_GAIN_CAP));
         CHECK(!live.amps->attempts);   // the Mic runs: a lost amplifier waits for it
-        CHECK(!w.violations && !live.chain.clamped && !live.timeouts);
+        CHECK(!w.violations && !live.sh->chain.clamped && !live.timeouts);
         CHECK(w.mic_ok > mic_frames_before_fault && live.mic_starts == 1);
         check_mic();
         phase = 4;
@@ -598,7 +598,7 @@ void fallback(uint32_t t)
         CHECK(live.spk_state == LiveRunning && !live.prot_active && !live.mip_active && all_unmuted());
         CHECK(live.cfg.gain == 231 && w.unmutes == 4 && w.sound_periods && w.peak <= live.cfg.ceiling);
         for (const auto &amp : w.amp) CHECK((amp.reg[FS19XX_REG_VOLCTRL] >> 8) == 231);
-        CHECK(!live.chain.clamped && !w.violations && !live.timeouts);
+        CHECK(!live.sh->chain.clamped && !w.violations && !live.timeouts);
         check_mic();
         phase = 3;
     }

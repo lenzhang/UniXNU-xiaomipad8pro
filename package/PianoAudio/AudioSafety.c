@@ -39,12 +39,59 @@ void audio_dc_run(AudioDcBlocker *d, int16_t *frames, uint32_t count, unsigned c
         for (unsigned c = 0; c < channels; ++c) frames[i * channels + c] = sat16(dc_step(d, c, frames[i * channels + c]));
 }
 
+static void limit_reset(AudioLimiter *l)
+{
+    for (unsigned i = 0; i < sizeof *l; ++i) ((uint8_t *)l)[i] = 0;
+    l->need = l->from = l->to = AUDIO_LIMIT_ONE;
+}
+
+/* A block is complete: the gain at the end of the one before it, which goes out now, suits both. */
+static void limit_block(AudioChain *c)
+{
+    AudioLimiter *l = &c->limit;
+    const int64_t need = l->peak > c->ceiling ? c->ceiling * AUDIO_LIMIT_ONE / l->peak : AUDIO_LIMIT_ONE;
+    const int64_t most = need < l->need ? need : l->need;
+    l->need = need;
+    l->peak = 0;
+    l->from = l->to;
+    /* The next period's peak, the same but for its rounding, renews the hold: 1/64 is 0.1 dB. */
+    if (most < AUDIO_LIMIT_ONE && most - l->to <= AUDIO_LIMIT_ONE / 64) l->hold = AUDIO_LIMIT_HOLD;
+    if (most <= l->to) {
+        l->to = most;
+    } else if (l->hold) {
+        --l->hold;
+    } else {
+        const int64_t left = AUDIO_LIMIT_ONE - l->to;
+        l->to = left < AUDIO_LIMIT_ONE >> 10 ? AUDIO_LIMIT_ONE : l->to + (left >> AUDIO_LIMIT_RELEASE);
+        if (l->to > most) l->to = most;
+    }
+    const uint32_t less = (uint32_t)((AUDIO_LIMIT_ONE - l->to) * 1000 / AUDIO_LIMIT_ONE);
+    if (l->from < AUDIO_LIMIT_ONE || l->to < AUDIO_LIMIT_ONE) c->limited_ms++;
+    if (less > c->limited_most) c->limited_most = less;
+}
+
+/* One frame in, the frame of two blocks ago out. */
+static void limit_frame(AudioChain *c, int64_t *frame)
+{
+    AudioLimiter *l = &c->limit;
+    const int64_t gain = l->from + (l->to - l->from) * (int64_t)(l->at % AUDIO_LIMIT_FRAMES + 1u) / (int64_t)AUDIO_LIMIT_FRAMES;
+    for (unsigned ch = 0; ch < c->channels; ++ch) {
+        const int64_t in = frame[ch], size = in < 0 ? -in : in;
+        if (size > l->peak) l->peak = size;
+        frame[ch] = l->wait[l->at][ch] * gain / AUDIO_LIMIT_ONE;
+        l->wait[l->at][ch] = (int32_t)in;
+    }
+    if (++l->at == 2u * AUDIO_LIMIT_FRAMES) l->at = 0;
+    if (l->at % AUDIO_LIMIT_FRAMES == 0) limit_block(c);
+}
+
 int audio_chain_init(AudioChain *c, unsigned channels)
 {
     for (unsigned i = 0; i < sizeof *c; ++i) ((uint8_t *)c)[i] = 0;
     if (!channels || channels > AUDIO_MAX_CHANNELS) return -1;
     c->channels = channels;
     audio_dc_init(&c->dc);
+    limit_reset(&c->limit);
     c->gain_q15 = AUDIO_Q15_ONE;
     c->ceiling = AUDIO_CEILING_TEST;
     c->fade_frames = AUDIO_FADE_FRAMES;
@@ -69,6 +116,7 @@ void audio_chain_fade(AudioChain *c, int direction) {c->fade = direction > 0 ? A
 void audio_chain_restart(AudioChain *c)
 {
     audio_dc_init(&c->dc);
+    limit_reset(&c->limit);
     c->fade_pos = 0;
     c->fade = AudioFadeIn;
 }
@@ -77,17 +125,20 @@ int audio_chain_silent(const AudioChain *c) {return c->fade_pos == 0 && c->fade 
 void audio_chain_run(AudioChain *c, int16_t *frames, uint32_t count)
 {
     for (uint32_t i = 0; i < count; ++i) {
+        int64_t frame[AUDIO_MAX_CHANNELS];
         for (unsigned ch = 0; ch < c->channels; ++ch) {
             /* Round both signs to the nearest PCM step before the fade and safety clamp. */
             /* Live gain tops out at the symmetric ceiling. Map the extra negative code to that endpoint
              * so rounding -32768 never drives this path one step into the safety clamp. */
             int64_t sample = dc_step(&c->dc, ch, frames[i * c->channels + ch]);
             if (sample == INT16_MIN && c->gain_q15 == c->ceiling) sample = -AUDIO_Q15_ONE;
-            /* The only limit is the ceiling below: what the DC blocker adds to a peak is cut there, after the volume, and counted. */
             const int64_t product = sample * c->gain_q15;
             const int32_t half = AUDIO_Q15_ONE / 2;
-            int64_t s = (product + (product < 0 ? -half : half)) / AUDIO_Q15_ONE;
-            s = s * (int64_t)c->fade_pos / (int64_t)c->fade_frames;
+            frame[ch] = (product + (product < 0 ? -half : half)) / AUDIO_Q15_ONE;
+        }
+        limit_frame(c, frame);   /* after the volume: what the DC blocker adds to a peak is no reason to play a low volume lower */
+        for (unsigned ch = 0; ch < c->channels; ++ch) {
+            int64_t s = frame[ch] * (int64_t)c->fade_pos / (int64_t)c->fade_frames;
             if (s > c->ceiling) {s = c->ceiling; c->clamped++;}
             else if (s < -c->ceiling) {s = -c->ceiling; c->clamped++;}
             frames[i * c->channels + ch] = (int16_t)s;

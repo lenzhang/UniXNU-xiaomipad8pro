@@ -141,7 +141,8 @@ typedef struct {
     /* The compaction bounce of audio_live_capture (its caller's buffer is narrower than the ring there): sized for the
      * widest ring layout (four channels, mic-quad1). */
     int16_t in_bounce[AUDIO_LIVE_MIC_MAX_CHANNELS * AUDIO_PERIOD_FRAMES];
-
+    /* The owner's alone, the speaker's safety chain: here because its limiter's 1.5 KiB do not fit AudioLive's 16 KiB (AudioLive.c). */
+    AudioChain chain;
 } AudioLiveShared;
 /* The rings' storage: AUDIO_LIVE_RING_BYTES and AUDIO_LIVE_MIC_RING_BYTES (the owner's, kept as long as sh). The mic
  * ring's storage is always sized for the quad layout so a machdep.piano_audio_mic_quad flip can re-init the ring wider
@@ -317,7 +318,6 @@ typedef struct {
     ArSpeakerPlan speaker;
     int spk_state, spk_mode, spk_reason, spk_ending;
     ArPump pump;
-    AudioChain chain;
     AudioGuard sguard;
     int unmuted, dsp_error, stream_unsent, hold_from_sound;
     int spk_primed;
@@ -366,8 +366,8 @@ typedef struct {
     uint32_t spk_starts, spk_stops, periods, sound_periods, underruns, skipped, drops, repeats;
     uint32_t pulled;                     /* periods asked of the device in this start: never more than the DSP took */
     /* since boot (audio_live_play_text): the DSP's queue found empty, or with one period left, by a refill; the longest time between
-     * two refills; stops by reason; samples the ceiling cut in the starts before this one */
-    uint32_t dry, dry_ms, low, refill_gap_ms, faults[AudioGuardQuiet + 1], clamped;
+     * two refills; stops by reason; samples the ceiling cut, and the limiter's counts, in the starts before this one */
+    uint32_t dry, dry_ms, low, refill_gap_ms, faults[AudioGuardQuiet + 1], clamped, limited_ms, limited_most;
     /* ---- speaker protection (AudioSpkProt.h) */
     AudioLiveSpk *spk;                   /* the private files as parsed at init, this start's plan (cfg.spk_state) */
     MicNsState *nst;                     /* mic-ns1's state (cfg.mic_ns_state) */
@@ -503,7 +503,8 @@ void audio_live_spk_status(const AudioLive *l, AudioLiveSpkStatus *status);
  * itself. Returns the length written (always terminated when cap > 0). */
 /* machdep.piano_audio_play: what built-in playback met since boot, counters only. device: the HAL's side of it; lag_max_us: its
  * lag_max_ticks. Each number that grows while a noise is heard names its side: dsp-empty or one-left the owner's refill, hal-late the
- * HAL or its app, dsp-clock-gaps without dsp-empty the DSP, stops the amplifiers or the DSP, ceiling-cut the level. */
+ * HAL or its app, dsp-clock-gaps without dsp-empty the DSP, stops the amplifiers or the DSP, ceiling-cut the level (the limiter failed).
+ * limited-ms and limited-most (1/1000) are no fault: loud peaks turned down at full volume. */
 unsigned audio_live_play_text(const AudioLive *l, const PianoOutputCounts *device, uint32_t lag_max_us, uint32_t now, char *buf, unsigned cap);
 unsigned audio_live_spk_live_text(const AudioLiveSpkStatus *status, uint32_t now, char *buf, unsigned cap);
 #define AUDIO_SPK_LIVE_OK_MIN 700u       /* permille of Re25 */

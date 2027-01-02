@@ -62,6 +62,17 @@ static void testDcBlocker(void)
     CHECK(buf[2 * 4799 + 1] == 0 && abs(buf[2 * 4799]) < 8100);
 }
 
+#define WAIT ((int)(2 * AUDIO_LIMIT_FRAMES)) /* the limiter's look-ahead: what goes in comes out this many frames later */
+
+// One four-channel frame through the chain.
+static void throughChain(AudioChain *c, int16_t frame[4])
+{
+    int16_t all[4 * (WAIT + 1)] = {frame[0], frame[1], frame[2], frame[3]};
+    audio_chain_run(c, all, WAIT + 1);
+    for (int i = 0; i < 4; ++i) CHECK(!all[i]);
+    for (int i = 0; i < 4; ++i) frame[i] = all[4 * WAIT + i];
+}
+
 static void testChain(void)
 {
     AudioChain c;
@@ -74,32 +85,37 @@ static void testChain(void)
     c.fade_pos = c.fade_frames;
     audio_chain_set_gain(&c, 1036);
     int16_t quiet[] = {15, -15, 16, -16};
-    audio_chain_run(&c, quiet, 1);
+    throughChain(&c, quiet);
     CHECK(quiet[0] == 0 && quiet[1] == 0 && quiet[2] == 1 && quiet[3] == -1);
-    audio_dc_init(&c.dc);
+    audio_chain_restart(&c);
+    c.fade_pos = c.fade_frames;
     audio_chain_set_gain(&c, audio_chain_set_ceiling(&c, AUDIO_CEILING_MAX));
     int16_t full[] = {32767, -32768, 0, -32767};
-    audio_chain_run(&c, full, 1);
-    CHECK(full[0] == c.ceiling && full[1] == -c.ceiling && !full[2] && full[3] == -c.ceiling && !c.clamped);
-    // a loud master's flat tops leave the DC blocker above full scale: at a low volume they pass whole, at full volume the ceiling
-    // cuts them and counts
+    throughChain(&c, full);
+    CHECK(full[0] == c.ceiling && full[1] == -c.ceiling && !full[2] && full[3] == -c.ceiling && !c.clamped && !c.limited_ms);
+    // a loud master's flat tops leave the DC blocker above full scale: at a low volume they pass whole, at full volume the limiter turns
+    // them down and leaves the ceiling nothing to cut
     for (int loud = 0; loud < 2; ++loud) {
         audio_chain_init(&c, 1);
         audio_chain_set_ceiling(&c, AUDIO_CEILING_MAX);
         audio_chain_set_gain(&c, loud ? AUDIO_CEILING_MAX : 8000);
         c.fade_pos = c.fade_frames;
+        static double want[48000];
         double x1 = 0, y = 0, worst = 0, top = 0;
+        int peak = 0;
         for (uint32_t i = 0; i < 48000; ++i) {
             buf[i] = (i / 400) & 1 ? 32767 : -32767;   // 60 Hz square
             y = buf[i] - x1 + y * 32604 / 32768.0;
             x1 = buf[i];
-            const double want = y * c.gain_q15 / 32767;
+            want[i] = y * c.gain_q15 / 32767;
             int16_t out = buf[i];
             audio_chain_run(&c, &out, 1);
-            if (fabs(want) > top) top = fabs(want);
-            if (!loud && fabs(out - want) > worst) worst = fabs(out - want);
+            if (fabs(want[i]) > top) top = fabs(want[i]);
+            if (!loud && i >= WAIT && fabs(out - want[i - WAIT]) > worst) worst = fabs(out - want[i - WAIT]);
+            if (abs(out) > peak) peak = abs(out);
         }
-        CHECK(top > 1.5 * c.gain_q15 && (loud ? c.clamped > 10000 : !c.clamped && worst < 1.6));
+        CHECK(top > 1.5 * c.gain_q15 && !c.clamped && peak <= AUDIO_CEILING_MAX);
+        CHECK(loud ? c.limited_ms > 900 && c.limited_most > 330 && peak > AUDIO_CEILING_MAX * 99 / 100 : !c.limited_ms && worst < 1.6);
     }
     // whatever comes in, nothing above the ceiling goes out (random full-scale noise, one second, at every ceiling tried)
     const int32_t ceilings[4] = {AUDIO_CEILING_TEST, 12000, AUDIO_CEILING_MAX, 99999};
@@ -111,7 +127,7 @@ static void testChain(void)
         audio_chain_run(&c, buf, 48000);
         int32_t peak = 0;
         for (uint32_t i = 0; i < 48000 * 4; ++i) peak = abs(buf[i]) > peak ? abs(buf[i]) : peak;
-        CHECK(peak <= c.ceiling && c.ceiling <= AUDIO_CEILING_MAX && c.clamped > 0);
+        CHECK(peak <= c.ceiling && c.ceiling <= AUDIO_CEILING_MAX && !c.clamped && c.limited_ms > 900);
     }
     // start muted: the first frame is silent, the fade-in is monotone over 20 ms, then steady
     audio_chain_init(&c, 1);
@@ -242,12 +258,115 @@ static void testChainRestart(void)
     CHECK(c.fade == AudioFadeSteady && c.fade_pos == c.fade_frames);
     audio_chain_restart(&c);
     CHECK(c.fade == AudioFadeIn && c.fade_pos == 0 && !audio_chain_silent(&c));
+    int16_t none[4 * (WAIT + 4)] = {0};   // what waited in the limiter is gone too
+    audio_chain_run(&c, none, WAIT + 4);
+    for (unsigned i = 0; i < sizeof none / sizeof none[0]; ++i) CHECK(!none[i]);
+    audio_chain_restart(&c);
     for (unsigned i = 0; i < AUDIO_FADE_FRAMES * 3 * 4; ++i) q[i] = (int16_t)((i / 4) % 2 ? 20000 : -20000);
     audio_chain_run(&c, q, AUDIO_FADE_FRAMES * 3);
     CHECK(q[0] == 0 && q[3] == 0);   // the first frame silent
     int rising = 1;
     for (unsigned i = 8; i < AUDIO_FADE_FRAMES; i += 8) rising &= abs(q[4 * i]) >= abs(q[4 * (i - 8)]) - 2;
     CHECK(rising && abs(q[4 * (AUDIO_FADE_FRAMES / 2)]) < 12000 && abs(q[4 * (2 * AUDIO_FADE_FRAMES)]) > 15000);
+}
+
+// The sound of a loud master at full volume (W-599, public #66): the limiter against a hard cut at the ceiling, both measured against the
+// same sound without a ceiling. Made-up sound: a 45 Hz bass, a kick, a chord and noise, driven 8 dB into a flat top.
+#define LOUD (4 * 48000)
+static double above4k(double *z, double x)    // two one-pole high-passes at 4 kHz: enough to weigh the crackle
+{
+    for (int k = 0; k < 2; ++k) {const double y = (x - z[2 * k] + z[2 * k + 1]) * 0.624; z[2 * k] = x; z[2 * k + 1] = y; x = y;}
+    return x;
+}
+static double errorDb(const double *o, const double *l)    // what no gain over 40 ms explains: a level that changes slowly is no crackle
+{
+    static double a[LOUD + 1], b[LOUD + 1];
+    double e = 0, all = 0;
+    for (int i = 0; i < LOUD; ++i) {a[i + 1] = a[i] + o[i] * l[i]; b[i + 1] = b[i] + l[i] * l[i];}
+    for (int i = 4800; i < LOUD - 960; ++i) {
+        const double d = o[i] - l[i] * (a[i + 960] - a[i - 960]) / (b[i + 960] - b[i - 960] + 1e-9);
+        e += d * d; all += o[i] * o[i];
+    }
+    return 10 * log10(e / all);
+}
+static void testLoudMaster(void)
+{
+    static int16_t in[LOUD + WAIT], out[LOUD + WAIT];
+    static double line[LOUD], cut[LOUD], now[LOUD], lineHigh[LOUD], cutHigh[LOUD], nowHigh[LOUD];
+    uint32_t seed = 1, over = 0;
+    for (int i = 0; i < LOUD; ++i) {
+        const double t = i / 48000.0, b = fmod(t, .5);
+        seed = seed * 1103515245u + 12345u;
+        const double v = .6 * sin(2 * M_PI * 45 * t) + .15 * sin(2 * M_PI * 90 * t) + .5 * exp(-9 * b) * sin(2 * M_PI * 55 * b) +
+            .05 * (sin(2 * M_PI * 220 * t) + sin(2 * M_PI * 277.2 * t) + sin(2 * M_PI * 440 * t)) + .1 * ((int16_t)(seed >> 16) / 32768.0);
+        in[i] = (int16_t)(32767 * fmax(-1, fmin(1, 2.0 * v)));
+        out[i] = in[i];
+    }
+    AudioChain c;
+    audio_chain_init(&c, 1);
+    audio_chain_set_gain(&c, audio_chain_set_ceiling(&c, AUDIO_CEILING_MAX));
+    c.fade_pos = c.fade_frames;
+    audio_chain_run(&c, out, LOUD + WAIT);
+    double x1 = 0, y = 0, z[3][4] = {{0}}, top = 0, had = 0, has = 0;
+    int peak = 0;
+    for (int i = 0; i < LOUD; ++i) {
+        y = in[i] - x1 + y * 32604 / 32768.0;
+        x1 = in[i];
+        line[i] = y * AUDIO_CEILING_MAX / 32767;
+        cut[i] = fmax(-AUDIO_CEILING_MAX, fmin(AUDIO_CEILING_MAX, line[i]));
+        now[i] = out[i + WAIT];
+        over += cut[i] != line[i];
+        top = fmax(top, fabs(line[i]));
+        peak = abs(out[i]) > peak ? abs(out[i]) : peak;
+        had += cut[i] * cut[i]; has += now[i] * now[i];
+        lineHigh[i] = above4k(z[0], line[i]); cutHigh[i] = above4k(z[1], cut[i]); nowHigh[i] = above4k(z[2], now[i]);
+    }
+    const double cutAll = errorDb(cut, line), all = errorDb(now, line), cutTop = errorDb(cutHigh, lineHigh), high = errorDb(nowHigh, lineHigh);
+    printf("loud master: %.1f dB over the ceiling, %u of %u samples; error %.1f dB cut, %.1f dB limited; above 4 kHz %.1f and %.1f dB; level %.1f dB\n",
+        20 * log10(top / AUDIO_CEILING_MAX), over, LOUD, cutAll, all, cutTop, high, 10 * log10(has / had));
+    CHECK(top > 1.3 * AUDIO_CEILING_MAX && over > LOUD / 50 && !c.clamped && peak <= AUDIO_CEILING_MAX && c.limited_most > 200);
+    CHECK(all < cutAll - 4 && high < cutTop - 12);
+    // the gain moves in a line, never in a jump (the widest way here is 0.3 within a block)
+    double step = 0;
+    for (int i = 4801; i < LOUD; ++i)
+        if (fabs(line[i]) > 8000 && fabs(line[i - 1]) > 8000) step = fmax(step, fabs(now[i] / line[i] - now[i - 1] / line[i - 1]));
+    CHECK(step > 0.0005 && step < 0.01);
+    // a steady bass at 40 Hz: the gain stays where its peaks put it, and comes back when it ends
+    audio_chain_restart(&c);
+    int64_t least = AUDIO_LIMIT_ONE, most = 0;
+    for (int i = 0; i < 3 * 48000; ++i) {
+        int16_t v = i < 2 * 48000 ? (int16_t)(32767 * fmax(-1, fmin(1, 2 * sin(2 * M_PI * 40 * i / 48000.0)))) : 0;
+        audio_chain_run(&c, &v, 1);
+        if (i >= 48000 && i < 2 * 48000) {least = c.limit.to < least ? c.limit.to : least; most = c.limit.to > most ? c.limit.to : most;}
+    }
+    CHECK(least < AUDIO_LIMIT_ONE * 9 / 10 && most - least < AUDIO_LIMIT_ONE / 1000 && c.limit.to == AUDIO_LIMIT_ONE);
+    // music that stays under the ceiling is not touched, full scale or not: every sample as the DC blocker and the volume made it
+    for (int full = 0; full < 2; ++full) {
+        AudioDcBlocker d;
+        audio_dc_init(&d);
+        audio_chain_restart(&c);
+        c.fade_pos = c.fade_frames;
+        c.limited_ms = 0;
+        int same = 1;
+        for (int i = 0; i < LOUD + WAIT; ++i) in[i] = out[i] = (int16_t)lrint((full ? 32392 : 23000) * sin(2 * M_PI * 100 * i / 48000.0));   // -0.1, -3 dBFS
+        audio_chain_run(&c, out, LOUD + WAIT);
+        audio_dc_run(&d, in, LOUD, 1);
+        for (int i = 0; i < LOUD; ++i) same &= out[i + WAIT] == (int16_t)lround(in[i] * (double)AUDIO_CEILING_MAX / 32767);
+        CHECK(same && !c.limited_ms && !c.clamped);
+    }
+    // the balance of the speakers stays: a peak on one turns all four down alike
+    audio_chain_init(&c, 4);
+    audio_chain_set_gain(&c, audio_chain_set_ceiling(&c, AUDIO_CEILING_MAX));
+    c.fade_pos = c.fade_frames;
+    static int16_t quad[4 * 9600];
+    for (int i = 0; i < 9600; ++i) {
+        quad[4 * i] = quad[4 * i + 2] = (i / 480) & 1 ? 32767 : -32767;
+        quad[4 * i + 1] = quad[4 * i + 3] = (i / 480) & 1 ? 8000 : -8000;
+    }
+    audio_chain_run(&c, quad, 9600);
+    int alike = c.limited_ms > 100;
+    for (int i = 0; i < 9600; ++i) alike &= fabs(quad[4 * i] * 8000.0 / 32767 - quad[4 * i + 1]) < 3 && quad[4 * i] == quad[4 * i + 2];
+    CHECK(alike);
 }
 
 static void testOutputPeriod(void)
@@ -268,7 +387,7 @@ static void testOutputPeriod(void)
         left &= abs(out[4 * i]) <= AUDIO_CEILING_TEST && out[4 * i] == out[4 * i + 2];   // TL and BL carry left, clamped to -20 dBFS
         right &= out[4 * i + 1] == 0 && out[4 * i + 3] == 0;                            // TR and BR silent
     }
-    CHECK(left && right && abs(out[4 * 479]) == AUDIO_CEILING_TEST);
+    CHECK(left && right && abs(out[4 * 479]) > AUDIO_CEILING_TEST * 99 / 100 && !c.clamped);   // turned down to the ceiling, not cut
     AudioChain two;
     audio_chain_init(&two, 2);
     CHECK(audio_output_period(&two, &r, stereo, 480, scratch) == 0);   // only a four-channel chain feeds the DSP
@@ -338,6 +457,7 @@ int main(void)
     testGuard();
     testRing();
     testChainRestart();
+    testLoudMaster();
     testOutputPeriod();
     testWalk();
     printf("PASS pcm: %u checks\n", checks);

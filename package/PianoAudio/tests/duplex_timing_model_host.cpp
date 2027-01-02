@@ -141,7 +141,7 @@ void hal_engine()
 void check_written_pcm()
 {
     if (!duplex.watch_output) return;
-    CHECK(live.spk_mode == SpkPlaying && live.chain.fade == AudioFadeSteady);
+    CHECK(live.spk_mode == SpkPlaying && live.sh->chain.fade == AudioFadeSteady);
     if (!duplex.speaker_frames) {
         const uint32_t unread = audio_ring_fill(&sh.out) + AUDIO_PERIOD_FRAMES;
         CHECK(duplex.speaker.frames >= unread);
