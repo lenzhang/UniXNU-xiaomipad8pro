@@ -1739,9 +1739,6 @@ extern "C" int native_ufs_store_ready (void)
 
 namespace {
 // UNMAP (RootUnmap.h) of `blocks` blocks at `lba` on LUN 0, one descriptor; hostIssue confines it to the store window's page area.
-// The timeout is Linux's for UNMAP (sd.c sd_setup_unmap_cmnd: SD_TIMEOUT, 30 s): a large unmap may take the device a while, and a
-// command that times out stops the controller for every LUN (hostAwait).
-static constexpr uint32_t kUnmapTimeoutUs = 30000000;
 static IOReturn hostUnmap4k (uint64_t lba, uint32_t blocks, uint32_t *scsi)
 {
   *scsi = 0xffff;
@@ -1755,7 +1752,7 @@ static IOReturn hostUnmap4k (uint64_t lba, uint32_t blocks, uint32_t *scsi)
   IOReturn status;
   bool live = false;
   for (unsigned attempt = 0;; ++attempt) {
-    status = hostScsiDir (slot, 0, cdb, 10, 1, kUfsUnmapListBytes, kUnmapTimeoutUs, scsi, nullptr, 0, &live);
+    status = hostScsiDir (slot, 0, cdb, 10, 1, kUfsUnmapListBytes, kScsiTimeoutUs, scsi, nullptr, 0, &live);
     if (!hostRetryable (status, *scsi, attempt)) break;
   }
   hostSlotGive (slot, pooled);
@@ -1775,7 +1772,7 @@ static IOReturn hostScsiReadShort (uint8_t lun, const uint8_t *cdb, unsigned cdb
   IOReturn status;
   bool live = false;
   for (unsigned attempt = 0;; ++attempt) {
-    status = hostScsiDir (slot, lun, cdb, cdbLength, 2, bytes, 1000000, scsi, nullptr, 0, &live, got);
+    status = hostScsiDir (slot, lun, cdb, cdbLength, 2, bytes, kScsiTimeoutUs, scsi, nullptr, 0, &live, got);
     if (!hostRetryable (status, *scsi, attempt)) break;
   }
   if (status == kIOReturnSuccess) memcpy (dst, slot.data, *got);

@@ -70,6 +70,11 @@ static void hostSlotGeometryRegionB (uint8_t *list, uint8_t *virt, uint64_t phys
 
 static UfsSlot ufsSlot (unsigned index) { return gSlotGeom[index]; }
 
+// How long a SCSI command may take: Linux's SD_TIMEOUT (drivers/scsi/sd.h, 30 s), and twice that for a cache sync
+// (SD_FLUSH_TIMEOUT_MULTIPLIER). A device may be busy inside for seconds (after its reset, in garbage collection) without any link
+// error; a shorter wait here took such a command for a lost one and reset the host again and again (W-671).
+static constexpr uint32_t kScsiTimeoutUs = 30000000, kSyncTimeoutUs = 2 * kScsiTimeoutUs;
+
 // ---- Link recovery hooks (UniXNU-piano 2026-11-29, ufs-ahit; RootRecover.h) ----------------------------------------------------
 // Per slot: the recovery epoch its command was rung in (a recovery that takes the doorbells away starts a new one, and a command of
 // an older epoch is rung again), its timeout (the requeue gets a fresh deadline) and, as a slot bit, whether it was rung after an
@@ -893,7 +898,6 @@ static IOReturn hostTransfer4k (uint8_t lun, uint64_t lba, uint32_t blocks, void
 {
   const bool write = src != nullptr;
   const unsigned direction = write ? 1 : 2;
-  const uint32_t timeoutUs = write ? 2000000 : 1000000;
   uint32_t bounceLeft = 0;
   for (uint32_t done = 0; done < blocks;) {
     const uint64_t at = lba + done, offset = uint64_t (done) * 4096;
@@ -932,7 +936,7 @@ static IOReturn hostTransfer4k (uint8_t lun, uint64_t lba, uint32_t blocks, void
     uint32_t scsi = 0;
     IOReturn status;
     for (unsigned attempt = 0;; ++attempt) {
-      status = hostScsiDir (slot, lun, cdb, sizeof (cdb), direction, bytes, timeoutUs, &scsi,
+      status = hostScsiDir (slot, lun, cdb, sizeof (cdb), direction, bytes, kScsiTimeoutUs, &scsi,
                             prds ? prd : nullptr, prds, prds ? live : nullptr);
       if (!hostRetryable (status, scsi, attempt)) break;
     }
@@ -1020,7 +1024,7 @@ static IOReturn hostReadPrd (uint8_t lun, uint64_t lba, uint32_t blocks, const U
   IOReturn status;
   for (unsigned attempt = 0;; ++attempt) {
     uint64_t deadline = 0;
-    status = hostScsiIssue (slot, lun, cdb, 10, 2, blocks * 4096U, 1000000, &deadline, &scsi, prd, prds);
+    status = hostScsiIssue (slot, lun, cdb, 10, 2, blocks * 4096U, kScsiTimeoutUs, &deadline, &scsi, prd, prds);
     if (status == kIOReturnSuccess) {
       if (issued) *issued = true;
       status = hostScsiAwait (slot, lun, blocks * 4096U, deadline, &scsi, live);
@@ -1212,7 +1216,7 @@ static IOReturn hostStoreBegin (UfsStoreOp &op, uint64_t lba, uint32_t blocks, c
   gRootDiagnostic.lba = lba;
   uint32_t scsi = 0;
   if (detached) __atomic_or_fetch (&gDetached, op.slot.bit, __ATOMIC_RELAXED);
-  const IOReturn status = hostScsiIssue (op.slot, 0, op.cdb, 10, write ? 1 : 2, blocks * 4096U, write ? 2000000 : 1000000,
+  const IOReturn status = hostScsiIssue (op.slot, 0, op.cdb, 10, write ? 1 : 2, blocks * 4096U, kScsiTimeoutUs,
                                          &op.deadline, &scsi, prd, prds);
   if (status != kIOReturnSuccess) {
     __atomic_and_fetch (&gDetached, ~op.slot.bit, __ATOMIC_RELAXED);
@@ -1232,7 +1236,7 @@ static IOReturn hostStoreEnd (UfsStoreOp &op, bool *live)
   uint32_t scsi = 0;
   IOReturn status = hostScsiAwait (op.slot, 0, bytes, op.deadline, &scsi, live);
   for (unsigned attempt = 0; hostRetryable (status, scsi, attempt); ++attempt) {
-    status = hostScsiDir (op.slot, 0, op.cdb, 10, direction, bytes, op.write ? 2000000 : 1000000, &scsi,
+    status = hostScsiDir (op.slot, 0, op.cdb, 10, direction, bytes, kScsiTimeoutUs, &scsi,
                           gSlotPrds[op.slot.index], op.prds, live);
   }
   hostSlotGive (op.slot, true);
@@ -1269,7 +1273,7 @@ static IOReturn hostStoreBeginPages (UfsStoreOp &op, uint64_t lba, uint32_t bloc
   memcpy (op.cdb, cdb, sizeof (cdb));
   gRootDiagnostic.lba = lba;
   uint32_t scsi = 0;
-  const IOReturn status = hostScsiIssue (op.slot, 0, op.cdb, 10, write ? 1 : 2, blocks * 4096U, write ? 2000000 : 1000000,
+  const IOReturn status = hostScsiIssue (op.slot, 0, op.cdb, 10, write ? 1 : 2, blocks * 4096U, kScsiTimeoutUs,
                                          &op.deadline, &scsi, prd, prds);
   if (status != kIOReturnSuccess) hostSlotGive (op.slot, true);
   return status;
@@ -1287,7 +1291,7 @@ static bool hostAnyWritable (void)
 
 // SYNCHRONIZE CACHE(10) for the whole LUN through `slot`, with the busy retries (RootPower.h's suspend uses slot 0 directly: the
 // pool is held and drained then).
-static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = 10000000, bool retry = true)
+static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kSyncTimeoutUs, bool retry = true)
 {
   uint8_t cdb[10] = { 0x35 };
   uint32_t scsi = 0;
