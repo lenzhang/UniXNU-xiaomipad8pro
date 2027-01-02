@@ -1059,6 +1059,22 @@ input device "Piano THP Touchscreen"; `tooling/installer/touch.py` keeps that pr
 | The cover's touchpad has the same axes as the screen | could be taken for the screen | the screen is the one with `INPUT_PROP_DIRECT` |
 | A palm, one lost frame or a redraw during "hold 2 s to start" | the two seconds began again | any finger that came down on the button counts until it lifts; a contact of 300 ms or more that is back within 150 ms and 120 units is the same finger |
 
+**One press came out as several letters** (GitHub issue #55, host-tested, not run on a tablet). The reporter's recording has one press as 4
+or 5 contacts with 14 to 139 ms between them. The port's tracker starts a contact at a peak of 300 and ended it at the first frame without
+one of 220; nothing bridged that frame, and the interface takes each contact for a tap. The image now has `piano-thp-live` built from the
+source of the pinned package with `patches/piano-thp-hold.patch`, in the tracker's own numbers:
+
+| | Before | Now |
+|---|---|---|
+| A contact starts at | 300 | 300 |
+| It goes on, at its place, while there is a peak of | 220 | 160 in its nodes: below that the port's frame filter counts a node as low. At most 8 frames, after which the port takes what is there for the glass without a finger |
+| With less than that it ends | in that frame | in the third one, as in `PianoTouch` (`hold`): 17 ms later at 120 frames a second |
+| What comes back is the same finger | - | within 2 nodes (107 pixels) of where it was heading; farther away it is another one, and a tap of its own |
+
+Two taps with three frames or more without a finger between them stay two. Of the 14 recorded gaps 7 had one or two frames without a contact
+and are bridged whatever was in them, 5 more (35 to 56 ms) only if 160 was left there, and two (76 and 139 ms) are not or hardly. The recording
+has no peaks; a raw one (`piano-thp-live ... --record`) tells, and it shows what was typed: in private only.
+
 **When the controller is loaded again** (`Signs`): no interrupt for 20 s; 135 a second or more for 5 s without a finger; or, after it had
 been at rest, 50 a second or more for 10 s without a finger. The rates are those of §13, measured under macOS. In case they differ under
 Linux, two of them check themselves: a controller whose frames turn out to be valid, and one that goes quiet again after the frames of its

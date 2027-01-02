@@ -1,0 +1,4 @@
+SPDX-License-Identifier: Apache-2.0
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+Changes device/piano-thp/src/nvt_touch_core.{cpp,hpp} of xiaomipad-8pro-mainline 8eb77f92db53d23fa167d561a4bda751da9ff304 (Apache-2.0, there
+modified from xiaomi-sheng-thp): a contact that is down outlives a weak frame. build-environment applies it and builds piano-thp-live.

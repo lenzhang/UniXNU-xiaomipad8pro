@@ -73,9 +73,10 @@ CMDLINE = ('rdinit=/init piano.installer=1 console=tty0 fbcon=map:1 vt.global_cu
 # The firmware those drivers and the touch controller's load, under usr/lib/firmware of the firmware package. It is the vendor's, and the
 # tablet's own Android has it: stage-firmware copies it from there. Only --vendor-firmware puts it in, for an image that is not published.
 FIRMWARE = ('ath12k/WCN7860', 'piano-region-gl', 'novatek/piano', 'nanosic/piano', 'qcom/sm8750/piano/adsp*')
-# The Linux port's own programs for this tablet, from its device support package.
-SUPPORT = {'usr/libexec/piano/piano-thp-live': 'bin/piano-thp-live', 'usr/libexec/piano/piano-wlan-region': 'bin/piano-wlan-region',
-           'usr/libexec/piano-keyboard-auth': 'bin/piano-keyboard-auth'}
+# The Linux port's own programs for this tablet, from its device support package. Its piano-thp-live is built here (touch_program).
+SUPPORT = {'usr/libexec/piano/piano-wlan-region': 'bin/piano-wlan-region', 'usr/libexec/piano-keyboard-auth': 'bin/piano-keyboard-auth'}
+# The packages of the environment that piano-thp-live is linked with.
+THP_LIBRARIES = ('libc6', 'libgcc-s1', 'libstdc++6', 'libsystemd0')
 # Python stdlib parts an installer never imports.
 STDLIB_DROP = ('test', 'idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'lib2to3', 'pydoc_data', 'unittest',
                'config-3.12-aarch64-linux-gnu', 'venv', 'distutils')
@@ -391,9 +392,33 @@ def modules(work):
     subprocess.run(['aarch64-linux-gnu-strip', '--strip-debug', out / 'apfs.ko'], check=True, env=env)
 
 
+def thp_pin():
+    """The source of the Linux port's device support package."""
+    (package,) = (pin for pin in LOCK['linux'] if pin['name'] == 'piano-device-support')
+    return dict(url=package['url'].split('/releases/')[0] + '.git', commit=package['commit'])
+
+
+def thp_source(checkout, target):
+    """piano-thp of CHECKOUT as TARGET, with this installer's change: a contact that is down outlives a weak frame (GitHub issue #55)."""
+    shutil.copytree(checkout / 'device/piano-thp', target)
+    subprocess.run(['patch', '-s', '-p1', '-d', target, '-i', HERE / 'patches/piano-thp-hold.patch'], check=True)
+
+
+def touch_program(work, out, jobs):
+    """piano-thp-live from WORK/piano-thp, in the directory OUT."""
+    sysroot, build = work / 'thp-sysroot', work / 'thp-build'
+    for pin in (*LOCK['build'], *LOCK['thp'], *(pin for pin in LOCK['deb'] if pin['name'] in THP_LIBRARIES)):
+        extract(work / 'inputs' / pin['filename'], sysroot)
+    (sysroot / 'lib').symlink_to('usr/lib')   # where the C library's linker scripts look
+    # CXXFLAGS without the port's -Werror: this is not the compiler it is written with.
+    subprocess.run(['make', '-s', f'-j{jobs}', '-C', work / 'piano-thp', f'OUT={build}', f'CXX=clang++ --target=aarch64-linux-gnu --sysroot={sysroot}',
+                    'CXXFLAGS=-O2 -std=c++20', 'LDFLAGS=-fuse-ld=lld', 'SYSTEMD_CFLAGS=', 'SYSTEMD_LIBS=-lsystemd', build / 'piano-thp-live'], check=True)
+    shutil.copy2(build / 'piano-thp-live', out)
+
+
 def programs(work):
     """What is compiled for the environment, static arm64, in WORK/programs: mkapfs, apfsck (the pinned apfsprogs with apfs_vm.py's
-    patches), macho-inventory and lzma-encode for the assembly, keep-picture for init, and reboot-bootloader."""
+    patches), macho-inventory and lzma-encode for the assembly, keep-picture for init, and reboot-bootloader; and piano-thp-live, not static."""
     sysroot = work / 'build-sysroot'
     flags = f'--sysroot={sysroot} -O2'
     out = work / 'programs'
@@ -410,6 +435,7 @@ def programs(work):
     encoder = REPO / 'tooling/firmware/lzma'
     subprocess.run(['aarch64-linux-gnu-gcc', *flags.split(), '-static', '-D_7ZIP_ST', *sorted(encoder.glob('*.c')), '-o', out / 'lzma-encode'],
                    check=True)
+    touch_program(work, out, json.loads((work / 'options.json').read_text())['jobs'])
     for program in out.iterdir():
         subprocess.run(['aarch64-linux-gnu-strip', program], check=True)
     subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s',
@@ -513,7 +539,7 @@ def tree(work):
             shutil.copyfile(source, place / source.name)
     for name in ('mkapfs', 'apfsck', 'macho-inventory', 'lzma-encode'):
         shutil.copy2(work / 'programs' / name, root / 'opt/piano/bin' / name)
-    for name in ('keep-picture', 'reboot-bootloader'):
+    for name in ('keep-picture', 'reboot-bootloader', 'piano-thp-live'):
         shutil.copy2(work / 'programs' / name, root / 'bin' / name)
     # The interface finds its face beside itself.
     (root / 'opt/piano/ui').mkdir()
@@ -641,7 +667,7 @@ def stage(work, inputs, args):
     """What the container needs in WORK: the packages, the APFS sources, the interface and the options."""
     import build_inputs   # not in the container: it needs the downloader's libraries
     (work / 'inputs').mkdir()
-    for group in ('linux', 'deb', 'build', 'tool', 'kernel_tool'):
+    for group in ('linux', 'deb', 'build', 'thp', 'tool', 'kernel_tool'):
         for pin in LOCK[group]:
             build_inputs.stage_file(pin, inputs, work / 'inputs' / pin['filename'])
     for name in ('linux-apfs-rw', 'apfsprogs'):
@@ -654,6 +680,8 @@ def stage(work, inputs, args):
         shutil.copytree(tools.source(name), work / name, ignore=shutil.ignore_patterns('.git', '.pinned'))
     subprocess.run(['patch', '-s', '-p1', '-d', work / 'linux-apfs-rw', '-i', HERE / 'patches/linux-apfs-rw-linux-7.4.patch'],
                    check=True)
+    build_inputs.checkout('xiaomipad-8pro-mainline', thp_pin(), inputs, work.parent / 'piano-thp-src')
+    thp_source(work.parent / 'piano-thp-src', work / 'piano-thp')
     (work / 'linux-apfs-rw/version.h').write_text(f'#define GIT_COMMIT "{VOLUMES["linux-apfs-rw"]["commit"][:8]}"\n')
     if args.prebuilt_sums:
         shutil.copyfile(args.prebuilt_sums, work / 'prebuilt.sha256')

@@ -1,0 +1,111 @@
+--- a/src/nvt_touch_core.cpp
++++ b/src/nvt_touch_core.cpp
+@@ -28,6 +28,14 @@
+ constexpr int kDownThreshold = 300;
+ constexpr int kUpThreshold = 220;
+ constexpr int kBaseRefreshDelay = 8;
++// UniXNU-piano: a contact that is down outlives a weak frame, at the place where it was. It starts at kDownThreshold as before. It goes on
++// while a peak of kHoldThreshold is left in its nodes, below which domainFrameHistoryFilter counts a node as low, for kBaseRefreshDelay
++// frames at most: then updateReference takes what is there for the glass without a finger. With less than that it ends at the
++// kLiftFrames-th frame in a row, as in PianoTouch (TouchTrack.h hold). What comes back is the same finger within kHoldNodes, as far as
++// two peaks of one finger lie apart (close_island_pair).
++constexpr int kHoldThreshold = 160;
++constexpr int kLiftFrames = 3;
++constexpr int kHoldNodes = 2;
+ struct Profile {
+     std::array<int, 11> value{};
+ };
+@@ -443,6 +451,22 @@
+             peaks.push_back(Peak{index, value});
+     }
+     return peaks;
++}
++
++bool hasWeakPeak(const Matrix &delta, const NodeSet &nodes) {
++    for (int index = 0; index < kNodes; ++index) {
++        const int value = delta[index];
++        if (!nodes.test(index) || value < kHoldThreshold || value >= kPeakThreshold)
++            continue;
++        bool maximum = true;
++        forNeighbors8(index, [&](int neighbor) {
++            if (value < delta[neighbor])
++                maximum = false;
++        });
++        if (maximum)
++            return true;
++    }
++    return false;
+ }
+ 
+ bool hasLocalPeak(const Matrix &delta) {
+@@ -1448,7 +1472,7 @@
+ }
+ 
+ std::vector<Slot> TouchCore::updateTracker(
+-    const std::vector<Contact> &contacts,
++    const std::vector<Contact> &contacts, const Matrix *delta,
+     std::vector<TrackedSlot> *tracked_slots) {
+     std::vector<int> active_numbers;
+     std::vector<std::pair<int, int>> predictions;
+@@ -1496,14 +1520,29 @@
+     for (auto [slot_index, contact_index] : assignments) {
+         const int number = active_numbers[slot_index];
+         const Contact &contact = contacts[contact_index];
++        const TrackerSlot &previous = tracker_[number];
++        if (previous.held &&
++            contactDistance(contact.x, contact.y, predictions[slot_index].first,
++                            predictions[slot_index].second) >
++                kHoldNodes * calibration_.column_maximum / kColumns)
++            continue;   // another finger
+         matched_contacts[contact_index] = true;
+         if (contact.peak < kUpThreshold)
+             continue;
+-        const TrackerSlot &previous = tracker_[number];
+         next[number] = TrackerSlot{true, previous.tracking_id, contact,
+                                    previous.contact.x, previous.contact.y,
+                                    previous.age + 1};
+     }
++    for (int number : active_numbers) {
++        if (next[number].active || !delta || tracker_[number].age < 2)
++            continue;
++        TrackerSlot slot = tracker_[number];
++        ++slot.age;
++        ++slot.held;
++        slot.missed = hasWeakPeak(*delta, slot.contact.nodes) ? 0 : slot.missed + 1;
++        if (slot.held <= kBaseRefreshDelay && slot.missed < kLiftFrames)
++            next[number] = slot;
++    }
+     std::vector<int> free_numbers;
+     free_numbers.reserve(kFingerSlots);
+     for (int number = 0; number < kFingerSlots; ++number)
+@@ -1601,7 +1640,9 @@
+             result.contacts.push_back(std::move(*contact));
+         }
+     }
+-    result.slots = updateTracker(result.contacts, &result.tracked_slots);
++    result.slots = updateTracker(
++        result.contacts, result.palm_active ? nullptr : &result.delta,
++        &result.tracked_slots);
+ 
+     if (result.palm_active) {
+         previous_plans_.clear();
+--- a/src/nvt_touch_core.hpp
++++ b/src/nvt_touch_core.hpp
+@@ -131,6 +131,9 @@
+         int previous_x = 0;
+         int previous_y = 0;
+         int age = 0;
++        // UniXNU-piano:
++        int held = 0;     // frames in a row at the place of CONTACT, without one of its own
++        int missed = 0;   // the last of them that had no weak peak there either
+     };
+ 
+ private:
+@@ -157,6 +160,7 @@
+                     int matrix_maximum);
+     std::vector<Slot> updateTracker(
+         const std::vector<Contact> &contacts,
++        const Matrix *delta,   // nullptr: nothing is held, under a palm
+         std::vector<TrackedSlot> *tracked_slots = nullptr);
+     void updateReference(const Matrix &matrix,
+                          std::optional<uint16_t> counter,

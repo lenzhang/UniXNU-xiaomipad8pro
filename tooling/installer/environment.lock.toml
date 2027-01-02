@@ -26,6 +26,8 @@ version = "1.6.7-3"
 url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/apt/piano-device-support_1.6.7-3_arm64.deb"
 filename = "piano-device-support_1.6.7-3_arm64.deb"
 sha256 = "8252fa75cc31d574bf2b1f8da5b711d3c05c406e5755869b628928730a2cbd1d"
+# Its source, v1.6.7 of the same repository: piano-thp-live is built from it, with patches/piano-thp-hold.patch.
+commit = "8eb77f92db53d23fa167d561a4bda751da9ff304"
 
 # The source that kernel is built from: apfs.ko is built against it.
 [kernel_source]
@@ -498,6 +500,36 @@ version = "6.8.0-31.31"
 url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux/linux-libc-dev_6.8.0-31.31_arm64.deb"
 filename = "linux-libc-dev_6.8.0-31.31_arm64.deb"
 sha256 = "7fd438efa44a794b438e7dde7ac280166fb8d4b1cf7846393ce019714d8bb3e3"
+
+# What piano-thp-live is compiled with besides, arm64: the C++ library's headers and start files, libsystemd's and the JSON headers.
+# The libraries themselves are those of the environment above.
+[[thp]]
+name = "libgcc-13-dev"
+version = "13.2.0-23ubuntu4"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/gcc-13/libgcc-13-dev_13.2.0-23ubuntu4_arm64.deb"
+filename = "libgcc-13-dev_13.2.0-23ubuntu4_arm64.deb"
+sha256 = "f8faa5fee7174ec5fdd3eecbc27f38d530f7b500ad6763e2b57a9ac88622dc37"
+
+[[thp]]
+name = "libstdc++-13-dev"
+version = "13.2.0-23ubuntu4"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/gcc-13/libstdc++-13-dev_13.2.0-23ubuntu4_arm64.deb"
+filename = "libstdc++-13-dev_13.2.0-23ubuntu4_arm64.deb"
+sha256 = "30707afa137c328dd99c76e752068f144b124b655f4ddc649d42931e48b1acd4"
+
+[[thp]]
+name = "libsystemd-dev"
+version = "255.4-1ubuntu8"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/s/systemd/libsystemd-dev_255.4-1ubuntu8_arm64.deb"
+filename = "libsystemd-dev_255.4-1ubuntu8_arm64.deb"
+sha256 = "6dc39b73a7ba69936dce97e9c6368210b925611a7133386910c75477237863a1"
+
+[[thp]]
+name = "nlohmann-json3-dev"
+version = "3.11.3-1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/universe/n/nlohmann-json3/nlohmann-json3-dev_3.11.3-1_all.deb"
+filename = "nlohmann-json3-dev_3.11.3-1_all.deb"
+sha256 = "85e4e95dc4bdc6034d593e1933ee88e085319fee36cae83c178e8ddc1a66e8fd"
 
 # The released kernel's build tools (amd64), for apfs.ko: Ubuntu 24.04's arm64 cross GCC and binutils as
 # of the kernel's build (its banner names GCC 13.3.0-6ubuntu2~24.04.1 and binutils 2.42), pahole for its BTF, and
