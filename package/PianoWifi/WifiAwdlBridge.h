@@ -12,6 +12,7 @@
 #include "PianoAwdl/PianoAwdlRadio.h"
 #include "WifiAssoc.h"
 #include "WifiAwdlFrame.h"
+#include "WifiDot11.h"
 #include "WifiDp.h"
 #include "WifiHtt.h"
 #include "WifiHw.h"
@@ -1246,24 +1247,25 @@ struct WifiAwdlBridge {
       return false;
     }
     const uint32_t slotCount = reoqDma.bytes / kAwdlReoqBytes;
-    const uint32_t off = (slotCount ? (reoqSlotIdx % slotCount) : 0u) * kAwdlReoqBytes;
     if (subStep == 1) {
+      const uint32_t off = reoqSlotIdx * kAwdlReoqBytes;
       reoQueueInit(reoqDma.va + off, 0, 1, 0);
       dpdetail::publishBarrier();
       const uint32_t n =
           assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, activeBssid, 0, reoqDma.bus + off, 1);
       if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
       activeReoqOff = off;
+      // The firmware has the address of the pair now, even if the second queue's command never goes out.
+      reoqSlotIdx = (reoqSlotIdx + 1u) % slotCount;
       subStep = 2;
       return false;
     }
     if (subStep == 2) {
-      reoQueueInit(reoqDma.va + off + kReoQueueQosBytes, kStaNonQosTid, 1, 0);
+      reoQueueInit(reoqDma.va + activeReoqOff + kReoQueueQosBytes, kStaNonQosTid, 1, 0);
       dpdetail::publishBarrier();
       const uint32_t n = assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, activeBssid,
-                                                     kStaNonQosTid, reoqDma.bus + off + kReoQueueQosBytes, 1);
+                                                     kStaNonQosTid, reoqDma.bus + activeReoqOff + kReoQueueQosBytes, 1);
       if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
-      if (slotCount) reoqSlotIdx = (reoqSlotIdx + 1u) % slotCount;
       subStep = 3;
       return false;
     }
@@ -1320,7 +1322,7 @@ struct WifiAwdlBridge {
     const bool is5g = freqMhz >= 4900;
     static constexpr uint8_t kRates5g[8] = {0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
     static constexpr uint8_t kRates2g[8] = {0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x6c};
-    for (unsigned i = 0; i < 8; ++i) pa.legacyRates[i] = is5g ? kRates5g[i] : kRates2g[i];
+    for (unsigned i = 0; i < 8; ++i) pa.legacyRates[i] = dot11RateForFirmware(is5g ? kRates5g[i] : kRates2g[i]);
     pa.legacyRateCount = 8;
     const uint32_t c80 = is5g && bwMhz >= 80 ? awdlCenter80OfChannel(ch) : 0u;
     if (is5g && c80) {

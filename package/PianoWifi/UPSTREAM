@@ -395,3 +395,5 @@ yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 a
   drivers/soc/wifi/Sm8750Wifi, each with its host test:
   09635765145f38eab3793a4a7d3a4edcbaa8e552, 8335b8b6b9f81be093ac9f28253f39a7f994948e: the status of the peer association's confirmation
     (WifiAssoc.h, WifiSta.h, tests/sta_host.cpp testPeerAssocConfirmation).
+  a3cd44360a372595ebafa77268995d674d4112af, 688d15c731e15dc1beceec6bf0a60d1cc9f1703e: AWDL's legacy rates, its pair of reorder queues
+    (WifiAwdlBridge.h, tests/awdl_bridge_host.cpp). Piano's second command takes the pair from activeReoqOff.
