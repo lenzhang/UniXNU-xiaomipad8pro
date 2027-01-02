@@ -38,6 +38,9 @@ private let kMenuInput = "touch:scanning,940,31,14,6,1,1,4980,1548,0100000000000
 private let kTorch = "piano-torch-ma 0\npiano-torch-state off unconfirmed (a write or its read-back failed)\npiano-torch-survey 4ch rev 01 off; APID 617 owner EE 0; writable"
 private let kCoverAuthState = "auth=1 cover=1 running=1 attached_s=1500 requests=8 first=2 unanswered=8 last_value=0x64 request_s=1020 inits=3 challenges=3 tokens=0 failed=3 stale=0 stage=\"idle\" token_s=-1 keys=412 key_s=1015 touches=0 accel=51234 accel_s=0 service=\"FAILED\" step=load rc=-5 failed_step=5 result=-1442840563 scm=0 bridges=1 image=90112 callbacks=9 rpmb_reads=4 rpmb_writes_refused=0 rpmb_errors=0 token_ms=0"
 
+private let kTouchId = "switched_off=0 driver=1 files=ok service=ours memory-held=No sensor-powered=No rpmb-reads=0"
+private let kHidKeyboard = "hid: vid=0x05ac pid=0x0255 transport=Bluetooth class=IOHIDUserDevice usages=01:06,01:02 events=1 max_input=9 drivers=IOHIDInterface,AppleUserHIDEventDriver report_map_bytes=6 report_map=05010906a101"
+
 /// The states and tools of a made-up tablet; what was asked of it is kept.
 final class FakeTablet: @unchecked Sendable {
   private let lock = NSLock()
@@ -57,7 +60,8 @@ final class FakeTablet: @unchecked Sendable {
     }
     return tool.hasSuffix("log") ? "kernel: PianoWifi joined ssid=\"Lab Wi-Fi 5G\" from 198.51.100.7 on Xiaomi-Pad-8-Pro-3fa9 (3FA9)\n"
       : tool.hasSuffix("ps") ? "  PID  PPID STAT %CPU %MEM RSS ELAPSED COMM\n  1 0 Ss 0.0 0.1 1000 01:00 /Users/zhangsan/bin/tool\n"  // privacy-scan: ok (made up)
-      : tool.hasSuffix("piano-pen-pair") && arguments == ["status"] ? kPenHid + "\n" + kPenDock + "\n" : ""
+      : tool.hasSuffix("piano-pen-pair") && arguments == ["status"] ? kPenHid + "\n" + kPenDock + "\n"
+      : tool == "/usr/local/libexec/piano-touchid" && arguments == ["state"] ? kTouchId + "\n" : ""
   }
 }
 
@@ -81,6 +85,7 @@ struct FeedbackTests {
     let work = URL(fileURLWithPath: arguments[2], isDirectory: true)
     try sanitizer(URL(fileURLWithPath: arguments[1]))
     reports()
+    hidDevices()
     try await recorder(work.appendingPathComponent("recorder", isDirectory: true))
     try size(work)
     try await upload(work.appendingPathComponent("upload", isDirectory: true), inbox: arguments[3], refusing: arguments[4])
@@ -101,6 +106,22 @@ struct FeedbackTests {
     let start = ContinuousClock.now
     let late = await PianoFeedbackClient(endpoint: inbox + "/stall", timeout: 0.5).community()
     check(late == nil && ContinuousClock.now - start < .seconds(2.5), "a server that does not answer")
+  }
+
+  static func hidDevices() {
+    let device: [String: Any] = [
+      "VendorID": 0x05ac, "ProductID": 0x0255, "Transport": "Bluetooth", "MaxInputReportSize": 9, "DeviceOpenedByEventSystem": true,
+      "DeviceUsagePairs": [["DeviceUsagePage": 1, "DeviceUsage": 6], ["DeviceUsagePage": 1, "DeviceUsage": 2]],
+      "ReportDescriptor": Data([5, 1, 9, 6, 0xa1, 1]), "Product": "zhangsan's keyboard", "Manufacturer": "zhangsan", "SerialNumber": "FAKE-KEY-0001",
+      "DeviceAddress": "02-00-5e-aa-bb-cc", "PhysicalDeviceUniqueID": "FAKE-KEY-0001",   // privacy-scan: ok (made up)
+    ]
+    let line = PianoDiagSources.hidLine("IOHIDUserDevice", ["IOHIDInterface", "AppleUserHIDEventDriver"]) { device[$0] }
+    check(line == kHidKeyboard, "a keyboard with a trackpad, without its name, serial number and address: \(line ?? "-")")
+    check(PianoDiagSources.hidLine("PianoTouchMT", []) { device[$0] } == nil, "not the tablet's own")
+    check(PianoDiagSources.hidLine("IOHIDDevice", []) { $0 == "Built-In" ? true : device[$0] } == nil, "nor what is built in")
+    check(PianoDiagSources.hidLine("IOHIDDevice", []) { _ in nil } ==
+            "hid: vid=- pid=- transport=- class=IOHIDDevice usages= events=0 max_input=0 drivers= report_map_bytes=0 report_map=", "a device that says nothing")
+    check(PianoDiagSources.readHidDevices().split(separator: "\n").allSatisfy { $0.hasPrefix("hid: vid=") }, "this computer's, read")
   }
 
   static func sanitizer(_ file: URL) throws {
@@ -196,6 +217,7 @@ struct FeedbackTests {
     sources.menuInput = { kMenuInput }
     sources.torch = { kTorch }
     sources.touchMode = { tablet["touch-mode"] == "0" ? 0 : 1 }
+    sources.hidDevices = { kHidKeyboard }
     sources.backlight = { tablet["backlight"] }
     sources.run = { tool, arguments, _, _ in tablet.run(tool, arguments) }
     sources.version = "1.3.1"
@@ -342,6 +364,9 @@ struct FeedbackTests {
     check(files["sysctls.txt"]!.contains("=== piano-menu ===\n" + kMenuInput + "\n"), "the start menu's touch and keyboard result is in the bundle, whole")
     check(files["sysctls.txt"]!.contains("=== PianoTorch ===\n" + kTorch + "\n"), "the flashlight's state and survey are in the bundle, whole")
     check(files["pen-pair.txt"]!.hasPrefix(kPenHid + "\n" + kPenDock + "\n2026-12-31T20:00:00.000+0800 [1] end: result=no-pen"), "the connected pen's identity and report map, whole, then its pairings: \(files["pen-pair.txt"]!)")
+    // W-661: a trackpad that did nothing and a finger that could not be added: neither report told what the tablet had.
+    check(files["input-devices.txt"] == kHidKeyboard, "the keyboards and trackpads connected, whole: \(files["input-devices.txt"] ?? "-")")
+    check(files["touchid.txt"] == kTouchId + "\n", "who answers for the fingerprint, and the sensor's files")
     check(files["gpu-pipelines.txt"] == kPipelines + "\n", "the render pipelines WindowServer could not compile")
     check(files["sysctls.txt"]!.contains(kPenState), "what the pen sent and the panel saw")
     check(files["sysctls.txt"]!.contains(kBtLinks), "how often the pen's link may talk, whole")
@@ -356,6 +381,7 @@ struct FeedbackTests {
     check(display[0].contains("BEGINSWITH \"PianoTorch:\""), "the flashlight's lines")
     // W-618: a report of false clicks on the keyboard cover's trackpad had none of its touches.
     check(display[0].contains("BEGINSWITH \"PianoKeyboard: touch gesture \""), "the cover trackpad's touches, and no key")
+    check(display[0].contains("subsystem == \"com.unixnu.piano-touchid\""), "how adding a finger ended")
     // W-646: pointer jumps could not be told from a finger's own way: each contact's line, and who changed the mode when.
     check(display[0].contains("BEGINSWITH \"PianoTouch: contact \"") && display[0].contains("BEGINSWITH \"PianoTouch: mode: \""), "the glass's contacts and mode")
     // W-652: a report of a monitor without a picture had nothing of the USB-C port's display: where it stopped, and each step's time.
@@ -390,7 +416,7 @@ struct FeedbackTests {
 
     // AGENTS.md: a stack tool can panic the tablet.
     for command in tablet.ran {
-      check(["/bin/ps", "/usr/bin/vm_stat", "/usr/bin/log"].contains(command[0]) || command == ["/usr/local/bin/piano-pen-pair", "status"]
+      check(["/bin/ps", "/usr/bin/vm_stat", "/usr/bin/log"].contains(command[0]) || command == ["/usr/local/bin/piano-pen-pair", "status"] || command == ["/usr/local/libexec/piano-touchid", "state"]
         || command == ["/usr/bin/notifyutil", "-p", "com.unixnu.piano.direct.stats"], "ran \(command)")
       check(command[0] != "/bin/ps" || command.contains { $0.hasSuffix(",comm") }, "ps without arguments of the programs")
     }

@@ -201,7 +201,8 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
     the old touch and begins the new one within one report, without a gap. In two of the touches whose places the user gave, the next one began with
     the first finger 0.8 and 0.2 mm from where it had been, 5 and 11 ms later (gestures 106 and 142), which no hand does; in 106 another
     contact, in the bottom fifth, had already been there, and both were gone. So the pad leaves a report out around the second landing (*inferred*: no raw report was
-    kept). Our tablet did it too: 2026-11-12, 28 ms, 9 ms before the scroll. Our part was to click at that report.
+    kept). Our tablet did it too: 2026-11-12, 28 ms, 9 ms before the scroll. So did a second user's on v1.3.11, in three of seven two-finger
+    touches (W-661: 29 to 47 ms, 4 and 5 ms before the scroll). Our part was to click at that report.
   - *Elsewhere*: Linux passes the report on: hid-multitouch's 100 ms release timer is for contacts that are never lifted, not for this. A contact
     count of 0 it reads differently from us (without a scan time, as here, the count before it stays, and the tip flags decide). libinput 1.29.0
     (`tp_tap_touch_handle_event`) and Android's gesture library (`ImmediateInterpreter::UpdateTapState`, tap drag off) click at the lift too,
@@ -221,6 +222,11 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
   - **Row** (a person, the cover on, no boot argument): 30 two-finger scrolls in System Settings' sidebar or on a page full of links, one finger a
     little before the other. Nothing opens. Then ten taps, five double taps on a folder, tap-and-drag, a two-finger tap: as before. Kernel log:
     `2 fingers, ... 1 empty report bridged (...)` in some of the lines, and no `1 finger, ... TAP (left click)` right before a `2 fingers` line.
+- **Other keyboards** (W-661). A keyboard of another maker, by Bluetooth or USB, is macOS's own business: none of these drivers sees it. A
+  problem report lists every such device in `input-devices.txt`: bus, vendor and product number, usages (`01:06` keyboard, `01:02` mouse,
+  `0d:05` trackpad), whether macOS's event system opened it (`events=1`), the drivers on it, and its report map. Not its name, serial number or
+  address. The first report of a trackpad that did nothing (v1.3.11) had none of it: cause open. A map without `01:02` has no mouse that macOS
+  would move a pointer with.
 - **After a three-finger drag** (W-539, 2027-01-01; host-tested, not run on a tablet). With Accessibility's three-finger drag on, macOS keeps the
   button down after the lift so that the hand can be set down again, and a one-finger move in that time dragged the window on
   (*user report*: three of five one-finger starts came 390, 438 and 489 ms after the lift).

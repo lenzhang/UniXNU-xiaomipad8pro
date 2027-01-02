@@ -43,6 +43,7 @@ struct PianoDiagSources {
   var torch: () -> String? = PianoDiagSources.readTorch
   var backlight: () -> String? = PianoDiagSources.readBacklight
   var touchMode: () -> Int32? = PianoDiagSources.readTouchMode
+  var hidDevices: () -> String = PianoDiagSources.readHidDevices
   var run: (String, [String], Int, TimeInterval) -> String = PianoDiagSources.runBounded
   var version = PianoDiagSources.releaseVersion()
 
@@ -81,6 +82,46 @@ struct PianoDiagSources {
     return ["piano-torch-ma", "piano-torch-state", "piano-torch-survey"].map { key in
       "\(key) \(IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0).map { "\($0.takeRetainedValue())" } ?? "-")"
     }.joined(separator: "\n")
+  }
+
+  /// Keyboards, trackpads and mice that are not the tablet's own, one line each: the bus, what the device says it is, and what macOS put on it.
+  /// A report of a keyboard whose trackpad did nothing could not tell even the bus (W-661).
+  static func readHidDevices() -> String {
+    var iterator: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &iterator) == KERN_SUCCESS else { return "" }
+    defer { IOObjectRelease(iterator) }
+    var lines: [String] = []
+    while case let device = IOIteratorNext(iterator), device != 0 {
+      defer { IOObjectRelease(device) }
+      var above: io_iterator_t = 0
+      var drivers: [String] = []
+      if IORegistryEntryCreateIterator(device, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively), &above) == KERN_SUCCESS {
+        while case let entry = IOIteratorNext(above), entry != 0 {
+          if let name = IOObjectCopyClass(entry)?.takeRetainedValue() as String?, !drivers.contains(name) { drivers.append(name) }
+          IOObjectRelease(entry)
+        }
+        IOObjectRelease(above)
+      }
+      let line = hidLine(IOObjectCopyClass(device)?.takeRetainedValue() as String? ?? "-", drivers) {
+        IORegistryEntryCreateCFProperty(device, $0 as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+      }
+      if let line { lines.append(line) }
+    }
+    return lines.sorted().joined(separator: "\n")
+  }
+
+  /// Without its name ("Zhang San's keyboard"), serial number and address. Nil for a device of this tablet's own drivers.
+  static func hidLine(_ type: String, _ drivers: [String], _ property: (String) -> Any?) -> String? {
+    guard !type.hasPrefix("Piano"), property("Built-In") as? Bool != true else { return nil }
+    func number(_ key: String) -> Int? { (property(key) as? NSNumber)?.intValue }
+    func id(_ key: String) -> String { number(key).map { String(format: "0x%04x", $0) } ?? "-" }
+    let usages = (property("DeviceUsagePairs") as? [[String: Any]] ?? []).map { pair in
+      ["DeviceUsagePage", "DeviceUsage"].map { String(format: "%02x", (pair[$0] as? NSNumber)?.intValue ?? 0) }.joined(separator: ":")
+    }
+    let map = property("ReportDescriptor") as? Data ?? Data()
+    return "hid: vid=\(id("VendorID")) pid=\(id("ProductID")) transport=\(property("Transport") as? String ?? "-") class=\(type)"
+      + " usages=\(usages.joined(separator: ",")) events=\(property("DeviceOpenedByEventSystem") as? Bool == true ? 1 : 0) max_input=\(number("MaxInputReportSize") ?? 0)"
+      + " drivers=\(drivers.joined(separator: ",")) report_map_bytes=\(map.count) report_map=" + map.prefix(4096).map { String(format: "%02x", $0) }.joined()
   }
 
   /// The backlight as its driver last wrote it, in one line.
@@ -347,6 +388,9 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     // Which pen is connected now, its HID report map and whether the driver took it; then the last pairings.
     let pen = sources.run("/usr/local/bin/piano-pen-pair", ["status"], 16 * 1024, 3)
     add("pen-pair.txt", pen + Self.tail(sources.penPair, 64 * 1024))
+    add("input-devices.txt", sources.hidDevices())
+    // W-661: whether the fingerprint sensor's files and driver are there, and whose service answers macOS.
+    add("touchid.txt", sources.run("/usr/local/libexec/piano-touchid", ["state"], 4 * 1024, 5))
     let events = (try? FileManager.default.contentsOfDirectory(at: sources.logs.appendingPathComponent("events"), includingPropertiesForKeys: nil)) ?? []
     for event in events.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) { add("events/" + event.lastPathComponent, Self.tail(event, 64 * 1024)) }
 
