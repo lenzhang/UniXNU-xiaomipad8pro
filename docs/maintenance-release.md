@@ -134,6 +134,34 @@ tar -czf userland.tar.gz -C DIR live
 from the repository variables `PIANO_USERLAND_URL` and `PIANO_USERLAND_SHA256`. Without them the job does not run, and
 `release-assets.sh` refuses a release without this set unless `PIANO_ALLOW_NO_INSTALLER` is `1`.
 
+### On one Mac
+
+Every release from v1.3.1 on was made on a Mac, without Docker and without a new UEFI. One command does it
+([build-release](../tooling/release/build-release)):
+
+```sh
+tooling/release/build-release --rev main --out DIST                          # the release: the commit's own VERSION
+tooling/release/build-release --rev main --out DIST --version 1.3.10-rc1     # a test build
+```
+
+`DIST` gets the complete public set: `installer.img`, `install.sh`, `install.cmd`, the four archives, the manifest and
+`PREBUILT-SHA256SUMS`, the DirectMetal pair, the three host bundles with `HOST-BUNDLES-SHA256SUMS`, and `SHA256SUMS`. It works in a
+checkout of its own, sends nothing, and writes `DIST` only after the release gate, the rehearsal and its own checks have passed.
+
+- **Where things come from:** the drivers, the userland, the device tree, the selector, the installer's programs and its interface are
+  built from the commit. `[release]` of `private/pipeline/site.toml` names the rest; the head of the script says what each line is for.
+- **The set before this one** (`base`) gives the parts of Maintenance Linux that are not ours. When a file that defines them has changed
+  (`build-environment`, `environment.lock.toml`, the Linux patches), the command stops and names it; then `installer.img` has to be made
+  with `tooling/installer/build-environment` and Docker.
+- **The kernel** is the finished archive or a finished `daily-kernel.sh` build. The command stops when its patches are not the commit's.
+- **A test build needs its own version.** A tablet that misses a file of its set fetches the published one of the same version, without
+  an error. So a published version stays with its commit, and an `-rcN` build names an address that does not exist.
+- **Public only:** no driver is built with a charger key. The command looks in every archive, and in the archives in them, for the charger
+  keys and the digest of the key file, for files of `private/`, and for the names of the Mac, its user and its volumes. It stops at each,
+  published before or not. Only the owner lets a file out, by its digest in `accepted` of `[release]`.
+
+After a release, `base` and `kernel` get the new set's folder. Host test: `tooling/release/test-build-release.py`.
+
 ## The gate
 
 `pack-maint-release.py check` reads every file inside the archives and the initramfs of `installer.img`

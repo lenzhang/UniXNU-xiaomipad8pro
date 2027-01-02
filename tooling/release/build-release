@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2027, Leo Zhang. All rights reserved.
+"""The complete public release set of a commit, in one command on the Mac (docs/maintenance-release.md, "On one Mac").
+
+    build-release --rev REV --out DIR                         the release: the version is REV's own VERSION
+    build-release --rev REV --out DIR --version 1.3.10-rc1    a test build, with a version and an address of its own
+
+DIR gets installer.img, install.sh, install.cmd, the four piano-prebuilt archives, prebuilt-manifest.json, PREBUILT-SHA256SUMS, the
+DirectMetal archive and manifest, the three host bundles with HOST-BUNDLES-SHA256SUMS, and SHA256SUMS. It appears only when every check
+has passed. REV is checked out into a folder of the work directory; no other checkout is touched, and nothing is sent or fetched.
+
+Everything is made from REV, except what [release] of the pipeline's site file (private/pipeline/site.toml) names:
+
+  base           the release set before this one. The programs of Maintenance Linux that are not from this repository (Ubuntu's packages, the
+                 Linux kernel and modules, apfs.ko) come out of its installer.img, and the addon rows of the userland out of its archives.
+                 Both only while the sources that define them are the same in REV and in that image; else the build stops.
+  kernel         a piano-prebuilt-kernel.tar.zst, taken byte for byte, or the K27_BUILD_ROOT of a finished daily-kernel.sh. Its record
+                 has to have REV's patches.
+  kernel_baseline  the baseline patches (K27_BASELINE_DIR), to read REV's patch plan
+  uefi           the folder with uefi.own.bin and uefi.recipe.json (tooling/firmware/release-uefi.py)
+  directmetal    the signed NativeAdrenoMetal bundle; the pack made of it has to be the one feeds.toml pins
+  kext_sdk, boot_dtb, iomfb_abi, research    the kext SDK, the boot device tree, out/k27/iomfb-abi, and UNIXNU_RESEARCH
+  apple_kc, apple_trust    Apple's collection and trust cache of the macOS the release installs
+  vendor_firmware          the Linux port's firmware folder. Only for the trial link, which stays in the work directory
+  ui_inputs      the pinned inputs of tooling/installer/ui
+  work           the work directory (checkouts, caches, logs, the trial link)
+  accepted       optional: ["SHA256 why", ...], the files the owner lets out although the last check finds a key or a name in them
+
+No driver gets a charger key and no program a variable of the caller's environment. What would show this Mac or its user, and every file
+or key of private/, is looked for in the finished set, inside all archives."""
+import argparse
+import concurrent.futures
+import getpass
+import gzip
+import hashlib
+import io
+import json
+import lzma
+import os
+from pathlib import Path, PurePosixPath
+import re
+import runpy
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import zipfile
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'pipeline'))
+from pipelib import Red, Site, borrow, clone_file, commit_of, git, remove, sha256, write_json  # noqa: E402
+
+SETTINGS = ('base', 'kernel', 'kernel_baseline', 'uefi', 'directmetal', 'kext_sdk', 'boot_dtb', 'iomfb_abi', 'research', 'apple_kc',
+            'apple_trust', 'vendor_firmware', 'ui_inputs', 'work')
+LLVM = Path('/opt/homebrew/opt/llvm/bin')
+PATH = f'{LLVM}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+XCODE = '/Applications/Xcode.app/Contents/Developer'
+TEST_VERSION = re.compile(r'\d+\.\d+\.\d+-(?:rc|dp)\d+')
+RELEASE_VERSION = re.compile(r'\d+\.\d+\.\d+')
+TEST_BASE = 'https://test-build.invalid'   # RFC 2606: never resolves, so a tablet cannot take a published file for one of this build
+# Published releases since v1.0.0 are packed like this; prebuilt.pack() and build-environment take the slowest level for a few per cent less.
+ZSTD, XZ = ('-3', '--threads=4'), ('-1', '-T0', '--check=crc32')
+# These drivers' builders read the objects of others: first the ones all take from, then the two that take. The rest stand alone.
+LATER = ('gop-display', 'dwc3')
+# What a driver is built with in a release, besides its group's `public` in modules.toml: no vendor file, no key, no tablet's values.
+PUBLIC_KEXTS = dict(PIANO_STOP_AFTER='kexts', PIANO_TEST_NO_REAL_DEVICE='1', PIANO_GPU_NO_FIRMWARE='1', PIANO_KEYBOARD_NO_FIRMWARE='1',
+                    PIANO_TOUCH_NO_FIRMWARE='1', PIANO_TOUCH_CALIBRATION='', PIANO_TOUCH_INVERT_Y='', PIANO_POWER_MIPPS='0',
+                    PIANO_POWER_MIPPS_KEYS='/nonexistent', PIANO_AUDIO_SPK='0', PIANO_AUDIO_MIC_NS='0')
+# What defines the parts of the environment that are taken from the base's installer.img (tooling/installer/build-environment).
+ENVIRONMENT = ('tooling/installer/build-environment', 'tooling/installer/environment.lock.toml', 'tooling/installer/patches',
+               'tooling/installer/keep-picture.c', 'tooling/installer/reboot-bootloader.S', 'tooling/linux-build/macho_inventory.c',
+               'tooling/firmware/lzma', 'tooling/persist/volumes/apfs_vm.py', 'tooling/persist/volumes/image-tools.lock.toml',
+               'tooling/persist/volumes/patches', 'tooling/persist/volumes/apfs-tools/patches')
+# build-environment's tree(): the programs of this repository outside /opt/piano/src.
+SCRIPTS = {'init': 'init', 'server': 'bin/installer-server', 'device': 'bin/installer-device', 'piano-net': 'bin/piano-net',
+           'piano-self-image': 'bin/piano-self-image', 'installer-mark': 'bin/installer-mark', 'udhcpc.script': 'etc/udhcpc.script'}
+SOURCE = 'opt/piano/src/'
+FILE, FOLDER, LINK = 0o100000, 0o040000, 0o120000
+LAUNCHERS = (('install.sh', 0o755), ('install.cmd', 0o644))
+
+
+def log(text):
+    print(f"[{time.strftime('%H:%M:%S')}] {text}", flush=True)
+
+
+def need(path, what):
+    if not Path(path).exists():
+        raise Red(f'{what}: no {path}')
+    return Path(path)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---- the initramfs ---------------------------------------------------------------------------------------------------------------
+
+def read_newc(data):
+    """{name: (mode, bytes)} of an uncompressed newc archive, in its order."""
+    members, at = {}, 0
+    while data[at:at + 6] == b'070701':
+        field = [int(data[at + 6 + 8 * i:at + 14 + 8 * i], 16) for i in range(13)]
+        name = data[at + 110:at + 110 + field[11] - 1].decode()
+        start = at + 110 + field[11] + 3 & ~3
+        if name == 'TRAILER!!!':
+            return members
+        members[name] = field[1], data[start:start + field[6]]
+        at = start + field[6] + 3 & ~3
+    raise Red('the initramfs is no whole newc archive')
+
+
+def write_newc(members):
+    """build-environment's newc() for files in memory: macOS would give links another mode than the published images have."""
+    out = io.BytesIO()
+
+    def record(name, mode, data, ino):
+        raw = name.encode() + b'\0'
+        head = b'070701' + b''.join(b'%08x' % n for n in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(raw), 0))
+        out.write(head + raw + bytes(-(len(head) + len(raw)) % 4) + data + bytes(-len(data) % 4))
+    for ino, name in enumerate(sorted(members, key=lambda n: n.split('/')), 1):
+        record(name, *members[name], ino)
+    record('TRAILER!!!', 0, b'', 0)
+    return out.getvalue()
+
+
+def split_boot(image):
+    """(gzip kernel, ramdisk, device tree, load addresses, command line) of an Android v2 boot image with 4096-byte pages."""
+    if image[:8] != b'ANDROID!' or struct.unpack_from('<I', image, 36)[0] != 4096 or struct.unpack_from('<I', image, 40)[0] != 2:
+        raise Red('the base\'s installer.img is no Android v2 boot image')
+    sizes = [struct.unpack_from('<I', image, at)[0] for at in (8, 16, 24, 1632, 1648)]   # kernel, ramdisk, second, recovery dtbo, dtb
+    parts, at = [], 4096
+    for size in sizes:
+        parts.append(image[at:at + size])
+        at += size + 4095 & ~4095
+    addresses = (*(struct.unpack_from('<I', image, at)[0] for at in (12, 20, 32)), struct.unpack_from('<Q', image, 1652)[0])
+    line = image[64:576].split(b'\0')[0] + image[608:1632].split(b'\0')[0]
+    return parts[0], parts[1], parts[4], addresses, line.decode()
+
+
+def changed_environment(members, src):
+    """The files of ENVIRONMENT that are not the same in the image's own copy of its sources and in SRC."""
+    def chosen(name):
+        return any(name == path or name.startswith(path + '/') for path in ENVIRONMENT)
+    old = {name[len(SOURCE):]: digest(data) for name, (mode, data) in members.items()
+           if name.startswith(SOURCE) and mode & 0o170000 == FILE and chosen(name[len(SOURCE):])}
+    new = {name: sha256(src / name) for name in git(src, 'ls-files', '--', *ENVIRONMENT).splitlines()}
+    return sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
+
+
+def with_files(members, files):
+    """MEMBERS with FILES {name: (mode, bytes)} and the folders they need."""
+    made = {**members, **files}
+    for name in files:
+        for parent in list(PurePosixPath(name).parents)[:-1]:
+            made.setdefault(str(parent), (FOLDER | 0o755, b''))
+    return made
+
+
+# ---- what may not be in the set ---------------------------------------------------------------------------------------------------
+
+def own_names():
+    """What names this Mac or its user in a path or a text. The short user name alone is no sign: it is also part of the author's."""
+    user = getpass.getuser()
+    names = {f'/Users/{user}', f'/home/{user}', f'{user}@'}
+    for key in ('ComputerName', 'LocalHostName', 'HostName'):
+        found = subprocess.run(['scutil', '--get', key], capture_output=True, text=True).stdout.strip()
+        if found:
+            names.add(found)
+    names |= {f'/Volumes/{p.name}' for p in Path('/Volumes').iterdir() if not p.is_symlink()}   # the system volume is a link
+    return sorted(names)
+
+
+def every_member(path):
+    """(name, bytes) of the file PATH and of every file inside it: archives, the archives in them, and installer.img's initramfs."""
+    def inside(name, data):
+        yield name, data
+        if name.endswith('.tar.zst'):
+            data = subprocess.run(['zstd', '-dqc'], input=data, capture_output=True, check=True, env={'PATH': PATH}).stdout
+        elif name.endswith('.tar.gz'):
+            data = gzip.decompress(data)
+        elif name.endswith('.zip'):
+            with zipfile.ZipFile(io.BytesIO(data)) as pack:
+                for item in pack.infolist():
+                    if not item.is_dir():
+                        yield from inside(f'{name}:{item.filename}', pack.read(item))
+            return
+        elif name.endswith('installer.img'):
+            for member, (_, content) in read_newc(lzma.decompress(split_boot(data)[1])).items():
+                yield f'{name}:{member}', content
+            return
+        elif not name.endswith('.tar'):
+            return
+        with tarfile.open(fileobj=io.BytesIO(data)) as pack:
+            for item in pack:
+                if item.isfile():
+                    yield from inside(f'{name}:{item.name}', pack.extractfile(item).read())
+    yield from inside(path.name, path.read_bytes())
+
+
+def private_files(folder, sizes):
+    """{sha256: path} of the files below FOLDER that have one of SIZES."""
+    found = {}
+    for root, _, names in os.walk(folder):
+        for name in names:
+            path = Path(root, name)
+            if path.is_file() and not path.is_symlink() and path.stat().st_size in sizes:
+                found[sha256(path)] = path.relative_to(folder)
+    return found
+
+
+def key_pieces(path):
+    """What a program with the key file PATH has of it: 16 bytes of a key (no padding or plain text, which any program could have), or the
+    file's SHA-256, by which a private PianoPower knows the file on the ESP (build-native-piano-power.sh)."""
+    data = path.read_bytes()
+    sha = hashlib.sha256(data)
+    return {sha.digest(), sha.hexdigest().encode()} | {data[at:at + 16] for at in range(0, len(data) - 15, 4) if len(set(data[at:at + 16])) >= 12 and not data[at:at + 16].isascii()}
+
+
+def leaks(dist, private, keys, known, tracked, names=None):
+    """What in DIST shows this Mac, its user or a file of PRIVATE, as [(member, sha256, what)]. KNOWN: {sha256} of the last published set's
+    files: private/ has copies of some (a Python, an installed addon). They are left out of that one comparison only. TRACKED: the git
+    blobs of the commit: a copy of one in PRIVATE is no secret."""
+    marks = [(re.compile(b'|'.join(re.escape(n.encode()) for n in (own_names() if names is None else names))), 'names this Mac, its user or its volume')]
+    if pieces := {piece for path in keys for piece in key_pieces(path)}:
+        marks.append((re.compile(b'|'.join(map(re.escape, pieces))), 'holds a charger key or the digest of the key file'))
+    found, rows = [], []
+    for path in sorted(dist.iterdir()):
+        if path.suffix == '.zip':
+            continue   # the same files once more; pack-host-bundles.py compares them with the archives' digests
+        for name, data in every_member(path):
+            if name.endswith(('.tar.zst', '.tar.gz', '.tar', 'installer.img')):
+                continue   # its members follow
+            sha = digest(data)
+            if len(data) >= 32:
+                rows.append((name, len(data), sha, hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()))
+            found += [(name, sha, what) for pattern, what in marks if pattern.search(data)]
+    own = private_files(private, {row[1] for row in rows})
+    return found + [(name, sha, 'is a file of private/') for name, _, sha, blob in rows if sha in own and sha not in known and blob not in tracked]
+
+
+# ---- the build --------------------------------------------------------------------------------------------------------------------
+
+class Release:
+    def __init__(self, args):
+        self.site = Site(args.site)
+        row = self.site.section('release')
+        if missing := [name for name in SETTINGS if name not in row]:
+            raise Red(f'{self.site.path}: [release] has no {", ".join(missing)}')
+        self.set = {name: Path(row[name]) for name in SETTINGS}
+        for name, path in self.set.items():
+            if name != 'work':
+                need(path, f'[release] {name}')
+        self.commit = commit_of(self.site.repo, args.rev)
+        self.out = args.out.resolve()
+        if self.out.exists() and any(self.out.iterdir()):
+            raise Red(f'{self.out} is not empty')
+        self.base = self.set['base']
+        self.base_manifest = json.loads((self.base / 'prebuilt-manifest.json').read_text())
+        self.version, self.address = self.choose_version(args.version)
+        self.work = self.set['work'] / f'{self.version}-{self.commit[:9]}'
+        self.cache = self.set['work'] / 'cache'
+        self.src, self.stage, self.dist, self.logs = (self.work / name for name in ('src', 'stage', 'dist', 'logs'))
+        self.kc = self.work / 'link/collection/kernelcollection.bin'
+        self.env = dict(PATH=PATH, HOME=str(Path.home()), TMPDIR=os.environ.get('TMPDIR', '/tmp'), LANG='en_US.UTF-8', DEVELOPER_DIR=XCODE,
+                        USER=getpass.getuser(), LOGNAME=getpass.getuser(), PYTHONDONTWRITEBYTECODE='1', GIT_TERMINAL_PROMPT='0',
+                        UNIXNU_RESEARCH=str(self.set['research']), PIANO_TEST_NO_REAL_DEVICE='1', JOBS=str(self.site.jobs))
+
+    def choose_version(self, asked):
+        """(version, address of its files or None for GitHub's). A version that is out belongs to one commit: a tablet that misses a file
+        takes the published one of that number instead, without an error (assembly.py archives())."""
+        own = git(self.site.repo, 'show', f'{self.commit}:VERSION')
+        if asked and asked != own:
+            if not TEST_VERSION.fullmatch(asked):
+                raise Red(f'--version {asked}: a test build is N.N.N-rcN; a release has the version of its commit, {own}')
+            return asked, TEST_BASE
+        if TEST_VERSION.fullmatch(own):
+            return own, TEST_BASE
+        if not RELEASE_VERSION.fullmatch(own):
+            raise Red(f'VERSION of {self.commit[:9]} is {own!r}')
+        if own == self.base_manifest['version']:
+            if self.commit != self.base_manifest['commit']:
+                raise Red(f'v{own} is published, from {self.base_manifest["commit"][:9]}: raise VERSION, or give --version N.N.N-rcN')
+        elif git(self.site.repo, 'tag', '--list', f'v{own}'):
+            raise Red(f'v{own} is published already: raise VERSION, or give --version N.N.N-rcN')
+        return own, None
+
+    def run(self, command, name, env=None, cwd=None):
+        """COMMAND with its output in the log NAME."""
+        path, started = self.logs / f'{name}.log', time.time()
+        with path.open('ab') as stream:
+            done = subprocess.run([str(part) for part in command], cwd=cwd or self.src, env={**self.env, **(env or {})}, stdout=stream,
+                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        if done.returncode:
+            raise Red(f'{name}: status {done.returncode}, {path}:\n' + '\n'.join(path.read_text(errors='replace').splitlines()[-25:]))
+        return time.time() - started
+
+    def checkout(self):
+        remove(self.work)
+        self.logs.mkdir(parents=True)
+        borrow(self.site.repo, self.src)
+        git(self.src, 'checkout', '-q', '--force', '--detach', self.commit)
+        if (self.src / 'VERSION').read_text().strip() != self.version:
+            (self.src / 'VERSION').write_text(self.version + '\n')
+        out = self.src / 'out'
+        (out / 'inputs').mkdir(parents=True)
+        (out / 'k27').mkdir()
+        (out / 'k27-kext-sdk').symlink_to(self.set['kext_sdk'])
+        clone_file(self.set['boot_dtb'], out / 'inputs/piano-boot.dtb')
+        shutil.copytree(self.set['iomfb_abi'], out / 'k27/iomfb-abi')
+        sys.path[:0] = [str(self.src / path) for path in ('tooling/installer', 'tooling/build/support', 'tooling/firmware', 'tooling/update')]
+        import prebuilt
+        import release_files
+        self.prebuilt, self.release_files = prebuilt, release_files
+        self.maint = runpy.run_path(str(self.src / 'tooling/release/pack-maint-release.py'))
+        self.board = runpy.run_path(str(self.src / 'tooling/build/board.py'))
+        prebuilt.verify_clean_prebuilt(self.base)
+        (self.work / 'base').mkdir()
+        prebuilt.unpack(self.base, self.work / 'base')
+        log(f'{self.commit[:9]} as v{self.version}; base v{self.base_manifest["version"]} is whole')
+
+    # -- the parts
+
+    def kernel(self):
+        """STAGE/kernel: kernel.macho and its record, of a kernel with exactly this commit's patches."""
+        source, place = self.set['kernel'], self.stage / 'kernel'
+        if source.is_file():
+            with tempfile.TemporaryDirectory(dir=self.work) as tmp:
+                tar = Path(tmp) / 'kernel.tar'
+                subprocess.run(['zstd', '-dq', source, '-o', tar], check=True, env=self.env)
+                self.prebuilt._safe_extract_tar(tar, self.stage)
+        else:
+            record, = source.glob('*/kernel.build-record.json')
+            built = Path(json.loads(record.read_text())['kernel']['path'])
+            if sha256(built) != json.loads(record.read_text())['kernel']['sha256']:
+                raise Red(f'{record} is of another kernel than {built}')
+            place.mkdir(parents=True)
+            self.run(['strip', '-S', '-o', place / 'kernel.macho', built], 'kernel')   # no debug entries, as in every release
+
+            def neutral(data):   # this Mac's folders as /build, at the same length: every offset stays
+                return re.sub(rb'/Users/[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+', lambda m: b'/build'.ljust(len(m[0]), b'/'), data)
+            (place / 'kernel.build-record.json').write_bytes(neutral(record.read_bytes()))
+            (place / 'kernel.macho').write_bytes(neutral((place / 'kernel.macho').read_bytes()))
+        plan = json.loads(subprocess.run(['bash', 'tooling/kernel/daily-kernel.sh', '--dry-run'], cwd=self.src, check=True, capture_output=True,
+                                         env={**self.env, 'K27_BASELINE_DIR': str(self.set['kernel_baseline'])}).stdout)
+        had = json.loads((place / 'kernel.build-record.json').read_text())['source']['plan']
+        old, new = ({row['path']: row['sha256'] for row in rows['patches']} for rows in (had, plan))
+        if other := sorted(path for path in old.keys() | new.keys() if old.get(path) != new.get(path)):
+            raise Red(f'the kernel was built with other patches than {self.commit[:9]} has: {", ".join(other[:5])}. Build it first '
+                      '(tooling/kernel/daily-kernel.sh) and name its K27_BUILD_ROOT as [release] kernel')
+        log(f'kernel {sha256(place / "kernel.macho")[:16]}: the {len(new)} patches are this commit\'s')
+
+    def kexts(self):
+        """STAGE/native-kexts, all compiled here."""
+        env = dict(PUBLIC_KEXTS, PIANO_K27_SDK=str(self.set['kext_sdk']), K27_KERNEL=str(self.stage / 'kernel/kernel.macho'),
+                   KC_BASE=str(self.set['apple_kc']), K273_KC=str(self.set['apple_kc']), KC_LINE='k273',
+                   PIANO_DTB=str(self.src / 'out/inputs/piano-boot.dtb'))
+        groups = {name: group for name, group in self.board['GROUPS'].items() if any(m in self.board['MODULES'] for m in group['modules'])}
+
+        def build(name):
+            seconds = self.run(['bash', groups[name]['builder']], f'kext-{name}', {**env, **{k: str(v) for k, v in groups[name].get('public', {}).items()}})
+            return f'{name} {seconds:.0f} s'
+        started = time.time()
+        with concurrent.futures.ThreadPoolExecutor(self.site.jobs) as pool:
+            done = list(pool.map(build, [name for name in groups if name not in LATER]))
+        done += [build(name) for name in LATER if name in groups]
+        if 'PIANO_POWER_MIPPS_FILE 0' not in (self.src / 'out/native-kexts/PianoPower/gen/PianoPowerMippsFile.h').read_text():
+            raise Red('PianoPower was built with a charger key')
+        products = self.work / 'products'
+        self.maint['products'](products, self.stage / 'kernel/kernel.macho', self.stage / 'kernel/kernel.build-record.json',
+                               self.src / 'out/native-kexts')
+        (products / 'native-kexts').rename(self.stage / 'native-kexts')
+        remove(products)
+        log(f'{len(list((self.stage / "native-kexts").iterdir()))} drivers in {time.time() - started:.0f} s ({", ".join(done)})')
+
+    def metal(self):
+        """DIST's DirectMetal archive and manifest: the ones feeds.toml pins, made again from the bundle."""
+        import tomllib
+        pin, = (row for row in tomllib.loads((self.src / 'feeds.toml').read_text())['pack'] if row['name'] == 'directmetal')
+        self.run([sys.executable, 'tooling/release/pack-enhancement-packs.py', '--dist', self.dist, '--version', pin['version'],
+                  '--metal', self.set['directmetal']], 'directmetal')
+        archive = self.dist / f'directmetal-{pin["version"]}-arm64e.tar.gz'
+        if sha256(archive) != pin['pack_sha256'] or sha256(self.dist / 'directmetal.manifest.json') != pin['manifest_sha256']:
+            raise Red(f'the DirectMetal pack made of {self.set["directmetal"]} is not the {pin["version"]} that feeds.toml pins')
+        log(f'DirectMetal {pin["version"]} is the pinned pack')
+
+    def userland(self):
+        """WORK/live: userland-update.tar and apply-update.sh, by stage.py."""
+        started, package = time.time(), self.src / 'out/release-camera'   # stage.py takes a package of its own tree only
+        self.run([sys.executable, 'tooling/camera/extension/package-camera.py', package, '--adhoc'], 'camera',
+                 {'PIANO_CAMERA_TEAM_FILE': '/nonexistent'})
+        carried = self.work / 'carried'
+        carried.mkdir()
+        with tarfile.open(self.work / 'base/setup/userland-update.tar') as tar:
+            tar.extractall(carried, filter='data')
+        carried, bundle = carried / 'userland', self.set['directmetal']
+        unit = carried / f'files/gpu-{bundle.stem.lower()}/Contents'
+        need(unit, 'the base\'s Metal addon')
+        for path in sorted((bundle / 'Contents').rglob('*')):
+            rel = path.relative_to(bundle / 'Contents')
+            if path.is_file() and (rel.parts[0] != '_CodeSignature' or (unit / rel).is_file()):
+                (unit / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, unit / rel)
+                (unit / rel).chmod(0o755 if rel.parts[0] == 'MacOS' else 0o644)
+        rows = [line.split('\t') for line in (carried / 'manifest.tsv').read_text().splitlines()]
+        for row in rows:
+            if len(row) == 10 and not row[0].startswith('#'):
+                row[6] = sha256(carried / row[7])
+        (carried / 'manifest.tsv').write_text(''.join('\t'.join(row) + '\n' for row in rows))
+        names = sorted(p.relative_to(carried).as_posix() for p in carried.rglob('*') if p.is_file() and p.name != 'SHA256SUMS')
+        (carried / 'SHA256SUMS').write_text(''.join(f'{sha256(carried / name)}  {name}\n' for name in names))
+        place = f'/private/var/ngpu/app-library/Frameworks/{bundle.name}/Contents/MacOS'
+        live = self.work / 'live'
+        self.run([sys.executable, 'tooling/userland/stage.py', '--live', live, '--installed-trust', self.set['apple_trust'],
+                  '--carry', carried, '--no-npu-runtime',
+                  *(part for path in sorted((bundle / 'Contents/MacOS').iterdir()) for part in ('--carry-file', f'{place}/{path.name}={path}'))],
+                 'userland', {'PIANO_CAMERA_PACKAGE': str(package), 'PIANO_UNIT_CACHE': str(self.cache / 'userland-units')})
+        shown = (live / 'staging/files/piano-monitor-app/Resources/VERSION').read_text().splitlines()[0].strip()
+        if shown != self.version:
+            raise Red(f'Piano Monitor says {shown}, not {self.version}')
+        self.trusted(live)
+        log(f'userland in {time.time() - started:.0f} s')
+
+    def trusted(self, live):
+        """Every program of the userland is in the trust cache it comes with."""
+        code = ('import runpy,sys; from pathlib import Path; sys.path.insert(0, "tooling/persist"); import common; '
+                's = runpy.run_path("tooling/userland/stage.py"); live = Path(sys.argv[1]); '
+                'known = {h.hex() for h in common.trust_hashes((live / "kernel.macho.trustcache").read_bytes())}; count, bad = 0, []\n'
+                'for p in sorted((live / "staging/files").rglob("*")):\n'
+                '    raw = p.read_bytes() if p.is_file() and not p.is_symlink() else b""\n'
+                '    parts = [raw] if raw[:4] == b"\\xcf\\xfa\\xed\\xfe" else [b for _, b in s["fat_slices"](raw) or ()] if raw[:4] == b"\\xca\\xfe\\xba\\xbe" else []\n'
+                '    for part in parts:\n'
+                '        if part[:4] == b"\\xcf\\xfa\\xed\\xfe":\n'
+                '            count += 1\n'
+                '            if s["macho_cdhash"](part) not in known: bad.append(str(p))\n'
+                'print(count, "programs,", len(bad), "not trusted", *bad); sys.exit(bool(bad) or not count)')
+        self.run([sys.executable, '-c', code, live], 'userland-trust')
+
+    def interface(self):
+        """WORK/ui: the program, its face and their licences, compiled here as tooling/installer/ui/build does in its container."""
+        ui, work = self.src / 'tooling/installer/ui', self.work / 'ui'
+        build = runpy.run_path(str(ui / 'build'))
+        build['prepare'](work, self.set['ui_inputs'])
+        build['ninja'](work / 'obj-arm64', str(work / 'src'), str(ui),
+                       f'{LLVM}/clang --target=aarch64-linux-gnu --sysroot={work}/src/sysroot',
+                       f'-DPIANO_UI_DEVICE -ffile-prefix-map={work}/= -ffile-prefix-map={ui}/=',
+                       '-static -fuse-ld=lld -Wl,--gc-sections -Wl,-s -Wl,--build-id=none -lm -lpthread')
+        seconds = self.run(['ninja', '-C', work / 'obj-arm64'], 'ui')
+        program = (work / 'obj-arm64/piano-installer-ui').read_bytes()
+        if program[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', program, 18)[0] != 183:
+            raise Red('the installer\'s interface is no arm64 program')
+        docs = 'usr/share/doc/piano-installer-ui/'
+        self.ui = {'opt/piano/ui/piano-installer-ui': (FILE | 0o755, program),
+                   f'opt/piano/ui/{build["FONT"]}': (FILE | 0o644, (work / 'staged' / build['FONT']).read_bytes()),
+                   docs + 'LVGL-LICENCE.txt': (FILE | 0o644, (work / 'src' / build['LVGL'] / 'LICENCE.txt').read_bytes()),
+                   **{docs + name: (FILE | 0o644, (work / 'staged' / name).read_bytes()) for name in ('cJSON-LICENSE', 'NotoSansCJK-LICENSE')}}
+        log(f'installer interface in {seconds:.0f} s')
+
+    def setup(self):
+        """STAGE/setup and STAGE/userland."""
+        for name in ('PIANO_HW_SERIAL', 'PIANO_MACOS_SERIAL', 'PIANO_ROOT_VOLUME_UUID', 'PIANO_SYSTEMOS_UUID', 'PIANO_ADT_IDENTITY'):
+            os.environ.pop(name, None)
+        self.run(['make', '-s', '-C', 'firmware/selector', f'OUT={self.work / "selector"}'], 'selector')
+        tree = self.work / 'kernel.adt'
+        self.run([sys.executable, 'tooling/adt/make-piano-adt.py', tree, '--identity', 'configs/k273-adt.toml', '--unique-chip-id', '0x1',
+                  '--data', '--trust', '--no-wifi-address', '--no-bt-address'], 'device-tree')
+        self.release_files.stage(self.stage, self.work / 'selector/selector.bin', self.set['uefi'], tree, self.work / 'live')
+        place = self.stage / 'userland'
+        with tarfile.open(next(self.dist.glob('directmetal-*.tar.gz'))) as tar:   # the pinned pack's bundle, not the folder it was made of
+            tar.extractall(place, members=[m for m in tar if m.name.startswith(self.set['directmetal'].name + '/')], filter='data')
+        for name in ('userland-update.tar', 'apply-update.sh'):
+            shutil.copyfile(self.work / 'live' / name, place / name)
+
+    def trial_link(self):
+        """WORK/link/collection: the collection the tablet will link, with every check of it. It has Apple's code and stays here."""
+        started, kernel, link = time.time(), self.stage / 'kernel/kernel.macho', self.work / 'link'
+        env = {'K273_KC': str(self.set['apple_kc']), 'LLVM_NM': f'{LLVM}/llvm-nm', 'PIANO_FWSET': 'os3'}
+        inputs = self.work / 'link-inputs'
+        inputs.mkdir()
+        (inputs / 'firmware').symlink_to(self.set['vendor_firmware'])
+        link.mkdir()
+        shutil.copytree(self.stage / 'native-kexts', link / 'native-kexts')
+        code = ('import os,runpy,sys; from pathlib import Path; c = runpy.run_path("tooling/build/support/collection.py"); '
+                'out, inputs, copy, kernel = map(Path, sys.argv[1:]); '
+                'c["link"](out, inputs, copy, kernel, dict.fromkeys(c["board"]()["GROUPS"], "release\\nprebuilt"), dict(os.environ))')
+        # The link renders descriptors into its tree and takes its objects from there.
+        copy = self.work / 'link-src'
+        subprocess.run(['cp', '-cR', str(self.src), str(copy)], check=True)
+        remove(copy / 'out/native-kexts')
+        self.run([sys.executable, '-c', code, link, inputs, copy, kernel], 'link', env, copy)
+        remove(copy)
+        bundle, = (self.stage / 'userland').glob('*.bundle')
+        self.run([sys.executable, 'tooling/kc/check-kexts-fit.py', self.stage / 'native-kexts', '--base', self.set['apple_kc'], '--kernel', kernel], 'fit')
+        self.run([sys.executable, 'tooling/k27/check-piano-bootargs-kc.py', self.kc, '--kc'], 'link-checks', env)
+        self.run([sys.executable, 'tooling/k27/check-gpu-abi-match.py', '--kc', self.kc, '--nam', bundle], 'link-checks', env)
+        log(f'trial link and its checks in {time.time() - started:.0f} s')
+
+    def archives(self):
+        """The four archives and their manifest."""
+        def pack(role):
+            folder, target = self.prebuilt.FOLDERS[role], self.dist / self.prebuilt.ARCHIVE_NAMES[role]
+            if role == 'kernel' and self.set['kernel'].is_file():
+                shutil.copyfile(self.set['kernel'], target)
+                return
+            tar = self.work / f'{role}.tar'
+            self.prebuilt._write_deterministic_tar(tar, self.prebuilt._collect_dir_items(self.stage / folder, folder))
+            subprocess.run(['zstd', '-q', *ZSTD, '-f', tar, '-o', target], check=True, env=self.env)
+            tar.unlink()
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            list(pool.map(pack, self.prebuilt.ARCHIVE_NAMES))
+        self.prebuilt.seal(self.dist, self.commit)
+
+    def installer(self):
+        """installer.img: the base's environment with this commit's programs, interface and sources, for exactly these archives."""
+        kernel, ramdisk, tree, addresses, line = split_boot((self.base / 'installer.img').read_bytes())
+        raw = lzma.decompress(ramdisk)
+        members = read_newc(raw)
+        if write_newc(members) != raw:
+            raise Red('the base\'s initramfs does not pack again to the same bytes')
+        if other := changed_environment(members, self.src):
+            raise Red(f'the installer\'s environment changed since v{self.base_manifest["version"]}: {", ".join(other[:8])}. Make an installer.img '
+                      'with tooling/installer/build-environment (Docker) and put it in a copy of the base')
+        made = runpy.run_path(str(self.src / 'tooling/installer/build-environment'))
+        if line.rsplit(' ', 1)[0] != made['CMDLINE'] or addresses != made['ADDRESSES']:
+            raise Red('the base\'s installer.img has another command line or other addresses than build-environment gives it')
+        members = {name: value for name, value in members.items() if not name.startswith(SOURCE)}
+        files = {}
+        for path in made['source_files']():
+            files[SOURCE + path.relative_to(self.src).as_posix()] = FILE | (0o755 if path.stat().st_mode & 0o100 else 0o644), path.read_bytes()
+        identity, mark = SOURCE + 'tooling/build/project_identity.py', b"ARCHIVED = '$Format:%H$'"
+        if files[identity][1].count(mark) != 1:
+            raise Red(f'{identity}: no place for the commit')
+        files[identity] = files[identity][0], files[identity][1].replace(mark, f"ARCHIVED = '{self.commit}'".encode())
+        for source, target in SCRIPTS.items():
+            if target not in members:
+                raise Red(f'the base\'s installer.img has no {target}')
+            files[target] = members[target][0], (self.src / 'tooling/installer' / source).read_bytes()
+        address = f'{self.address or self.prebuilt.DEFAULT_RELEASE_BASE}/v{self.version}'
+        macos = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, "tooling/installer"); import macos_release; print(macos_release.release())'],
+                               cwd=self.src, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        about = json.loads(members['etc/piano-installer.json'][1]) | dict(version=self.version, url=f'{address}/installer.img')
+        if about['dtb_sha256'] != digest(tree) or about['kernel_sha256'] != digest(gzip.decompress(kernel)):
+            raise Red('the base\'s installer.img has another kernel or device tree than it says')
+        release = dict(version=self.version, macos=macos, archive_sizes=made['archive_sizes'](self.dist / self.prebuilt.SUMS_NAME), assets=address)
+        for name, data in (('opt/piano/release.json', json.dumps(release) + '\n'), ('etc/piano-installer.json', json.dumps(about, indent=2) + '\n'),
+                           ('opt/piano/prebuilt.sha256', (self.dist / self.prebuilt.SUMS_NAME).read_text())):
+            files[name] = FILE | 0o644, data.encode()
+        initramfs = write_newc(with_files(members, {**files, **self.ui}))
+        ramdisk = subprocess.run(['xz', *XZ, '-c'], input=initramfs, stdout=subprocess.PIPE, check=True, env=self.env).stdout
+        hook = runpy.run_path(str(self.src / 'tooling/installer/boot-hook.py'))
+        command = f'{made["CMDLINE"]} piano.initrd_sha256={digest(ramdisk)}'.encode()
+        target = self.dist / self.prebuilt.INSTALLER_NAME
+        hook['seal_boot_image'](hook['write_v2_boot'](kernel, ramdisk, tree, command, 0, addresses), dict(props={}, rollback_index=0), target)
+        target.chmod(0o644)
+        self.prebuilt.write_sums(self.dist)
+        for name, mode in LAUNCHERS:
+            shutil.copyfile(self.src / 'tooling/release/host-install' / name, self.dist / name)
+            (self.dist / name).chmod(mode)
+        log(f'installer.img: {len(ramdisk)} bytes of initramfs, files from {address}')
+
+    # -- the checks
+
+    def bundles(self):
+        self.run([sys.executable, 'tooling/release/pack-host-bundles.py', '--dist', self.dist, '--output', self.dist, '--no-uefi-cache',
+                  '--no-network'], 'bundles')
+
+    def gate(self):
+        self.run([sys.executable, 'tooling/release/pack-maint-release.py', 'check', '--dist', self.dist], 'gate')
+        log('the release gate passes')
+
+    def rehearse(self):
+        seconds = self.run([sys.executable, 'tooling/release/rehearse-release.py', '--dist', self.dist, '--prev-dist', self.base, '--kc', self.kc,
+                            '--bundles', self.dist], 'rehearsal')
+        log(f'the rehearsal passes in {seconds:.0f} s')
+
+    def public(self):
+        """No private file, key or name is in the set."""
+        private = self.site.repo / 'private'
+        keys = [need(self.site.section('collection_env').get('PIANO_POWER_MIPPS_KEYS', '/nonexistent'), 'the charger keys to look for')]
+        known = {digest(data) for path in sorted(self.base.iterdir()) if path.suffix != '.zip' for _, data in every_member(path)}
+        tracked = {line.split()[2] for line in git(self.src, 'ls-tree', '-r', self.commit).splitlines()}
+        accepted = dict(line.split(maxsplit=1) for line in self.site.section('release').get('accepted', []))
+        found = leaks(self.dist, private, keys, known, tracked)
+        for name, sha, what in found:
+            if sha in accepted:
+                log(f'ACCEPTED in site.toml: {name} {what} ({accepted[sha]})')
+        if found := [f'  {name} {what}; sha256 {sha}' for name, sha, what in found if sha not in accepted]:
+            raise Red('not public:\n' + '\n'.join(found[:40]))
+        log('no other file has a charger key, a name of this Mac or a file of private/' if accepted else
+            'no charger key, no file of private/ and no name of this Mac is in the set')
+
+    def build(self):
+        started = time.time()
+        self.checkout()
+        self.stage.mkdir()
+        self.dist.mkdir()
+        self.kernel()
+        self.metal()
+        self.together(self.kexts, self.userland, self.interface)
+        self.setup()
+        self.together(self.trial_link, self.archives)
+        self.installer()
+        self.together(self.bundles, self.gate, self.public)
+        self.rehearse()
+        names = sorted(path.name for path in self.dist.iterdir())
+        (self.dist / 'SHA256SUMS').write_text(''.join(f'{sha256(self.dist / name)}  {name}\n' for name in names))
+        if self.out.exists():
+            self.out.rmdir()
+        self.out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(self.dist, self.out)
+        write_json(self.work / 'built.json', dict(version=self.version, commit=self.commit, out=str(self.out), seconds=round(time.time() - started),
+                                                  inputs={name: str(path) for name, path in self.set.items()}))
+        print((self.out / 'SHA256SUMS').read_text(), end='')
+        log(f'v{self.version} of {self.commit[:9]} is in {self.out} ({time.time() - started:.0f} s; logs and the trial link: {self.work})')
+
+    @staticmethod
+    def together(*steps):
+        with concurrent.futures.ThreadPoolExecutor(len(steps)) as pool:
+            for step in [pool.submit(step) for step in steps]:
+                step.result()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--rev', required=True, help='the commit, in the main checkout')
+    parser.add_argument('--out', type=Path, required=True, help='a new folder for the set')
+    parser.add_argument('--version', help='the version of a test build: N.N.N-rcN')
+    parser.add_argument('--site', type=Path, help='the site file (default: private/pipeline/site.toml of the main checkout)')
+    Release(parser.parse_args()).build()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Red, OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'build-release: {error}')

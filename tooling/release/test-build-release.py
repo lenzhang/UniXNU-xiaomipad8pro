@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2027, Leo Zhang. All rights reserved.
+"""Host test of build-release: which version a commit may get, the initramfs writer, and what may not be in a public set.
+
+The parts themselves are checked by the build: the release gate and the rehearsal run in it."""
+import gzip
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import lzma
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+LOADER = importlib.machinery.SourceFileLoader('build_release', str(HERE / 'build-release'))
+build = importlib.util.module_from_spec(importlib.util.spec_from_loader('build_release', LOADER))
+LOADER.exec_module(build)
+
+NAMES = ['/Users/somebody', '/Volumes/disk', 'Somebodys-Mac']
+KEY = bytes(range(128, 256)) * 2
+
+
+def tar_of(files):
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode='w') as tar:
+        for name, data in files.items():
+            row = tarfile.TarInfo(name)
+            row.size = len(data)
+            tar.addfile(row, io.BytesIO(data))
+    return out.getvalue()
+
+
+def boot_image(ramdisk):
+    """An Android v2 boot image with RAMDISK as far as split_boot() reads it."""
+    head = bytearray(4096)
+    head[:8] = b'ANDROID!'
+    for at, value in ((8, 3), (16, len(ramdisk)), (36, 4096), (40, 2), (1648, 3)):
+        struct.pack_into('<I', head, at, value)
+    return b''.join(part + bytes(-len(part) % 4096) for part in (bytes(head), b'krn', ramdisk, b'dtb'))
+
+
+class Versions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = self.tmp / 'repo'
+        self.repo.mkdir()
+        self.git('init', '-q')
+        self.first = self.commit('1.3.9')
+        self.base = self.tmp / 'base'
+        self.base.mkdir()
+        (self.base / 'prebuilt-manifest.json').write_text(json.dumps(dict(version='1.3.9', commit=self.first)))
+        rows = [f'{name} = "{self.base}"' for name in build.SETTINGS if name != 'work'] + [f'work = "{self.tmp / "work"}"']
+        self.site = self.tmp / 'site.toml'
+        self.site.write_text('\n'.join([f'repo = "{self.repo}"', f'work = "{self.tmp / "pipeline"}"', '[release]', *rows]) + '\n')
+
+    def git(self, *command):
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t.invalid', *command], cwd=self.repo, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, version):
+        (self.repo / 'VERSION').write_text(version + '\n')
+        self.git('add', 'VERSION')
+        self.git('commit', '-q', '--allow-empty', '-m', version)
+        return self.git('rev-parse', 'HEAD')
+
+    def release(self, rev, version=None, out='out'):
+        from argparse import Namespace
+        made = build.Release(Namespace(site=self.site, rev=rev, version=version, out=self.tmp / out))
+        return made.version, made.address
+
+    def test_a_published_version_stays_with_its_commit(self):
+        self.assertEqual(self.release(self.first), ('1.3.9', None))
+        later = self.commit('1.3.9')
+        with self.assertRaisesRegex(build.Red, 'is published'):
+            self.release(later)
+        self.assertEqual(self.release(later, '1.3.10-rc1'), ('1.3.10-rc1', build.TEST_BASE))
+
+    def test_a_release_has_its_own_version_only(self):
+        new = self.commit('1.3.10')
+        self.assertEqual(self.release(new), ('1.3.10', None))
+        with self.assertRaisesRegex(build.Red, 'a test build is'):
+            self.release(new, '1.3.11')
+        self.git('tag', 'v1.3.10')
+        with self.assertRaisesRegex(build.Red, 'published already'):
+            self.release(new)
+
+    def test_a_test_version_in_the_tree_has_a_test_address(self):
+        self.assertEqual(self.release(self.commit('1.3.10-rc2')), ('1.3.10-rc2', build.TEST_BASE))
+
+    def test_the_folder_has_to_be_new(self):
+        (self.tmp / 'full').mkdir()
+        (self.tmp / 'full/installer.img').touch()
+        with self.assertRaisesRegex(build.Red, 'not empty'):
+            self.release(self.first, out='full')
+
+    def test_a_missing_setting_is_named(self):
+        self.site.write_text(self.site.read_text().replace('uefi = ', 'other = '))
+        with self.assertRaisesRegex(build.Red, r'\[release\] has no uefi'):
+            self.release(self.first)
+
+
+class Initramfs(unittest.TestCase):
+    TREE = {'bin': (0o40755, b''), 'bin/a': (0o100755, b'program'), 'bin/b': (0o120777, b'a'), 'bin-x': (0o100644, b''), 'init': (0o100755, b'#!')}
+
+    def test_it_comes_back_the_same(self):
+        raw = build.write_newc(self.TREE)
+        self.assertEqual(build.read_newc(raw), self.TREE)
+        self.assertEqual(build.write_newc(build.read_newc(raw)), raw)
+        self.assertEqual(list(build.read_newc(raw)), ['bin', 'bin/a', 'bin/b', 'bin-x', 'init'])   # a folder before what is in it
+        with self.assertRaises((build.Red, ValueError)):
+            build.read_newc(raw[:-200])
+
+    def test_new_files_bring_their_folders(self):
+        made = build.with_files(self.TREE, {'opt/piano/x': (0o100644, b'x')})
+        self.assertEqual((made['opt'], made['opt/piano']), ((0o40755, b''), (0o40755, b'')))
+        self.assertEqual(made['bin'], self.TREE['bin'])
+
+    def test_a_changed_environment_is_seen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            names = ('tooling/installer/build-environment', 'tooling/installer/patches/one.patch')
+            for name in names:
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_text(name)
+            subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+            subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
+            image = {build.SOURCE + name: (0o100644, name.encode()) for name in names} | {build.SOURCE + 'README.md': (0o100644, b'old')}
+            self.assertEqual(build.changed_environment(image, repo), [])
+            (repo / names[1]).write_text('other')
+            self.assertEqual(build.changed_environment(image, repo), [names[1]])
+            del image[build.SOURCE + names[0]]
+            self.assertEqual(build.changed_environment(image, repo), list(names))
+
+
+@unittest.skipUnless(shutil.which('zstd', path=build.PATH), 'no zstd')
+class Public(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.dist, self.private = self.tmp / 'dist', self.tmp / 'private'
+        self.dist.mkdir()
+        (self.private / 'power').mkdir(parents=True)
+        self.key = self.private / 'power/mipps-keys.bin'
+        self.key.write_bytes(KEY)
+
+    def found(self, known=(), tracked=()):
+        return build.leaks(self.dist, self.private, [self.key], set(known), set(tracked), NAMES)
+
+    def put(self, data):
+        """DATA in each place a set has for a file: an archive, an archive in it, the initramfs, the pack, and alone."""
+        for path in self.dist.iterdir():
+            path.unlink()
+        inner = tar_of({'userland/files/x': data})
+        packed = subprocess.run(['zstd', '-qc'], input=tar_of({'setup/x': data, 'setup/userland-update.tar': inner}), capture_output=True,
+                                check=True, env={'PATH': build.PATH}).stdout
+        (self.dist / 'piano-prebuilt-setup.tar.zst').write_bytes(packed)
+        (self.dist / 'installer.img').write_bytes(boot_image(lzma.compress(build.write_newc({'etc/x': (0o100644, data)}), check=lzma.CHECK_CRC32)))
+        (self.dist / 'directmetal-1-arm64e.tar.gz').write_bytes(gzip.compress(tar_of({'B.bundle/x': data})))
+        (self.dist / 'install.sh').write_bytes(data)
+        return {'piano-prebuilt-setup.tar.zst:setup/x', 'piano-prebuilt-setup.tar.zst:setup/userland-update.tar:userland/files/x',
+                'installer.img:etc/x', 'directmetal-1-arm64e.tar.gz:B.bundle/x', 'install.sh'}
+
+    def test_a_clean_set(self):
+        self.put(b'built in /build/piano, by Somebody Else, for /Users/Shared and ' + KEY[:10] + bytes(64))
+        self.assertEqual(self.found(), [])
+
+    def test_names_are_found_everywhere(self):
+        for name in (b'/Users/somebody/x.c', b'Somebodys-Mac.local', b'/Volumes/disk/x'):
+            data = b'\0' + name + b'\0'
+            places = self.put(data)
+            # Published before or not: that is no reason for a name or a key.
+            found = self.found(known=[hashlib.sha256(data).hexdigest()])
+            self.assertEqual({row[0] for row in found}, places)
+            self.assertEqual({row[1:] for row in found}, {(hashlib.sha256(data).hexdigest(), 'names this Mac, its user or its volume')})
+
+    def test_a_part_of_a_key_is_found_everywhere(self):
+        sha = hashlib.sha256(KEY)
+        for part in (KEY[16:48], sha.digest(), sha.hexdigest().encode()):
+            places = self.put(b'\xcf\xfa\xed\xfe' + bytes(33) + part + bytes(9))
+            found = self.found()
+            self.assertEqual({row[0] for row in found}, places)
+            self.assertEqual({row[2] for row in found}, {'holds a charger key or the digest of the key file'})
+
+    def test_a_private_file_is_found_everywhere(self):
+        data = b'the calibration of one tablet, which is long enough'
+        (self.private / 'calibration').write_bytes(data)
+        places = self.put(data)
+        self.assertEqual({row[0] for row in self.found()}, places)
+        self.assertEqual({row[2] for row in self.found()}, {'is a file of private/'})
+        self.assertEqual(self.found(known=[hashlib.sha256(data).hexdigest()]), [])
+        blob = hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+        self.assertEqual(self.found(tracked=[blob]), [])   # a copy of a public file of the repository
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'the command runs on a Mac')
+    def test_this_mac_has_names(self):
+        names = build.own_names()
+        self.assertIn(f'/Users/{os.environ.get("USER") or os.getlogin()}', names)
+
+
+if __name__ == '__main__':
+    unittest.main()
