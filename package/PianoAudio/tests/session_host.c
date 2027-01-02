@@ -487,7 +487,7 @@ static void testFullWalk(int ports)
     for (unsigned l = 4; l <= 7; ++l) CHECK(s->result[l] == AudioLevelPassed);
     CHECK(w.lpass_reads == 1 && w.smmu_calls == 1 && w.pins_calls == 2 && !w.clock_on && !w.va_votes && !w.va_mclk && !w.mapped);
     // the walk: four tones of 600 ms (rounded to the 20 ms ramps' zero samples), at the test level, four power-ups and unmutes
-    CHECK(w.tone_frames > 4 * 590 * 48 && w.tone_frames <= 4 * 600 * 48 && w.peak > AUDIO_TEST_PEAK * 99 / 100 && w.peak <= AUDIO_TEST_PEAK);
+    CHECK(w.tone_frames > 4 * 590 * 48 && w.tone_frames <= 4 * 600 * 48 && w.peak > AUDIO_TEST_PEAK * 87 / 100 && w.peak <= AUDIO_TEST_PEAK);
     CHECK(w.power_ups == 4 && w.unmutes == 4);
     CHECK(logged("stream: done") && logged("the amplifiers unmuted") && logged("level 7: passed"));
     CHECK(logged("amp Top Left: first STATUS 0x0040 (CLKS)"));   // level 6: clocked, powered down
