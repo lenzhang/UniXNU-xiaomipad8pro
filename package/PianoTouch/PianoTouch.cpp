@@ -2173,6 +2173,11 @@ void PianoTouch::penStatus(char *out, size_t size)
   append(out, size, used, " penframes=%u penrel=%u penbad=%u pengap=%u penlost=%u", fPen.frames, fPen.releases, fStylus.bad,
          fPen.range.longestGapMs, fPen.range.lost);
   append(out, size, used, " kind=\"%s\"", model ? name : "none");
+  append(out, size, used, " force_hz=%u force_hz_low=%u force_steps=%u/%u/%u/%u/%u/%u", c.hz, c.lowestHz, c.steps[0], c.steps[1], c.steps[2],
+         c.steps[3], c.steps[4], c.steps[5]);
+  const stylus::PenLifts &l = fPen.lifts;
+  append(out, size, used, " lifts=%u lift_pressed=%u lift_age_ms=%u lift_late_ms=%u marks=%u/%u/%u/%u", l.count, l.pressed, l.ageMs, l.lateMs,
+         fPen.marks[1][1], fPen.marks[1][0], fPen.marks[0][1], fPen.marks[0][0]);
 }
 
 // Frames lost (a read error, the watchdog, a stalled contact), the display off (a closed cover too), a system sleep: every contact ends,
@@ -2308,7 +2313,7 @@ void PianoTouch::penFrame(const uint8_t *packet, uint64_t now)
 {
   if (!fPenService || !fPenScan.applied || !touchAccepting()) return;
   IOLockLock(fPenLock);
-  const int32_t force = fPenForce.take(now);
+  const stylus::PenForce::Entry force = fPenForce.newest;
   const uint8_t buttons = fPenForce.buttons;
   IOLockUnlock(fPenLock);
   const bool was = fPen.near();
@@ -2728,7 +2733,7 @@ int sysctlTouchPen(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
   if (!t) return ENOENT;
-  char line[512];
+  char line[768];
   t->penStatus(line, sizeof line);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }

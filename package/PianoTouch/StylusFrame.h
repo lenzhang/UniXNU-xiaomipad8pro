@@ -34,7 +34,9 @@ enum class StylusReject : uint8_t { none, length, marker, type, geometry, quarte
 
 struct StylusFrameInfo {
   StylusReject reject = StylusReject::length;
-  bool special = false;          // +80: the reference's special_state, which steadies a weak pen (PenSolver.h)
+  // +80, the panel's own word on the tip: not 0 while the pen is over the glass, 0 while it touches. Stock decides the contact by it alone,
+  // for every pen (UPSTREAM, libtouchreport_alg.so); the solver's special_state, which steadies a weak pen.
+  bool hover = false;
   uint16_t rate = 0;             // +61: the frames per second of its mode
   bool valid() const { return reject == StylusReject::none; }
 };
@@ -98,7 +100,7 @@ inline bool parseStylusFrame(const uint8_t *p, size_t len, StylusFrameInfo &out)
     return false;
   }
   out.rate = kStylusRateHz[p[61]];
-  out.special = p[80] != 0;
+  out.hover = p[80] != 0;
   out.reject = StylusReject::none;
   return true;
 }

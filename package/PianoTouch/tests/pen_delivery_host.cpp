@@ -433,6 +433,7 @@ struct Rig {
   OSData map{{kProMap, kProMap + sizeof kProMap}};
   pensynthetic::Random random{0x1234567};
   uint16_t counter = 0;
+  bool touching = false;   // what the panel says of the tip (packet +80)
 
   explicit Rig(bool learned = true, bool numbers = true)
   {
@@ -496,7 +497,8 @@ struct Rig {
   // The pen at a portrait place of the panel, its ring (rx, ry) from its tip.
   FrameResult at(int x, int y, int rx = 0, int ry = 0)
   {
-    const Planes planes = pensynthetic::pen(x, y, rx, ry, 4000, 2500, 0, random);
+    Planes planes = pensynthetic::pen(x, y, rx, ry, 4000, 2500, 0, random);
+    planes.special = !touching;
     const auto f = penfixture::stylusFrame(0, &planes);
     return pass(&f);
   }
@@ -511,7 +513,12 @@ struct Rig {
     IOMemoryDescriptor d{std::move(bytes)};
     interface.report(interface.client, 0, &d, type, 0, nullptr);
   }
-  void force(int f)
+  void force(int f)   // the tip presses, or not: the panel and Bluetooth say so at once
+  {
+    touching = f != 0;
+    report(f);
+  }
+  void report(int f)
   {
     std::vector<uint8_t> r(15);
     r[0] = 5;
@@ -834,12 +841,72 @@ static void testLostContact()
   std::vector<NXEventExt> e;
   CHECK(r.kinds(&e) == "uL" && pointOf(e[0]).pressure == 0 && std::abs(asFloat(e[0].payload.location.x) - 0.5f) < 0.005f);
   CHECK(r.t.fPen.range.lost == 1 && r.t.panel.scanning);
-  // Bluetooth stops: the tip lifts, the pen stays near.
+  // Bluetooth stops: the line goes on as hard as it was, and ends when the pen leaves the glass, whatever the last force was.
   r.stroke();
-  for (int i = 0; i < 25; ++i) r.at(1068, 1600);
-  CHECK(r.kinds() == std::string(24, 'g') + "u" || r.kinds() == "");
+  for (int i = 0; i < 50; ++i) r.at(1068, 1600);
+  CHECK(r.kinds(&e) == std::string(50, 'g') && pointOf(e.back()).pressure == 3000 * 65535 / 8191);
+  r.touching = false;
+  for (int i = 0; i < 3; ++i) r.at(1068, 1600);
+  CHECK(r.kinds() == "umm" && r.t.fPen.near());
+  r.touching = true;   // and that force is not the next stroke's
   r.at(1068, 1600);
-  CHECK(r.kinds() == "m" && r.t.fPen.near());
+  CHECK(r.kinds(&e) == "d" && pointOf(e[0]).pressure == 8);
+}
+
+// GitHub #60: strokes at 240 frames a second over a link that brings a force each REPORT ms, LATE ms after it was pressed. The pen writes
+// 120 ms, lifts and goes on in the air. Every stroke begins and ends on the glass, also a tap shorter than the link's interval.
+static void testLateForces()
+{
+  for (const auto &[report, late] : std::vector<std::pair<unsigned, unsigned>>{{9, 5}, {15, 20}, {15, 60}}) {
+    Rig r;
+    r.connect();
+    const uint64_t t0 = gNow;
+    struct Contact { unsigned from, to; };   // ms; the last is a tap between two forces
+    const std::vector<Contact> contacts = {{40, 160}, {240, 360}, {401, 409}};
+    auto touches = [&](unsigned ms) {
+      for (const Contact &c : contacts)
+        if (ms >= c.from && ms < c.to) return true;
+      return false;
+    };
+    auto place = [](unsigned ms) { return 600 + int(ms) * 3 / 2; };   // along the panel's long side, in the air as on the glass
+    std::vector<unsigned> downs, ups, lastTouch;
+    unsigned sent = 0;
+    bool before = false, drawnInAir = false;
+    float end = 0, touched = 0;
+    for (unsigned ms = 4; ms < 600; ms += 4) {
+      for (; sent + late <= ms; sent += report) {
+        const bool pressed = touches(sent) || (sent >= report && touches(sent - 1));
+        r.report(pressed ? 2000 + int(sent) : 0);
+      }
+      r.touching = touches(ms);
+      r.at(1068, place(ms));
+      CHECK(gNow == t0 + ms);
+      std::vector<NXEventExt> events;
+      r.kinds(&events);
+      for (const NXEventExt &e : events) {
+        const float x = asFloat(e.payload.location.x);
+        if (e.payload.type == NX_LMOUSEDOWN) downs.push_back(ms);
+        if (e.payload.type == NX_LMOUSEDRAGGED || e.payload.type == NX_LMOUSEDOWN) {
+          drawnInAir |= !r.touching;
+          touched = x;
+        }
+        if (e.payload.type == NX_LMOUSEUP) {
+          ups.push_back(ms);
+          end = x;
+          CHECK(end == touched);
+        }
+      }
+      if (before && !r.touching) lastTouch.push_back(ms);
+      before = r.touching;
+    }
+    CHECK(!drawnInAir && downs == (std::vector<unsigned>{40, 240, 404}) && ups == lastTouch && ups.size() == 3);
+    const auto &l = r.t.fPen.lifts;
+    CHECK(l.count == 3 && l.pressed >= 2 && l.lateMs >= late - 4 && l.lateMs <= late + report + 4);
+    CHECK(r.t.fPen.marks[0][1] && r.t.fPen.marks[1][0]);
+    char line[768];
+    r.t.penStatus(line, sizeof line);
+    CHECK(strstr(line, " force_hz=") && strstr(line, " lifts=3 lift_pressed=") && strlen(line) < 500);
+  }
 }
 
 // The lid and the wake: the display off ends the press, nothing passes while it is off, and the scan is on again after it, whether the
@@ -1208,7 +1275,7 @@ static void testNumbersForm(const char *file)
       const auto burst = penfixture::stylusFrame(0, &planes);
       stylus::StylusFrameInfo info;
       CHECK(stylus::parseStylusFrame(burst.data() + kTransportBytes, burst.size() - kTransportBytes, info));
-      pen.frame(burst.data() + kTransportBytes, info, 100, 0, 1, {false, true}, 0, 500, [](const stylus::PenEvent &) {});
+      pen.frame(burst.data() + kTransportBytes, info, {1, 100}, 0, 1, {false, true}, 0, 500, [](const stylus::PenEvent &) {});
     }
   }
   CHECK(accepted > 200);
@@ -1382,6 +1449,7 @@ int main(int argc, char **argv)
   testStroke();
   testIdOnly();
   testLostContact();
+  testLateForces();
   testLidAndWake();
   testRecovery();
   testNotTaken();

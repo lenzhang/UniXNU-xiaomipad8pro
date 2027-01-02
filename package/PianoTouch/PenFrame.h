@@ -61,7 +61,7 @@ inline void turnTilt(PenAxes &a, uint32_t degrees)
 }
 
 // Without a frame for this long the pen is gone: the frame of its leaving was lost. Linux gives a tablet that never reports the
-// leaving the same time (drivers/hid/hid-uclogic-core.c, inrange_timer), and the reference drops a pressure as old as this.
+// leaving the same time (drivers/hid/hid-uclogic-core.c, inrange_timer).
 constexpr uint32_t kPenGoneMs = 100;
 
 struct PenRange {
@@ -91,23 +91,40 @@ constexpr size_t kForceReportLeast = 3, kButtonReportBytes = 2, kReportHead = 15
 
 // What came from the pen since the start of macOS, for a report of a problem.
 struct PenCounts {
+  static constexpr unsigned kSteps = 6;
+  static constexpr uint32_t kStepMs[kSteps - 1] = {5, 10, 14, 19, 36};   // between the radio link's 7.5, 11.25, 15 and 30 ms
+  static constexpr uint32_t kRateSpanMs = 500;
   uint32_t byId[8] = {}, other = 0, refused = 0;   // refused: a force past the pen's range
   int32_t hardest = 0;                             // as the pen sent it
-  uint32_t longestGapMs = 0;                       // between two forces with the tip down
+  // Between two forces with the tip down: the longest pause, how many of which length, and the forces a second over the last half
+  // second of them, now and at its lowest.
+  uint32_t longestGapMs = 0, steps[kSteps] = {}, hz = 0, lowestHz = 0, span = 0, spanSteps = 0;
   uint64_t lastMs = 0;
   bool down = false;
+
+  void step(uint32_t ms)
+  {
+    if (ms > longestGapMs) longestGapMs = ms;
+    unsigned k = 0;
+    while (k < kSteps - 1 && ms >= kStepMs[k]) ++k;
+    ++steps[k];
+    span += ms;
+    ++spanSteps;
+    if (span < kRateSpanMs) return;
+    hz = (spanSteps * 1000 + span / 2) / span;
+    if (!lowestHz || hz < lowestHz) lowestHz = hz;
+    span = spanSteps = 0;
+  }
 };
 
-// Filled by the Bluetooth side, taken by the frame thread, one force a frame: the caller holds a lock.
+// The newest of the pen's forces. Filled by the Bluetooth side, read by the frame thread: the caller holds a lock. It says how hard the tip
+// presses and never whether: the radio link may bring it late (GitHub #60), and the panel says that in the frame itself (StylusFrame.h hover).
 struct PenForce {
-  static constexpr unsigned kQueue = 10;   // the original's, whose oldest goes
   struct Entry {
     uint64_t ms = 0;
     int32_t force = 0;
   };
-  Entry queue[kQueue], last;
-  unsigned count = 0;
-  bool have = false;
+  Entry newest;
   uint8_t buttons = 0;
   const PenKind *kind = penKindAt(0);
   PenCounts counts;
@@ -127,36 +144,17 @@ struct PenForce {
     const int32_t raw = data[1] | data[2] << 8;
     if (raw > kind->forceMost) return ++counts.refused, false;
     if (raw > counts.hardest) counts.hardest = raw;
-    if (counts.down && raw && nowMs - counts.lastMs > counts.longestGapMs) counts.longestGapMs = uint32_t(nowMs - counts.lastMs);
+    if (counts.down && raw) counts.step(uint32_t(nowMs - counts.lastMs));
     counts.down = raw;
     counts.lastMs = nowMs;
-    if (count == kQueue) drop();
-    queue[count++] = {nowMs, (raw * kPressureMax + kind->forceMost - 1) / kind->forceMost};   // the lightest touch stays one
+    newest = {nowMs, (raw * kPressureMax + kind->forceMost - 1) / kind->forceMost};   // the lightest touch stays one
     return true;
-  }
-  // The force at a frame of nowMs. A force that stopped coming is none: the tip lifts, it does not stay down.
-  int32_t take(uint64_t nowMs)
-  {
-    if (count && queue[0].ms <= nowMs) {
-      last = queue[0];
-      have = true;
-      drop();
-    }
-    return have && last.ms <= nowMs && nowMs - last.ms <= kPenGoneMs ? last.force : 0;
   }
   // What is not of the stream of frames stays: whose reports they are, and the counts.
   void reset()
   {
-    count = 0;
-    have = false;
+    newest = {};
     buttons = counts.down = 0;
-  }
-
-private:
-  void drop()
-  {
-    --count;
-    for (unsigned n = 0; n < count; ++n) queue[n] = queue[n + 1];
   }
 };
 

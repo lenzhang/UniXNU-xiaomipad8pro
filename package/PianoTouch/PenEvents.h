@@ -43,7 +43,9 @@ public:
   template <class Emit> void frame(const PenSample &sample, uint64_t nowMs, uint32_t clickMs, Emit emit)
   {
     const bool tip = sample.axes.flags & kTip, barrel = sample.axes.flags & kBarrel;
+    const PanelPoint drawn = last.point;
     last = sample;
+    if (down && !tip) last.point = drawn;   // the stroke ends where the pen last touched, not where it was first seen in the air
     if (!near) {
       near = true;
       emit(event(PenEvent::Enter));
@@ -65,6 +67,7 @@ public:
     }
   }
 
+  bool pressed() const { return down; }
   // False when the pen was not near.
   template <class Emit> bool leave(Emit emit)
   {
@@ -88,6 +91,28 @@ constexpr uint32_t unitFloat(uint32_t value, uint32_t max)
   return ((150 - shift) << 23) | (uint32_t((uint64_t(value) << shift) / max) & 0x7fffff);
 }
 
+// The lifts the panel told of, and how far behind it Bluetooth was: for a report of a problem.
+struct PenLifts {
+  uint32_t count = 0, pressed = 0;   // pressed: Bluetooth's newest force still pressed
+  uint32_t ageMs = 0, lateMs = 0;    // the longest: of that force's age at the lift, and from the lift to Bluetooth's none
+  uint64_t lastMs = 0;
+
+  void frame(bool was, bool is, PenForce::Entry force, uint64_t nowMs)
+  {
+    if (waiting && !force.force && force.ms > lastMs && force.ms - lastMs > lateMs) lateMs = uint32_t(force.ms - lastMs);
+    if (is || !force.force) waiting = false;
+    if (!was || is) return;
+    lastMs = nowMs;
+    ++count;
+    waiting = force.force != 0;
+    pressed += waiting;
+    if (force.ms && nowMs - force.ms > ageMs) ageMs = uint32_t(nowMs - force.ms);
+  }
+
+private:
+  bool waiting = false;
+};
+
 // The pen on the frame thread: a type-29 packet in, its events out.
 class PenInput {
 public:
@@ -95,28 +120,16 @@ public:
   bool near() const { return range.near; }
 
   // force and buttons: PenForce's at this frame. degrees: the display's rotation, latched while the pen is near.
-  template <class Emit> void frame(const uint8_t *packet, const StylusFrameInfo &info, int32_t force, uint8_t buttons, uint64_t nowMs,
-                                   PenPanel panel, uint32_t degrees, uint32_t clickMs, Emit emit)
+  template <class Emit> void frame(const uint8_t *packet, const StylusFrameInfo &info, PenForce::Entry force, uint8_t buttons,
+                                   uint64_t nowMs, PenPanel panel, uint32_t degrees, uint32_t clickMs, Emit emit)
   {
     planes.read(packet);
     PenPosition pen;
-    if (!solver.process({planes.tip40, planes.tip60, planes.ring40, planes.ring60, info.rate, info.special}, pen)) return;
-    if (!pen.active) {   // a frame without the pen's signal: it left
-      releases += leave(emit);
-      return;
-    }
-    if (!range.near) leanX = leanY = 0;
-    if (pen.tilt) {
-      leanX = pen.leanX;
-      leanY = pen.leanY;
-    } else {   // the ring's signal is lost before the tip's: the pen leans as it did
-      pen.leanX = leanX;
-      pen.leanY = leanY;
-    }
-    PenSample sample = mapPen(pen, panel);
-    sample.axes.pressure = force;
-    sample.axes.flags = uint8_t((force ? kTip : 0) | buttons);
-    place(sample, nowMs, degrees, clickMs, emit);
+    if (!solver.process({planes.tip40, planes.tip60, planes.ring40, planes.ring60, info.rate, info.hover}, pen)) return;
+    const bool was = tracker.pressed();
+    if (pen.active) write(pen, !info.hover, force, buttons, nowMs, panel, degrees, clickMs, emit);
+    else releases += leave(emit);   // a frame without the pen's signal: it left
+    lifts.frame(was, tracker.pressed(), force, nowMs);
   }
   // A pen at a place of the panel: a frame's, or a script's (TouchInject.h).
   template <class Emit> void place(PenSample sample, uint64_t nowMs, uint32_t degrees, uint32_t clickMs, Emit emit)
@@ -127,7 +140,12 @@ public:
     ++frames;
     tracker.frame(sample, nowMs, clickMs, emit);
   }
-  template <class Emit> bool expire(uint64_t nowMs, Emit emit) { return range.expire(nowMs) && tracker.leave(emit); }
+  template <class Emit> bool expire(uint64_t nowMs, Emit emit)
+  {
+    if (!range.expire(nowMs)) return false;
+    lifts.lastMs = nowMs;
+    return tracker.leave(emit);
+  }
   template <class Emit> bool leave(Emit emit)
   {
     range.near = false;
@@ -139,8 +157,30 @@ public:
 
   PenRange range;
   uint32_t frames = 0, releases = 0;
+  PenLifts lifts;
+  uint32_t marks[2][2] = {};   // frames by what the panel says of the tip (1: it touches) and Bluetooth (1: it presses)
 
 private:
+  // The panel's word makes the press and ends it. As in stock a pen that touches presses with one at least, and the force of the
+  // contact before is not this one's.
+  template <class Emit> void write(PenPosition &pen, bool contact, PenForce::Entry force, uint8_t buttons, uint64_t nowMs, PenPanel panel,
+                                   uint32_t degrees, uint32_t clickMs, Emit emit)
+  {
+    if (!range.near) leanX = leanY = 0;
+    if (pen.tilt) {
+      leanX = pen.leanX;
+      leanY = pen.leanY;
+    } else {   // the ring's signal is lost before the tip's: the pen leans as it did
+      pen.leanX = leanX;
+      pen.leanY = leanY;
+    }
+    ++marks[contact][force.force != 0];
+    PenSample sample = mapPen(pen, panel);
+    sample.axes.pressure = !contact ? 0 : force.force && force.ms > lifts.lastMs ? force.force : 1;
+    sample.axes.flags = uint8_t((contact ? kTip : 0) | buttons);
+    place(sample, nowMs, degrees, clickMs, emit);
+  }
+
   PenSolver solver;
   PenTracker tracker;
   StylusPlanes planes{};

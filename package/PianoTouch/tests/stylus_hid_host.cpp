@@ -39,7 +39,7 @@ static void testPacket()
 {
   StylusFrameInfo info;
   PacketBytes p = stylusPacket();
-  CHECK(parseStylusFrame(p.data(), p.size(), info) && info.rate == 240 && !info.special);
+  CHECK(parseStylusFrame(p.data(), p.size(), info) && info.rate == 240 && !info.hover);
   static constexpr uint16_t kHz[] = {120, 180, 240, 360, 60, 480, 144};
   for (uint8_t mode = 0; mode < 7; ++mode) {
     p = stylusPacket(nullptr, mode, uint8_t(1 + mode % 4));
@@ -73,7 +73,7 @@ static void testPlanes()
   CHECK(!memcmp(read->tip40, planes.tip40, 960) && !memcmp(read->tip60, planes.tip60, 960) && !memcmp(read->ring40, planes.ring40, 960) &&
         !memcmp(read->ring60, planes.ring60, 960));
   StylusFrameInfo info;
-  CHECK(parseStylusFrame(p.data(), p.size(), info) && info.special);
+  CHECK(parseStylusFrame(p.data(), p.size(), info) && info.hover);
 }
 
 // A pen's frame beside the fingers': counted, never fed to the decoder, and a bad one says so.
@@ -136,20 +136,15 @@ static void testForce()
     uint8_t r[15] = {5, uint8_t(v), uint8_t(v >> 8)};
     return f.report(r, sizeof r, ms);
   };
-  CHECK(f.take(1000) == 0);
-  CHECK(force(100, 1000) && force(200, 1004) && !force(8192, 1004) && force(8191, 1008));
-  CHECK(f.take(1010) == 100 && f.take(1014) == 200 && f.take(1018) == 8191 && f.take(1022) == 8191);
-  CHECK(f.take(1108) == 8191 && f.take(1109) == 0);   // 100 ms after its report
-  CHECK(force(300, 1200) && f.take(1199) == 0 && f.take(1200) == 300);
+  CHECK(!f.newest.force && force(100, 1000) && force(200, 1004) && f.newest.force == 200 && f.newest.ms == 1004);   // the newest, no queue
+  CHECK(!force(8192, 1005) && f.newest.force == 200 && force(8191, 1008) && f.newest.force == 8191);
   f.reset();
-  CHECK(f.take(1201) == 0);
-  for (int i = 1; i <= 12; ++i) force(i, 2000);
-  for (int i = 3; i <= 12; ++i) CHECK(f.take(2001) == i);   // the ten newest
+  CHECK(!f.newest.force && !f.newest.ms);
   const uint8_t lower[] = {2, 0x4e}, upper[] = {2, 0x4b}, none[] = {2, 0}, other[] = {3, 0x4e};
   CHECK(f.report(lower, 2, 0) && f.buttons == kBarrel && f.report(upper, 2, 0) && f.buttons == kUpperBarrel);
   CHECK(!f.report(other, 2, 0) && !f.report(lower, 1, 0) && !f.report(lower, 0, 0) && f.buttons == kUpperBarrel);
   CHECK(f.report(none, 2, 0) && !f.buttons);
-  CHECK(f.counts.byId[5] == 17 && f.counts.refused == 1 && f.counts.hardest == 8191 && f.counts.byId[2] == 4 && f.counts.byId[3] == 1);
+  CHECK(f.counts.byId[5] == 4 && f.counts.refused == 1 && f.counts.hardest == 8191 && f.counts.byId[2] == 4 && f.counts.byId[3] == 1);
 }
 
 // The Pro's range is twice the M80p's and its usages are others: the same force and buttons come out.
@@ -171,7 +166,7 @@ static void testKinds()
   auto force = [&](int v) {
     uint8_t r[15] = {5, uint8_t(v), uint8_t(v >> 8)};
     f.reset();
-    return f.report(r, sizeof r, 1000) ? f.take(1000) : -1;
+    return f.report(r, sizeof r, 1000) ? f.newest.force : -1;
   };
   CHECK(force(0) == 0 && force(1) == 1 && force(8192) == 4096 && force(16383) == 8191 && force(16384) == -1);
   auto button = [&](int usage) {
@@ -187,7 +182,27 @@ static void testKinds()
     uint8_t r[15] = {5, uint8_t(v)};
     g.report(r, sizeof r, ms);
   }
-  CHECK(g.counts.longestGapMs == 90);
+  CHECK(g.counts.longestGapMs == 90 && g.counts.steps[5] == 1 && g.counts.steps[4] == 1);
+}
+
+// The forces a second, over strokes: what tells a link at 15 ms from one at 7.5 (GitHub #60).
+static void testForceRate()
+{
+  PenForce f;
+  uint64_t ms = 1000;
+  auto strokes = [&](unsigned count, unsigned stepMs) {
+    for (unsigned s = 0; s < count; ++s, ms += 300)
+      for (unsigned i = 0; i <= 20; ++i) {
+        const uint8_t r[15] = {5, uint8_t(i < 20 ? 90 : 0)};
+        f.report(r, sizeof r, ms += stepMs);
+      }
+  };
+  strokes(4, 9);
+  CHECK(f.counts.hz == 111 && f.counts.lowestHz == 111 && f.counts.steps[1] == 76);
+  strokes(4, 15);
+  CHECK(f.counts.hz == 67 && f.counts.lowestHz == 67 && f.counts.steps[3] == 76);
+  strokes(8, 9);
+  CHECK(f.counts.hz == 111 && f.counts.lowestHz == 67);
 }
 
 static void testScan()
@@ -253,6 +268,7 @@ static void testEvents()
     CHECK(e[2].sample.axes.pressure == 1 && e[2].clicks == 1);
     CHECK(e[3].sample.axes.pressure == 4096 && e[3].press == e[2].press);
     CHECK(e[4].press == e[2].press && !e[4].clicks && !e[4].sample.axes.pressure);
+    CHECK(e[4].sample.point.x == 2800 && e[4].sample.point.y == 2100);   // the lift is where the pen last touched
   }
   // Two taps make a double-click, also when the pen left between them; time, distance, a stroke and the other button end it.
   {
@@ -352,7 +368,7 @@ static void testTiltHeld()
     const PacketBytes p = stylusPacket(&planes);
     StylusFrameInfo info;
     CHECK(parseStylusFrame(p.data(), p.size(), info));
-    pen->frame(p.data(), info, 0, 0, now += 4, {}, 0, 500, [&](const PenEvent &e) { last = e.sample; });
+    pen->frame(p.data(), info, {}, 0, now += 4, {}, 0, 500, [&](const PenEvent &e) { last = e.sample; });
   };
   for (int i = 0; i < 10; ++i) frame(2500);
   const int lean = last.axes.tiltX;
@@ -373,6 +389,7 @@ int main()
   testMap();
   testTurn();
   testForce();
+  testForceRate();
   testKinds();
   testScan();
   testEvents();

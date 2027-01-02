@@ -48,7 +48,8 @@ flowchart LR
 | Part | Where | What it does |
 |---|---|---|
 | Position and tilt | `StylusFrame.h`, `PenSolver.h` | A type-29 packet has four capacitance planes, no coordinates. The solver is piano's Ubuntu's, frame for frame the same result, in integers. Its numbers are this tablet's own: the installer takes them from its Android and root hands them to the driver at each start ([touch.md](touch.md) §7), or a private build has them compiled in |
-| Force and side buttons | `PianoPenReports`, `PenFrame.h` `PenForce` | The pen is an ordinary Bluetooth HID device that macOS pairs and connects; it is taken by its report map. Report 5: force. Report 2: the buttons ("The pens" above). A force older than 100 ms is none |
+| Force and side buttons | `PianoPenReports`, `PenFrame.h` `PenForce` | The pen is an ordinary Bluetooth HID device that macOS pairs and connects; it is taken by its report map. Report 5: force. Report 2: the buttons ("The pens" above). The newest force counts, and only for how hard the tip presses |
+| Contact | `StylusFrame.h` `hover`, `PenEvents.h` `PenInput` | The panel says in each frame whether the tip touches, and that alone begins and ends a stroke ("Who says that the pen touches" below) |
 | Scanning | `Nt36532.h` `setPenScan`, `PianoTouch.cpp` `penStep` | `BF 04=1`, then `7b` with the pen's model while a pen is connected and not on its charger; `BF 04=0` otherwise. Sent again after the display's return and after a firmware download |
 | Tablet events | `PenEvents.h`, `PianoPenService` | Proximity, moves, presses and drags as a tablet driver posts them. The lower side button held at the press makes it a right one. WindowServer turns the position with the display; the driver turns the tilt |
 | The hand | `PianoTouch.cpp` `penHere` | When the pen comes near, the touches going on are cancelled and no new one begins. A hand that stays on the glass after the pen left is no touch until the glass was clear |
@@ -76,6 +77,22 @@ Two places differ from piano's Ubuntu on purpose:
 - **Orientation.** Its pen is mirrored in Y for every panel; its fingers only for CSOT. Both use the same electrodes, so the pen here
   has the fingers' orientation.
 
+### Who says that the pen touches
+
+Up to v1.3.10 the force from Bluetooth did, through a queue of ten that gave one force to each frame of the panel (after piano's Ubuntu).
+Bluetooth is late by its link's interval and by more when the radio is busy, so a stroke began late, and after the lift it went on through the
+air until the "none" came (#59, #60). Stock does it otherwise. Its `libtouchreport_alg.so` (`stylus_hover_pressure_judge`) takes byte +80 of the type-29 packet: 0
+is contact, anything else hover. Bluetooth's force gives the width only, at least 1 in contact; its zero does not lift, its silence does not either. There is no
+branch for the model of the pen. So it is here now, and a stroke ends at the last point at which the pen touched.
+
+- **Not seen yet**: this byte from a real Focus Pen M80p on our driver. That it means the same there is what stock's code says; `marks=` shows it.
+- **Not taken**: stock also learns the signal of a very light contact and draws such a stroke although the byte still says hover (`stylus_hover_report_pressure_en`).
+- **The rate of the force.** A user measured about 110 forces a second in good times and 60 to 65 in bad ones, until the pen was connected anew (#60).
+  The pen sends at most one report at each event of its radio link, and 15 ms between events makes 66.7 a second; that the link changed to 15 ms is
+  likely and not proven. HyperOS asks for the fast interval only while it updates the pen's firmware. macOS opens the link with 7.5 to 15 ms or 10 to
+  30 ms, and may change it later (both read from macOS 27.2's `bluetoothd`). We ask for nothing: a slow link now costs changes of width and no stroke, and
+  `force_steps=` says which interval it was.
+
 `sysctl machdep.piano_touch_pen` is the driver's word on the pen:
 
 | Field | Meaning |
@@ -83,7 +100,12 @@ Two places differ from piano's Ubuntu on purpose:
 | `connected= model= kind=` | a pen is there, and which (1 M80p, 2 another, 3 the Pro) |
 | `scan= allowed= scan_failed=` | the model the controller looks for (0: none); the agent's leave (0 on the charger or turned off); a command the controller did not take |
 | `r0=` … `r7= rother=` | the pen's Bluetooth reports by ID since the start: `r5` force, `r2` buttons |
-| `force_refused= force_hardest= force_gap_ms=` | forces past the pen's range, the hardest one as sent, the longest pause between two with the tip down. Above 100 ms the line breaks |
+| `force_refused= force_hardest= force_gap_ms=` | forces past the pen's range, the hardest one as sent, the longest pause between two with the tip down: that long the line keeps its width |
+| `force_hz= force_hz_low=` | forces a second with the tip down, over the last half second of them and at the lowest |
+| `force_steps=a/b/c/d/e/f` | the pauses between two forces with the tip down: below 5 ms, 5 to 9, 10 to 13, 14 to 18, 19 to 35, longer. A radio link of 15 ms fills the fourth |
+| `lifts= lift_pressed=` | lifts the panel told of, and those at which Bluetooth's newest force still pressed: the ones Bluetooth would have ended late |
+| `lift_age_ms= lift_late_ms=` | the longest: how old that force was at the lift, and how long after the lift Bluetooth's "none" came |
+| `marks=a/b/c/d` | frames by panel and Bluetooth: touches and presses, touches without a force, in the air with a force, in the air without |
 | `penframes= penrel= penbad= pengap= penlost=` | what the panel saw: frames of a pen, its leavings, damaged frames, the longest gap, pens lost by silence |
 
 **"Another pen" for the same pen.** The charger chip has the pen's address in two registers and fills them one after the other. Our driver published
@@ -103,7 +125,7 @@ In this order; stop at the first line that fails.
 | Hover, then tap the same corner with a finger and the pen | both in the same corner | mirrored: the orientation rule above is wrong for this panel |
 | 144 Hz chosen, then lift the pen | after about a second the panel runs 120 Hz and the pen writes; on the charger again: 144 Hz, and no change while it lies there | `piano-panel-rate` is not running, or `Docked` in PianoPenCharger is wrong. At "More Space" it stays at 120 Hz with the pen put away: that is the size's |
 | Lean the pen right, then towards you, in a drawing app | the brush leans with it, in all four rotations | exchanged axes: the tilt rule above is wrong |
-| Press lightly, then hard | a thin, then a thick line | `penframes` counts but no press: no force report arrives |
+| Press lightly, then hard | a thin, then a thick line | `marks=` has nothing in its first two: the panel tells of no contact; a line of one width: no force report arrives |
 | Write with the hand on the glass | no touch, no scroll | note whether the finger frames go on during the pen's |
 | Close the cover, open it; sleep and wake; dock and lift | no press stays down, the pen works again | the last `pen:` lines of the log |
 
@@ -122,8 +144,9 @@ In this order; stop at the first line that fails.
 | `pen-pair.txt`: `radio setup: done, the pen can write` | the setup went through. Else the line names the step: `no answer to 30 in step 7` |
 | `sysctls.txt`, `piano_touch_pen`: `connected=1 model=3 scan=3` | the panel looks for a Pro |
 | the same: `r5=` grows, `penframes=0` | Bluetooth works, the panel does not see the pen: the setup or the model |
-| the same: `penframes=` grows, `r5=0` | the pointer follows, no line: no force arrives |
-| the same: `force_gap_ms=` above 100 | the line breaks because Bluetooth pauses |
+| the same: `penframes=` grows, `r5=0` | a line of one thin width: no force arrives |
+| the same: `force_hz_low=` near 65, `lift_late_ms=` above 30 | Bluetooth is slow or late; the strokes still begin and end with the panel |
+| the same: `marks=` with a small first and a large third number | this pen's contact is not where the other pens have it: strokes are missing |
 
 ### What a pen owner sends us
 
