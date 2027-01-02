@@ -7,7 +7,7 @@ and the NPU daily set (D1 2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc
 - the budgets: the merged boot-args (the loader line + one space + the k27 0066 ADT tail, the kernel's
   own arithmetic) is < 4095 bytes (the kernel's PIANO_BOOT_ARGS_SIZE - 1) and meets this profile's
   < 3900 target; the loader line is <= 999 bytes and fits its budget; the pinned base is
-  still the 3695-byte c17 line with the ledger-19 RTC fix and smp=1;
+  still the 3757-byte c17 line (plus the three VT encoder switches) with the ledger-19 RTC fix and smp=1;
 - the stage-2 set: all seven tokens (piano-sleep-state=3 piano-sleep-wake=23 piano-llcc-island-live=1
   piano-gpu-suspend=1 piano-wcn-sleep-release=1 piano-dark-idle=15 piano-sleep-sched=1), each exactly once with the exact value;
 - the CPU overrides: use the compiled 95 C trip in every power state and carry the profile's WALT
@@ -87,8 +87,8 @@ class M2SleepArgs(unittest.TestCase):
         self.drop = set(m2.pruned_names())
 
     def test_budgets(self):
-        self.assertEqual(len(' '.join(self.base).encode()), 3695, 'the pinned c17 base drifted')
-        self.assertEqual(self.record['base']['merged_bytes'], 3695)
+        self.assertEqual(len(' '.join(self.base).encode()), 3757, 'the pinned c17 base drifted')
+        self.assertEqual(self.record['base']['merged_bytes'], 3757)
         merged = len(self.loader.encode()) + 1 + len(self.tail.encode())
         self.assertEqual(merged, self.record['merged_bytes'])
         self.assertLess(merged, boot_args.MERGED_MAX, f'merged {merged} must be < {boot_args.MERGED_MAX}')
