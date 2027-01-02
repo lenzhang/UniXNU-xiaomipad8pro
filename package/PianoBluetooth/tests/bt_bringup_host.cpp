@@ -90,7 +90,7 @@ static void testSuccess(bool dfs)
   CHECK(b.sourceHz() == 51200000 && decodeSerClk(b.reg(kSerMClkCfg)).divider == 1);
   CHECK(b.reg(kClkSel) == (dfs ? 3u : 6u));
   CHECK(b.chip.received[Sim::kPatch] == b.chip.files["gngbtfw20.mbn"] && !strcmp(r.nvm, "gngbtnv20.b2e"));
-  CHECK(r.nvmInfo.baudAfter == 0x11 && r.nvmInfo.hciAfter == 0x03 && !strcmp(r.build, "BTFW1"));
+  CHECK(r.nvmInfo.baudAfter == 0x11 && r.nvmInfo.hci0 == 0x15 && !(r.nvmInfo.sleepAfter & 1) && !strcmp(r.build, "BTFW1"));
   CHECK(r.reset0 == kSetupOk && b.chip.resets == 3 && r.local.manufacturer == kManufacturerQualcomm);
   CHECK(r.addressIsNvmDefault && r.addressSet && r.addressKept && b.chip.address[0] == 0x01 && b.chip.address[5] == 0x02);
   CHECK(b.chip.periFrames == 1 && b.chip.wakeInds == 1 && b.chip.junk == 0);

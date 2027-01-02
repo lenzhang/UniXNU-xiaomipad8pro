@@ -225,9 +225,15 @@ struct Board {
   // The controller's in-band bytes. With RX a plain input (the system sleep) a byte of its own is an edge of gpio27, and it sends
   // only while the host's RTS pad is low.
   unsigned rxEdges = 0;
+  uint64_t lateFrom = 0;
   void inBand()
   {
     if (!chipReady() || chip.mute) return;
+    if (!chip.lateDue) lateFrom = us;
+    else if (us - lateFrom >= chip.lateMs * 1000) {
+      chip.lateDue = false;
+      chip.sleepNow();
+    }
     if (chip.inBand && chip.asleep && !chip.events.empty() && (!chip.waiting || us - chip.indAt >= 100000)) {
       chip.waiting = true;
       chip.indAt = us;

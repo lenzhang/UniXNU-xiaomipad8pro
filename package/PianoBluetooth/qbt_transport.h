@@ -35,6 +35,11 @@ void qbt_transport_set_poll_state(const char *line);
 /* Where a headset's sound got lost (BtAudioWatch.h): read-only machdep.piano_bt_audio_link. */
 #define QBT_AUDIO_LINK_LINE 800   /* BtAudioWatch::kLine */
 void qbt_transport_set_audio_link(const char *line);
+/* The last park of the controller (BtSleep.h formatPark): machdep.piano_bt_park_test. Root writes 1 there: the worker takes the request
+ * and parks and resumes the controller once without a system sleep. */
+#define QBT_PARK_LINE 320
+void qbt_transport_set_park(const char *line);
+bool qbt_transport_take_park_test(void);
 /* The NVM the last climb loaded (name, size, FNV-1a 32, board id, override): read-only machdep.piano_bt_nvm. */
 void qbt_transport_set_nvm(const char *line);
 uint64_t qbt_bt_uptime_ms(void);

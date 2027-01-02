@@ -161,3 +161,8 @@ Idle sleep while awaiting controller replies and scan refusal logging, 2026-12-2
   -> package/PianoBluetooth/{HciH4.h,StockH4.h,PianoBluetooth.cpp,tests/stock_h4_host.cpp}:
   wireWork accounts for held scan/standard commands, own-command credit waits and channel-6 replay suppression so the worker
   sleeps on the UART RX interrupt instead of waking every millisecond, and refused scan commands log bounded status diagnostics.
+
+In-band sleep of this chip, 2027-01-02, facts only (no code, no firmware bytes): the stock system's vendor library
+android.hardware.bluetooth@1.0-impl-qti.so (OS3.0.303.0.WPYCNXM, sha256 cbf3e7e00e4e2741dcb096fa6c523f19031900f142a2723e22e21c2bf1cce3a3),
+  PatchDLManager::UpdateNewNvmFormat -> QcaCodec.h patchNvm: which bits of NVM tags 17 and 27 the host sets for product ids above 0x0a;
+  PeriPatchDLManager -> docs/drivers/bluetooth.md section 6h: the order and frame of the step this driver does not have.

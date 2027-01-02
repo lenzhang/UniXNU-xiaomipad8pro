@@ -382,8 +382,8 @@ from commit 490bebf5dd8f, IBS `send_hci_ibs_cmd`), `btqca.c` (`qca_read_soc_vers
 3. WCN7860 only: IBS WAKE_IND (0xfd), 10 ms, the raw 7-byte frame `31 00 f1 ff 02 02 <code>`, 100 ms.
 4. Flow control off (RTS deasserted), vendor baud `0xfc48` [0x11], line drained, 1–10 ms, host to 3.2 Mbit/s, flow control on.
 5. Rampatch `gngbtfw20.mbn` in 243-byte EDL segments (`0xfc00` [0x1e][len][data]); as an ELF only the last segment is acknowledged.
-6. 10 ms; board id (`0xfc00` [0x23]); NVM `gngbtnv20.b<id>` (else `.bin`), its tags patched (17: in-band sleep bit, baud byte;
-   27: deep sleep), every segment acknowledged.
+6. 10 ms; board id (`0xfc00` [0x23]); NVM `gngbtnv20.b<id>` (else `.bin`), its tags patched (Linux: 17 in-band sleep bit and baud byte,
+   27 deep sleep; ours: §6h), every segment acknowledged.
 7. SoC logging off (`0xfc17` [0x14 00]); HCI_Reset; build info (`0xfc00` [0x20]); Read BD_ADDR vs the NVM's default → the address.
 8. The HCI core afterwards (`net/bluetooth/hci_sync.c`, `hci_dev_open_sync`/`hci_init1_sync`): the configured public address
    (`set_bdaddr` = `0xfc14` [6 bytes, most significant first], answered by a Command Complete), then HCI_Reset, then Read Local
@@ -481,8 +481,9 @@ scans. A bonded keyboard reconnects to the controller (page scan, or the LE acce
 
 **What ours does now** (`BtSleep.h`, `BtBringup.h`, always on; the boot argument `piano-bt-ibs` is gone):
 
-- The NVM keeps the in-band sleep and deep sleep bits. After the last HCI_Reset of the set-up one `fd` must be answered with `fc`;
-  otherwise the line runs as before and the system sleep cuts the power. The controller sleeps by itself between packets; every `fd` is
+- The NVM asks for the in-band sleep (below). After the last HCI_Reset of the set-up one `fd` must be answered with `fc`; otherwise
+  the line runs as before and the system sleep cuts the power. The answer does not prove that the controller sleeps: its ROM answers
+  too. The controller is to sleep by itself between packets; every `fd` is
   answered between two packets of ours. Our side stays awake while the tablet is, so nothing we send waits for a wake.
 - At the sleep: the stream at rest between two packets, an unfiltered LE scan off (a stranger's advertisement must not wake the tablet; the
   accept-list scan stays), `fe`, the controller's `fe` within 200 ms, the UART and its clocks off, its pads GPIO inputs with TX high
@@ -494,6 +495,37 @@ scans. A bonded keyboard reconnects to the controller (page scan, or the LE acce
 controller does not sleep in 200 ms; no answer after the wake (about 1 s); the limit below; shutdown. The next climb starts from
 BT_EN low, and the daemon's file is always retired, so bluetoothd starts anew. `BtHostConfig.h`, which sent a kept file's configuration
 again, is gone.
+
+**First row on a tablet (2027-01-02): the controller did not sleep.** One 20 s sleep, no device, a scan of bluetoothd's running: no
+`fe` in the 200 ms after ours, the power cut as before, the rest of the sleep fine. In the 7 minutes before, it had sent no in-band byte
+of its own: the two counted are its `fc` to the set-up's two `fd`, and LE reports came without an `fd` before them.
+
+What the stock system shows (a log of the same tablet model, and its Bluetooth HAL, disassembled):
+
+- There the controller sends `fe` by itself, 40 to 176 ms after its `fd` (295 times, median 48 ms; 276 of them with the host asleep, 19
+  with the host awake). So it needs no `fe` of the host, and 200 ms is long enough. A scan only wakes it between two sleeps.
+- For this chip (product ids above 0x0a) the HAL writes the baud code to tag 17 `data[1]` and the in-band sleep to **tag 27 `data[1]`
+  bit 0**. Tag 17 `data[0]` bit 7 and tag 27 `data[0]` bit 0, which Linux sets for every part and we did too, belong to the older chips.
+  `patchNvm` now does as the HAL. All 26 board files of this chip have the bit set already, so this alone may not be the cause.
+- Before the rampatch the HAL gives the chip's peripheral core, which owns the UART, a firmware and an NVM of its own
+  (`gngperifw20`, `gngperinv20.bin`, both in `bluetooth_a`). That NVM has the same two tags, with an in-band sleep bit of its own. Neither
+  Linux nor this driver loads them. This is the **next candidate**, not proven: packet type `0x31`, then `00`, opcode `0xfff0` (5 version,
+  6 segment of up to 243 bytes, 8 arbitration) or `0xfff1` (0 activate, 2 baud, 3 reset), length, sub-opcode, `00`; answers are type
+  `0x34`. Order: `fd`, version, baud, arbitration, download, reset, `fd`, (a step for the security core), activate.
+
+**Each park says what happened**: a line `bt-park1:` in the kernel log and `machdep.piano_bt_park_test`. `slept-at-ms` after our `fe`, or
+`never`; `rx` bytes and the first four (packet headers, no address); `after-w/s/a` and `setup-w/s/a` its `fd`/`fe`/`fc` since our `fe` and
+since the set-up; `host` the daemon's last four commands, newest first, and their age; the scan, advertising and links; `back-ms` until it
+answered again. As root, `machdep.piano_bt_park_test=1` parks and resumes it once without a system sleep. That test listens for 2 s
+instead of 200 ms, never cuts the power of a controller that merely stays awake, and does not count for the limit below.
+
+| The line says | It means |
+|---|---|
+| `slept-at-ms` below 200 | it works: go on with the rows below |
+| `slept-at-ms` 200 to 2000 | too short a wait |
+| `never`, `setup-w/s/a=0/0/…` | the in-band sleep is not on in the controller: the peripheral core's firmware and NVM next |
+| `never`, but `s` in `setup` counts up | it can sleep and something keeps it awake: `rx`, `host`, `scan`, `adv`, `links` |
+| `result="the controller did not answer WAKE_IND"` | our `fe` put it to sleep without a word, and it did not wake |
 
 **Limit on wakes.** Five wakes by Bluetooth in a row without the display being lit, one more for each half hour; then the next sleep cuts
 the controller's power. Neither Linux nor the stock system has such a limit: this is ours. A lit display clears the count.
@@ -508,6 +540,7 @@ the 0.32 % an hour measured for W-611. A dark wake is about 10 s of a running sy
 
 | Row | Do | Pass |
 |---|---|---|
+| The controller's sleep (first; no system sleep) | `sudo sysctl machdep.piano_bt_park_test=1; sleep 3; sysctl -n machdep.piano_bt_park_test`, ten times without a device and ten times with one | `slept-at-ms` below 200 each time, `n=` up by 1, the device goes on |
 | A short sleep | display off, wait 60 s, press a key | the display lights; log: `the controller sleeps with its power on`, `piano-sleep: … by bluetooth`, `the controller is back after the sleep`; the next key types; `holds=` up by 1, `retired=` unchanged |
 | A long sleep | the same after 60 minutes, the keyboard asleep itself by then | the same; the keyboard may need a second key while it reconnects |
 | Drain | one hour asleep with the keyboard off, and one with Bluetooth off | the two differ by less than 0.1 % of the battery; the first is no worse than about 0.35 %/h |

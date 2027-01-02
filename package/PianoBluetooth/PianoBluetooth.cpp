@@ -906,7 +906,7 @@ Options bringupOptions(unsigned level, bool haveAddress)
   o.setup.operBaud = gArgs.baud;
   o.setup.peri = gArgs.peri != 0;
   o.setup.resetFirst = gArgs.reset0 != 0;
-  o.setup.ibs = o.setup.deepSleep = 1;   // as btqca sets them for every WCN part
+  o.setup.ibs = 1;   // the in-band sleep, as Linux and the stock system have it
   o.setup.stopAfter = int(gArgs.stop);
   o.setup.nvmBoardOverride = uint16_t(qbt_bt_nvm_bid);
   o.setup.address = haveAddress ? gAddress : nullptr;
@@ -1009,12 +1009,13 @@ void reportSetup(const SetupResult &r, const Port &p, bool haveAddress)
        !gArgs.reset0 ? "not sent" : r.reset0 == kSetupOk ? (r.reset0Status ? "answered with an error status" : "answered")
                                                          : setupErrorName(r.reset0));
   if (r.step < 0 && -r.step <= kStepVersion) return;
-  note("level 4: %u bit/s%s; rampatch %s (%u bytes, %u segments, %s mode %u); board id %04x%s%s; NVM %s (%u bytes, %u segments, %u tags, "
-       "hci %02x -> %02x, baud %02x -> %02x, sleep %02x -> %02x); %u acknowledgements, %u other events",
+  note("level 4: %u bit/s%s; rampatch %s (%u bytes, %u segments, %s mode %u); board id %04x%s%s; NVM %s (%u bytes, %u segments, %u tags); "
+       "%u acknowledgements, %u other events",
        r.baud, r.versionAtSpeed.soc ? " (the version read again there)" : "", r.rampatch, r.rampatchPlan.bytes, r.rampatchPlan.segments,
        r.rampatchPlan.kind == FwKind::elf ? "ELF" : "TLV", r.rampatchPlan.mode, r.boardId, r.boardIdRead ? "" : " (not read)", ovr,
-       r.nvm[0] ? r.nvm : "-", r.nvmPlan.bytes, r.nvmPlan.segments, r.nvmInfo.tags, r.nvmInfo.hciBefore, r.nvmInfo.hciAfter,
-       r.nvmInfo.baudBefore, r.nvmInfo.baudAfter, r.nvmInfo.sleepBefore, r.nvmInfo.sleepAfter, r.acks, r.unmatched);
+       r.nvm[0] ? r.nvm : "-", r.nvmPlan.bytes, r.nvmPlan.segments, r.nvmInfo.tags, r.acks, r.unmatched);
+  note("level 4: NVM tags: 17 %02x, baud %02x -> %02x; 27 %02x, in-band sleep %02x -> %02x", r.nvmInfo.hci0, r.nvmInfo.baudBefore,
+       r.nvmInfo.baudAfter, r.nvmInfo.sleep0, r.nvmInfo.sleepBefore, r.nvmInfo.sleepAfter);
   if (r.build[0]) note("level 4: build \"%s\"", r.build);
   if (r.addressRead)
     note("level 4: address: the controller started with %s; %s", r.addressIsNvmDefault ? "its NVM's default" : "another address",
@@ -1046,7 +1047,11 @@ class PianoBluetooth : public IOService {
   void levels(int firmwareStatus);
   bool publishRadio();
   void transportResult();
+  const char *restStream(int &error);
   const char *parkBlocked(int &error);
+  int resumeScan();
+  void parkTest();
+  void reportPark(bool test, const char *result, uint64_t t0, uint32_t backMs);
   bool parkController();
   void resumeController();
   void resetTransportStream();
@@ -1087,7 +1092,7 @@ class PianoBluetooth : public IOService {
   bool fReady = false;
   uint32_t fLit = 0;           // the display was lit since the last sleep (darkChanged)
   WakeBudget fWakes;
-  uint32_t fParks = 0, fCuts = 0, fBtWakes = 0;
+  uint32_t fParks = 0, fCuts = 0, fBtWakes = 0, fParkLines = 0;
   PianoPollBackoff fPoll;      // the worker's idle back-off (run(); its kicks come from transportWake)
   pianoirq::Waiter fWake = {};
   pianoirq::SpiLine fRxLine = {};
@@ -1337,6 +1342,7 @@ namespace {
 // snapshot unless it fits here, including when portSend polls RX while waiting.
 StockH4 gStock;
 uint8_t gStream[16384], gTransportTx[512];
+ParkHost gParkHost;
 H4ControllerRx gControllerRx;   // same worker and lifetime as gStream, off the stack and outside the IOService allocation
 // The RX bytes after the ch6 coex Command Complete suppressor (zero delay when idle).
 uint8_t gRxClamp[sizeof gStream + 8];
@@ -1400,7 +1406,7 @@ void PianoBluetooth::transportResult()
   __atomic_store_n(&fReady, fBootError == 0, __ATOMIC_RELEASE);
   setProperty("piano-bt-host-ready", fBootError == 0);
   note("bt-path1: H4 controller %s error=%d (fixed 3200000, in-band sleep %s)", fBootError ? "unavailable" : "ready", fBootError,
-       gB.setup.inBand == 1 ? "on" : "NOT answered");
+       gB.setup.inBand == 1 ? "asked for, WAKE_IND answered" : "NOT answered");
 }
 
 // LE Meta 0x3e: [0x3e][len][subevent][status][handle lo][handle hi]...; Disconnection Complete 0x05: [05][04][status][handle][reason].
@@ -1714,6 +1720,7 @@ int PianoBluetooth::pump()
       ++fTxPackets;
       fAudio.onHost(type, packet, bytes);
       fWatch.onHost(type, packet, bytes, nowUs() / 1000);
+      if (type == kH4Command && bytes >= 2) hostCommand(gParkHost, le16(packet), nowUs());
       if (qbt_bt_trace_enabled && fTxPackets <= 24 && type == kH4Command && bytes >= 3)
         note("bt-reset-phase: HCI TX queued opcode=%04x bytes=%zu", le16(packet), bytes);
     });
@@ -1786,9 +1793,9 @@ int PianoBluetooth::pump()
     setProperty("piano-bt-h4-ibs", p.ibs, 64);
     radioStats();
     audioStats(false);
-    note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu IBS=%llu",
+    note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu IBS=%llu w/s/a=%u/%u/%u",
          p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports, (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts,
-         framing.resyncs, framing.oversized, (unsigned long long)p.ibs);
+         framing.resyncs, framing.oversized, (unsigned long long)p.ibs, p.wakeInds, p.sleepInds, p.wakeAcks);
   }
   return kBtOk;
 }
@@ -2128,6 +2135,10 @@ void PianoBluetooth::run()
       IOLockLock(fLock);
       continue;
     }
+    if (fTransport && !fBootError && gB.up && qbt_transport_attached() && qbt_transport_take_park_test()) {
+      parkTest();
+      continue;
+    }
     const uint64_t io0 = gB.port.rxBytes + gB.port.txBytes;
     const bool attached = fTransport && qbt_transport_attached();
     if (attached && !fBootError && gB.up && !hwCancelled(nullptr)) {
@@ -2178,6 +2189,7 @@ bool PianoBluetooth::stopController(PowerOff reason)
 {
   fBootError = ENETDOWN;
   __atomic_store_n(&fReady, false, __ATOMIC_RELEASE);
+  if (fTransport) (void)qbt_transport_take_park_test();   // it was meant for this controller
   fWant = fPowerRequest = false;
   disarmRxWake();
   fRxProofAt = __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE);
@@ -2188,15 +2200,10 @@ bool PianoBluetooth::stopController(PowerOff reason)
   return !gB.power.touched && !gB.power.railsHeld && !gB.uart.added;
 }
 
-// Why this sleep cannot leave the controller its power, or null once it sleeps with the UART down. With fLock held; the worker is out
-// of the hardware, and this takes its turns until both directions are between two packets.
-const char *PianoBluetooth::parkBlocked(int &error)
+// The stream at rest for a sleep of the controller: both directions between two packets, and no scan that would wake it at once. Null,
+// or why not. With fLock held and the worker out of the hardware: this takes its turns.
+const char *PianoBluetooth::restStream(int &error)
 {
-  if (powerOffRequest() != PowerOff::runtime || fSuspended || fBootError || !gB.up) return "it is not running";
-  if (gB.setup.inBand != 1) return "it did not answer WAKE_IND in its set-up";
-  if (__atomic_exchange_n(&fLit, 0u, __ATOMIC_ACQ_REL)) fWakes.lit();
-  if (!fWakes.allows(continuousMs())) return "it woke the tablet too often without anyone there";
-  if (!sleepWake(true)) return "this kernel has no wake by Bluetooth";
   disarmRxWake();
   const auto flush = [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); };
   bool still = false;
@@ -2214,6 +2221,66 @@ const char *PianoBluetooth::parkBlocked(int &error)
     if (nowUs() >= until) return "its stream did not come to rest";
     IOSleep(1);
   }
+  return nullptr;
+}
+
+// The scan restStream paused, on again, between two packets of the daemon's.
+int PianoBluetooth::resumeScan()
+{
+  for (const uint64_t until = nowUs() + 500000; fLeScanClamp.scanPaused(); IOSleep(1)) {
+    if (atBoundary(gB.port.txAt) && !gStock.ownsTx() && fLeScanClamp.hostTxReady()) {
+      uint8_t on[H4LeScanClamp::kMaxSaved];
+      if (const size_t n = fLeScanClamp.resumeScan(on, sizeof on))
+        return portSend(gB.port, on, n, 1000, [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); }, this);
+    }
+    if (const int error = pump()) return error;
+    if (nowUs() >= until) return kBtTx;
+  }
+  return kBtOk;
+}
+
+// One line for each time the controller was asked to sleep.
+void PianoBluetooth::reportPark(bool test, const char *result, uint64_t t0, uint32_t backMs)
+{
+  gParkHost.scan = fLeScanClamp.scanPaused() ? "paused" : fLeScanClamp.scanning() ? "on" : "off";
+  gParkHost.advertising = gStock.advertising();
+  gParkHost.links = fAudio.bredrLinks() + fAudio.syncLinks() + gStock.leLinks();
+  char line[QBT_PARK_LINE];
+  formatPark(line, sizeof line, ++fParkLines, test, result, gB.port, gParkHost, t0, backMs);
+  qbt_transport_set_park(line);
+  note("bt-park1: %s", line);
+}
+
+// machdep.piano_bt_park_test=1: down and up again without a system sleep. The wake limit does not count it.
+void PianoBluetooth::parkTest()
+{
+  const uint64_t t0 = nowUs();
+  int error = 0;
+  uint32_t backMs = 0;
+  gB.port.park = {};
+  const char *why = restStream(error);
+  if (!why) {
+    error = btParkTest(gB, gHw, bringupOptions(4, false), gStream, sizeof gStream,
+                       [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); }, this, backMs);
+    why = error ? bringupErrorName(error) : "asleep and back";
+    if (error == kBtNoSleep) error = kBtOk;   // it kept its power
+  }
+  reportPark(true, why, t0, backMs);
+  if (!error) error = resumeScan();
+  fMovedMs = nowUs() / 1000;
+  if (error && !hwCancelled(nullptr)) transportFault(error);
+}
+
+// Why this sleep cannot leave the controller its power, or null once it sleeps with the UART down. With fLock held.
+const char *PianoBluetooth::parkBlocked(int &error)
+{
+  if (powerOffRequest() != PowerOff::runtime || fSuspended || fBootError || !gB.up) return "it is not running";
+  if (gB.setup.inBand != 1) return "it did not answer WAKE_IND in its set-up";
+  if (__atomic_exchange_n(&fLit, 0u, __ATOMIC_ACQ_REL)) fWakes.lit();
+  if (!fWakes.allows(continuousMs())) return "it woke the tablet too often without anyone there";
+  if (!sleepWake(true)) return "this kernel has no wake by Bluetooth";
+  if (const char *why = restStream(error)) return why;
+  const auto flush = [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); };
   if ((error = btPark(gB, gHw, flush, this))) return bringupErrorName(error);
   return qbt_transport_park() ? nullptr : "the daemon closed its file";
 }
@@ -2225,7 +2292,9 @@ bool PianoBluetooth::parkController()
   IOLockLock(fLock);
   const uint64_t t0 = nowUs();
   int error = 0;
+  gB.port.park = {};
   const char *why = parkBlocked(error);
+  reportPark(false, why ? why : "asleep", t0, 0);
   PowerOff running = PowerOff::runtime, sleeping = PowerOff::sleep;
   if (!why) {
     __atomic_store_n(&fReady, false, __ATOMIC_RELEASE);
@@ -2254,11 +2323,6 @@ void PianoBluetooth::resumeController()
 {
   const uint64_t t0 = nowUs();
   int error = btResume(gB, gHw, bringupOptions(4, false), gStream, sizeof gStream);
-  if (!error) {
-    uint8_t on[H4LeScanClamp::kMaxSaved];
-    if (const size_t n = fLeScanClamp.resumeScan(on, sizeof on))
-      error = portSend(gB.port, on, n, 1000, [](void *context) { return static_cast<PianoBluetooth *>(context)->flushRx(); }, this);
-  }
   if (error) {
     if (hwCancelled(nullptr)) return;   // the next sleep or a shutdown has the teardown
     note("bt-sleep1: the controller did not come back after the sleep (%s); its power is cut", bringupErrorName(error));
@@ -2270,6 +2334,7 @@ void PianoBluetooth::resumeController()
   fMovedMs = nowUs() / 1000;
   note("bt-sleep1: the controller is back after the sleep (%llu ms, %u links)", (unsigned long long)((nowUs() - t0) / 1000),
        fAudio.bredrLinks() + fAudio.syncLinks() + gStock.leLinks());
+  if ((error = resumeScan()) && !hwCancelled(nullptr)) transportFault(error);
 }
 
 // Off: whatever runs stops at its next poll, then everything this driver holds is let go (BtBringup.h safeOff). Synchronous: the

@@ -7,6 +7,7 @@
 #include "HciH4.h"
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace pianobt;
@@ -39,7 +40,7 @@ struct Tablet {
     }
     o.level = 4;
     o.setup.address = kMadeUpAddress;
-    o.setup.ibs = o.setup.deepSleep = 1;
+    o.setup.ibs = 1;
     climb();
   }
   void climb()
@@ -84,8 +85,8 @@ static void awake()
 {
   Tablet t;
   Sim &chip = t.b.chip;
-  // The NVM has both bits, as Linux sets them, and the controller sleeps from its reset on: the set-up's later commands woke it first.
-  CHECK((gB.setup.nvmInfo.hciAfter & 0x80) && (gB.setup.nvmInfo.sleepAfter & 1) && chip.inBand && chip.hostAwake && !chip.lostAsleep);
+  // The NVM has the in-band sleep where this chip reads it (the older chips' bit stays as the file has it), and the controller sleeps from its reset on: the set-up's later commands woke it first.
+  CHECK(gB.setup.nvmInfo.hci0 == 0x15 && (gB.setup.nvmInfo.sleepAfter & 1) && chip.inBand && chip.hostAwake && !chip.lostAsleep);
   CHECK(gB.setup.addressKept && chip.junk == 0);
   const unsigned acks = chip.acks, inds = chip.inds;
   // The controller sleeps whenever it likes. Its packet comes after WAKE_IND and our answer; the host sees the packet only.
@@ -276,6 +277,85 @@ static void withoutInBand()
   CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && !gB.setup.inBand && !gB.port.inBand);
 }
 
+// machdep.piano_bt_park_test and the line of each park: every kind of controller reads differently, and none loses its power.
+static void parkTest()
+{
+  const auto test = [](Tablet &t, uint32_t &back) {
+    return btParkTest(gB, t.hw, t.o, gRaw, sizeof gRaw, Tablet::flush, &t, back);
+  };
+  const auto line = [](bool isTest, const char *result, uint32_t back) {
+    ParkHost h;
+    for (uint16_t op : {0x0c1a, 0x200c, 0x2042, 0x2005, 0x0c03}) hostCommand(h, op, 1000);
+    h.scan = "paused";
+    static char out[320];
+    CHECK(formatPark(out, sizeof out, 7, isTest, result, gB.port, h, 5000, back) < 300);
+    return std::string(out);
+  };
+  const auto works = [](Tablet &t) {   // the same controller goes on, both ways
+    t.host.clear();
+    CHECK(t.send({kH4Command, 0x01, 0x10, 0}) == kBtOk);
+    t.pump(5);
+    CHECK(t.host.size() > 7 && t.host[1] == 0x0e && t.b.powered && gB.up && !gB.parked && !t.b.chip.lostAsleep && !t.b.chip.junk);
+  };
+  uint32_t back = 0;
+  {   // It sleeps: down and up, ten times.
+    Tablet t;
+    const unsigned resets = t.b.chip.resets;
+    for (unsigned i = 0; i < 10; ++i) {
+      const uint64_t t0 = t.b.us;
+      CHECK(test(t, back) == kBtOk && t.b.us - t0 < 300000 && back < 50);
+      const ParkTrace &p = gB.port.park;
+      CHECK(p.sent && p.slept && p.sleepMs < 5 && p.sleeps == 1 && !p.wakes && !p.acks && p.bytes == 1 && p.first[0] == kIbsSleepInd);
+      works(t);
+    }
+    CHECK(t.b.chip.resets == resets);
+    CHECK(line(true, "asleep and back", 3) ==
+          "n=7 test result=\"asleep and back\" slept-at-ms=0 waited-ms=0 rx=1:fe000000 after-w/s/a=0/1/0 setup-w/s/a=11/10/11 "
+          "host=0c03,2005,2042,200c:4ms scan=paused adv=0 links=0 back-ms=3");
+  }
+  {   // It sleeps late: this says when. A system sleep would have given up.
+    Tablet t;
+    t.b.chip.lateMs = 600;
+    CHECK(test(t, back) == kBtOk && gB.port.park.slept && gB.port.park.sleepMs >= 595 && gB.port.park.sleepMs <= 610);
+    works(t);
+    CHECK(t.park() == kBtNoSleep && !gB.port.park.slept && gB.port.park.waitedMs >= 199 && gB.port.park.waitedMs <= 202);
+  }
+  {   // It never does, and its packets come without WAKE_IND: woken, powered, and the line has the kind of what came.
+    Tablet t;
+    t.b.chip.neverSleeps = true;
+    for (unsigned i = 0; i < 3; ++i) {
+      t.host.clear();
+      t.event(kKey);
+      const uint64_t t0 = t.b.us;
+      CHECK(test(t, back) == kBtNoSleep && t.b.us - t0 >= 2000000 && t.b.us - t0 < 2100000 && back < 50);
+      const ParkTrace &p = gB.port.park;
+      CHECK(p.sent && !p.slept && !p.wakes && !p.sleeps && !p.acks && p.bytes == h4(kKey).size() && p.first[0] == kH4Event && p.first[1] == 0x3e);
+      CHECK(t.host == h4(kKey));
+      works(t);
+    }
+    const std::string l = line(true, "no sleep", 1);
+    CHECK(l.find("slept-at-ms=never waited-ms=2000 rx=9:043e0601 after-w/s/a=0/0/0 setup-w/s/a=1/0/4 ") != std::string::npos);
+  }
+  {   // It slept before it was asked.
+    Tablet t;
+    t.b.chip.sleepNow();
+    t.pump(5);
+    CHECK(test(t, back) == kBtOk && gB.port.park.slept && !gB.port.park.bytes);
+    works(t);
+  }
+  {   // Inside a packet of the host's nothing is sent, and nothing needs a wake.
+    Tablet t;
+    const unsigned wakes = t.b.chip.wakeInds;
+    CHECK(t.send({kH4Command, 0x13}) == kBtOk && test(t, back) == kBtNoSleep && !gB.port.park.sent && t.b.chip.wakeInds == wakes && gB.up);
+  }
+  {   // Dead after it: the caller's fault path, in bounded time.
+    Tablet t;
+    t.b.chip.mute = true;
+    const uint64_t t0 = t.b.us;
+    CHECK(test(t, back) == kBtNoWake && t.b.us - t0 < 3300000 && back >= 900);
+  }
+}
+
 // The host's scan over a sleep.
 static void scans()
 {
@@ -367,6 +447,7 @@ int main()
   lastWords();
   refusals();
   withoutInBand();
+  parkTest();
   scans();
   budget();
   if (failures) {

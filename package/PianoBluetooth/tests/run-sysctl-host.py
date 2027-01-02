@@ -21,10 +21,12 @@ def function(source, name):
 
 tty = (driver / 'QbtTty.c').read_text()
 handlers = ('bt_tty_count', 'qbt_transport_request_on', 'bt_tty_ack_start', 'bt_tty_power_on',
-            'bt_tty_boot_sysctl', 'bt_tty_power_on_sysctl')
+            'bt_tty_boot_sysctl', 'bt_tty_power_on_sysctl', 'qbt_transport_set_park', 'qbt_transport_take_park_test',
+            'bt_park_test_sysctl')
 with tempfile.TemporaryDirectory(prefix='bt-sysctl-host-') as tmp:
     out = Path(tmp)
-    (out / 'tty.inc').write_text('\n\n'.join(function(tty, name) for name in handlers) + '\n')
+    (out / 'tty.inc').write_text('\n'.join(re.findall(r'^static (?:char bt_park_line|bool bt_park_due).*$', tty, re.M)) + '\n\n' +
+                                '\n\n'.join(function(tty, name) for name in handlers) + '\n')
     binary = out / 'sysctl_host'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',

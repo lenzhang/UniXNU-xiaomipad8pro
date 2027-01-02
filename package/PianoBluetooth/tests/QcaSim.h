@@ -16,7 +16,7 @@
 namespace pianobt {
 namespace sim {
 
-inline std::vector<uint8_t> makeNvm(bool envelope, uint8_t hci0, uint8_t sleep0)
+inline std::vector<uint8_t> makeNvm(bool envelope, uint8_t hci0, uint8_t inBandSleep)
 {
   std::vector<uint8_t> tags;
   auto tag = [&](uint16_t id, std::vector<uint8_t> data) {
@@ -27,7 +27,7 @@ inline std::vector<uint8_t> makeNvm(bool envelope, uint8_t hci0, uint8_t sleep0)
   tag(1, {9, 9});
   tag(kTagBdAddr, {0x11, 0x22, 0x33, 0x44, 0x55, 0x66});
   tag(kTagHci, {hci0, 0x00, 0x00, 0x00});
-  tag(kTagDeepSleep, {sleep0});
+  tag(kTagSleep, {0x04, inBandSleep, 0x0a, 0x28});   // this chip's layout: the in-band sleep is the second byte's bit 0
   std::vector<uint8_t> f;
   const uint32_t tl = uint32_t(tags.size()) << 8 | 2;
   if (envelope) {
@@ -82,7 +82,9 @@ struct Sim {
   uint64_t indAt = 0;
   unsigned lostAsleep = 0, acks = 0, inds = 0;
   bool mute = false;              // it hears nothing and says nothing any more
-  bool neverSleeps = false;
+  bool neverSleeps = false;       // as the tablet's did on 2027-01-02: WAKE_IND answered, no in-band byte of its own
+  unsigned lateMs = 0;            // its SLEEP_IND comes this long after the host's
+  bool lateDue = false;
   bool eager = false;             // it sleeps after each of its packets
   void sleepNow()
   {
@@ -109,13 +111,15 @@ struct Sim {
         ++wakeInds;
         if (!inBand) return 0;
         hostAwake = true;
+        lateDue = false;
         inBandOut.push_back(kIbsWakeAck);
       } else if (b[0] == kIbsWakeAck) {
         ++acks;
         if (waiting) asleep = waiting = false;
       } else {
         hostAwake = false;
-        sleepNow();
+        if (lateMs) lateDue = true;
+        else sleepNow();
       }
       return 0;
     }
@@ -187,8 +191,8 @@ struct Sim {
       }
       if (!received[kNvm].empty() && !inBand) {
         std::vector<uint8_t> f = received[kNvm];
-        const NvmInfo i = patchNvm(f.data(), f.size(), 0, -1, -1);
-        inBand = i.ok && (i.hciBefore & 0x80);
+        const NvmInfo i = patchNvm(f.data(), f.size(), 0, -1);
+        inBand = i.ok && (i.sleepBefore & 1);
       }
       reply(op, {uint8_t(resetFails && segments[kPatch] ? 0x03 : 0x00)});
       break;
@@ -265,8 +269,8 @@ inline void stock(Sim &s)
   const uint8_t elf[7] = {0x7f, 'E', 'L', 'F', 1, 1, 1};
   std::memcpy(patch.data(), elf, sizeof elf);
   s.files["gngbtfw20.mbn"] = patch;
-  s.files["gngbtnv20.b2e"] = makeNvm(true, 0x83, 0x00);
-  s.files["gngbtnv20.bin"] = makeNvm(false, 0x03, 0x00);
+  s.files["gngbtnv20.b2e"] = makeNvm(true, 0x15, 0x00);
+  s.files["gngbtnv20.bin"] = makeNvm(false, 0x15, 0x00);
   s.expect[Sim::kPatch] = kStockRampatchBytes;
   s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.b2e"].size());
   const uint8_t def[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};   // the NVM's default, least significant first

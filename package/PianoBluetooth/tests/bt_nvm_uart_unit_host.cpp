@@ -49,7 +49,7 @@ Bytes tagList(const Bytes &tags, bool envelope)
 
 void expectNvmError(Bytes image, std::string_view why)
 {
-  const NvmInfo info = patchNvm(image.data(), image.size(), 0x11, 0, 0);
+  const NvmInfo info = patchNvm(image.data(), image.size(), 0x11, 0);
   if (info.ok || !info.why || info.why != why) {
     std::fprintf(stderr, "NVM of %zu bytes: expected %.*s, got %s\n",
                  image.size(), int(why.size()), why.data(), info.why ? info.why : "(no error)");
@@ -76,7 +76,8 @@ void testNvmBounds()
       expectNvmError(tagList(tag(kTagBdAddr, length), envelope), "the address tag is not six bytes");
     for (size_t length : {0u, 1u, 2u})
       expectNvmError(tagList(tag(kTagHci, length), envelope), "the HCI tag is shorter than three bytes");
-    expectNvmError(tagList(tag(kTagDeepSleep, 0), envelope), "the sleep tag is empty");
+    for (size_t length : {0u, 1u})
+      expectNvmError(tagList(tag(kTagSleep, length), envelope), "the sleep tag is shorter than two bytes");
 
     Bytes longList = tagList(complete, envelope);
     setTlvLength(longList, envelope ? 4 : 0, complete.size() + 1);
@@ -113,28 +114,26 @@ void testNvmPatching()
       setTlvLength(image, 0, image.size() - 4);
     }
     Bytes expected = image;
-    // Offsets in makeNvm's unknown, address, HCI and deep-sleep tag sequence.
+    // Offsets in makeNvm's unknown, address, HCI and sleep tag sequence.
     const size_t header = envelope ? 8 : 4;
     const size_t hci = header + 14 + 18 + 12;
-    const size_t sleep = hci + 16;
-    expected.at(hci) = 0xb5;
+    const size_t sleep = hci + 16 + 1;
     expected.at(hci + 1) = 0x11;
     expected.at(sleep) = 0xa5;
-    NvmInfo info = patchNvm(image.data(), image.size(), 0x11, 1, 1);
+    NvmInfo info = patchNvm(image.data(), image.size(), 0x11, 1);
     CHECK(info.ok && !info.why && info.tags == 4 && info.hci && info.sleep && info.address);
     CHECK(info.addressAt == header + 14 + 12);
-    CHECK(info.hciBefore == 0x35 && info.baudBefore == 0 && info.sleepBefore == 0xa4);
-    CHECK(info.hciAfter == 0xb5 && info.baudAfter == 0x11 && info.sleepAfter == 0xa5);
+    CHECK(info.hci0 == 0x35 && info.baudBefore == 0 && info.sleepBefore == 0xa4);
+    CHECK(info.sleep0 == 0x04 && info.baudAfter == 0x11 && info.sleepAfter == 0xa5);
     CHECK(image == expected);
 
     expected.at(hci + 1) = 0x0e;
-    info = patchNvm(image.data(), image.size(), 0x0e, -1, -1);
+    info = patchNvm(image.data(), image.size(), 0x0e, -1);
     CHECK(info.ok && image == expected);
 
-    expected.at(hci) = 0x35;
     expected.at(hci + 1) = 0x00;
     expected.at(sleep) = 0xa4;
-    info = patchNvm(image.data(), image.size(), 0x00, 0, 0);
+    info = patchNvm(image.data(), image.size(), 0x00, 0);
     CHECK(info.ok && image == expected);
   }
 }
@@ -1122,12 +1121,11 @@ void testDownloadsAndPowerCycles()
     constexpr std::array<uint8_t, 7> elf = {0x7f, 'E', 'L', 'F', 1, 1, 1};
     std::copy(elf.begin(), elf.end(), patch.begin());
     Bytes tags = tag(kTagHci, 3);
-    tags.at(12) = 0xda;   // IBS set in the image.
+    tags.at(12) = 0xda;   // the older chips' in-band sleep bit: not ours to touch
     const Bytes padding = tag(1, bytes - 8 - tags.size() - 12);
     tags.insert(tags.end(), padding.begin(), padding.end());
     const Bytes nvm = tagList(tags, true);
     Bytes patchedNvm = nvm;
-    patchedNvm.at(8 + 12) = 0x5a;
     patchedNvm.at(8 + 13) = 0x11;
     board.chip.files["gngbtfw20.mbn"] = patch;
     board.chip.files["gngbtnv20.b2e"] = nvm;

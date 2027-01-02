@@ -479,25 +479,31 @@ static void testCodec()
 
   // The NVM patcher.
   for (bool envelope : {false, true}) {
-    std::vector<uint8_t> n = makeNvm(envelope, 0x83, 0x00);
-    NvmInfo info = patchNvm(n.data(), n.size(), 0x11, 0, 1);
+    // The stock HAL's rule for this chip: the baud code, the second sleep byte's bit 0, and nothing else.
+    std::vector<uint8_t> n = makeNvm(envelope, 0x15, 0x00);
+    const std::vector<uint8_t> before = n;
+    NvmInfo info = patchNvm(n.data(), n.size(), 0x11, 1);
     CHECK(info.ok && info.tags == 4 && info.hci && info.sleep && info.address);
-    CHECK(info.hciBefore == 0x83 && info.hciAfter == 0x03 && info.baudAfter == 0x11 && info.sleepAfter == 0x01);
+    CHECK(info.hci0 == 0x15 && info.baudBefore == 0 && info.baudAfter == 0x11);
+    CHECK(info.sleep0 == 0x04 && info.sleepBefore == 0 && info.sleepAfter == 1);
+    unsigned changed = 0;
+    for (size_t i = 0; i < n.size(); ++i) changed += n[i] != before[i];
+    CHECK(changed == 2);
     CHECK(n[info.addressAt] == 0x11 && n[info.addressAt + 5] == 0x66);
-    info = patchNvm(n.data(), n.size(), 0x11, 1, -1);
-    CHECK(info.ok && info.hciAfter == 0x83 && info.sleepAfter == 0x01);
-    info = patchNvm(n.data(), n.size(), 0x00, -1, 0);
-    CHECK(info.ok && info.hciAfter == 0x83 && info.baudAfter == 0x00 && info.sleepAfter == 0x00);
+    info = patchNvm(n.data(), n.size(), 0x11, -1);
+    CHECK(info.ok && info.sleepBefore == 1 && info.sleepAfter == 1);
+    info = patchNvm(n.data(), n.size(), 0x00, 0);
+    CHECK(info.ok && n == before);
   }
   std::vector<uint8_t> n = makeNvm(false, 0, 0);
-  CHECK(!patchNvm(n.data(), n.size() - 1, 0x11, 0, 0).ok);    // the list is longer than the file
+  CHECK(!patchNvm(n.data(), n.size() - 1, 0x11, 0).ok);    // the list is longer than the file
   n[4 + 12 + 2 + 2] = 0x40;                                   // the address tag's length: 0x40 bytes, past the list
-  CHECK(!patchNvm(n.data(), n.size(), 0x11, 0, 0).ok);
+  CHECK(!patchNvm(n.data(), n.size(), 0x11, 0).ok);
   n = makeNvm(false, 0, 0);
   n[0] = 3;                                                   // not a tag list: sent as it is
-  NvmInfo other = patchNvm(n.data(), n.size(), 0x11, 0, 0);
+  NvmInfo other = patchNvm(n.data(), n.size(), 0x11, 0);
   CHECK(other.ok && other.tags == 0);
-  CHECK(!patchNvm(n.data(), 3, 0x11, 0, 0).ok);
+  CHECK(!patchNvm(n.data(), 3, 0x11, 0).ok);
 }
 
 // ----------------------------------------------------------------------------------------------- the simulated controller
@@ -587,10 +593,10 @@ static void testSetup()
     CHECK(s.segments[Sim::kPatch] == 957 && s.received[Sim::kPatch] == s.files["gngbtfw20.mbn"]);
     CHECK(r.rampatchPlan.kind == FwKind::elf && r.nvmPlan.segments == s.segments[Sim::kNvm]);
     CHECK(r.acks == 1 + s.segments[Sim::kNvm] && r.unmatched >= 1);   // the vendor event after the last rampatch segment
-    // The NVM the controller got: the HCI tag's in-band sleep bit cleared (ibs = 0) and its baud byte 0x11.
+    // The NVM the controller got: no in-band sleep (ibs = 0) and the baud byte 0x11.
     std::vector<uint8_t> sent = s.received[Sim::kNvm];
     CHECK(sent.size() == s.files["gngbtnv20.b2e"].size());
-    CHECK(r.nvmInfo.ok && r.nvmInfo.hciBefore == 0x83 && r.nvmInfo.hciAfter == 0x03 && r.nvmInfo.baudAfter == 0x11);
+    CHECK(r.nvmInfo.ok && r.nvmInfo.hci0 == 0x15 && !r.nvmInfo.sleepAfter && r.nvmInfo.baudAfter == 0x11);
     CHECK(!strcmp(r.build, "BTFW1") && r.local.manufacturer == kManufacturerQualcomm);
     CHECK(r.addressRead && r.addressIsNvmDefault && r.addressSet && r.addressKept && !r.addressRewritten);
     CHECK(r.reset0 == kSetupOk && r.reset0Status == 0 && s.resets == 3);
@@ -618,7 +624,7 @@ static void testSetup()
     SetupResult r;
     CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
     CHECK(r.nvmFallback && !strcmp(r.nvm, "gngbtnv20.bin") && s.periFrames == 0);
-    CHECK(r.nvmInfo.hciAfter == 0x83 && r.addressIsNvmDefault && !r.addressSet);
+    CHECK(r.nvmInfo.hci0 == 0x15 && r.nvmInfo.sleepAfter == 1 && r.addressIsNvmDefault && !r.addressSet);
   }
   // piano-bt-nvm-bid: the board NVM when the controller reports board id 0 (the piano unit does; it is board 0x2e).
   CHECK(nvmBoardFor(0, 0x2e) == 0x2e && nvmBoardFor(0xffff, 0x2e) == 0x2e && nvmBoardFor(0x24, 0x2e) == 0x24);

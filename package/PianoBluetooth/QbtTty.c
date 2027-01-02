@@ -682,6 +682,47 @@ static int bt_audio_link_sysctl SYSCTL_HANDLER_ARGS
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
+/* The last park of the controller. Root writes 1: one more, without a system sleep. Only with a running controller and an open file, so
+ * that no request waits for a later one. */
+static char bt_park_line[QBT_PARK_LINE];
+static bool bt_park_due;
+void qbt_transport_set_park(const char *line)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    strlcpy(bt_park_line, line ? line : "", sizeof bt_park_line);
+    lck_mtx_unlock(&bt_tty_lock);
+}
+bool qbt_transport_take_park_test(void)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    const bool due = bt_park_due;
+    bt_park_due = false;
+    lck_mtx_unlock(&bt_tty_lock);
+    return due;
+}
+static int bt_park_test_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp,arg1,arg2)
+    char copy[sizeof bt_park_line], asked[2] = {0};
+    lck_mtx_lock(&bt_tty_lock);
+    strlcpy(copy, bt_park_due ? "running" : bt_park_line[0] ? bt_park_line : "none yet", sizeof copy);
+    lck_mtx_unlock(&bt_tty_lock);
+    int error = SYSCTL_OUT(req, copy, strlen(copy) + 1);
+    if (error || !req->newptr) return error;
+    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    if (!req->newlen || req->newlen > sizeof asked) return EINVAL;
+    error = SYSCTL_IN(req, asked, req->newlen);
+    if (error) return error;
+    if (asked[0] != '1' || asked[1]) return EINVAL;
+    lck_mtx_lock(&bt_tty_lock);
+    if (bt_tty.session.boot || !bt_tty.session.attached || bt_tty.session.held) error = ENXIO;
+    else if (bt_park_due) error = EBUSY;
+    else bt_park_due = true;
+    lck_mtx_unlock(&bt_tty_lock);
+    if (!error) bt_kick();
+    return error;
+}
+
 /* The NVM the last climb loaded (qbt_transport_set_nvm), read-only. */
 static char bt_nvm_line[128];
 void qbt_transport_set_nvm(const char *line)
@@ -705,7 +746,7 @@ static int bt_nvm_sysctl SYSCTL_HANDLER_ARGS
  * non-permanent, versioned OIDs at run time and unregister them on stop. */
 SYSCTL_DECL(_machdep);
 static struct sysctl_oid bt_boot_oid,bt_firmware_oid,bt_power_on_oid,bt_uptime_oid,bt_baseline_oid;
-static struct sysctl_oid bt_nvm_bid_oid,bt_nvm_oid,bt_scotypes_oid,bt_wbs_oid,bt_poll_backoff_oid,bt_poll_state_oid,bt_audio_link_oid;
+static struct sysctl_oid bt_nvm_bid_oid,bt_nvm_oid,bt_scotypes_oid,bt_wbs_oid,bt_poll_backoff_oid,bt_poll_state_oid,bt_audio_link_oid,bt_park_test_oid;
 static bool bt_sysctls_registered;
 static void bt_tty_register_oid(struct sysctl_oid *oid,const char *name,unsigned type,
                                sysctl_handler_t handler,const char *format,const char *description)
@@ -729,6 +770,7 @@ void qbt_transport_unregister_sysctls(void)
 {
     if(!bt_sysctls_registered)return;
     /* Unregistration waits for active handlers; do not hold bt_tty_lock. */
+    sysctl_unregister_oid(&bt_park_test_oid);
     sysctl_unregister_oid(&bt_audio_link_oid);
     sysctl_unregister_oid(&bt_poll_state_oid);
     sysctl_unregister_oid(&bt_poll_backoff_oid);
@@ -779,6 +821,8 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
                         "BT worker poll counters: max, current interval, wake-ups/s, backoff and reset transitions, kicks, links");
     bt_tty_register_oid(&bt_audio_link_oid, "piano_bt_audio_link", CTLTYPE_STRING, bt_audio_link_sysctl, "A",
                         "A headset's stream: packets lost in the air and the longest gaps on the way there, in ms (no address)");
+    bt_tty_register_oid(&bt_park_test_oid, "piano_bt_park_test", CTLTYPE_STRING|CTLFLAG_WR, bt_park_test_sysctl, "A",
+                        "The controller's last in-band sleep; root writes 1 to park and resume it once without a system sleep");
     if(qbt_bt_trace_enabled)
         bt_tty_register_oid(&bt_uptime_oid,"piano_bt_uptime_ms",CTLTYPE_QUAD,bt_uptime_sysctl,"Q","BT observation monotonic milliseconds");
     if(qbt_bt_wait_baseline)

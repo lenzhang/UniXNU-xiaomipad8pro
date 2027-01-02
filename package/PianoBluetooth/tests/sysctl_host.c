@@ -50,10 +50,56 @@ static struct {
     int power_result;
 } bt_tty;
 static struct qbt_transport_ops bt_ops;
+static bool superuser = true;
+#define kauth_cred_get() 0
+#define kauth_cred_issuser(credential) ((void)(credential), superuser)
+static void bt_kick(void) { bt_ops.wake(bt_ops.context); }
 volatile uint32_t qbt_transport_activity[4];
 bool qbt_bt_trace_enabled;
 
 #include "tty.inc"
+
+static void no_wake(void *context) { ++*(unsigned *)context; }
+
+static int park_write(const char *text, size_t len)
+{
+    struct sysctl_req req = {.newptr = text, .newlen = len};
+    return bt_park_test_sysctl(0, NULL, 0, &req);
+}
+
+static const char *park_read(void)
+{
+    static char line[QBT_PARK_LINE];
+    struct sysctl_req req = {.oldptr = line, .oldlen = sizeof line};
+    assert(!bt_park_test_sysctl(0, NULL, 0, &req) && req.oldidx == strlen(line) + 1);
+    return line;
+}
+
+/* machdep.piano_bt_park_test */
+static void check_park(const BtTtySession *on, const BtTtySession *refused, unsigned count)
+{
+    unsigned kicks = 0;
+    bt_ops.context = &kicks;
+    bt_ops.wake = no_wake;
+    for (unsigned i = 0; i < count; ++i) {
+        bt_tty.session = refused[i];
+        assert(park_write("1", 2) == ENXIO && !qbt_transport_take_park_test());
+    }
+    bt_tty.session = *on;
+    assert(!strcmp(park_read(), "none yet"));
+    assert(park_write("2", 2) == EINVAL && park_write("10", 3) == EINVAL && park_write("10", 2) == EINVAL && park_write("", 0) == EINVAL);
+    superuser = false;
+    assert(park_write("1", 2) == EPERM);
+    superuser = true;
+    assert(!kicks && !qbt_transport_take_park_test());
+    for (size_t len = 1; len <= 2; ++len) {   /* with and without the string's end */
+        assert(!park_write("1", len) && !strcmp(park_read(), "running") && park_write("1", len) == EBUSY && kicks == len);
+        assert(qbt_transport_take_park_test() && !qbt_transport_take_park_test());
+        qbt_transport_set_park("n=1 test");
+        assert(!strcmp(park_read(), "n=1 test"));
+    }
+    assert(!bt_tty_lock);
+}
 
 static bool radio_powered;
 static unsigned requests;
@@ -158,5 +204,6 @@ int main(void)
     worker_error = 0;
     assert(!power_on() && requests == 3 && radio_powered && !bt_tty.session.user_off);
     assert(bt_tty.session.boot == 0 && !bt_tty.power_busy && !bt_tty.power_pending);
-    puts("PASS Bluetooth sysctl: 6 read states and 5 write cases");
+    check_park(&on, (const BtTtySession[]){off, shutdown, held, waking, closing}, 5);
+    puts("PASS Bluetooth sysctl: 6 read states, 5 write cases and the park test");
 }

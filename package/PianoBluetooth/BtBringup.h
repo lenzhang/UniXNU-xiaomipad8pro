@@ -180,6 +180,16 @@ inline void announce(const Hw &hw, int step, const char *what)
 // filled as it has room (TX_FIFO_STATUS), M_CMD_DONE. RX: the START_READ command keeps the secondary sequencer receiving; the RX FIFO
 // is popped by its status (word count, the last word's valid bytes); with hardware flow control the engine drops RFR before the
 // FIFO fills, so a slow poll loses nothing. HCI events go through an H4 decoder into a small queue for qcaSetup.
+// What the controller did after the host's SLEEP_IND (BtSleep.h btPark). `first` holds packet headers and in-band bytes only: a
+// report's header is four bytes long here, its addresses come later.
+struct ParkTrace {
+  bool sent = false, slept = false;
+  bool on = false;                      // the port counts
+  uint8_t first[4] = {}, firstHave = 0;
+  uint32_t bytes = 0, wakes = 0, sleeps = 0, acks = 0;   // every byte of the line, and the in-band ones by kind
+  uint32_t sleepMs = 0, waitedMs = 0;   // its last word was SLEEP_IND from sleepMs on
+};
+
 struct Port {
   const Hw *hw = nullptr;
   uint32_t qupVersion = 0, txDepth = 0, rxDepth = 0;
@@ -206,7 +216,8 @@ struct Port {
   bool ackDue = false;                  // a WAKE_IND without its WAKE_ACK yet
   bool acked = false;                   // a WAKE_ACK came
   bool chipAsleep = false;              // its last word was SLEEP_IND
-  uint32_t wakeInds = 0, sleepInds = 0;
+  uint32_t wakeInds = 0, sleepInds = 0, wakeAcks = 0;   // since the set-up
+  ParkTrace park = {};
   BtH4Boundary txAt = {}, rxAt = {};    // where the wire is: inside a packet, or between two (rxAt: the raw stream only)
   bool rxOverrun = false;               // a raw byte stream cannot continue after a lost byte
   uint64_t backpressurePolls = 0;
@@ -235,12 +246,16 @@ inline void portInBand(Port &p, uint8_t byte)
   if (!p.inBand) return;
   if (byte == kIbsWakeInd) {
     ++p.wakeInds;
+    if (p.park.on) ++p.park.wakes;
     p.chipAsleep = false;
     p.ackDue = true;
   } else if (byte == kIbsSleepInd) {
     ++p.sleepInds;
+    if (p.park.on) ++p.park.sleeps;
     p.chipAsleep = true;
   } else {
+    ++p.wakeAcks;
+    if (p.park.on) ++p.park.acks;
     p.acked = true;
   }
 }
@@ -250,6 +265,10 @@ inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
 {
   if (p.raw && p.inBand) {
     for (size_t i = 0; i < n; ++i) {
+      if (p.park.on) {
+        ++p.park.bytes;
+        if (p.park.firstHave < sizeof p.park.first) p.park.first[p.park.firstHave++] = bytes[i];
+      }
       if (atBoundary(p.rxAt) && isIbs(bytes[i])) {
         portInBand(p, bytes[i]);
         continue;
@@ -628,6 +647,7 @@ inline SetupIo portSetupIo(PortSetup &ps)
   io.inBand = [](void *c) {
     Port &p = *static_cast<PortSetup *>(c)->port;
     p.inBand = true;
+    p.wakeInds = p.sleepInds = p.wakeAcks = 0;
     p.txAt = p.rxAt = {};
     return portWake(p);
   };

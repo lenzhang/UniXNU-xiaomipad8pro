@@ -252,19 +252,22 @@ inline bool segmentWaits(const DownloadPlan &p, unsigned index, unsigned bytes)
 
 // The NVM file: a type/length word (type in 7:0, length in 31:8); type 4 encloses a second header; type 2 holds the tags, each a
 // 12-byte header (id, length, eight reserved bytes) and its data. Tags of interest: 2 the default address, 17 the HCI transport
-// (data[0] bit 7 software in-band sleep, data[1] the baud code from WCN3991 on), 27 the sleep enables (data[0] bit 0 deep sleep).
-constexpr uint16_t kTagBdAddr = 2, kTagHci = 17, kTagDeepSleep = 27;
+// (data[1] the baud code), 27 the sleep enables (data[1] bit 0 the in-band sleep). That is this chip's layout as the stock system's
+// Bluetooth HAL patches it (PatchDLManager::UpdateNewNvmFormat, product ids above 0x0a). The older chips' bits, which Linux sets for
+// every part (tag 17 data[0] bit 7, tag 27 data[0] bit 0), it leaves alone here, and so do we (W-639).
+constexpr uint16_t kTagBdAddr = 2, kTagHci = 17, kTagSleep = 27;
 struct NvmInfo {
   bool ok = false;
   const char *why = nullptr;
   unsigned tags = 0;
   bool hci = false, sleep = false, address = false;
-  uint8_t hciBefore = 0, hciAfter = 0, baudBefore = 0, baudAfter = 0, sleepBefore = 0, sleepAfter = 0;
+  uint8_t hci0 = 0, sleep0 = 0;   // the first bytes, left alone
+  uint8_t baudBefore = 0, baudAfter = 0, sleepBefore = 0, sleepAfter = 0;
   size_t addressAt = 0;   // offset of the default address's six bytes in the file (little endian, as Read BD_ADDR returns it)
 };
-// Patches the tags in place. ibs / deepSleep: 1 set the bit (what Linux always does), 0 clear it, -1 leave the file's value. The
-// baud code is the speed the host will run at (Linux writes it unconditionally). The tag layout follows btqca's qca_tlv_check_data.
-inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSleep)
+// Patches the tags in place. ibs: 1 set the in-band sleep's bit, 0 clear it, -1 leave the file's value. The baud code is the speed the
+// host will run at (Linux and the stock system write it unconditionally). The walk follows btqca's qca_tlv_check_data.
+inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs)
 {
   NvmInfo r;
   if (n < 4) {
@@ -322,23 +325,21 @@ inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSle
         return r;
       }
       r.hci = true;
-      r.hciBefore = d[0];
+      r.hci0 = d[0];
       r.baudBefore = d[1];
-      if (ibs == 1) d[0] = uint8_t(d[0] | 0x80u);
-      else if (ibs == 0) d[0] = uint8_t(d[0] & ~0x80u);
       d[1] = baud;
-      r.hciAfter = d[0];
       r.baudAfter = d[1];
-    } else if (id == kTagDeepSleep) {
-      if (tagLen < 1) {
-        r.why = "the sleep tag is empty";
+    } else if (id == kTagSleep) {
+      if (tagLen < 2) {
+        r.why = "the sleep tag is shorter than two bytes";
         return r;
       }
       r.sleep = true;
-      r.sleepBefore = d[0];
-      if (deepSleep == 1) d[0] = uint8_t(d[0] | 0x01u);
-      else if (deepSleep == 0) d[0] = uint8_t(d[0] & ~0x01u);
-      r.sleepAfter = d[0];
+      r.sleep0 = d[0];
+      r.sleepBefore = d[1];
+      if (ibs == 1) d[1] = uint8_t(d[1] | 0x01u);
+      else if (ibs == 0) d[1] = uint8_t(d[1] & ~0x01u);
+      r.sleepAfter = d[1];
     }
     idx += 12 + tagLen;
   }
@@ -380,7 +381,7 @@ struct SetupOptions {
   bool peri = true;                     // the WCN7860 peripheral baud frame
   bool resetFirst = true;               // HCI_Reset at 115200 before the version (no answer is not fatal)
   bool verifyBaud = true;               // read the version again at the new speed
-  int ibs = 0, deepSleep = 0;           // NVM bits: 1 set (Linux, and PianoBluetooth.cpp), 0 clear, -1 keep
+  int ibs = 0;                          // the NVM's in-band sleep: 1 on (PianoBluetooth.cpp), 0 off, -1 keep
   const uint8_t *address = nullptr;     // the unit's public address, display order, from a private source; never logged
   unsigned commandMs = 3000, finalSegmentMs = 10000;
   int stopAfter = 0;                    // return after this step (debugging)
@@ -615,7 +616,7 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
   if (io.fwRead(io.ctx, r.nvm, 0, nvmBuffer, bytes)) return s.fail(kStepNvm, kSetupBadFile);
   r.nvmBytes = bytes;
   r.nvmHash = fnv1a32(nvmBuffer, bytes);
-  r.nvmInfo = patchNvm(nvmBuffer, bytes, uint8_t(code), o.ibs, o.deepSleep);
+  r.nvmInfo = patchNvm(nvmBuffer, bytes, uint8_t(code), o.ibs);
   if (!r.nvmInfo.ok) return s.fail(kStepNvm, kSetupBadFile);
   r.nvmPlan = planDownload(nvmBuffer, bytes, bytes, true);
   e = s.download(r.nvm, bytes, r.nvmPlan, nvmBuffer);
