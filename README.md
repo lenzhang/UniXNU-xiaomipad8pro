@@ -3,9 +3,9 @@
 # UniXNU-piano
 
 **在小米平板 8 Pro 上原生运行 macOS 27.3.1 · 骁龙 8 至尊版（SM8750）**<br>
-[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [最新版本下载](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.3.10) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
+[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [最新版本下载](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.3.11) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
 
-[![v1.3.10](https://img.shields.io/badge/UniXNU--piano-v1.3.10-0071e3)](docs/release-notes/v1.3.10.md)
+[![v1.3.11](https://img.shields.io/badge/UniXNU--piano-v1.3.11-0071e3)](docs/release-notes/v1.3.11.md)
 ![macOS 27.3.1](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -29,10 +29,11 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 ---
 
 > [!IMPORTANT]
-> **v1.3.10 正式版（2027-01-02 · macOS 27.3.1 / 26C91），建议所有用户升级：**
-> - **修好了大家反馈的问题**：App Store、电池等图标上的色块，“地图”“天气”里自己弹出来的屏幕键盘，按住不动时的画面抖动（变小了），镜像时外接显示器黑屏。
-> - **充电和 Wi-Fi**：正式版澎湃 OS 4 上，小米原装充电头不再停在约 21 W；没有密码、要网页登录的 Wi-Fi 不再每隔约 11 秒断开（公开 PR #54，社区贡献）。
-> - 请用安装器更新一次，小米充电头的密钥由它从平板自己的澎湃 OS 里读取。图标和整机更新已在平板上确认；其余的主要在电脑上检查过，欢迎反馈。详见 [v1.3.10](docs/release-notes/v1.3.10.md) 发布说明；之前的版本见 [v1.3.9](docs/release-notes/v1.3.9.md)、[v1.3.8](docs/release-notes/v1.3.8.md)、[v1.3.7](docs/release-notes/v1.3.7.md)、[v1.3.6](docs/release-notes/v1.3.6.md)、[v1.3.5](docs/release-notes/v1.3.5.md)、[v1.3.4](docs/release-notes/v1.3.4.md)、[v1.3.3](docs/release-notes/v1.3.3.md)、[v1.3.2](docs/release-notes/v1.3.2.md)、[v1.3.1](docs/release-notes/v1.3.1.md)、[v1.3.0](docs/release-notes/v1.3.0.md) 发布说明。
+> **v1.3.11 正式版（2027-01-02 · macOS 27.3.1 / 26C91），建议所有用户升级：**
+> - **打开“股市”时，桌面不再退出**：以前画面会卡住，然后回到锁屏。
+> - **没有装过开发工具的平板，也能在线更新**。从 `v1.3.10` 或更早的版本更新时，如果看到「升级包预下载未完成 … python3 is not available」，请点「直接重启进入升级向导」，再点「检查新版本」，连上 Wi-Fi 后按提示更新；只会遇到这一次。
+> - **触控笔、触控板和安装器**：抬笔后不再拖出一小段，写字时屏幕键盘不再弹出，侧键的用途可以自己选；键盘盖触控板轻点后再按住就能拖动；在安装器里点一下只出一个字符。
+> - “股市”和在线更新已在平板上确认；其余的主要在电脑上检查过，欢迎反馈。详见 [v1.3.11](docs/release-notes/v1.3.11.md) 发布说明；之前的版本见 [v1.3.10](docs/release-notes/v1.3.10.md)、[v1.3.9](docs/release-notes/v1.3.9.md)、[v1.3.8](docs/release-notes/v1.3.8.md)、[v1.3.7](docs/release-notes/v1.3.7.md)、[v1.3.6](docs/release-notes/v1.3.6.md)、[v1.3.5](docs/release-notes/v1.3.5.md)、[v1.3.4](docs/release-notes/v1.3.4.md)、[v1.3.3](docs/release-notes/v1.3.3.md)、[v1.3.2](docs/release-notes/v1.3.2.md)、[v1.3.1](docs/release-notes/v1.3.1.md)、[v1.3.0](docs/release-notes/v1.3.0.md) 发布说明。
 
 ## 安装与升级
 
@@ -41,13 +42,13 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 ### 1. 下载对应电脑系统的一键离线整包
 
-确认平板为已解锁 Bootloader 的小米平板 8 Pro（`piano`，SM8750），且原厂澎湃系统可从 A 槽正常启动。按你的电脑系统下载 `v1.3.10` 离线整包：
+确认平板为已解锁 Bootloader 的小米平板 8 Pro（`piano`，SM8750），且原厂澎湃系统可从 A 槽正常启动。按你的电脑系统下载 `v1.3.11` 离线整包：
 
 | 电脑系统 | 一键离线整包直链（内置 `cache/` 离线依赖） | 体积 |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.10-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-windows.zip) | 194.9 MiB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.10-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-macos.zip) | 194.9 MiB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.10-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.10/UniXNU-piano-1.3.10-linux.zip) | 194.9 MiB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.11-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-windows.zip) | 194.9 MiB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.11-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-macos.zip) | 194.9 MiB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.11-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.11/UniXNU-piano-1.3.11-linux.zip) | 194.9 MiB |
 
 全部发布包均不含任何 Apple 系统镜像、厂商私有固件或单机校准数据（小体积 UEFI 引导模块约 8 MB，由安装脚本在启动平板之前先在电脑上取好，GitHub 连不上时自动改用镜像，更新要用的 Apple 内核文件约 31 MiB 也由脚本先从 Apple 官方服务器取好，所以用电脑更新时平板不用联网；全新安装和重装的 macOS 镜像由平板从国内 Apple 官方 CDN 满速直连下载；也可执行 `./install.sh --prefetch-apple` 提前在电脑预下好 Apple 镜像拷入 U 盘全离线安装）。
 
@@ -70,8 +71,8 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 | 当前场景 | 操作方式 | 流程说明与数据影响 |
 | --- | --- | --- |
-| **`v1.2.1+` 日常无线一键升级（推荐，如 `v1.2.1 → v1.3.10`）** | 菜单栏点击 **`Piano Monitor → 所有设置 → 更新 → 安装与更新`**（或终端 `sudo piano-update stage-system --restart`） | **单流程免连 Wi-Fi**：无需连电脑或进 Fastboot，内置 `piano-esp-fat` 裸写自检隐藏 `ESP` 分区、预下载并 SHA-256 校验升级包、原地更新驻留维护环境，仅重启一次离线自动装完并同步状态栏版本；100% 保留个人数据（注：若此前从 `v1.2.0` 无线升级后状态栏仍显示 `1.2.0`，先执行 [v1.2.1 说明](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) 中的一行终端同步命令即可直接无线升级）。 |
-| **从旧版 `v1.0.0` / `v1.2.0` 连线无损升级到 `v1.3.10`** | 平板按 **电源键 + 音量下** 进 Fastboot，电脑运行上方 `v1.3.10` `.zip` 脚本，平板触屏选 **「更新到 1.3.10」** | 电脑经 USB 秒传离线依赖，**一步无损升上 `v1.3.10` 并永久打通后续免电脑无线 OTA**。旧版默认的 `≤ 8 GB` 空 `Shared` 自动无损删除并合并回系统盘；`> 8 GB` 自定义或含个人文件的 `Shared` 默认完整保留（确认页可手动切换）。 |
+| **`v1.2.1+` 日常无线一键升级（推荐，如 `v1.2.1 → v1.3.11`）** | 菜单栏点击 **`Piano Monitor → 所有设置 → 更新 → 安装与更新`**（或终端 `sudo piano-update stage-system --restart`） | **单流程免连 Wi-Fi**：无需连电脑或进 Fastboot，内置 `piano-esp-fat` 裸写自检隐藏 `ESP` 分区、预下载并 SHA-256 校验升级包、原地更新驻留维护环境，仅重启一次离线自动装完并同步状态栏版本；100% 保留个人数据（注：若此前从 `v1.2.0` 无线升级后状态栏仍显示 `1.2.0`，先执行 [v1.2.1 说明](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) 中的一行终端同步命令即可直接无线升级）。<br>从 `v1.3.8` 到 `v1.3.10` 更新时看到「python3 is not available」：点「直接重启进入升级向导」，再点「检查新版本」，连上 Wi-Fi 后按提示更新。 |
+| **从旧版 `v1.0.0` / `v1.2.0` 连线无损升级到 `v1.3.11`** | 平板按 **电源键 + 音量下** 进 Fastboot，电脑运行上方 `v1.3.11` `.zip` 脚本，平板触屏选 **「更新到 1.3.11」** | 电脑经 USB 秒传离线依赖，**一步无损升上 `v1.3.11` 并永久打通后续免电脑无线 OTA**。旧版默认的 `≤ 8 GB` 空 `Shared` 自动无损删除并合并回系统盘；`> 8 GB` 自定义或含个人文件的 `Shared` 默认完整保留（确认页可手动切换）。 |
 | **重装 macOS** | 进入[维护环境安装器](docs/maintenance-release.md)选择 **「重装 macOS」** | 清除 macOS 账户与文件重装干净系统，原样保留 Android / Ubuntu 等其他系统与既有分区表。 |
 | **切回或恢复原厂 Android** | 双系统开机菜单选 **HyperOS**；完全移除 macOS 则在维护环境选 **「恢复 Android」** | 开机菜单切换不影响任何数据；「恢复 Android」会移除 macOS、恢复原厂单系统分区表并**清空全部用户数据**。 |
 
@@ -89,7 +90,7 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 
 ✅ 已通过真机实测 · 🟡 部分可用或持续优化中 · ❌ 不支持
 
-版本改动与测试详情见 [v1.3.10 发布说明](docs/release-notes/v1.3.10.md)、[完整更新记录](CHANGELOG.md) 及 [支持状态](docs/STATUS.zh-CN.md)。
+版本改动与测试详情见 [v1.3.11 发布说明](docs/release-notes/v1.3.11.md)、[完整更新记录](CHANGELOG.md) 及 [支持状态](docs/STATUS.zh-CN.md)。
 
 ### 系统与存储
 

@@ -1,9 +1,9 @@
 # Known issues
 
-What you can run into with `v1.3.10`, and what has changed since `v1.3.7`. Checked on 2027-01-02 against the code, our two
+What you can run into with `v1.3.11`, and what has changed since `v1.3.7`. Checked on 2027-01-02 against the code, our two
 tablets and the reports users sent. Older entries are in Git's history. What works: [Support status](STATUS.md).
 
-"Since v1.3.8", "since v1.3.9" or "since v1.3.10" means: the change is in that version and tested on a computer. It has run on a tablet only where it says "verified".
+"Since v1.3.8", and the same for a later version, means: the change is in that version and tested on a computer. It has run on a tablet only where it says "verified".
 
 ## Installation
 
@@ -14,9 +14,16 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 - **The installer stops with code 132, 135 or 139**: most likely the memory returned wrong data. Up to v1.3.9 it went on at the same speed of
   the memory and could stop again. Since v1.3.10 the page says so, and the memory runs one step slower after each such stop (`W-605`, GitHub
   #56); not verified on a tablet yet.
-- **In the installer, one tap can type several characters** (GitHub #55). Open; the fix comes with the next version (`W-606`).
-- **A tablet with replaced memory crashes about 33 s after the installed system starts** and ends in Fastboot (one 24 GB / 1 TB tablet, GitHub #58). Open (`W-613`).
-- **A Focus Pen Pro gets no power at the side of a tablet with HyperOS 4**, so it cannot be paired (GitHub #57). Open (`W-614`).
+- **The online update stops with "Pre-Download Did Not Complete … python3 is not available"** up to v1.3.10, on a tablet without Apple's
+  developer tools. Choose "Restart into Wizard Anyway", then "Check for update", join the Wi-Fi and follow the steps. Repaired since v1.3.11,
+  which brings its own Python (`W-617`); updating to v1.3.11 can still show the message this once.
+- **In the installer, one tap can type several characters** up to v1.3.10. Changed since v1.3.11 (`W-606`, GitHub #55): the new installer starts
+  and draws right on tablet 1, with no false touches; typing with a real finger is not verified yet.
+- **A tablet with replaced memory crashes about 33 s after the installed system starts** and ends in Fastboot (one 24 GB / 1 TB tablet, GitHub #58),
+  up to v1.3.10. Since v1.3.11 the memory's faulty speeds are off before macOS is loaded (`W-613`); not verified on a tablet yet, and whether it
+  ends the restarts has to be seen on that tablet.
+- **A Focus Pen Pro gets no power at the side of a tablet with HyperOS 4**, so it cannot be paired (GitHub #57), up to v1.3.10. Since
+  v1.3.11 the chip that charges the pen is looked for up to three times, as HyperOS does now (`W-614`); whether that was the cause is open.
 - **8 GB / 128 GB tablets**: the storage errors of earlier installers are addressed in `v1.3.7`, but nobody has told us yet that an
   installation on this model succeeded.
 - **Touch may not react on the installer's pages.** Choose with the volume keys and hold the power key for 2 seconds; a USB mouse works too.
@@ -46,6 +53,8 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 
 ## Sound, video and apps
 
+- **Opening Stocks ends the desktop**: the picture freezes and the lock screen comes back, up to v1.3.10. Repaired since v1.3.11 (`W-622`);
+  verified on tablet 1.
 - **Apple Music and other protected (FairPlay) content does not play.** It needs keys that only Apple's hardware has. Not planned.
 - **The speakers are 4.5 dB quieter than in HyperOS** up to v1.3.7. Since v1.3.8 the installer reads this tablet's own speaker values from its
   HyperOS, and the driver plays as loud with speaker protection on ([Audio §12.2](drivers/audio.md)); not verified on a tablet yet.
@@ -84,7 +93,10 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 
 ## Display, touch and pen
 
-- **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since (`W-615`); not verified on a tablet yet.
+- **In trackpad mode the pointer moves off its place when the finger lifts** up to v1.3.10. Changed since v1.3.11 (`W-615`); not verified on a
+  tablet yet.
+- **With two fingers on the keyboard cover's trackpad, a slide sometimes clicks** (`W-618`). Open; the cause is not known. Reports of v1.3.11 carry
+  a line for every touch: please send one when it happens.
 - **A second mouse pointer, or patches near the pointer** (some users, `W-597`). Open; the cause is not found yet.
 - **Solid patches in the App Store icon, the battery icon and others** up to v1.3.9. Repaired since v1.3.10 (`W-609`); verified on tablet 1.
 - **The on-screen keyboard comes up by itself in Maps, Weather and other programs made with UIKit** up to v1.3.9. Changed since v1.3.10
@@ -99,7 +111,10 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   none is lost, verified on tablet 1 (`W-580`).
 - **On the password page the on-screen keyboard covers part of the clock** up to v1.3.7. Changed since v1.3.8 (`W-489`); not verified on a
   tablet yet.
-- **Xiaomi Focus Pen**: since `v1.3.7` it should write. We have no such pen and wait for a user's word.
+- **Xiaomi Focus Pen**: up to v1.3.10 a stroke could begin late, and go on after the pen was lifted, when Bluetooth was slow. Changed since
+  v1.3.11 (`W-619`, GitHub #60). We have no such pen and wait for a user's word.
+- **The on-screen keyboard comes up while you write with the pen** up to v1.3.10. Changed since v1.3.11 (`W-620`, GitHub #61); not verified on a
+  tablet yet.
 - **The display may flicker a few times after unlocking** (one user). Record it once with `Report a Problem`; `v1.3.7` keeps what we need.
 - **Fingerprint unlock** is new in `v1.3.9`. Adding a finger and unlocking are not verified on a tablet yet. It needs one update with the installer. App Store purchases and
   Apple Pay ask for the password. A photo can fool the face unlock.
