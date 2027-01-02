@@ -669,9 +669,8 @@ carries PianoXhciHost, PianoUsbHostStackA2 and through it Apple's hub, composite
 gated (`check-usbhost-stack.py`). The daily list stays without them. Two gaps of the earlier A2 collection are closed in
 `PianoUsbHostStackA2.json` (2026-11-21): `IOSCSIBlockCommandsDevice` (IOSCSIPeripheralDeviceType00: without it a stick ends at its
 IOSCSIPeripheralDeviceNub, no IOMedia), and a kernel HID path (Apple's IOUSBHostHIDDevice matches only boot keyboards, deferred
-until the IOKit daemon is up; stock macOS serves other HID interfaces with driver extensions): IOUSBHostHIDDevice on
-HID interfaces that no extension takes (probe score 0 since W-654, the extension's is 1: the kernel driver sends output reports to
-endpoint 0, where a security key does not answer, so FIDO timed out; yzddmr6/onepluspad-2pro-macos `60bc27ea`) and IOHIDFamily's IOHIDEventDriver for USB keyboards, mice and consumer controls. The three fallback personalities
+until the IOKit daemon is up; stock macOS serves other HID interfaces with driver extensions, untested here): IOUSBHostHIDDevice on
+HID interfaces and IOHIDFamily's IOHIDEventDriver for USB keyboards, mice and consumer controls. The three fallback personalities
 require a `PianoUsbHostNub` ancestor, leaving the gadget's USB-transport HID devices outside their match.
 
 Levels 5 and 6 refuse (and run the level 1 survey) while PianoDwc3 owns the controller (`piano-usb>=2`). The one exception is level
