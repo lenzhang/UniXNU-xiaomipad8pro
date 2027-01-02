@@ -17,7 +17,7 @@ inline bool dpSoundUsable(const uint8_t *edid, size_t blocks)
   if (!edid || blocks > kEdidMaxBlocks) return false;
   for (size_t b = 1; b < blocks; ++b) {
     const uint8_t *cta = edid + b * kEdidBlockBytes;
-    if (cta[0] != 2 || cta[1] < 2) continue;
+    if (cta[0] != 2 || cta[1] < 2 || !edid_detail::edidChecksumOk(cta)) continue;
     if (cta[3] & 0x40) return true;
     const size_t end = cta[2];
     if (cta[1] < 3 || end < 4 || end > kEdidBlockBytes - 1) continue;

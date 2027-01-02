@@ -123,3 +123,11 @@ Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors), tools/sta
 
 DP DSC, 5K two-pixel clock and minimum link rate (2026-12-28): see UPSTREAM.dp-dsc-5k-minrate-1228 and
 NOTICE.dp-dsc-5k-minrate-1228.md.
+
+Training, EDID and 4K120 repairs (2027-01-02, W-654; host-tested), yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent, Copyright (c)
+2026 OnePlus Pad 2 Pro macOS Port Contributors. Code and tests adapted to this engine:
+  da957aeec1397d4844e959feb2d99f478fa55beb, drivers/soc/dp/DpLinkTrain.h: an AUX fault fails the rate while the sink still answers.
+  71ff7eb683bc84ba22bde5e2fa61e2a470dd2a4c, drivers/soc/dp/DpEdid.h: the EDID is read item by item. Kept here: the Type VII data block,
+    the version 1/2 DisplayID cross tags, parseEdidPrefix. Added: a block that arrives damaged on a running link is no other display
+    (DpAuxEngine.cpp service), and no sound from one (DpSound.h).
+  5b9d61b3ca8baf7b813178adc31975331800c445, drivers/soc/dp/DpExternalModes.h: 4K at 120 Hz with CTA-861's blanking.

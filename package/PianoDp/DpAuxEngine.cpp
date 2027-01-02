@@ -916,9 +916,14 @@ bool DpAuxEngine::settleIrq(LinkIrqService &svc, DpDiscovery &result, uint64_t n
     if (readDisplay(result)) {
       const size_t used = (1u + result.edid.extensionCount) * kEdidBlockBytes;
       const size_t common = used < displayLength_ ? used : displayLength_;
-      bool changed = used > displayLength_;
-      for (size_t i = 0; i < common; ++i) changed |= result.edidRaw[i] != display_[i];
-      if (changed || used == displayLength_) {
+      bool changed = used > displayLength_, unread = false;
+      for (size_t at = 0; at < common; at += kEdidBlockBytes) {
+        bool other = false;
+        for (size_t i = at; i < at + kEdidBlockBytes; ++i) other |= result.edidRaw[i] != display_[i];
+        // A block that came through damaged says nothing of another display.
+        (edid_detail::edidChecksumOk(result.edidRaw + at) ? changed : unread) |= other;
+      }
+      if (changed || (!unread && used == displayLength_)) {
         svc.reprobe = changed;
         downstreamPending_ = settling_ = false;
         if (changed) edidLogged_ = false;

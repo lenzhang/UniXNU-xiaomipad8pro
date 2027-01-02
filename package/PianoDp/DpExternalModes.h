@@ -146,10 +146,16 @@ constexpr bool dpCarried(const EdidMode &mode, DpLink link, bool dsc, DpExternal
   return pianodpu::external::mixers(pianodpu::external::timing(timing), dsc);
 }
 
-// Whether only compression brings a mode within the link.
-constexpr bool dpNeedsDsc(const EdidMode &mode, DpLink link, DpExternalTiming &timing)
+// Whether only compression brings a mode within the link. 4K at 120 Hz with a long blanking (1360.8 MHz on some displays) is beyond
+// kDpMaxPixelKhz: CTA-861's timing of the same picture is not.
+constexpr bool dpNeedsDsc(EdidMode mode, DpLink link, DpExternalTiming &timing)
 {
-  return !dpStreamFits(mode.timing, link) && dpCarried(mode, link, true, timing);
+  constexpr DpTiming uhd120 = edid_detail::vicTiming(118);
+  DpTiming &t = mode.timing;
+  const uint64_t frame = uint64_t(t.hActive + t.hBlank) * (t.vActive + t.vBlank);
+  if (t.hActive == uhd120.hActive && t.vActive == uhd120.vActive && t.pixelKhz > uhd120.pixelKhz && !t.interlaced &&
+      (t.pixelKhz * uint64_t(1000) + frame / 2) / frame == 120) t = uhd120;
+  return !dpStreamFits(t, link) && dpCarried(mode, link, true, timing);
 }
 
 // verdict, when given, receives one entry per parsed EDID mode (indexed like edid.modes).
@@ -326,10 +332,9 @@ inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpL
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount; ++i) {
       const EdidMode &mode = edid.modes[i];
-      const DpTiming &t = mode.timing;
       DpExternalTiming timing;
       if (unsigned(mode.vic != 0) != source || !dpNeedsDsc(mode, link, timing) ||
-          !sm8750dp::dpDscConfig(t.hActive, t.vActive, t.pixelKhz, sink).slices) continue;
+          !sm8750dp::dpDscConfig(timing.horizontal.active, timing.vertical.active, timing.pixelHz / 1000, sink).slices) continue;
       bool dup = false;
       for (size_t k = 0; k < before && !dup; ++k) dup = table.modes[k] == timing;
       DpExternalTiming prev;

@@ -56,6 +56,22 @@ void expectInvalid(std::span<const uint8_t> bytes, EdidStatus expected)
   CHECK(!buildDpExternalModes(info, {kDpHbr2Khz, 4}, DpPixelFormat::Rgb8).count);
 }
 
+// What cannot be read is left out: the display is the one whose EDID never had it.
+void expectSkipped(std::span<const uint8_t> bytes, std::span<const uint8_t> without)
+{
+  EdidInfo info, rest;
+  CHECK(parseEdid(bytes.data(), bytes.size(), info) == EdidStatus::Ok);
+  CHECK(parseEdid(without.data(), without.size(), rest) == EdidStatus::Ok);
+  CHECK(info.modeCount == rest.modeCount && info.preferredMode == rest.preferredMode);
+  for (size_t i = 0; i < info.modeCount; ++i) {
+    const DpTiming &a = info.modes[i].timing, &b = rest.modes[i].timing;
+    CHECK(a.pixelKhz == b.pixelKhz && a.hActive == b.hActive && a.vActive == b.vActive && a.hBlank == b.hBlank &&
+          a.vBlank == b.vBlank && info.modes[i].vic == rest.modes[i].vic);
+  }
+  for (unsigned i = 0; i < 8; ++i) CHECK(info.vicBits[i] == rest.vicBits[i]);
+  CHECK(info.hdmiVicBits == rest.hdmiVicBits && info.nativeVicBits == rest.nativeVicBits && !info.tile.columns && !rest.tile.columns);
+}
+
 void testEdidFraming()
 {
   for (bool type7 : {false, true}) {
@@ -85,7 +101,15 @@ void testEdidFraming()
       for (size_t block = 0; block <= i; ++block) {
         auto corrupt = bytes;
         corrupt[block * kEdidBlockBytes + kChecksum] ^= 1;
-        expectInvalid(corrupt, EdidStatus::BadChecksum);
+        if (!block) {
+          expectInvalid(corrupt, EdidStatus::BadChecksum);
+          continue;
+        }
+        auto without = bytes;
+        without.erase(without.begin() + ptrdiff_t(block * kEdidBlockBytes), without.begin() + ptrdiff_t((block + 1) * kEdidBlockBytes));
+        --without[126];
+        ++without[kChecksum];
+        expectSkipped(corrupt, without);
       }
     }
 
@@ -97,11 +121,11 @@ void testEdidFraming()
     Block missingSection = did;
     missingSection[4] = 1;
     checksum(missingSection, 1, 5 + missingSection[2]);
-    expectInvalid(makeEdid(kHd60, {kCtaWithHdmi, missingSection}), EdidStatus::BadExtension);
+    expectSkipped(makeEdid(kHd60, {kCtaWithHdmi, missingSection}), makeEdid(kHd60, {kCtaWithHdmi, did}));
 
     Block badInnerChecksum = did;
     badInnerChecksum[5 + did[2]] ^= 1;
-    expectInvalid(makeEdid(kHd60, {kCtaWithHdmi, badInnerChecksum}), EdidStatus::BadChecksum);
+    expectSkipped(makeEdid(kHd60, {kCtaWithHdmi, badInnerChecksum}), makeEdid(kHd60, {kCtaWithHdmi}));
 
     // Reseal each truncated data-block collection, including sub-header sizes.
     for (size_t length = 1; length < did[2]; ++length) {
@@ -109,14 +133,14 @@ void testEdidFraming()
       truncated[2] = uint8_t(length);
       std::fill(truncated.begin() + 5 + length, truncated.end(), 0);
       checksum(truncated, 1, 5 + length);
-      expectInvalid(makeEdid(kHd60, {kCtaWithHdmi, truncated}), EdidStatus::BadExtension);
+      expectSkipped(makeEdid(kHd60, {kCtaWithHdmi, truncated}), makeEdid(kHd60, {kCtaWithHdmi}));
     }
 
     for (size_t active : {12, 20}) {
       Block badTiming = did;
       badTiming[active] = badTiming[active + 1] = 0xff; // decode would exceed a uint16_t
       checksum(badTiming, 1, 5 + did[2]);
-      expectInvalid(makeEdid(kHd60, {badTiming}), EdidStatus::BadTiming);
+      expectSkipped(makeEdid(kHd60, {badTiming}), makeEdid(kHd60));
     }
   }
 }
@@ -127,13 +151,13 @@ void testCtaFraming()
     const size_t start = kChecksum - length;
     Block cta{2, 3, uint8_t(start)};
     std::copy_n(kHd60.begin(), length, cta.begin() + start);
-    expectInvalid(makeEdid(kHd60, {cta}), EdidStatus::BadExtension);
+    expectSkipped(makeEdid(kHd60, {cta}), makeEdid(kHd60));
   }
 
   for (uint8_t length = 0; length < 31; ++length) {
     Block cta{2, 3, uint8_t(5 + length), 0, uint8_t(0x40 | (length + 1))};
     std::fill_n(cta.begin() + 5, length, 16);
-    expectInvalid(makeEdid(kHd60, {cta}), EdidStatus::BadExtension);
+    expectSkipped(makeEdid(kHd60, {cta}), makeEdid(kHd60));
   }
 
   const Block full = kCtaWithHdmi;
@@ -142,20 +166,26 @@ void testCtaFraming()
     cta[2] = uint8_t(9 + length);
     cta[8] = uint8_t(0x60 | length);
     std::fill(cta.begin() + cta[2], cta.end(), 0);
-    expectInvalid(makeEdid(kHd60, {cta}), EdidStatus::BadExtension);
+    expectSkipped(makeEdid(kHd60, {cta}), makeEdid(kHd60, {Block{2, 3, 8, 0, 0x43, 0x90, 97, 95}}));
   }
+
+  const auto noModes = [](const Descriptor &only) {
+    const auto bytes = makeEdid(only);
+    EdidInfo info;
+    CHECK(parseEdid(bytes.data(), bytes.size(), info) == EdidStatus::Ok && !info.modeCount && !info.modes[0].preferred);
+  };
 
   Descriptor bad = kHd60;
   bad[0] = bad[1] = 0;
-  expectInvalid(makeEdid(bad), EdidStatus::BadTiming);
+  noModes(bad);
   bad = kHd60;
   bad[2] = 0;
   bad[4] &= 0x0f;
-  expectInvalid(makeEdid(bad), EdidStatus::BadTiming);
+  noModes(bad);
   bad = kHd60;
   bad[5] = 0;
   bad[7] &= 0x0f;
-  expectInvalid(makeEdid(bad), EdidStatus::BadTiming);
+  noModes(bad);
 }
 
 void testAdmission()

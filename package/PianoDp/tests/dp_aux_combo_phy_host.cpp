@@ -1084,7 +1084,8 @@ void testTrainingFailures()
     DpDiscovery result;
     const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
     if (bad == 1 || bad == 3) {
-      CHECK(status == DpDiscoveryStatus::Trained && result.edid.modeCount == 1 && !result.edid.extensionCount);
+      CHECK(status == DpDiscoveryStatus::Trained && result.edid.modeCount == 1 && result.edid.extensionCount == 1);
+      CHECK(result.edid.hasAudio() == (bad == 3)); // only the block with a bad checksum is left out
       CHECK(result.edidLength == 256 && std::equal(f.edid.begin(), f.edid.begin() + 256, result.edidRaw));
       CHECK(engine.close());
     } else {
@@ -1381,7 +1382,7 @@ void testDockPrefix()
   f.edid[256] = 0x70; // bad DisplayID inner checksum after good CTA
   sealEdid(f.edid.data() + 256);
   CHECK(engine.readEdid(raw.data(), raw.size(), length) == DpEdidRead::Ok && length == 512);
-  CHECK(parseEdidPrefix(raw.data(), length, info) == EdidStatus::Ok && info.extensionCount == 1);
+  CHECK(parseEdidPrefix(raw.data(), length, info) == EdidStatus::Ok && info.extensionCount == 3);
   CHECK(raw == f.edid && info.hasAudio());
   // Nothing but short reads after an ACKed first chunk in segment 1. Each attempt
   // must send the segment and offset again and terminate the open transaction.

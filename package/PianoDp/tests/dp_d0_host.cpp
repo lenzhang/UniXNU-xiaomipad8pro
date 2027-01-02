@@ -280,55 +280,53 @@ static void testMalformedEdid()
   seal(oversized.data());
   CHECK(parseEdid(oversized.data(), oversized.size(), info) == Edid::InvalidSize);
 
-  auto mutate = [&](size_t offset, uint8_t value, Edid expected) {
+  // What the change leaves readable: how many modes.
+  Edid status;
+  auto mutate = [&](size_t offset, uint8_t value) {
     auto bytes = good;
     bytes[offset] = value;
     seal(bytes.data() + offset / kEdidBlockBytes * kEdidBlockBytes);
-    const Edid status = parseEdid(bytes.data(), bytes.size(), info);
-    if (status != expected) {
-      std::printf("EDID byte %zu = %#x returned %u, expected %u\n", offset, unsigned(value), unsigned(status), unsigned(expected));
-      ++failures;
-    }
-    if (expected == Edid::Ok) CHECK(info.modeCount);
-    else CHECK(!info.modeCount && !info.manufacturer[0] && !info.extensionCount);
+    status = parseEdid(bytes.data(), bytes.size(), info);
+    if (status != Edid::Ok) CHECK(!info.modeCount && !info.manufacturer[0] && !info.extensionCount);
+    return info.modeCount;
   };
-  mutate(1, 0x00, Edid::BadHeader);
-  mutate(19, 2, Edid::UnsupportedVersion);
-  mutate(126, 255, Edid::InvalidSize);
-  mutate(126, 0, Edid::InvalidSize);
-  mutate(54 + 9, 0, Edid::BadTiming); // zero sync width
-  mutate(54 + 8, 250, Edid::BadTiming); // sync beyond blanking
+  CHECK(parseEdid(good.data(), good.size(), info) == Edid::Ok && info.modeCount == 7);
+  CHECK(!mutate(1, 0x00) && status == Edid::BadHeader);
+  CHECK(!mutate(19, 2) && status == Edid::UnsupportedVersion);
+  CHECK(!mutate(126, 255) && status == Edid::InvalidSize);
+  CHECK(!mutate(126, 0) && status == Edid::InvalidSize);
+  CHECK(mutate(54 + 9, 0) == 6); // zero sync width
+  CHECK(mutate(54 + 8, 250) == 6 && sameTiming(info.modes[0].timing, k1440p60)); // sync beyond blanking
+  constexpr size_t without[] = {0, 4, 6, 7}; // the modes left when a block's checksum fails
   for (size_t block = 0; block < good.size(); block += kEdidBlockBytes) {
     auto bytes = good;
     bytes[block + 127] ^= 1;
-    CHECK(parseEdid(bytes.data(), bytes.size(), info) == Edid::BadChecksum);
+    CHECK(parseEdid(bytes.data(), bytes.size(), info) == (block ? Edid::Ok : Edid::BadChecksum));
+    CHECK(info.modeCount == without[block / kEdidBlockBytes]);
   }
   auto zeroClock = baseBlock(k1080p60);
   zeroClock[54] = zeroClock[55] = 0;
   seal(zeroClock.data());
-  CHECK(parseEdid(zeroClock.data(), zeroClock.size(), info) == Edid::BadTiming);
+  CHECK(parseEdid(zeroClock.data(), zeroClock.size(), info) == Edid::Ok && !info.modeCount);
+  putDtd(zeroClock, 72, k1440p60);
+  seal(zeroClock.data());
+  CHECK(parseEdid(zeroClock.data(), zeroClock.size(), info) == Edid::Ok && info.modeCount == 1);
   auto anonymous = baseBlock(k1080p60);
   anonymous[8] = 0xff;
   seal(anonymous.data());
   CHECK(parseEdid(anonymous.data(), anonymous.size(), info) == Edid::Ok &&
         !info.manufacturer[0] && info.vendorCode == 0xff74 && info.modeCount == 1);
-  zeroClock = baseBlock(k1080p60);
-  putDtd(zeroClock, 72, k1440p60);
-  zeroClock[72] = zeroClock[73] = 0;
-  seal(zeroClock.data());
-  CHECK(parseEdid(zeroClock.data(), zeroClock.size(), info) == Edid::BadTiming);
 
   const size_t cta = kEdidBlockBytes;
-  mutate(cta, 0, Edid::BadExtension);
-  mutate(cta + 1, 0, Edid::BadExtension);
-  for (const uint8_t offset : {0, 1, 3, 110, 126, 127, 128, 255})
-    mutate(cta + 2, offset, Edid::BadExtension);
-  mutate(cta + 2, 13, Edid::BadTiming); // offset inside the first DTD
-  mutate(cta + 4, 0x3f, Edid::BadExtension); // DBC length crosses DTD boundary
-  mutate(cta + 8, 0, Edid::Ok); // nonzero bytes after padding
-  for (uint8_t reserved : {0, 128, 254, 255}) mutate(cta + 9, reserved, Edid::Ok);
-  mutate(cta + 12 + 9, 0, Edid::BadTiming);
-  mutate(cta + 126, 1, Edid::Ok); // nonzero padding
+  CHECK(mutate(cta, 0) == 4);
+  CHECK(mutate(cta + 1, 0) == 5); // no data blocks before revision 3
+  for (const uint8_t offset : {0, 1, 3, 128, 255}) CHECK(mutate(cta + 2, offset) == 4);
+  for (const uint8_t offset : {13, 110, 126, 127}) CHECK(mutate(cta + 2, offset) >= 5 && info.hasVic(97) && info.hasVic(95));
+  CHECK(mutate(cta + 4, 0x3f) == 5); // DBC length crosses DTD boundary
+  CHECK(mutate(cta + 8, 0)); // nonzero bytes after padding
+  for (uint8_t reserved : {0, 128, 254, 255}) CHECK(mutate(cta + 9, reserved) == 6 && !info.hasVic(97));
+  CHECK(mutate(cta + 12 + 9, 0) == 6);
+  CHECK(mutate(cta + 126, 1) == 7); // nonzero padding
 
   // Exercise checksum-valid corruptions as well as arbitrary bytes and lengths.
   uint32_t random = 0x6bbf29a1;
@@ -349,8 +347,8 @@ static void testMalformedEdid()
     }
     for (size_t offset = 0; offset < bytes.size(); offset += kEdidBlockBytes) seal(bytes.data() + offset);
     if (parseEdid(bytes.data(), bytes.size(), info) == Edid::Ok) {
-      CHECK(info.modeCount > 0 && info.modeCount <= EdidInfo::kMaxModes);
-      CHECK(validDpTiming(info.modes[0].timing));
+      CHECK(info.modeCount <= EdidInfo::kMaxModes);
+      for (size_t i = 0; i < info.modeCount; ++i) CHECK(validDpTiming(info.modes[i].timing));
     } else {
       CHECK(!info.modeCount);
     }
@@ -390,19 +388,19 @@ static void testHdmiVsdb()
 
     auto bad = cta;
     bad[5 + video + 1] |= 1; // stereo length would run into the next block
-    CHECK(parse(bad) == Edid::BadExtension && !info.hdmiVicBits && !info.modeCount);
+    CHECK(parse(bad) == Edid::Ok && !info.hdmiVicBits && info.modeCount == 3);
     bad = cta;
     bad[5 + video + 2] = 5;
     CHECK(parse(bad) == Edid::Ok && info.hdmiVicBits == 14);
     bad = cta;
     bad[12] = 0x60; // interlaced latency without progressive latency
-    CHECK(parse(bad) == Edid::BadExtension);
+    CHECK(parse(bad) == Edid::Ok && !info.hdmiVicBits && info.modeCount == 3);
   }
   CHECK(parse(Block{2, 3, 10, 0, 0x65, 0x03, 0x0c, 0, 0x10, 0}) == Edid::Ok && !info.hdmiVicBits);
   CHECK(parse(Block{2, 3, 8, 0, 0x63, 0xd8, 0x5d, 0xc4}) == Edid::Ok && !info.hdmiVicBits);
-  CHECK(parse(Block{2, 3, 9, 0, 0x64, 0x03, 0x0c, 0, 0x10}) == Edid::BadExtension);
-  CHECK(parse(Block{2, 3, 13, 0, 0x68, 0x03, 0x0c, 0, 0x10, 0, 0, 0, 0x20}) == Edid::BadExtension);
-  CHECK(parse(Block{2, 2, 6, 0, 0x41, 16}) == Edid::BadExtension);
+  CHECK(parse(Block{2, 3, 9, 0, 0x64, 0x03, 0x0c, 0, 0x10}) == Edid::Ok && info.modeCount == 1);
+  CHECK(parse(Block{2, 3, 13, 0, 0x68, 0x03, 0x0c, 0, 0x10, 0, 0, 0, 0x20}) == Edid::Ok && !info.hdmiVicBits);
+  CHECK(parse(Block{2, 2, 6, 0, 0x41, 16}) == Edid::Ok && !info.hasVic(16));
 }
 
 static void sealDisplayId(Block &block)
@@ -461,20 +459,20 @@ static void testDisplayId()
       auto bad = block;
       bad[7] = length;
       sealDisplayId(bad);
-      CHECK(parse(bad) == Edid::BadExtension && !info.modeCount);
+      CHECK(parse(bad) == Edid::Ok && info.modeCount == 1);
     }
     auto bad = block;
     bad[12] = bad[13] = 0xff; // hActive = 65536
     sealDisplayId(bad);
-    CHECK(parse(bad) == Edid::BadTiming);
+    CHECK(parse(bad) == Edid::Ok && info.modeCount == 1);
     bad = block;
     bad[8] ^= 1;
     seal(bad.data()); // outer checksum passes while the DisplayID checksum fails
-    CHECK(parse(bad) == Edid::BadChecksum);
+    CHECK(parse(bad) == Edid::Ok && info.modeCount == 1);
     bad = block;
     bad[126] = 1;
     seal(bad.data());
-    CHECK(parse(bad) == Edid::BadExtension);
+    CHECK(parse(bad) == Edid::Ok && info.modeCount == 2);
 
     Block tile{0x70, block[1], 25, 0, 0, uint8_t(type7 ? 0x28 : 0x12), 0, 22,
                0x80, 0x02, 0x01, 0xcc, 0x7f, 7, 0x6f, 8};
@@ -495,23 +493,23 @@ static void testDisplayId()
     CHECK(!preferredFittingMode(info, link) && !buildDpExternalModes(info, link, DpPixelFormat::Rgb8).count);
     tile[7] = 21;
     sealDisplayId(tile);
-    CHECK(sections(tile) == Edid::BadExtension && !info.tile.columns && !info.modeCount);
+    CHECK(sections(tile) == Edid::Ok && !info.tile.columns && info.modeCount == 2);
     tile[7] = 22;
     tile[10] = 0x11; // h tile location 49, outside 49 columns
     sealDisplayId(tile);
-    CHECK(sections(tile) == Edid::BadExtension);
-    CHECK(parse(first) == Edid::BadExtension); // advertised continuation is missing
+    CHECK(sections(tile) == Edid::Ok && !info.tile.columns && info.modeCount == 2);
+    CHECK(parse(first) == Edid::Ok && info.modeCount == 2); // advertised continuation is missing
   }
   Block full{0x70, 0x20, 121, 3, 0, 0x7f, 0, 118}; // checksum at byte 126
   sealDisplayId(full);
   CHECK(parse(full) == Edid::Ok && info.modeCount == 1);
   full[2] = 122;
   seal(full.data());
-  CHECK(parse(full) == Edid::BadExtension);
+  CHECK(parse(full) == Edid::Ok && info.modeCount == 1);
 
   // Sections as sinks ship them (Linux drm_displayid.c accepts each): the full 121-byte payload declared and zero-filled after
   // the blocks (a remainder shorter than a block header), product type 0 in a lone section, and two sections that each announce
-  // no continuation. Non-zero bytes in a short remainder stay malformed.
+  // no continuation. Bytes in a short remainder say nothing.
   for (bool type7 : {false, true}) {
     const auto timing = displayIdTimingBlock(type7);
     for (uint8_t payload : {uint8_t(timing[2] + 1), uint8_t(timing[2] + 2), uint8_t(121)}) {
@@ -524,7 +522,7 @@ static void testDisplayId()
       if ((payload - timing[2]) % 3 == 0) continue;
       padded[5 + payload - 1] = 0x01;   // the last payload byte: junk where padding belongs
       sealDisplayId(padded);
-      CHECK(parse(padded) == Edid::BadExtension && !info.modeCount);
+      CHECK(parse(padded) == Edid::Ok && info.modeCount == 2);
     }
     auto anyProduct = timing;
     anyProduct[3] = 0;
@@ -540,11 +538,11 @@ static void testDisplayId()
     announcing[4] = 2;   // announces two continuations, only one follows
     sealDisplayId(announcing);
     const auto missing = wireEdid({baseBlock(k1080p60, 2), announcing, padded});
-    CHECK(parseEdid(missing.data(), missing.size(), info) == Edid::BadExtension && !info.modeCount);
+    CHECK(parseEdid(missing.data(), missing.size(), info) == Edid::Ok && info.modeCount == 3);
     auto version = timing;
     version[1] = 0;
     sealDisplayId(version);
-    CHECK(parse(version) == Edid::BadExtension);
+    CHECK(parse(version) == Edid::Ok && info.modeCount == 1);
   }
 
   // Cross-version DisplayID support: DisplayID v1.3 Errata E9 Type VII (0x22) + tile (0x28),
@@ -593,14 +591,58 @@ static void testDisplayId()
     CHECK(!info.modes[1].rgb && !info.modes[1].preferred);
     for (uint8_t badLen : {uint8_t(2), uint8_t(21), uint8_t(23)}) {
       const auto bad = wireEdid({base, makeT7Cta(0x11, 0x00, badLen)});
-      CHECK(parseEdid(bad.data(), bad.size(), info) == Edid::BadExtension && !info.modeCount);
+      CHECK(parseEdid(bad.data(), bad.size(), info) == Edid::Ok && info.modeCount == (badLen == 23 ? 2u : 1u));
     }
     Block badTiming = makeT7Cta(0x01, 0x00);
     badTiming[11] = badTiming[12] = 0xff; // hActive = 65536
     seal(badTiming.data());
     const auto badTimingWire = wireEdid({base, badTiming});
-    CHECK(parseEdid(badTimingWire.data(), badTimingWire.size(), info) == Edid::BadTiming && !info.modeCount);
+    CHECK(parseEdid(badTimingWire.data(), badTimingWire.size(), info) == Edid::Ok && info.modeCount == 1);
   }
+}
+
+// One item of a display's EDID that cannot be read costs that item, not the display or the blocks after it: an empty first detailed
+// timing (the base block's second one counts), a data block with a wrong length before the native 5120x1440, and 3840x2160 at 120 Hz
+// reported with a long blanking only (1360.8 MHz), which is sent with CTA-861's.
+static void testOddItems()
+{
+  EdidInfo info;
+  auto base = baseBlock(k1080p60, 2);
+  base[54] = base[55] = 0;
+  putDtd(base, 72, k1440p60);
+  seal(base.data());
+  Block cta{2, 3, 7, 0x40, 0x02, 0xe1, 0};
+  seal(cta.data());
+  constexpr DpTiming wide{469000, 5120, 160, 48, 32, 1440, 41, 3, 10, true, false};
+  constexpr DpTiming slow120{1360800, 3840, 660, 48, 32, 2160, 360, 3, 10, true, false};
+  Block did{0x70, 0x12, 43, 0, 0, 3, 1, 40};
+  uint8_t *out = did.data() + 8;
+  for (const DpTiming &t : {wide, slow120}) {
+    const uint32_t clock = t.pixelKhz / 10 - 1;
+    for (unsigned i = 0; i < 3; ++i) *out++ = uint8_t(clock >> 8 * i);
+    *out++ = 0;
+    for (const unsigned v : {t.hActive - 1u, t.hBlank - 1u, (t.hSyncOffset - 1u) | 0x8000u, t.hSyncWidth - 1u, t.vActive - 1u,
+                             t.vBlank - 1u, t.vSyncOffset - 1u, t.vSyncWidth - 1u}) {
+      *out++ = uint8_t(v);
+      *out++ = uint8_t(v >> 8);
+    }
+  }
+  sealDisplayId(did);
+  const auto bytes = wireEdid({base, cta, did});
+  CHECK(parseEdidPrefix(bytes.data(), bytes.size(), info) == Edid::Ok && info.modeCount == 3 && info.basicAudio);
+  CHECK(sameTiming(info.modes[0].timing, k1440p60) && sameTiming(info.modes[1].timing, wide) &&
+        sameTiming(info.modes[2].timing, slow120));
+
+  constexpr DpLink link{kDpHbr2Khz, 4};
+  const uint8_t dscCaps[16]{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
+  const auto sink = sm8750dp::dpDscSinkCaps(dscCaps);
+  auto modes = buildDpExternalModes(info, link, DpPixelFormat::Rgb8);
+  CHECK(modes.count == 2 && modes.modes[0].horizontal.active == 5120);
+  addCompressedModes(modes, info, link, sink);
+  size_t fast = 0;
+  while (fast < modes.count && modes.modes[fast].horizontal.active != 3840) ++fast;
+  CHECK(modes.count == 3 && fast < modes.count && modes.modes[fast].dsc);
+  CHECK(modes.modes[fast].pixelHz == 1188000000u && modes.modes[fast].refresh16_16 == 120u << 16);
 }
 
 static void testModeBudget()
@@ -1394,7 +1436,7 @@ static void testCtaModesOnTrainedLink()
   }
 
   wire[kEdidBlockBytes + 127] ^= 1;
-  CHECK(parseEdid(wire.data(), wire.size(), edid) == Edid::BadChecksum && !edid.modeCount);
+  CHECK(parseEdid(wire.data(), wire.size(), edid) == Edid::Ok && !edid.hasVic(97));
   cta[10] = 128;
   seal(cta.data());
   wire = wireEdid({base, cta, displayId});
@@ -2002,6 +2044,7 @@ int main()
   testMalformedEdid();
   testHdmiVsdb();
   testDisplayId();
+  testOddItems();
   testModeBudget();
   testTrainSuccess();
   testTrainFallback();
