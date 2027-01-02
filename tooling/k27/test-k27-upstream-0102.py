@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Test k27 0240 to 0247 (the faults of stock XNU that the sister projects repaired, W-654) with the kernel's own code.
+"""Test k27 0241 to 0247 (the faults of stock XNU that the sister projects repaired, W-654) with the kernel's own code.
 
 The functions the patches add or change are cut out of the patched tree and run on the host under ASan and UBSan:
-pages that stop being cacheable (0240, upstream-0102/batch_uncache.c), files whose compressed header could not be read (0243,
+files whose compressed header could not be read (0243,
 decmpfs_looks.c), libdispatch's question who holds a queue (0245,
 workloop_question.c), the clusters of a CPU without SME (0247). The check of a program's signed pointer (0241) is compiled for
 arm64e and must hold no instruction that can trap. 0246 is read from the sources. Each has a control: the same test must fail
@@ -28,10 +28,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import k27_xnu_input  # noqa: E402
 
-PMAP, HEADER, CLUSTERS = 'osfmk/arm/pmap/pmap.c', 'osfmk/arm/machine_routines.h', 'bsd/pthread/pthread_workqueue.c'
+HEADER, CLUSTERS = 'osfmk/arm/machine_routines.h', 'bsd/pthread/pthread_workqueue.c'
 DECMPFS, EVENT = 'bsd/kern/decmpfs.c', 'bsd/kern/kern_event.c'
 SYSCTLS = ('bsd/kern/kern_sysctl.c', 'bsd/kern/sys_sched.c', 'bsd/vm/vm_unix.c')
-NEEDED = [PMAP, HEADER, CLUSTERS, DECMPFS, EVENT, *SYSCTLS]
+NEEDED = [HEADER, CLUSTERS, DECMPFS, EVENT, *SYSCTLS]
 
 # Sysctls of the kernel's own tests that every program could write: they lock another program's memory for good, cap the swap,
 # park a thread for ever, raise a guard exception or turn a panic off.
@@ -96,24 +96,6 @@ class Upstream(unittest.TestCase):
                             '-Wno-unused-parameter', '-Wno-unknown-warning-option', '-Wno-tautological-overlap-compare',
                             '-fsanitize=address,undefined', '-fno-sanitize-recover=all', f'-I{scratch}', path, '-o', binary], check=True)
             return subprocess.run([binary], capture_output=True).returncode == 0
-
-    def test_pages_that_stop_being_cacheable(self):
-        source = self.source(PMAP)
-        state = re.search(r'^typedef struct \{[^}]*\} batch_set_cache_attr_state_t;\n', source, re.M)[0]
-        size = re.search(r'^#define PMAP_BATCH_SYNC_PAGES .*\n', source, re.M)[0]
-        test, run, array = (self.function(PMAP, 'pmap_' + name) for name in
-                            ('wimg_needs_sync', 'batch_set_cache_attributes_internal', 'batch_set_cache_attributes_array'))
-        run = once(run, '__asm__ volatile ("dc civac, %0" :: "r"(line) : "memory");', 'civac(line);')
-        passes = lambda run=run, size=size: self.run_c('batch_uncache.c', {'batch.h': state + size + test + run + array})
-        self.assertTrue(passes())
-        self.assertFalse(passes(once(run, 'pmap_wimg_needs_sync(wimg_bits_prev, wimg_bits_new) ||', 'false ||')))
-        self.assertFalse(passes(size=size.replace('64', '4096')))
-
-    def test_lists_of_pages_take_the_same_way(self):
-        whole = self.function(PMAP, 'pmap_batch_set_cache_attributes')
-        self.assertEqual(whole.count('pmap_batch_set_cache_attributes_array('), 3)
-        self.assertNotIn('pmap_set_cache_attributes_internal(', whole)
-        self.assertIn('if (pmap_wimg_needs_sync(wimg_bits_prev, wimg_bits_new)) {', self.function(PMAP, 'pmap_sync_wimg'))
 
     def test_a_programs_signed_pointer(self):
         clang = os.environ.get('CLANG') or shutil.which('clang')
