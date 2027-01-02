@@ -10,6 +10,7 @@ import email.message
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import socket
@@ -234,6 +235,23 @@ class Join(unittest.TestCase):
         self.join(wpa, psk='')
         self.assertIn('SET_NETWORK 0 key_mgmt NONE', wpa.asked)
         self.assertFalse([c for c in wpa.asked if 'psk' in c])
+
+    def test_quotes_and_backslashes_reach_both_fields_as_typed(self):
+        wpa = Supplicant(['COMPLETED'])
+        self.join(wpa, psk='abc"def\\ghi é')
+        for field in ('psk', 'sae_password'):
+            self.assertIn(f'SET_NETWORK 0 {field} "abc"def\\ghi é"', wpa.asked)
+
+    def test_the_last_name_of_a_scan_keeps_the_spaces_at_its_end(self):
+        net = load()
+        with mock.patch.object(net, 'CTRL'), mock.patch.object(net.socket, 'socket'):
+            wpa = net.Supplicant('wlan0')
+        wpa.sock.recv.side_effect = [b'OK\n', b'OK\n', b'<3>CTRL-EVENT-SCAN-RESULTS',
+                                     b'bssid / frequency / signal level / flags / ssid\n'
+                                     b'ap1\t5180\t-45\t[ESS]\tHome\nap2\t5180\t-65\t[ESS]\tHome \n']
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            net.scan(wpa)
+        self.assertEqual([json.loads(line)['ssid'] for line in output.getvalue().splitlines()], ['Home', 'Home '])
 
 
 if __name__ == '__main__':

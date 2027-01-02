@@ -90,7 +90,7 @@ class Supplicant:
             if reply.startswith('<'):
                 self.events.append(reply.partition('>')[2])
             else:
-                return reply.strip()
+                return reply.rstrip('\r\n')   # a network's name may end in spaces
 
     def event(self):
         """The next unsolicited message after ATTACH, or None when none arrives within the socket timeout."""
@@ -144,9 +144,8 @@ def connect(wpa, ssid, psk):
     wpa.request('REMOVE_NETWORK all')
     network = wpa.request('ADD_NETWORK')
     settings = [('ssid', ssid.encode().hex()), ('scan_ssid', '1')]
-    if psk:
-        settings += [('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'), ('psk', json.dumps(psk)),
-                     ('sae_password', json.dumps(psk))]
+    if psk:   # wpa_supplicant takes the bytes between the outer quotes as they are, without escapes
+        settings += [('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'), ('psk', f'"{psk}"'), ('sae_password', f'"{psk}"')]
     else:
         settings += [('key_mgmt', 'NONE')]
     for key, value in settings:
